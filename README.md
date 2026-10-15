@@ -54,7 +54,7 @@ flow-debugger-kmp/
 // build.gradle.kts (Host App)
 dependencies {
     // Include in debug builds only
-    debugImplementation("com.orionsystems.flowdebugger:flow-debugger:1.0.0")
+    debugImplementation("com.jefferyforbes.flowdebugger:flow-debugger:1.0.0")
 }
 ```
 
@@ -121,7 +121,7 @@ Agents and engineers can push new flows or override existing ones **without reco
 adb push my_test_flows.json /data/local/tmp/flows.json
 
 # Instantly trigger hot-reload in the active app
-adb shell am broadcast -a com.orionsystems.flowdebugger.HOT_RELOAD -p <package>
+adb shell am broadcast -a com.jefferyforbes.flowdebugger.HOT_RELOAD -p <package>
 ```
 
 ---
@@ -145,14 +145,14 @@ python3 ~/.gemini/config/skills/android-layout-auditor/scripts/audit_layout.py c
 
 | Action | ADB Command |
 |---|---|
-| **Toggle Drawer** | `adb shell am broadcast -a com.orionsystems.flowdebugger.TOGGLE -p <package>` |
-| **Next Step** | `adb shell am broadcast -a com.orionsystems.flowdebugger.STEP_NEXT -p <package>` |
-| **Previous Step** | `adb shell am broadcast -a com.orionsystems.flowdebugger.STEP_PREV -p <package>` |
-| **Enable Layout Bounds** | `adb shell am broadcast -a com.orionsystems.flowdebugger.LAYOUT_BOUNDS_ON -p <package>` |
-| **Disable Layout Bounds** | `adb shell am broadcast -a com.orionsystems.flowdebugger.LAYOUT_BOUNDS_OFF -p <package>` |
-| **Enable Touch Bounds** | `adb shell am broadcast -a com.orionsystems.flowdebugger.TOUCH_BOUNDS_ON -p <package>` |
-| **Disable Touch Bounds** | `adb shell am broadcast -a com.orionsystems.flowdebugger.TOUCH_BOUNDS_OFF -p <package>` |
-| **Run Programmatic Audit** | `adb shell am broadcast -a com.orionsystems.flowdebugger.AUDIT_LAYOUT -p <package>` |
+| **Toggle Drawer** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOGGLE -p <package>` |
+| **Next Step** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.STEP_NEXT -p <package>` |
+| **Previous Step** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.STEP_PREV -p <package>` |
+| **Enable Layout Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.LAYOUT_BOUNDS_ON -p <package>` |
+| **Disable Layout Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.LAYOUT_BOUNDS_OFF -p <package>` |
+| **Enable Touch Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_ON -p <package>` |
+| **Disable Touch Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_OFF -p <package>` |
+| **Run Programmatic Audit** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.AUDIT_LAYOUT -p <package>` |
 | **Pull Audit JSON** | `adb shell run-as <package> cat files/layout_audit.json` |
 
 ---
@@ -219,5 +219,5 @@ When the Android emulator window is focused, use standard developer keyboard sho
 
 ## ⚖️ License
 
-Copyright &copy; 2026 Orion Systems. All rights reserved.  
+Copyright &copy; 2026 Jeffery Forbes. All rights reserved.  
 Licensed under the Apache License, Version 2.0.

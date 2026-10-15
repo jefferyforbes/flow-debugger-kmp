@@ -70,7 +70,7 @@ kotlin {
 }
 
 android {
-    namespace = "com.orionsystems.flowdebugger"
+    namespace = "com.jefferyforbes.flowdebugger"
     compileSdk = 35
 
     defaultConfig {
