@@ -1,0 +1,570 @@
+package com.orionsystems.flowdebugger.ui
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.Button
+import androidx.compose.material.ButtonDefaults
+import androidx.compose.material.Card
+import androidx.compose.material.Divider
+import androidx.compose.material.ScrollableTabRow
+import androidx.compose.material.Tab
+import androidx.compose.material.TabRowDefaults
+import androidx.compose.material.TabRowDefaults.tabIndicatorOffset
+import androidx.compose.material.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.orionsystems.flowdebugger.controller.FlowDebuggerController
+import com.orionsystems.flowdebugger.model.FlowStep
+import com.orionsystems.flowdebugger.model.PlaybackState
+
+private val BrandBlue = Color(0xFF00539F)
+private val BrandRed = Color(0xFFEE1C2E)
+private val DarkText = Color(0xFF1E293B)
+private val GrayBg = Color(0xFFF8FAFC)
+private val BorderColor = Color(0xFFE2E8F0)
+
+enum class DebuggerTab {
+    PLAYER,
+    PRESETS,
+    INSPECTOR
+}
+
+@Composable
+fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
+    val isOpen by FlowDebuggerController.isOpen.collectAsState()
+    val activeScreen by FlowDebuggerController.activeScreenName.collectAsState()
+
+    Box(modifier = modifier.fillMaxSize()) {
+        // Floating edge pull-tab when closed
+        if (!isOpen) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .defaultMinSize(minWidth = 32.dp, minHeight = 72.dp)
+                    .background(
+                        color = BrandBlue,
+                        shape = RoundedCornerShape(topStart = 8.dp, bottomStart = 8.dp)
+                    )
+                    .clickable { FlowDebuggerController.open() }
+                    .padding(vertical = 12.dp, horizontal = 4.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "DEBUG",
+                    color = Color.White,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
+        // Slide-out Drawer
+        AnimatedVisibility(
+            visible = isOpen,
+            enter = slideInHorizontally(initialOffsetX = { it }),
+            exit = slideOutHorizontally(targetOffsetX = { it }),
+            modifier = Modifier.align(Alignment.CenterEnd)
+        ) {
+            FlowDebuggerDrawer(
+                activeScreen = activeScreen,
+                onClose = { FlowDebuggerController.close() }
+            )
+        }
+    }
+}
+
+@Composable
+fun FlowDebuggerDrawer(
+    activeScreen: String,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var activeTab by remember { mutableStateOf(DebuggerTab.PLAYER) }
+
+    Box(
+        modifier = modifier
+            .fillMaxHeight()
+            .width(360.dp)
+            .background(Color.White)
+            .border(width = 1.dp, color = BorderColor)
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Header
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(BrandBlue)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Orion Flow Debugger",
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Screen: $activeScreen",
+                        color = Color.White.copy(alpha = 0.85f),
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .clickable(onClick = onClose),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Close",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+
+            // Tabs
+            val tabs = listOf(
+                DebuggerTab.PLAYER to "Player",
+                DebuggerTab.PRESETS to "Presets",
+                DebuggerTab.INSPECTOR to "Inspector"
+            )
+
+            ScrollableTabRow(
+                selectedTabIndex = activeTab.ordinal,
+                backgroundColor = Color.White,
+                contentColor = BrandBlue,
+                edgePadding = 12.dp,
+                indicator = { tabPositions ->
+                    if (activeTab.ordinal < tabPositions.size) {
+                        TabRowDefaults.Indicator(
+                            modifier = Modifier.tabIndicatorOffset(tabPositions[activeTab.ordinal]),
+                            color = BrandBlue
+                        )
+                    }
+                }
+            ) {
+                tabs.forEach { (tab, title) ->
+                    Tab(
+                        selected = activeTab == tab,
+                        onClick = { activeTab = tab },
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                        text = {
+                            Text(
+                                text = title,
+                                fontSize = 13.sp,
+                                fontWeight = if (activeTab == tab) FontWeight.Bold else FontWeight.Normal,
+                                color = if (activeTab == tab) BrandBlue else DarkText
+                            )
+                        }
+                    )
+                }
+            }
+
+            Divider(color = BorderColor)
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) {
+                when (activeTab) {
+                    DebuggerTab.PLAYER -> PlayerTabContent()
+                    DebuggerTab.PRESETS -> PresetsTabContent()
+                    DebuggerTab.INSPECTOR -> InspectorTabContent()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayerTabContent() {
+    val preset by FlowDebuggerController.activePreset.collectAsState()
+    val currentIndex by FlowDebuggerController.currentStepIndex.collectAsState()
+    val playbackState by FlowDebuggerController.playbackState.collectAsState()
+    val delaySeconds by FlowDebuggerController.delaySeconds.collectAsState()
+    val remainingCountdown by FlowDebuggerController.remainingCountdown.collectAsState()
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                backgroundColor = GrayBg,
+                elevation = 0.dp
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text(
+                        text = preset.name,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = DarkText
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Step ${currentIndex + 1} of ${preset.steps.size.coerceAtLeast(1)}",
+                        fontSize = 12.sp,
+                        color = Color.Gray
+                    )
+                }
+            }
+        }
+
+        // Controls
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = { FlowDebuggerController.stepPrevious() },
+                    modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
+                    colors = ButtonDefaults.buttonColors(backgroundColor = BrandBlue)
+                ) {
+                    Text("Prev", color = Color.White, fontSize = 12.sp)
+                }
+
+                Button(
+                    onClick = {
+                        if (playbackState == PlaybackState.PLAYING) FlowDebuggerController.pause()
+                        else FlowDebuggerController.play()
+                    },
+                    modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        backgroundColor = if (playbackState == PlaybackState.PLAYING) BrandRed else BrandBlue
+                    )
+                ) {
+                    Text(
+                        text = if (playbackState == PlaybackState.PLAYING) {
+                            if (remainingCountdown > 0) "Pause (${remainingCountdown}s)" else "Pause"
+                        } else "Play",
+                        color = Color.White,
+                        fontSize = 12.sp
+                    )
+                }
+
+                Button(
+                    onClick = { FlowDebuggerController.stepNext() },
+                    modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
+                    colors = ButtonDefaults.buttonColors(backgroundColor = BrandBlue)
+                ) {
+                    Text("Next", color = Color.White, fontSize = 12.sp)
+                }
+            }
+        }
+
+        // Delay selector
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(text = "Delay:", fontSize = 11.sp, color = DarkText)
+                listOf(1, 2, 3, 5, 10).forEach { sec ->
+                    val isSelected = sec == delaySeconds
+                    Box(
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 38.dp, minHeight = 36.dp)
+                            .background(
+                                color = if (isSelected) BrandBlue else Color.White,
+                                shape = RoundedCornerShape(4.dp)
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = if (isSelected) BrandBlue else BorderColor,
+                                shape = RoundedCornerShape(4.dp)
+                            )
+                            .clickable { FlowDebuggerController.setDelaySeconds(sec) }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "${sec}s",
+                            fontSize = 11.sp,
+                            color = if (isSelected) Color.White else DarkText,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                        )
+                    }
+                }
+            }
+        }
+
+        // Steps list
+        itemsIndexed(preset.steps) { index, step ->
+            val isCurrent = index == currentIndex
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 44.dp)
+                    .background(
+                        color = if (isCurrent) BrandBlue.copy(alpha = 0.1f) else Color.Transparent,
+                        shape = RoundedCornerShape(6.dp)
+                    )
+                    .clickable { FlowDebuggerController.jumpToStep(index) }
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .background(
+                            color = if (isCurrent) BrandBlue else BorderColor,
+                            shape = CircleShape
+                        )
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = step.name,
+                        fontSize = 13.sp,
+                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                        color = if (isCurrent) BrandBlue else DarkText
+                    )
+                    Text(
+                        text = "${step.type} • ${step.target.substringAfterLast('.')}",
+                        fontSize = 10.sp,
+                        color = Color.Gray
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PresetsTabContent() {
+    val allPresets by FlowDebuggerController.allPresets.collectAsState()
+    val activePreset by FlowDebuggerController.activePreset.collectAsState()
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        itemsIndexed(allPresets) { _, preset ->
+            val isSelected = preset.id == activePreset.id
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(
+                        width = if (isSelected) 1.5.dp else 1.dp,
+                        color = if (isSelected) BrandBlue else BorderColor,
+                        shape = RoundedCornerShape(8.dp)
+                    )
+                    .clickable { FlowDebuggerController.loadPreset(preset) },
+                backgroundColor = if (isSelected) BrandBlue.copy(alpha = 0.05f) else Color.White,
+                elevation = 0.dp
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text(
+                        text = preset.name,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isSelected) BrandBlue else DarkText
+                    )
+                    if (preset.description.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = preset.description,
+                            fontSize = 11.sp,
+                            color = Color.Gray
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InspectorTabContent() {
+    val isTouchEnabled by FlowDebuggerController.isTouchTargetOverlayEnabled.collectAsState()
+    val isLayoutBoundsEnabled by FlowDebuggerController.isLayoutBoundsEnabled.collectAsState()
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = "Design & Accessibility Audit",
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold,
+            color = DarkText
+        )
+
+        // Touch target card
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            backgroundColor = GrayBg,
+            elevation = 0.dp
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Touch Target Bounds (48dp)",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = DarkText
+                    )
+                    Text(
+                        text = "Green: >=48dp | Red: <48dp",
+                        fontSize = 11.sp,
+                        color = Color.Gray
+                    )
+                }
+
+                Button(
+                    onClick = { FlowDebuggerController.toggleTouchTargetOverlay() },
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        backgroundColor = if (isTouchEnabled) BrandRed else BrandBlue
+                    )
+                ) {
+                    Text(
+                        text = if (isTouchEnabled) "Disable" else "Enable",
+                        color = Color.White,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        }
+
+        // Layout bounds card
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            backgroundColor = GrayBg,
+            elevation = 0.dp
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Layout Bounds & Spacing",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = DarkText
+                    )
+                    Text(
+                        text = "Cyan bounds, blue padding, orange spacing",
+                        fontSize = 11.sp,
+                        color = Color.Gray
+                    )
+                }
+
+                Button(
+                    onClick = { FlowDebuggerController.toggleLayoutBounds() },
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        backgroundColor = if (isLayoutBoundsEnabled) BrandRed else BrandBlue
+                    )
+                ) {
+                    Text(
+                        text = if (isLayoutBoundsEnabled) "Disable" else "Enable",
+                        color = Color.White,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        }
+
+        // Audit button
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            backgroundColor = GrayBg,
+            elevation = 0.dp
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Audit Screen Layout",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = DarkText
+                    )
+                    Text(
+                        text = "Dumps hierarchy and checks violations",
+                        fontSize = 11.sp,
+                        color = Color.Gray
+                    )
+                }
+
+                Button(
+                    onClick = { FlowDebuggerController.auditLayout() },
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                    colors = ButtonDefaults.buttonColors(backgroundColor = BrandBlue)
+                ) {
+                    Text(text = "Run Audit", color = Color.White, fontSize = 12.sp)
+                }
+            }
+        }
+    }
+}

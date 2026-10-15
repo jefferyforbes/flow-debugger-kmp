@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <receiver
+            android:name=".receiver.FlowDebuggerBroadcastReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.orionsystems.flowdebugger.TOGGLE" />
+                <action android:name="com.orionsystems.flowdebugger.TOGGLE_TOUCH_BOUNDS" />
+                <action android:name="com.orionsystems.flowdebugger.TOUCH_BOUNDS_ON" />
+                <action android:name="com.orionsystems.flowdebugger.TOUCH_BOUNDS_OFF" />
+                <action android:name="com.orionsystems.flowdebugger.TOGGLE_LAYOUT_BOUNDS" />
+                <action android:name="com.orionsystems.flowdebugger.LAYOUT_BOUNDS_ON" />
+                <action android:name="com.orionsystems.flowdebugger.LAYOUT_BOUNDS_OFF" />
+                <action android:name="com.orionsystems.flowdebugger.STEP_NEXT" />
+                <action android:name="com.orionsystems.flowdebugger.STEP_PREV" />
+                <action android:name="com.orionsystems.flowdebugger.AUDIT_LAYOUT" />
+                <action android:name="com.orionsystems.flowdebugger.HOT_RELOAD" />
+                <action android:name="com.orionsystems.flowdebugger.ACTION" />
+
+                <!-- Backward compatibility with existing scripts -->
+                <action android:name="com.tesco.says.flowdebugger.TOGGLE" />
+                <action android:name="com.tesco.says.flowdebugger.TOGGLE_TOUCH_BOUNDS" />
+                <action android:name="com.tesco.says.flowdebugger.TOUCH_BOUNDS_ON" />
+                <action android:name="com.tesco.says.flowdebugger.TOUCH_BOUNDS_OFF" />
+                <action android:name="com.tesco.says.flowdebugger.TOGGLE_LAYOUT_BOUNDS" />
+                <action android:name="com.tesco.says.flowdebugger.LAYOUT_BOUNDS_ON" />
+                <action android:name="com.tesco.says.flowdebugger.LAYOUT_BOUNDS_OFF" />
+                <action android:name="com.tesco.says.flowdebugger.STEP_NEXT" />
+                <action android:name="com.tesco.says.flowdebugger.STEP_PREV" />
+                <action android:name="com.tesco.says.flowdebugger.AUDIT_LAYOUT" />
+                <action android:name="com.tesco.says.action.TOGGLE_FLOW_DEBUGGER" />
+                <action android:name="com.tesco.says.action.TOGGLE_TOUCH_TARGETS" />
+                <action android:name="com.tesco.says.action.TOGGLE_LAYOUT_BOUNDS" />
+                <action android:name="com.tesco.says.action.AUDIT_LAYOUT" />
+                <action android:name="com.tesco.says.action.FLOW_DEBUGGER" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
