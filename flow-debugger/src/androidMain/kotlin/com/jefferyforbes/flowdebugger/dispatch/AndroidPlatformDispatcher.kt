@@ -46,6 +46,10 @@ actual class PlatformDispatcher {
                 try {
                     val intent = Intent(step.target).apply {
                         setPackage(activity.packageName)
+                        if (!step.scenarioId.isNullOrBlank()) {
+                            putExtra("scenario_id", step.scenarioId)
+                        }
+                        step.stateToggles.forEach { (k, v) -> putExtra("toggle_$k", v) }
                         step.extras.forEach { (k, v) -> putExtra(k, v) }
                     }
                     activity.sendBroadcast(intent)
@@ -58,6 +62,10 @@ actual class PlatformDispatcher {
                 val intent = Intent("com.jefferyforbes.flowdebugger.NAVIGATE_ROUTE").apply {
                     setPackage(activity.packageName)
                     putExtra("route", step.target)
+                    if (!step.scenarioId.isNullOrBlank()) {
+                        putExtra("scenario_id", step.scenarioId)
+                    }
+                    step.stateToggles.forEach { (k, v) -> putExtra("toggle_$k", v) }
                     step.extras.forEach { (k, v) -> putExtra(k, v) }
                 }
                 activity.sendBroadcast(intent)

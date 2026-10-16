@@ -7,9 +7,17 @@ plugins {
     `maven-publish`
 }
 
+group = "com.jefferyforbes.flowdebugger"
+version = "1.0.0"
+
 kotlin {
-    androidTarget {
-        publishLibraryVariants("release", "debug")
+    androidLibrary {
+        namespace = "com.jefferyforbes.flowdebugger"
+        compileSdk = 35
+        minSdk = 24
+        withHostTest {
+            isIncludeAndroidResources = true
+        }
     }
 
     listOf(
@@ -25,7 +33,7 @@ kotlin {
 
     jvm("desktop")
 
-    jvmToolchain(17)
+    jvmToolchain(21)
 
     sourceSets {
         commonMain.dependencies {
@@ -48,13 +56,11 @@ kotlin {
             implementation(libs.google.material)
         }
 
-        val androidUnitTest by getting {
-            dependencies {
-                implementation(libs.junit)
-                implementation(libs.mockk)
-                implementation(libs.assertj)
-                implementation(libs.org.json)
-            }
+        getByName("androidHostTest").dependencies {
+            implementation(libs.junit)
+            implementation(libs.mockk)
+            implementation(libs.assertj)
+            implementation(libs.org.json)
         }
 
         iosMain.dependencies {
@@ -66,27 +72,5 @@ kotlin {
                 implementation(compose.desktop.currentOs)
             }
         }
-    }
-}
-
-android {
-    namespace = "com.jefferyforbes.flowdebugger"
-    compileSdk = 35
-
-    defaultConfig {
-        minSdk = 24
-    }
-
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
-    }
-
-    buildFeatures {
-        compose = true
-    }
-
-    testOptions {
-        unitTests.isReturnDefaultValues = true
     }
 }
