@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -e
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if ! command -v kotlin >/dev/null 2>&1; then
+    if [ -f "$HOME/.sdkman/candidates/kotlin/current/bin/kotlin" ]; then
+        export PATH="$HOME/.sdkman/candidates/kotlin/current/bin:$PATH"
+    fi
+fi
+
+exec "$DIR/audit_layout.main.kts" "$@"

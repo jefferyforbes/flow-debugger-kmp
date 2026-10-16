@@ -347,11 +347,46 @@ private fun PlayerTabContent() {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(text = "Delay:", fontSize = 11.sp, color = DarkText)
+
+                // Decrement button (-)
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .background(color = Color.White, shape = RoundedCornerShape(4.dp))
+                        .border(width = 1.dp, color = BorderColor, shape = RoundedCornerShape(4.dp))
+                        .clickable { FlowDebuggerController.setDelaySeconds(maxOf(1, delaySeconds - 1)) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "−",
+                        fontSize = 15.sp,
+                        color = DarkText,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                // Increment button (+)
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .background(color = Color.White, shape = RoundedCornerShape(4.dp))
+                        .border(width = 1.dp, color = BorderColor, shape = RoundedCornerShape(4.dp))
+                        .clickable { FlowDebuggerController.setDelaySeconds(delaySeconds + 1) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "+",
+                        fontSize = 15.sp,
+                        color = DarkText,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
                 listOf(1, 2, 3, 5, 10).forEach { sec ->
                     val isSelected = sec == delaySeconds
                     Box(
                         modifier = Modifier
-                            .defaultMinSize(minWidth = 38.dp, minHeight = 36.dp)
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             .background(
                                 color = if (isSelected) BrandBlue else Color.White,
                                 shape = RoundedCornerShape(4.dp)
@@ -382,7 +417,7 @@ private fun PlayerTabContent() {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .defaultMinSize(minHeight = 44.dp)
+                    .defaultMinSize(minHeight = 48.dp)
                     .background(
                         color = if (isCurrent) BrandBlue.copy(alpha = 0.1f) else Color.Transparent,
                         shape = RoundedCornerShape(6.dp)

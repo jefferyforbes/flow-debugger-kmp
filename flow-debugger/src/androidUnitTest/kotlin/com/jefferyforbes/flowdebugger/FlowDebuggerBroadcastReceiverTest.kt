@@ -96,4 +96,21 @@ class FlowDebuggerBroadcastReceiverTest {
 
         verify(exactly = 0) { FlowDebuggerController.loadManifestJson(any()) }
     }
+
+    @Test
+    fun `handles set delay broadcast`() {
+        val context = mockk<Context>()
+        val appInfo = ApplicationInfo().apply {
+            flags = ApplicationInfo.FLAG_DEBUGGABLE
+        }
+        every { context.applicationInfo } returns appInfo
+
+        val intent = mockk<Intent>()
+        every { intent.action } returns "com.jefferyforbes.flowdebugger.SET_DELAY"
+        every { intent.getIntExtra("delay", -1) } returns 5
+
+        receiver.onReceive(context, intent)
+
+        verify(exactly = 1) { FlowDebuggerController.setDelaySeconds(5) }
+    }
 }

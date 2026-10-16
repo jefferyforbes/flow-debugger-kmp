@@ -136,5 +136,27 @@ class FlowManifestTest {
         FlowDebuggerController.stepNext()
         assertEquals(1, FlowDebuggerController.currentStepIndex.value)
     }
+
+    @Test
+    fun testDelayConfigurationAndStepDefaults() {
+        val stepWithoutDelay = FlowStep(name = "No Delay Step", target = "home")
+        assertEquals(null, stepWithoutDelay.delaySec)
+
+        FlowDebuggerController.resetDelayToDefault()
+        assertEquals(3, FlowDebuggerController.delaySeconds.value)
+
+        FlowDebuggerController.setDelaySeconds(5)
+        assertEquals(5, FlowDebuggerController.delaySeconds.value)
+
+        // Coerces to at least 1s
+        FlowDebuggerController.setDelaySeconds(0)
+        assertEquals(1, FlowDebuggerController.delaySeconds.value)
+
+        FlowDebuggerController.setDelaySeconds(-10)
+        assertEquals(1, FlowDebuggerController.delaySeconds.value)
+
+        FlowDebuggerController.resetDelayToDefault()
+        assertEquals(3, FlowDebuggerController.delaySeconds.value)
+    }
 }
 

@@ -24,7 +24,7 @@ data class FlowStep(
     @SerialName("type") val type: StepType = StepType.ACTIVITY,
     @SerialName("target") val target: String = "",
     @SerialName("extras") val extras: Map<String, String> = emptyMap(),
-    @SerialName("delay_sec") val delaySec: Int = 3,
+    @SerialName("delay_sec") val delaySec: Int? = null,
     @SerialName("scenario_id") val scenarioId: String? = null,
     @SerialName("state_toggles") val stateToggles: Map<String, Boolean> = emptyMap()
 )

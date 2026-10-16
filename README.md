@@ -132,13 +132,13 @@ The library pairs natively with the global Antigravity Agent Skill `android-layo
 
 ```bash
 # 1. Run full screen layout & 48dp touch audit (formatted human summary)
-python3 ~/.gemini/config/skills/android-layout-auditor/scripts/audit_layout.py audit
+./tools/audit_layout audit
 
 # 2. Programmatic assertion in agent loops (exits with code 1 if <48dp violations exist)
-python3 ~/.gemini/config/skills/android-layout-auditor/scripts/audit_layout.py audit --assert-touch
+./tools/audit_layout audit --assert-touch
 
 # 3. Capture annotated layout bounding box screenshot (auto-enables overlays, captures, reverts)
-python3 ~/.gemini/config/skills/android-layout-auditor/scripts/audit_layout.py capture -o /tmp/screen_audit.png
+./tools/audit_layout capture -o /tmp/screen_audit.png
 ```
 
 ### Raw ADB Broadcast Reference

@@ -51,6 +51,7 @@ object FlowDebuggerController {
 
     private val _delaySeconds = MutableStateFlow(3)
     val delaySeconds: StateFlow<Int> = _delaySeconds.asStateFlow()
+    private var isUserDelayOverride = false
 
     private val _remainingCountdown = MutableStateFlow(0)
     val remainingCountdown: StateFlow<Int> = _remainingCountdown.asStateFlow()
@@ -68,7 +69,15 @@ object FlowDebuggerController {
     fun close() { _isOpen.value = false }
     fun toggle() { _isOpen.value = !_isOpen.value }
 
-    fun setDelaySeconds(seconds: Int) { _delaySeconds.value = seconds }
+    fun setDelaySeconds(seconds: Int) {
+        _delaySeconds.value = seconds.coerceAtLeast(1)
+        isUserDelayOverride = true
+    }
+
+    fun resetDelayToDefault() {
+        isUserDelayOverride = false
+        _delaySeconds.value = 3
+    }
     fun updateActiveScreen(name: String) { _activeScreenName.value = name }
 
     fun setTouchTargetOverlayEnabled(enabled: Boolean) {
@@ -176,10 +185,14 @@ object FlowDebuggerController {
 
             while (_currentStepIndex.value < _activePreset.value.steps.size) {
                 val stepInterval = _activePreset.value.steps.getOrNull(_currentStepIndex.value)?.delaySec
-                    ?: _delaySeconds.value
-                val totalSeconds = if (stepInterval > 0) stepInterval else _delaySeconds.value
+                val totalSeconds = if (isUserDelayOverride) {
+                    _delaySeconds.value
+                } else {
+                    stepInterval ?: _delaySeconds.value
+                }
+                val interval = if (totalSeconds > 0) totalSeconds else 1
 
-                for (s in totalSeconds downTo 1) {
+                for (s in interval downTo 1) {
                     _remainingCountdown.value = s
                     delay(1000L)
                 }

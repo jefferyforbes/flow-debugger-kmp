@@ -10,7 +10,6 @@
     <application>
         <receiver
             android:name=".receiver.FlowDebuggerBroadcastReceiver"
-            android:permission="com.jefferyforbes.flowdebugger.permission.FLOW_DEBUGGER"
             android:exported="true">
             <intent-filter>
                 <action android:name="com.jefferyforbes.flowdebugger.TOGGLE" />

@@ -56,6 +56,13 @@ class FlowDebuggerBroadcastReceiver : BroadcastReceiver() {
             "com.tesco.says.flowdebugger.STEP_PREV" -> {
                 FlowDebuggerController.stepPrevious()
             }
+            "com.jefferyforbes.flowdebugger.SET_DELAY",
+            "com.tesco.says.flowdebugger.SET_DELAY" -> {
+                val delaySec = intent.getIntExtra("delay", -1)
+                if (delaySec > 0) {
+                    FlowDebuggerController.setDelaySeconds(delaySec)
+                }
+            }
             "com.jefferyforbes.flowdebugger.AUDIT_LAYOUT",
             "com.tesco.says.flowdebugger.AUDIT_LAYOUT",
             "com.tesco.says.action.AUDIT_LAYOUT" -> {
@@ -84,6 +91,12 @@ class FlowDebuggerBroadcastReceiver : BroadcastReceiver() {
                     "pause" -> FlowDebuggerController.pause()
                     "next" -> FlowDebuggerController.stepNext()
                     "prev" -> FlowDebuggerController.stepPrevious()
+                    "set_delay" -> {
+                        val delaySec = intent.getIntExtra("delay", -1)
+                        if (delaySec > 0) {
+                            FlowDebuggerController.setDelaySeconds(delaySec)
+                        }
+                    }
                     "touch_bounds_on" -> FlowDebuggerController.setTouchTargetOverlayEnabled(true)
                     "touch_bounds_off" -> FlowDebuggerController.setTouchTargetOverlayEnabled(false)
                     "toggle_touch_bounds" -> FlowDebuggerController.toggleTouchTargetOverlay()
