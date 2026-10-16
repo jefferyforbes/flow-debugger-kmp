@@ -5,6 +5,7 @@
 .DS_Store
 /build
 /flow-debugger/build
+/cli/build
 /sample-app/build
 /captures
 .externalNativeBuild

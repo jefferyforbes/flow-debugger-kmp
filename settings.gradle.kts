@@ -28,3 +28,4 @@ dependencyResolutionManagement {
 }
 
 include(":flow-debugger")
+include(":cli")
