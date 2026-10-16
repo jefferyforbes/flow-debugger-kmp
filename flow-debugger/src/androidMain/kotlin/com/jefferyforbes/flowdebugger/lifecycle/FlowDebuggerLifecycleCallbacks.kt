@@ -22,25 +22,32 @@ import java.io.File
 class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCallbacks {
 
     companion object {
-        private const val TAG_FLOW_OVERLAY = "TAG_ORION_FLOW_DEBUGGER_COMPOSE_OVERLAY"
-        private const val TAG_TOUCH_TARGET_OVERLAY = "TAG_ORION_TOUCH_TARGET_OVERLAY"
-        private const val TAG_LAYOUT_BOUNDS_OVERLAY = "TAG_ORION_LAYOUT_BOUNDS_OVERLAY"
+        private const val TAG_FLOW_OVERLAY = "TAG_FLOW_DEBUGGER_COMPOSE_OVERLAY"
+        private const val TAG_TOUCH_TARGET_OVERLAY = "TAG_TOUCH_TARGET_OVERLAY"
+        private const val TAG_LAYOUT_BOUNDS_OVERLAY = "TAG_LAYOUT_BOUNDS_OVERLAY"
         private const val HOT_RELOAD_PATH = "/data/local/tmp/flows.json"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observerJob: Job? = null
+    private var lastHotReloadModified: Long = -1L
 
     override fun onActivityResumed(activity: Activity) {
         val dispatcher = getPlatformDispatcher()
         dispatcher.attachActivity(activity)
-        FlowDebuggerController.updateActiveScreen(activity.javaClass.simpleName)
+        if (FlowDebuggerController.activeScreenName.value == "Unknown") {
+            FlowDebuggerController.updateActiveScreen(activity.javaClass.simpleName)
+        }
 
-        // Hot-reload dynamic flows if file exists on device
+        // Hot-reload dynamic flows if file exists on device and has changed
         try {
             val file = File(HOT_RELOAD_PATH)
             if (file.exists()) {
-                FlowDebuggerController.loadManifestJson(file.readText())
+                val modified = file.lastModified()
+                if (modified != lastHotReloadModified) {
+                    lastHotReloadModified = modified
+                    FlowDebuggerController.loadManifestJson(file.readText())
+                }
             }
         } catch (_: Exception) {
             // Best effort

@@ -97,8 +97,11 @@ object FlowDebuggerController {
         try {
             val manifest = json.decodeFromString<FlowManifest>(manifestJson)
             if (manifest.flows.isNotEmpty()) {
+                pause()
                 _allPresets.value = manifest.flows
-                loadPreset(manifest.flows.first())
+                _activePreset.value = manifest.flows.first()
+                _currentStepIndex.value = 0
+                _playbackState.value = PlaybackState.IDLE
             }
         } catch (_: Exception) {
             // Keep current presets on parse failure
@@ -160,6 +163,8 @@ object FlowDebuggerController {
         playbackJob = scope.launch {
             if (_currentStepIndex.value >= _activePreset.value.steps.size - 1) {
                 _currentStepIndex.value = 0
+                _activePreset.value.steps.firstOrNull()?.let { executeStep(it) }
+            } else if (_currentStepIndex.value == 0) {
                 _activePreset.value.steps.firstOrNull()?.let { executeStep(it) }
             }
 

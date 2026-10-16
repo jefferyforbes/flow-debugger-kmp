@@ -72,5 +72,12 @@ kotlin {
                 implementation(compose.desktop.currentOs)
             }
         }
+
+        val desktopTest by getting {
+            dependencies {
+                @OptIn(org.jetbrains.compose.ExperimentalComposeLibrary::class)
+                implementation(compose.uiTest)
+            }
+        }
     }
 }

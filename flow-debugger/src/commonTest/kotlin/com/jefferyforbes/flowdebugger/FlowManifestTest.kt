@@ -4,6 +4,7 @@ import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.model.FlowDefinition
 import com.jefferyforbes.flowdebugger.model.FlowManifest
 import com.jefferyforbes.flowdebugger.model.FlowStep
+import com.jefferyforbes.flowdebugger.model.PlaybackState
 import com.jefferyforbes.flowdebugger.model.StepType
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -96,4 +97,35 @@ class FlowManifestTest {
         FlowDebuggerController.stepPrevious()
         assertEquals(0, FlowDebuggerController.currentStepIndex.value)
     }
+
+    @Test
+    fun testLoadManifestJsonSelectsFirstPresetInIdleState() {
+        val manifest = FlowManifest(
+            version = 1,
+            appId = "com.jefferyforbes.relay",
+            flows = listOf(
+                FlowDefinition(
+                    id = "journey_1",
+                    name = "Journey 1",
+                    steps = listOf(
+                        FlowStep(name = "Step A", target = "onboarding"),
+                        FlowStep(name = "Step B", target = "voice")
+                    )
+                ),
+                FlowDefinition(
+                    id = "journey_2",
+                    name = "Journey 2",
+                    steps = listOf(
+                        FlowStep(name = "Step C", target = "task_list")
+                    )
+                )
+            )
+        )
+        FlowDebuggerController.loadManifestJson(json.encodeToString(manifest))
+        assertEquals(2, FlowDebuggerController.allPresets.value.size)
+        assertEquals("journey_1", FlowDebuggerController.activePreset.value.id)
+        assertEquals(0, FlowDebuggerController.currentStepIndex.value)
+        assertEquals(PlaybackState.IDLE, FlowDebuggerController.playbackState.value)
+    }
 }
+

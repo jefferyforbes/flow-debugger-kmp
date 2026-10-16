@@ -1,12 +1,16 @@
 package com.jefferyforbes.flowdebugger.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +24,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -44,6 +49,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -57,8 +64,13 @@ private val BrandRed = Color(0xFFEE1C2E)
 private val DarkText = Color(0xFF1E293B)
 private val GrayBg = Color(0xFFF8FAFC)
 private val BorderColor = Color(0xFFE2E8F0)
+private val ScrimColor = Color(0x52000000)
 
-enum class DebuggerTab {
+internal const val TAG_DEBUGGER_PULL_TAB = "flow_debugger_pull_tab"
+internal const val TAG_DEBUGGER_SCRIM = "flow_debugger_scrim"
+internal const val TAG_DEBUGGER_DRAWER = "flow_debugger_drawer"
+
+internal enum class DebuggerTab {
     PLAYER,
     PRESETS,
     INSPECTOR
@@ -68,6 +80,7 @@ enum class DebuggerTab {
 fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
     val isOpen by FlowDebuggerController.isOpen.collectAsState()
     val activeScreen by FlowDebuggerController.activeScreenName.collectAsState()
+    val scrimInteractionSource = remember { MutableInteractionSource() }
 
     Box(modifier = modifier.fillMaxSize()) {
         // Floating edge pull-tab when closed
@@ -75,11 +88,12 @@ fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
-                    .defaultMinSize(minWidth = 32.dp, minHeight = 72.dp)
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 72.dp)
                     .background(
                         color = BrandBlue,
                         shape = RoundedCornerShape(topStart = 8.dp, bottomStart = 8.dp)
                     )
+                    .testTag(TAG_DEBUGGER_PULL_TAB)
                     .clickable { FlowDebuggerController.open() }
                     .padding(vertical = 12.dp, horizontal = 4.dp),
                 contentAlignment = Alignment.Center
@@ -91,6 +105,26 @@ fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
                     fontWeight = FontWeight.Bold
                 )
             }
+        }
+
+        // Dismissible scrim backdrop outside the drawer
+        AnimatedVisibility(
+            visible = isOpen,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(ScrimColor)
+                    .testTag(TAG_DEBUGGER_SCRIM)
+                    .clickable(
+                        interactionSource = scrimInteractionSource,
+                        indication = null,
+                        onClick = { FlowDebuggerController.close() }
+                    )
+            )
         }
 
         // Slide-out Drawer
@@ -109,7 +143,7 @@ fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun FlowDebuggerDrawer(
+internal fun FlowDebuggerDrawer(
     activeScreen: String,
     onClose: () -> Unit,
     modifier: Modifier = Modifier
@@ -119,9 +153,14 @@ fun FlowDebuggerDrawer(
     Box(
         modifier = modifier
             .fillMaxHeight()
-            .width(360.dp)
+            .fillMaxWidth(0.85f)
+            .widthIn(max = 360.dp)
             .background(Color.White)
             .border(width = 1.dp, color = BorderColor)
+            .testTag(TAG_DEBUGGER_DRAWER)
+            .pointerInput(Unit) {
+                detectTapGestures { /* Consume taps inside drawer so they don't reach scrim */ }
+            }
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             // Header
