@@ -126,6 +126,15 @@ class FlowManifestTest {
         assertEquals("journey_1", FlowDebuggerController.activePreset.value.id)
         assertEquals(0, FlowDebuggerController.currentStepIndex.value)
         assertEquals(PlaybackState.IDLE, FlowDebuggerController.playbackState.value)
+
+        // First stepNext() from IDLE executes Step 0 without skipping to index 1
+        FlowDebuggerController.stepNext()
+        assertEquals(0, FlowDebuggerController.currentStepIndex.value)
+        assertEquals(PlaybackState.PAUSED, FlowDebuggerController.playbackState.value)
+
+        // Subsequent stepNext() advances to index 1
+        FlowDebuggerController.stepNext()
+        assertEquals(1, FlowDebuggerController.currentStepIndex.value)
     }
 }
 

@@ -131,11 +131,17 @@ object FlowDebuggerController {
     }
 
     fun stepNext() {
+        val wasIdleAtStart = _playbackState.value == PlaybackState.IDLE && _currentStepIndex.value == 0
         pause()
+        val steps = _activePreset.value.steps
+        if (wasIdleAtStart && steps.isNotEmpty()) {
+            executeStep(steps[0])
+            return
+        }
         val nextIndex = _currentStepIndex.value + 1
-        if (nextIndex < _activePreset.value.steps.size) {
+        if (nextIndex < steps.size) {
             _currentStepIndex.value = nextIndex
-            executeStep(_activePreset.value.steps[nextIndex])
+            executeStep(steps[nextIndex])
         } else {
             _playbackState.value = PlaybackState.COMPLETED
         }
