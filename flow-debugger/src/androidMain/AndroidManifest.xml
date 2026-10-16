@@ -1,8 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <permission
+        android:name="com.jefferyforbes.flowdebugger.permission.FLOW_DEBUGGER"
+        android:protectionLevel="signature|development" />
+
+    <uses-permission android:name="com.jefferyforbes.flowdebugger.permission.FLOW_DEBUGGER" />
+
     <application>
         <receiver
             android:name=".receiver.FlowDebuggerBroadcastReceiver"
+            android:permission="com.jefferyforbes.flowdebugger.permission.FLOW_DEBUGGER"
             android:exported="true">
             <intent-filter>
                 <action android:name="com.jefferyforbes.flowdebugger.TOGGLE" />

@@ -3,6 +3,7 @@ package com.jefferyforbes.flowdebugger.receiver
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import java.io.File
 
@@ -10,6 +11,10 @@ class FlowDebuggerBroadcastReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent == null) return
+
+        // Drop broadcast if application is not running in debuggable mode
+        val isDebuggable = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!isDebuggable) return
 
         when (intent.action) {
             "com.jefferyforbes.flowdebugger.TOGGLE",
@@ -57,10 +62,15 @@ class FlowDebuggerBroadcastReceiver : BroadcastReceiver() {
                 FlowDebuggerController.auditLayout()
             }
             "com.jefferyforbes.flowdebugger.HOT_RELOAD" -> {
-                val filePath = intent.getStringExtra("file") ?: "/data/local/tmp/flows.json"
+                val rawPath = intent.getStringExtra("file") ?: "/data/local/tmp/flows.json"
                 try {
-                    val content = File(filePath).readText()
-                    FlowDebuggerController.loadManifestJson(content)
+                    val file = File(rawPath).canonicalFile
+                    val allowedBase = File("/data/local/tmp").canonicalFile
+                    // Restrict path strictly to /data/local/tmp/ to prevent arbitrary file reading
+                    if (file.path.startsWith(allowedBase.path) && file.exists() && file.isFile) {
+                        val content = file.readText()
+                        FlowDebuggerController.loadManifestJson(content)
+                    }
                 } catch (_: Exception) {}
             }
             "com.jefferyforbes.flowdebugger.ACTION",

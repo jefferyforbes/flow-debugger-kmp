@@ -187,8 +187,18 @@ def cmd_capture(args: argparse.Namespace) -> int:
     time.sleep(0.5)
 
     # Take screenshot
-    subprocess.run(f"adb {'-s ' + args.device if args.device else ''} exec-out screencap -p > '{output_path}'", shell=True)
-    print(f"[+] Annotated layout screenshot captured: {output_path}")
+    cmd = ["adb"]
+    if args.device:
+        cmd.extend(["-s", args.device])
+    cmd.extend(["exec-out", "screencap", "-p"])
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode == 0:
+        with open(output_path, "wb") as f:
+            f.write(proc.stdout)
+        print(f"[+] Annotated layout screenshot captured: {output_path}")
+    else:
+        print(f"[-] Error capturing screenshot: {proc.stderr.decode('utf-8', errors='replace')}", file=sys.stderr)
+        return 1
 
     # Revert overlays if not keeping
     if not args.keep_overlays:
