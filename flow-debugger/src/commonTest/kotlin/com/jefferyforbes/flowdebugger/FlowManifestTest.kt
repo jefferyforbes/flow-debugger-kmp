@@ -241,4 +241,30 @@ class FlowManifestTest {
         FlowDebuggerController.resetDelayToDefault()
         assertEquals(3, FlowDebuggerController.delaySeconds.value)
     }
+
+    @Test
+    fun testStopResetsPlaybackToIdleAndStepZero() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(testDispatcher)
+
+        val flow = FlowDefinition(
+            id = "stop_flow",
+            name = "Stop Flow",
+            steps = listOf(
+                FlowStep(name = "Step 0", target = "screen0", delaySec = 2),
+                FlowStep(name = "Step 1", target = "screen1", delaySec = 2)
+            )
+        )
+        FlowDebuggerController.loadPreset(flow)
+        FlowDebuggerController.stepNext()
+        assertEquals(1, FlowDebuggerController.currentStepIndex.value)
+
+        FlowDebuggerController.play()
+        assertEquals(PlaybackState.PLAYING, FlowDebuggerController.playbackState.value)
+
+        FlowDebuggerController.stop()
+        assertEquals(PlaybackState.IDLE, FlowDebuggerController.playbackState.value)
+        assertEquals(0, FlowDebuggerController.currentStepIndex.value)
+        assertEquals(0, FlowDebuggerController.remainingCountdown.value)
+    }
 }

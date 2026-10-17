@@ -50,11 +50,13 @@ class FlowDebuggerBroadcastReceiver : BroadcastReceiver() {
             }
             "com.jefferyforbes.flowdebugger.PAUSE",
             "com.tesco.says.flowdebugger.PAUSE",
-            "com.tesco.says.action.PAUSE",
+            "com.tesco.says.action.PAUSE" -> {
+                FlowDebuggerController.pause()
+            }
             "com.jefferyforbes.flowdebugger.STOP",
             "com.tesco.says.flowdebugger.STOP",
             "com.tesco.says.action.STOP" -> {
-                FlowDebuggerController.pause()
+                FlowDebuggerController.stop()
             }
             "com.jefferyforbes.flowdebugger.TOGGLE_TOUCH_BOUNDS",
             "com.tesco.says.flowdebugger.TOGGLE_TOUCH_BOUNDS",
@@ -149,7 +151,8 @@ class FlowDebuggerBroadcastReceiver : BroadcastReceiver() {
                     "close", "close_drawer" -> FlowDebuggerController.close()
                     "toggle" -> FlowDebuggerController.toggle()
                     "play" -> FlowDebuggerController.play()
-                    "pause", "stop" -> FlowDebuggerController.pause()
+                    "pause" -> FlowDebuggerController.pause()
+                    "stop" -> FlowDebuggerController.stop()
                     "next", "step_next" -> FlowDebuggerController.stepNext()
                     "prev", "step_prev" -> FlowDebuggerController.stepPrevious()
                     "set_delay" -> {

@@ -149,10 +149,9 @@ private fun pullAuditJson(pkg: String, device: String? = null): String? {
             }
         }
         val rawJson = lines.joinToString("\n").trim()
-        val firstBrace = rawJson.indexOf('{')
-        val lastBrace = rawJson.lastIndexOf('}')
-        if (firstBrace != -1 && lastBrace != -1 && lastBrace > firstBrace) {
-            return rawJson.substring(firstBrace, lastBrace + 1)
+        val extracted = CliPlatformUtils.extractLastJsonPayload(rawJson)
+        if (extracted != null) {
+            return extracted
         }
     }
 
@@ -287,7 +286,37 @@ private fun cmdOverlay(
     return 0
 }
 
-@OptIn(ExperimentalForeignApi::class)
+private fun cmdBroadcast(
+    actionName: String,
+    device: String?,
+    explicitPackage: String?,
+    extraArgs: List<String> = emptyList(),
+    successMessage: String? = null
+): Int {
+    val pkg = explicitPackage ?: getActivePackage(device) ?: run {
+        printError("[-] Error: Unable to detect active application package.")
+        return 1
+    }
+
+    val primaryAction = "com.jefferyforbes.flowdebugger.$actionName"
+    val fallbackAction = "com.tesco.says.flowdebugger.$actionName"
+
+    val baseArgs = mutableListOf("shell", "am", "broadcast", "-a", primaryAction, "-p", pkg)
+    baseArgs.addAll(extraArgs)
+    val (code, out) = runAdb(baseArgs, device)
+
+    if (code != 0 || !out.contains("Broadcast completed")) {
+        val fallbackArgs = mutableListOf("shell", "am", "broadcast", "-a", fallbackAction, "-p", pkg)
+        fallbackArgs.addAll(extraArgs)
+        runAdb(fallbackArgs, device)
+    }
+
+    if (successMessage != null) {
+        println(successMessage)
+    }
+    return 0
+}
+
 private fun cmdCapture(
     device: String?,
     explicitPackage: String?,
@@ -303,14 +332,20 @@ private fun cmdCapture(
     runAdb(listOf("shell", "am", "broadcast", "-a", "com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_ON", "-p", pkg), device)
     sleepMs(500)
 
-    val deviceArg = if (!device.isNullOrBlank()) "-s ${CliPlatformUtils.escapeShellArg(device)}" else ""
-    val captureCmd = "adb $deviceArg exec-out screencap -p > ${CliPlatformUtils.escapeShellArg(outputPath)}"
-    val status = system(captureCmd)
+    val tempDevicePath = "/sdcard/flow_debugger_capture.png"
+    val (capCode, capOut) = runAdb(listOf("shell", "screencap", "-p", tempDevicePath), device)
+    val pullResult = if (capCode == 0) {
+        runAdb(listOf("pull", tempDevicePath, outputPath), device)
+    } else {
+        Pair(capCode, capOut)
+    }
+    runAdb(listOf("shell", "rm", "-f", tempDevicePath), device)
 
+    val status = if (pullResult.first == 0) 0 else 1
     if (status == 0) {
         println("[+] Annotated layout screenshot captured: $outputPath")
     } else {
-        printError("[-] Error capturing screenshot (status: $status)")
+        printError("[-] Error capturing screenshot (status: ${pullResult.first})")
     }
 
     if (!keepOverlays) {
@@ -318,17 +353,27 @@ private fun cmdCapture(
         runAdb(listOf("shell", "am", "broadcast", "-a", "com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_OFF", "-p", pkg), device)
     }
 
-    return if (status == 0) 0 else 1
+    return status
 }
 
 private fun printUsage() {
     println("""
         Usage: audit_layout [options] <command> [command-options]
 
-        Commands:
-          audit       Run layout & touch target audit on current screen
-          overlay     Toggle or set visual inspection overlays (on/off)
-          capture     Enable overlays, capture annotated screenshot, and revert
+        Inspection Commands:
+          audit                  Run layout & touch target audit on current screen
+          overlay                Toggle or set visual inspection overlays (on/off)
+          capture                Enable overlays, capture annotated screenshot, and revert
+
+        Journey Playback Commands:
+          play                   Start automated journey playback
+          pause                  Pause automated journey playback
+          stop                   Stop playback and reset flow to Step 0
+          next                   Advance to next journey step
+          prev                   Step back to previous journey step
+          toggle                 Toggle slide-out debugger drawer
+          preset <id> [--play]   Load journey preset by ID (optionally start playback)
+          delay <seconds>        Set playback interval in seconds
 
         Global Options:
           -s, --device <serial>   Specific adb device serial
@@ -436,6 +481,82 @@ fun main(args: Array<String>) {
                 cIdx++
             }
             cmdCapture(device, targetPackage, outputPath, keepOverlays)
+        }
+        "play" -> {
+            cmdBroadcast(
+                actionName = "PLAY",
+                device = device,
+                explicitPackage = targetPackage,
+                successMessage = "[+] Playback started for ${targetPackage ?: "active app"}."
+            )
+        }
+        "pause" -> {
+            cmdBroadcast(
+                actionName = "PAUSE",
+                device = device,
+                explicitPackage = targetPackage,
+                successMessage = "[+] Playback paused for ${targetPackage ?: "active app"}."
+            )
+        }
+        "stop" -> {
+            cmdBroadcast(
+                actionName = "STOP",
+                device = device,
+                explicitPackage = targetPackage,
+                successMessage = "[+] Playback stopped and reset to step 0 for ${targetPackage ?: "active app"}."
+            )
+        }
+        "next" -> {
+            cmdBroadcast(
+                actionName = "STEP_NEXT",
+                device = device,
+                explicitPackage = targetPackage,
+                successMessage = "[+] Advanced to next step for ${targetPackage ?: "active app"}."
+            )
+        }
+        "prev" -> {
+            cmdBroadcast(
+                actionName = "STEP_PREV",
+                device = device,
+                explicitPackage = targetPackage,
+                successMessage = "[+] Returned to previous step for ${targetPackage ?: "active app"}."
+            )
+        }
+        "toggle" -> {
+            cmdBroadcast(
+                actionName = "TOGGLE",
+                device = device,
+                explicitPackage = targetPackage,
+                successMessage = "[+] Flow debugger drawer toggled for ${targetPackage ?: "active app"}."
+            )
+        }
+        "delay" -> {
+            val sec = commandArgs.firstOrNull { it.toIntOrNull() != null }?.toInt() ?: 3
+            cmdBroadcast(
+                actionName = "SET_DELAY",
+                device = device,
+                explicitPackage = targetPackage,
+                extraArgs = listOf("--ei", "delay", sec.toString()),
+                successMessage = "[+] Playback delay set to ${sec}s for ${targetPackage ?: "active app"}."
+            )
+        }
+        "preset" -> {
+            val presetId = commandArgs.firstOrNull { !it.startsWith("-") }
+            if (presetId.isNullOrBlank()) {
+                printError("[-] Error: Missing preset ID. Usage: audit_layout preset <preset_id> [--play]")
+                1
+            } else {
+                val autoPlay = commandArgs.contains("--play")
+                val actionVal = if (autoPlay) "play" else "load"
+                val extraArgs = listOf("--es", "preset", presetId, "--es", "action", actionVal)
+                cmdBroadcast(
+                    actionName = "ACTION",
+                    device = device,
+                    explicitPackage = targetPackage,
+                    extraArgs = extraArgs,
+                    successMessage = "[+] Loaded preset '$presetId'${if (autoPlay) " and started playback" else ""} for ${targetPackage ?: "active app"}."
+                )
+            }
         }
         else -> {
             printError("[-] Error: Unknown command '$command'.")

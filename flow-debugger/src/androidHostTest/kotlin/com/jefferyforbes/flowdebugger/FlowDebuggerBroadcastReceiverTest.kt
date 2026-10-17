@@ -298,6 +298,7 @@ class FlowDebuggerBroadcastReceiverTest {
         every { context.applicationInfo } returns appInfo
         every { FlowDebuggerController.play() } returns Unit
         every { FlowDebuggerController.pause() } returns Unit
+        every { FlowDebuggerController.stop() } returns Unit
 
         val playActions = listOf(
             "com.jefferyforbes.flowdebugger.PLAY",
@@ -311,20 +312,29 @@ class FlowDebuggerBroadcastReceiverTest {
         }
         verify(exactly = 3) { FlowDebuggerController.play() }
 
-        val pauseAndStopActions = listOf(
+        val pauseActions = listOf(
             "com.jefferyforbes.flowdebugger.PAUSE",
             "com.tesco.says.flowdebugger.PAUSE",
-            "com.tesco.says.action.PAUSE",
-            "com.jefferyforbes.flowdebugger.STOP",
-            "com.tesco.says.flowdebugger.STOP",
-            "com.tesco.says.action.STOP"
+            "com.tesco.says.action.PAUSE"
         )
-        for (action in pauseAndStopActions) {
+        for (action in pauseActions) {
             val intent = mockk<Intent>()
             every { intent.action } returns action
             receiver.onReceive(context, intent)
         }
-        verify(exactly = 6) { FlowDebuggerController.pause() }
+        verify(exactly = 3) { FlowDebuggerController.pause() }
+
+        val stopActions = listOf(
+            "com.jefferyforbes.flowdebugger.STOP",
+            "com.tesco.says.flowdebugger.STOP",
+            "com.tesco.says.action.STOP"
+        )
+        for (action in stopActions) {
+            val intent = mockk<Intent>()
+            every { intent.action } returns action
+            receiver.onReceive(context, intent)
+        }
+        verify(exactly = 3) { FlowDebuggerController.stop() }
     }
 
     @Test
@@ -337,6 +347,7 @@ class FlowDebuggerBroadcastReceiverTest {
         every { FlowDebuggerController.stepNext() } returns Unit
         every { FlowDebuggerController.stepPrevious() } returns Unit
         every { FlowDebuggerController.pause() } returns Unit
+        every { FlowDebuggerController.stop() } returns Unit
         every { FlowDebuggerController.open() } returns Unit
         every { FlowDebuggerController.close() } returns Unit
         every { FlowDebuggerController.play() } returns Unit
@@ -362,10 +373,13 @@ class FlowDebuggerBroadcastReceiverTest {
         sendAction("  step_prev  ")
         verify(exactly = 3) { FlowDebuggerController.stepPrevious() }
 
-        sendAction("stop")
         sendAction("pause")
+        sendAction("  pause  ")
+        verify(exactly = 2) { FlowDebuggerController.pause() }
+
+        sendAction("stop")
         sendAction("  stop  ")
-        verify(exactly = 3) { FlowDebuggerController.pause() }
+        verify(exactly = 2) { FlowDebuggerController.stop() }
 
         sendAction("open_drawer")
         sendAction("open")

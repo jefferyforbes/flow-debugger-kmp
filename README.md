@@ -75,6 +75,8 @@ class MyApplication : Application() {
         if (BuildConfig.DEBUG) {
             FlowDebugger.init(this)
         }
+        // For non-debuggable internal UAT/staging pre-production builds:
+        // FlowDebugger.init(this, enableInRelease = true)
     }
 }
 
@@ -151,25 +153,35 @@ adb shell am broadcast -a com.jefferyforbes.flowdebugger.HOT_RELOAD --es file /d
 
 ## 🤖 Headless Agent Automation & Native CLI
 
-The repository includes a compiled Kotlin/Native CLI (`tools/audit_layout`) that interfaces with connected Android devices and emulators. It pairs natively with the Antigravity Agent Skill `android-layout-auditor`:
+The repository includes a compiled Kotlin/Native CLI (`tools/audit_layout` or alias `tools/flow_debugger`) that interfaces with connected Android devices and emulators. It pairs natively with the Antigravity Agent Skill `android-layout-auditor`:
 
 ```bash
 # 1. Run full screen layout & 48dp touch audit (formatted human summary)
-./tools/audit_layout audit
+./tools/flow_debugger audit
 
 # 2. Programmatic assertion in agent loops (exits with code 1 if <48dp violations exist)
-./tools/audit_layout audit --assert-touch
+./tools/flow_debugger audit --assert-touch
 
 # 3. Export structured JSON audit report
-./tools/audit_layout audit --json -o /tmp/layout_report.json
+./tools/flow_debugger audit --json -o /tmp/layout_report.json
 
 # 4. Toggle visual overlay states directly from the command line
-./tools/audit_layout overlay on -t bounds
-./tools/audit_layout overlay on -t touch
-./tools/audit_layout overlay off
+./tools/flow_debugger overlay on -t bounds
+./tools/flow_debugger overlay on -t touch
+./tools/flow_debugger overlay off
 
 # 5. Capture annotated layout bounding box screenshot (auto-enables overlays, captures, reverts)
-./tools/audit_layout capture -o /tmp/screen_audit.png
+./tools/flow_debugger capture -o /tmp/screen_audit.png
+
+# 6. Journey Playback Automation via CLI
+./tools/flow_debugger play               # Start automated journey playback
+./tools/flow_debugger pause              # Pause automated journey playback
+./tools/flow_debugger stop               # Stop playback and rewind to Step 0
+./tools/flow_debugger next               # Advance to next step
+./tools/flow_debugger prev               # Return to previous step
+./tools/flow_debugger toggle             # Toggle in-app drawer
+./tools/flow_debugger preset checkout --play # Load preset and start playback
+./tools/flow_debugger delay 2            # Update playback delay to 2 seconds
 ```
 
 ### CLI Global Options
@@ -188,6 +200,7 @@ Control the debugger programmatically from shell scripts, CI runners, or agent l
 | **Toggle Drawer** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOGGLE -p <package>` | Toggle slide-out drawer open / closed |
 | **Play Flow** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.PLAY -p <package>` | Start automated journey playback |
 | **Pause Flow** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.PAUSE -p <package>` | Pause automated journey playback |
+| **Stop Flow** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.STOP -p <package>` | Stop playback and rewind to Step 0 |
 | **Next Step** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.STEP_NEXT -p <package>` | Advance to next journey step |
 | **Previous Step** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.STEP_PREV -p <package>` | Step back to previous journey step |
 | **Set Delay** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.SET_DELAY --ei delay 3 -p <package>` | Set playback interval in seconds |

@@ -784,4 +784,15 @@ class LayoutAuditorTest {
         every { node.getReplacedChildren() } returns children
         return node
     }
+
+    open class FakeComposeBaseView : View(mockk(relaxed = true))
+    class CustomStoreSubclassView : FakeComposeBaseView()
+
+    @Test
+    fun `isComposeView identifies direct compose classes and custom subclasses`() {
+        LayoutAuditor.clearCacheForTesting()
+        assertThat(LayoutAuditor.isComposeView(CustomStoreSubclassView::class.java)).isTrue()
+        assertThat(LayoutAuditor.isComposeView(View::class.java)).isFalse()
+        assertThat(LayoutAuditor.isComposeView(ViewGroup::class.java)).isFalse()
+    }
 }

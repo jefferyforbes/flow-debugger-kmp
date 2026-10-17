@@ -14,7 +14,7 @@ import android.view.accessibility.AccessibilityEvent
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 
 internal class WindowCallbackWrapper(
-    private val wrapped: Window.Callback
+    internal val wrapped: Window.Callback
 ) : Window.Callback {
 
     override fun dispatchKeyEvent(event: KeyEvent?): Boolean {

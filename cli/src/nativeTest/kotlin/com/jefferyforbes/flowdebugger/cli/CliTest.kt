@@ -42,4 +42,29 @@ class CliTest {
         assertEquals("'hello world'", CliPlatformUtils.escapeShellArg("hello world", OsFamily.MACOSX))
         assertEquals("'it'\\''s'", CliPlatformUtils.escapeShellArg("it's", OsFamily.MACOSX))
     }
+
+    @Test
+    fun testExtractLastJsonPayloadSingleObject() {
+        val input = "Header text\n{\"activity\": \"Main\"}\nFooter text"
+        assertEquals("{\"activity\": \"Main\"}", CliPlatformUtils.extractLastJsonPayload(input))
+    }
+
+    @Test
+    fun testExtractLastJsonPayloadMultipleObjectsExtractsLast() {
+        val input = "Log 1: {\"activity\": \"First\"}\nLog 2: {\"activity\": \"Second\", \"count\": 2}"
+        assertEquals("{\"activity\": \"Second\", \"count\": 2}", CliPlatformUtils.extractLastJsonPayload(input))
+    }
+
+    @Test
+    fun testExtractLastJsonPayloadNestedObjects() {
+        val input = "Prefix {\"outer\": {\"inner\": true, \"value\": 42}} Suffix"
+        assertEquals("{\"outer\": {\"inner\": true, \"value\": 42}}", CliPlatformUtils.extractLastJsonPayload(input))
+    }
+
+    @Test
+    fun testExtractLastJsonPayloadNoJsonReturnsNull() {
+        assertEquals(null, CliPlatformUtils.extractLastJsonPayload("No braces here"))
+        assertEquals(null, CliPlatformUtils.extractLastJsonPayload("{ unmatched opening"))
+        assertEquals(null, CliPlatformUtils.extractLastJsonPayload("unmatched closing }"))
+    }
 }

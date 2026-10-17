@@ -48,6 +48,17 @@ val installAuditLayoutBinary by tasks.registering(Copy::class) {
     rename { if (isWindows) "audit_layout.exe" else "audit_layout" }
 }
 
+val installFlowDebuggerBinary by tasks.registering(Copy::class) {
+    val hostTarget = kotlin.targets.getByName("host") as org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
+    val binary = hostTarget.binaries.getExecutable("RELEASE")
+    dependsOn(binary.linkTaskProvider)
+    from(binary.outputDirectory)
+    into(rootProject.file("tools"))
+    val isWindows = org.gradle.internal.os.OperatingSystem.current().isWindows
+    include("audit_layout.kexe", "audit_layout.exe")
+    rename { if (isWindows) "flow_debugger.exe" else "flow_debugger" }
+}
+
 tasks.named("assemble") {
-    dependsOn(installAuditLayoutBinary)
+    dependsOn(installAuditLayoutBinary, installFlowDebuggerBinary)
 }

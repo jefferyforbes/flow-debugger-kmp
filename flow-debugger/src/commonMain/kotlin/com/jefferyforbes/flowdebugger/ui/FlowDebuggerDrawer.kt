@@ -310,14 +310,14 @@ private fun PlayerTabContent() {
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Button(
                     onClick = { FlowDebuggerController.stepPrevious() },
                     modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
                     colors = ButtonDefaults.buttonColors(backgroundColor = BrandBlue)
                 ) {
-                    Text("Prev", color = Color.White, fontSize = 12.sp)
+                    Text("Prev", color = Color.White, fontSize = 11.sp)
                 }
 
                 Button(
@@ -325,7 +325,7 @@ private fun PlayerTabContent() {
                         if (playbackState == PlaybackState.PLAYING) FlowDebuggerController.pause()
                         else FlowDebuggerController.play()
                     },
-                    modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
+                    modifier = Modifier.weight(1.3f).defaultMinSize(minHeight = 48.dp),
                     colors = ButtonDefaults.buttonColors(
                         backgroundColor = if (playbackState == PlaybackState.PLAYING) BrandRed else BrandBlue
                     )
@@ -335,8 +335,16 @@ private fun PlayerTabContent() {
                             if (remainingCountdown > 0) "Pause (${remainingCountdown}s)" else "Pause"
                         } else "Play",
                         color = Color.White,
-                        fontSize = 12.sp
+                        fontSize = 11.sp
                     )
+                }
+
+                Button(
+                    onClick = { FlowDebuggerController.stop() },
+                    modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
+                    colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF64748B))
+                ) {
+                    Text("Stop", color = Color.White, fontSize = 11.sp)
                 }
 
                 Button(
@@ -344,7 +352,7 @@ private fun PlayerTabContent() {
                     modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
                     colors = ButtonDefaults.buttonColors(backgroundColor = BrandBlue)
                 ) {
-                    Text("Next", color = Color.White, fontSize = 12.sp)
+                    Text("Next", color = Color.White, fontSize = 11.sp)
                 }
             }
         }

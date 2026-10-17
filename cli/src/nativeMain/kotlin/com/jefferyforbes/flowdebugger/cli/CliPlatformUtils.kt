@@ -19,4 +19,30 @@ internal object CliPlatformUtils {
             "'" + arg.replace("'", "'\\''") + "'"
         }
     }
+
+    fun extractLastJsonPayload(text: String): String? {
+        val lastClose = text.lastIndexOf('}')
+        if (lastClose == -1) return null
+
+        var depth = 0
+        var startIdx = -1
+        for (i in lastClose downTo 0) {
+            val c = text[i]
+            if (c == '}') {
+                depth++
+            } else if (c == '{') {
+                depth--
+                if (depth == 0) {
+                    startIdx = i
+                    break
+                }
+            }
+        }
+
+        return if (startIdx != -1) {
+            text.substring(startIdx, lastClose + 1).trim()
+        } else {
+            null
+        }
+    }
 }

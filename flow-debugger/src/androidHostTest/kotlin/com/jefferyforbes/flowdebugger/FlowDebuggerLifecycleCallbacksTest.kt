@@ -302,4 +302,23 @@ class FlowDebuggerLifecycleCallbacksTest {
         verify(exactly = 1) { vto.removeOnScrollChangedListener(layoutOverlay) }
         verify(exactly = 1) { vto.removeOnGlobalLayoutListener(layoutOverlay) }
     }
+
+    @Test
+    fun `window callback is unwrapped when activity is destroyed`() {
+        val activity = createMockActivity()
+        val originalCallback = mockk<Window.Callback>(relaxed = true)
+        val window = activity.window
+        var currentCallback: Window.Callback? = originalCallback
+        every { window.callback } answers { currentCallback }
+        every { window.callback = any() } answers { currentCallback = firstArg() }
+
+        val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
+        callbacks.onActivityResumed(activity)
+
+        assertThat(window.callback).isInstanceOf(com.jefferyforbes.flowdebugger.ui.lifecycle.WindowCallbackWrapper::class.java)
+
+        callbacks.onActivityDestroyed(activity)
+
+        assertThat(window.callback).isSameAs(originalCallback)
+    }
 }

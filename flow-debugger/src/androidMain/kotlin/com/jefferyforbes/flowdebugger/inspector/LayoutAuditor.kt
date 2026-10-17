@@ -179,29 +179,36 @@ object LayoutAuditor {
             println(jsonString)
         }
 
-        try {
-            activity.getExternalFilesDir(null)?.let { dir ->
-                if (dir.path.isNotBlank()) {
-                    File(dir, "layout_audit.json").writeText(jsonString)
+        // Offload disk file writing to a background daemon thread to avoid StrictMode violations on main thread
+        Thread {
+            try {
+                activity.getExternalFilesDir(null)?.let { dir ->
+                    if (dir.path.isNotBlank()) {
+                        File(dir, "layout_audit.json").writeText(jsonString)
+                    }
                 }
+            } catch (_: Throwable) {
+                // Ignored if external storage is inaccessible
             }
-        } catch (_: Exception) {
-            // Ignored if external storage is inaccessible
-        }
 
-        try {
-            val filesDir = activity.filesDir
-            if (filesDir != null && filesDir.path.isNotBlank()) {
-                File(filesDir, "layout_audit.json").writeText(jsonString)
+            try {
+                val filesDir = activity.filesDir
+                if (filesDir != null && filesDir.path.isNotBlank()) {
+                    File(filesDir, "layout_audit.json").writeText(jsonString)
+                }
+            } catch (_: Throwable) {
+                // Ignored
             }
-        } catch (_: Exception) {
-            // Ignored
-        }
 
-        try {
-            File(AUDIT_FILE_PATH).writeText(jsonString)
-        } catch (_: Exception) {
-            // Best effort file write on device
+            try {
+                File(AUDIT_FILE_PATH).writeText(jsonString)
+            } catch (_: Throwable) {
+                // Best effort file write on device
+            }
+        }.apply {
+            isDaemon = true
+            name = "LayoutAuditor-DiskWriter"
+            start()
         }
 
         return jsonString
@@ -253,7 +260,7 @@ object LayoutAuditor {
     }
 
     internal fun extractComposeNodes(view: View, rootLocation: IntArray): List<ComposeNodeSnapshot> {
-        if (!view.javaClass.name.contains("Compose")) return emptyList()
+        if (!isComposeView(view.javaClass)) return emptyList()
         val semanticsOwner = resolveSemanticsOwner(view) ?: return emptyList()
         val rootNode = invokeNoArg(semanticsOwner, "getUnmergedRootSemanticsNode")
             ?: invokeNoArg(semanticsOwner, "getRootSemanticsNode")
@@ -406,10 +413,28 @@ object LayoutAuditor {
 
     private val methodCache = ConcurrentHashMap<String, Any>()
     private val fieldCache = ConcurrentHashMap<String, Any>()
+    private val composeClassCache = ConcurrentHashMap<Class<*>, Boolean>()
+
+    internal fun isComposeView(clazz: Class<*>): Boolean {
+        val cached = composeClassCache[clazz]
+        if (cached != null) return cached
+        var curr: Class<*>? = clazz
+        var isCompose = false
+        while (curr != null && curr != Any::class.java) {
+            if (curr.name.contains("Compose")) {
+                isCompose = true
+                break
+            }
+            curr = curr.superclass
+        }
+        composeClassCache[clazz] = isCompose
+        return isCompose
+    }
 
     internal fun clearCacheForTesting() {
         methodCache.clear()
         fieldCache.clear()
+        composeClassCache.clear()
     }
 
     private fun getCachedMethod(clazz: Class<*>, methodName: String): Method? {

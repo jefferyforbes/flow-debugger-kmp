@@ -171,7 +171,7 @@ object FlowDebuggerController {
             if (manifest.flows.isNotEmpty()) {
                 pause()
                 _allPresets.value = manifest.flows
-                _activePreset.value = manifest.flows.first()
+                _activePreset.value = manifest.flows[0]
                 _currentStepIndex.value = 0
                 _playbackState.value = PlaybackState.IDLE
             }
@@ -185,7 +185,7 @@ object FlowDebuggerController {
         _activePreset.value = preset
         _currentStepIndex.value = 0
         if (autoExecuteFirstStep && preset.steps.isNotEmpty()) {
-            executeStep(preset.steps.first())
+            executeStep(preset.steps[0])
             stepDispatchedOnLoad = true
         } else {
             _playbackState.value = PlaybackState.IDLE
@@ -208,6 +208,15 @@ object FlowDebuggerController {
         playbackJob = null
         _playbackState.value = PlaybackState.PAUSED
         _remainingCountdown.value = 0
+    }
+
+    fun stop() {
+        playbackJob?.cancel()
+        playbackJob = null
+        _playbackState.value = PlaybackState.IDLE
+        _currentStepIndex.value = 0
+        _remainingCountdown.value = 0
+        stepDispatchedOnLoad = false
     }
 
     fun stepNext() {
@@ -263,7 +272,7 @@ object FlowDebuggerController {
                 stepDispatchedOnLoad = false
             } else if (_currentStepIndex.value >= initialSteps.size - 1 && !wasIdleOrCompleted) {
                 _currentStepIndex.value = 0
-                initialSteps.firstOrNull()?.let { executeStep(it) }
+                initialSteps.getOrNull(0)?.let { executeStep(it) }
             } else if (wasIdleOrCompleted) {
                 if (_currentStepIndex.value >= initialSteps.size - 1) {
                     _currentStepIndex.value = 0

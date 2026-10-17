@@ -238,6 +238,14 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
             observerJob?.cancel()
             observerJob = null
         }
+        try {
+            val currentCallback = activity.window.callback
+            if (currentCallback is WindowCallbackWrapper) {
+                activity.window.callback = currentCallback.wrapped
+            }
+        } catch (_: Throwable) {
+            // Best effort
+        }
         PlatformDispatcher.detachActivity(activity)
     }
 
