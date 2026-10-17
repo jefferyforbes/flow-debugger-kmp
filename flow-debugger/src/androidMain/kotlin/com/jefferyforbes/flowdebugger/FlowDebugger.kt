@@ -1,6 +1,7 @@
 package com.jefferyforbes.flowdebugger
 
 import android.app.Application
+import android.content.pm.ApplicationInfo
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 
 object FlowDebugger {
@@ -12,16 +13,31 @@ object FlowDebugger {
     internal var isInitialized = false
 
     @Volatile
+    internal var isEnabledInRelease = false
+
+    @Volatile
     private var hasRegisteredCallbacks = false
 
     internal fun resetForTesting() {
         isInitialized = false
+        isEnabledInRelease = false
         hasRegisteredCallbacks = false
     }
 
     @JvmStatic
     @JvmOverloads
-    fun init(application: Application, defaultManifestJson: String? = null) {
+    fun init(
+        application: Application,
+        defaultManifestJson: String? = null,
+        enableInRelease: Boolean = false
+    ) {
+        val appInfo = application.applicationInfo
+        val isDebuggable = appInfo != null && (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!isDebuggable && !enableInRelease) {
+            return
+        }
+
+        isEnabledInRelease = enableInRelease
         isInitialized = true
         if (hasRegisteredCallbacks) return
         hasRegisteredCallbacks = true

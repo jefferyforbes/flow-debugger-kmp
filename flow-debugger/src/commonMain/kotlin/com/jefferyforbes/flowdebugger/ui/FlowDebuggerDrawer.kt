@@ -424,7 +424,10 @@ private fun PlayerTabContent() {
         }
 
         // Steps list
-        itemsIndexed(preset.steps) { index, step ->
+        itemsIndexed(
+            items = preset.steps,
+            key = { index, step -> "${preset.id}_${index}_${step.name}" }
+        ) { index, step ->
             val isCurrent = index == currentIndex
             Row(
                 modifier = Modifier
@@ -476,11 +479,15 @@ private fun PresetsTabContent() {
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        itemsIndexed(allPresets) { _, preset ->
+        itemsIndexed(
+            items = allPresets,
+            key = { _, preset -> preset.id }
+        ) { _, preset ->
             val isSelected = preset.id == activePreset.id
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
                     .border(
                         width = if (isSelected) 1.5.dp else 1.dp,
                         color = if (isSelected) BrandBlue else BorderColor,

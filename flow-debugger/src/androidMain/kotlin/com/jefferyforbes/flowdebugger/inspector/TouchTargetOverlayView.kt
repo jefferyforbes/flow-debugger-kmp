@@ -76,12 +76,25 @@ class TouchTargetOverlayView(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        attachTreeObserver()
+        if (visibility == VISIBLE) {
+            attachTreeObserver()
+        }
     }
 
     override fun onDetachedFromWindow() {
         detachTreeObserver()
         super.onDetachedFromWindow()
+    }
+
+    public override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (changedView === this) {
+            if (visibility == VISIBLE) {
+                attachTreeObserver()
+            } else {
+                detachTreeObserver()
+            }
+        }
     }
 
     private fun attachTreeObserver() {

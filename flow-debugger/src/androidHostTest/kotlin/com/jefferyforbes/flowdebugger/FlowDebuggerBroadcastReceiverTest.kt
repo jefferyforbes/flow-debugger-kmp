@@ -22,16 +22,24 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.After
 import org.junit.Before
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import org.junit.Test
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 import java.io.File
 import java.nio.file.Files
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class FlowDebuggerBroadcastReceiverTest {
 
+    private val testDispatcher = StandardTestDispatcher()
     private val receiver = FlowDebuggerBroadcastReceiver()
 
     @Before
     fun setUp() {
+        Dispatchers.setMain(testDispatcher)
         FlowDebugger.isInitialized = true
         FlowDebuggerController.resetForTesting()
         PlatformDispatcher.clearActivityForTesting()
@@ -44,10 +52,12 @@ class FlowDebuggerBroadcastReceiverTest {
         FlowDebugger.resetForTesting()
         FlowDebuggerController.resetForTesting()
         PlatformDispatcher.clearActivityForTesting()
+        Dispatchers.resetMain()
     }
 
     @Test
     fun `ignores broadcast when application is not debuggable`() {
+        FlowDebugger.isEnabledInRelease = false
         val context = mockk<Context>()
         val appInfo = ApplicationInfo().apply {
             flags = 0 // not debuggable
@@ -60,6 +70,23 @@ class FlowDebuggerBroadcastReceiverTest {
         receiver.onReceive(context, intent)
 
         verify(exactly = 0) { FlowDebuggerController.toggle() }
+    }
+
+    @Test
+    fun `accepts broadcast when application is not debuggable but isEnabledInRelease is true`() {
+        FlowDebugger.isEnabledInRelease = true
+        val context = mockk<Context>()
+        val appInfo = ApplicationInfo().apply {
+            flags = 0 // not debuggable
+        }
+        every { context.applicationInfo } returns appInfo
+
+        val intent = mockk<Intent>()
+        every { intent.action } returns "com.jefferyforbes.flowdebugger.TOGGLE"
+
+        receiver.onReceive(context, intent)
+
+        verify(exactly = 1) { FlowDebuggerController.toggle() }
     }
 
     @Test
@@ -243,7 +270,7 @@ class FlowDebuggerBroadcastReceiverTest {
             steps = listOf(FlowStep(name = "Step 1", type = StepType.ROUTE))
         )
         every { FlowDebuggerController.allPresets } returns MutableStateFlow(listOf(testPreset))
-        every { FlowDebuggerController.loadPreset(any()) } returns Unit
+        every { FlowDebuggerController.loadPreset(any(), any()) } returns Unit
         every { FlowDebuggerController.play() } returns Unit
 
         val intent = mockk<Intent>()
@@ -257,8 +284,148 @@ class FlowDebuggerBroadcastReceiverTest {
         receiver.onReceive(context, intent)
 
         verify(ordering = Ordering.ORDERED) {
-            FlowDebuggerController.loadPreset(match { it.id == "checkout_flow" })
+            FlowDebuggerController.loadPreset(match { it.id == "checkout_flow" }, false)
             FlowDebuggerController.play()
         }
+    }
+
+    @Test
+    fun `handles standalone play, pause, and stop broadcasts including Tesco aliases`() {
+        val context = mockk<Context>()
+        val appInfo = ApplicationInfo().apply {
+            flags = ApplicationInfo.FLAG_DEBUGGABLE
+        }
+        every { context.applicationInfo } returns appInfo
+        every { FlowDebuggerController.play() } returns Unit
+        every { FlowDebuggerController.pause() } returns Unit
+
+        val playActions = listOf(
+            "com.jefferyforbes.flowdebugger.PLAY",
+            "com.tesco.says.flowdebugger.PLAY",
+            "com.tesco.says.action.PLAY"
+        )
+        for (action in playActions) {
+            val intent = mockk<Intent>()
+            every { intent.action } returns action
+            receiver.onReceive(context, intent)
+        }
+        verify(exactly = 3) { FlowDebuggerController.play() }
+
+        val pauseAndStopActions = listOf(
+            "com.jefferyforbes.flowdebugger.PAUSE",
+            "com.tesco.says.flowdebugger.PAUSE",
+            "com.tesco.says.action.PAUSE",
+            "com.jefferyforbes.flowdebugger.STOP",
+            "com.tesco.says.flowdebugger.STOP",
+            "com.tesco.says.action.STOP"
+        )
+        for (action in pauseAndStopActions) {
+            val intent = mockk<Intent>()
+            every { intent.action } returns action
+            receiver.onReceive(context, intent)
+        }
+        verify(exactly = 6) { FlowDebuggerController.pause() }
+    }
+
+    @Test
+    fun `handles action aliases in ACTION broadcast with whitespace trimming`() {
+        val context = mockk<Context>()
+        val appInfo = ApplicationInfo().apply {
+            flags = ApplicationInfo.FLAG_DEBUGGABLE
+        }
+        every { context.applicationInfo } returns appInfo
+        every { FlowDebuggerController.stepNext() } returns Unit
+        every { FlowDebuggerController.stepPrevious() } returns Unit
+        every { FlowDebuggerController.pause() } returns Unit
+        every { FlowDebuggerController.open() } returns Unit
+        every { FlowDebuggerController.close() } returns Unit
+        every { FlowDebuggerController.play() } returns Unit
+
+        fun sendAction(actionStr: String) {
+            val intent = mockk<Intent>()
+            every { intent.action } returns "com.jefferyforbes.flowdebugger.ACTION"
+            every { intent.getStringExtra("action") } returns actionStr
+            every { intent.getStringExtra("preset") } returns null
+            every { intent.hasExtra("touch_bounds") } returns false
+            every { intent.hasExtra("layout_bounds") } returns false
+            every { intent.getIntExtra("delay", -1) } returns -1
+            receiver.onReceive(context, intent)
+        }
+
+        sendAction("step_next")
+        sendAction("next")
+        sendAction("  step_next  ")
+        verify(exactly = 3) { FlowDebuggerController.stepNext() }
+
+        sendAction("step_prev")
+        sendAction("prev")
+        sendAction("  step_prev  ")
+        verify(exactly = 3) { FlowDebuggerController.stepPrevious() }
+
+        sendAction("stop")
+        sendAction("pause")
+        sendAction("  stop  ")
+        verify(exactly = 3) { FlowDebuggerController.pause() }
+
+        sendAction("open_drawer")
+        sendAction("open")
+        sendAction("  open_drawer  ")
+        verify(exactly = 3) { FlowDebuggerController.open() }
+
+        sendAction("close_drawer")
+        sendAction("close")
+        sendAction("  close_drawer  ")
+        verify(exactly = 3) { FlowDebuggerController.close() }
+
+        sendAction("  play  ")
+        verify(exactly = 1) { FlowDebuggerController.play() }
+    }
+
+    @Test
+    fun `atomic 1-step preset does not double-dispatch step 0 on action play`() {
+        unmockkAll()
+        FlowDebuggerController.resetForTesting()
+
+        val dispatchedSteps = mutableListOf<FlowStep>()
+        FlowDebuggerController.setOnStepDispatchedListener { dispatchedSteps.add(it) }
+
+        val singleStepPreset = FlowDefinition(
+            id = "single_step",
+            name = "Single Step Flow",
+            steps = listOf(FlowStep(name = "Step 0", type = StepType.ROUTE, target = "home"))
+        )
+        FlowDebuggerController.loadManifestJson(
+            """
+            {
+              "flows": [
+                {
+                  "id": "single_step",
+                  "name": "Single Step Flow",
+                  "steps": [{"name": "Step 0", "type": "route", "target": "home"}]
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        val context = mockk<Context>()
+        val appInfo = ApplicationInfo().apply {
+            flags = ApplicationInfo.FLAG_DEBUGGABLE
+        }
+        every { context.applicationInfo } returns appInfo
+
+        val intent = mockk<Intent>()
+        every { intent.action } returns "com.jefferyforbes.flowdebugger.ACTION"
+        every { intent.getStringExtra("action") } returns "play"
+        every { intent.getStringExtra("preset") } returns "single_step"
+        every { intent.hasExtra("touch_bounds") } returns false
+        every { intent.hasExtra("layout_bounds") } returns false
+        every { intent.getIntExtra("delay", -1) } returns -1
+
+        receiver.onReceive(context, intent)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertThat(dispatchedSteps).hasSize(1)
+        assertThat(dispatchedSteps[0].name).isEqualTo("Step 0")
     }
 }

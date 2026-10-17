@@ -32,16 +32,29 @@ class FlowDebuggerBroadcastReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent == null || !FlowDebugger.isInitialized) return
 
-        // Drop broadcast if application is not running in debuggable mode
+        // Drop broadcast if application is not running in debuggable mode and not explicitly enabled in release
         val appInfo = context.applicationInfo ?: return
         val isDebuggable = (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-        if (!isDebuggable) return
+        if (!isDebuggable && !FlowDebugger.isEnabledInRelease) return
 
         when (intent.action) {
             "com.jefferyforbes.flowdebugger.TOGGLE",
             "com.tesco.says.flowdebugger.TOGGLE",
             "com.tesco.says.action.TOGGLE_FLOW_DEBUGGER" -> {
                 FlowDebuggerController.toggle()
+            }
+            "com.jefferyforbes.flowdebugger.PLAY",
+            "com.tesco.says.flowdebugger.PLAY",
+            "com.tesco.says.action.PLAY" -> {
+                FlowDebuggerController.play()
+            }
+            "com.jefferyforbes.flowdebugger.PAUSE",
+            "com.tesco.says.flowdebugger.PAUSE",
+            "com.tesco.says.action.PAUSE",
+            "com.jefferyforbes.flowdebugger.STOP",
+            "com.tesco.says.flowdebugger.STOP",
+            "com.tesco.says.action.STOP" -> {
+                FlowDebuggerController.pause()
             }
             "com.jefferyforbes.flowdebugger.TOGGLE_TOUCH_BOUNDS",
             "com.tesco.says.flowdebugger.TOGGLE_TOUCH_BOUNDS",
@@ -107,13 +120,15 @@ class FlowDebuggerBroadcastReceiver : BroadcastReceiver() {
             }
             "com.jefferyforbes.flowdebugger.ACTION",
             "com.tesco.says.action.FLOW_DEBUGGER" -> {
+                val action = (intent.getStringExtra("action") ?: "toggle").trim()
+                val isPlayAction = action.equals("play", ignoreCase = true)
                 val presetId = intent.getStringExtra("preset")
                 if (!presetId.isNullOrBlank()) {
                     val preset = FlowDebuggerController.allPresets.value.firstOrNull {
                         it.id.equals(presetId, ignoreCase = true)
                     }
                     if (preset != null) {
-                        FlowDebuggerController.loadPreset(preset)
+                        FlowDebuggerController.loadPreset(preset, autoExecuteFirstStep = !isPlayAction)
                     }
                 }
 
@@ -129,15 +144,14 @@ class FlowDebuggerBroadcastReceiver : BroadcastReceiver() {
                     FlowDebuggerController.setDelaySeconds(delaySec)
                 }
 
-                val action = intent.getStringExtra("action") ?: "toggle"
                 when (action.lowercase()) {
-                    "open" -> FlowDebuggerController.open()
-                    "close" -> FlowDebuggerController.close()
+                    "open", "open_drawer" -> FlowDebuggerController.open()
+                    "close", "close_drawer" -> FlowDebuggerController.close()
                     "toggle" -> FlowDebuggerController.toggle()
                     "play" -> FlowDebuggerController.play()
-                    "pause" -> FlowDebuggerController.pause()
-                    "next" -> FlowDebuggerController.stepNext()
-                    "prev" -> FlowDebuggerController.stepPrevious()
+                    "pause", "stop" -> FlowDebuggerController.pause()
+                    "next", "step_next" -> FlowDebuggerController.stepNext()
+                    "prev", "step_prev" -> FlowDebuggerController.stepPrevious()
                     "set_delay" -> {
                         if (delaySec > 0) {
                             FlowDebuggerController.setDelaySeconds(delaySec)

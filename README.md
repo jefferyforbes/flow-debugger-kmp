@@ -186,6 +186,8 @@ Control the debugger programmatically from shell scripts, CI runners, or agent l
 | Action | ADB Command | Description |
 |---|---|---|
 | **Toggle Drawer** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOGGLE -p <package>` | Toggle slide-out drawer open / closed |
+| **Play Flow** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.PLAY -p <package>` | Start automated journey playback |
+| **Pause Flow** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.PAUSE -p <package>` | Pause automated journey playback |
 | **Next Step** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.STEP_NEXT -p <package>` | Advance to next journey step |
 | **Previous Step** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.STEP_PREV -p <package>` | Step back to previous journey step |
 | **Set Delay** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.SET_DELAY --ei delay 3 -p <package>` | Set playback interval in seconds |
@@ -202,7 +204,7 @@ Control the debugger programmatically from shell scripts, CI runners, or agent l
 
 ### Atomic `ACTION` Parameters
 
-* `--es action <play|pause|stop|step_next|step_prev|toggle_drawer|open_drawer|close_drawer|toggle_touch_bounds|toggle_layout_bounds|audit_layout>`
+* `--es action <play|pause|stop|step_next|next|step_prev|prev|open|open_drawer|close|close_drawer|toggle|toggle_touch_bounds|toggle_layout_bounds|audit_layout>`
 * `--es preset <flow_id>`: Loads specified flow by ID before executing action.
 * `--ei delay <seconds>`: Updates playback interval in seconds.
 * `--ez touch_bounds <true|false>`: Explicitly enables or disables touch target overlay.
@@ -238,8 +240,8 @@ The `AUDIT_LAYOUT` action outputs structured JSON to Logcat (`FLOW_DEBUGGER_AUDI
       "height_dp": 32,
       "passes_48dp": false,
       "deficit_dp": {
-        "width_deficit_dp": 16,
-        "height_deficit_dp": 16
+        "width_deficit": 16,
+        "height_deficit": 16
       }
     }
   ],

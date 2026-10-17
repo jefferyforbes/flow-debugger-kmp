@@ -33,6 +33,7 @@ object FlowDebuggerController {
     private val supervisorJob = SupervisorJob()
     private var playbackJob: Job? = null
     private var onStepDispatchedListener: ((FlowStep) -> Unit)? = null
+    private var stepDispatchedOnLoad = false
 
     private val defaultPreset = FlowDefinition(
         id = "default_empty",
@@ -130,6 +131,7 @@ object FlowDebuggerController {
         _activeScreenName.value = "Unknown"
         _lastAuditReport.value = null
         lastHotReloadModifiedMs = -1L
+        stepDispatchedOnLoad = false
     }
 
     fun setTouchTargetOverlayEnabled(enabled: Boolean) {
@@ -178,14 +180,16 @@ object FlowDebuggerController {
         }
     }
 
-    fun loadPreset(preset: FlowDefinition) {
+    fun loadPreset(preset: FlowDefinition, autoExecuteFirstStep: Boolean = true) {
         pause()
         _activePreset.value = preset
         _currentStepIndex.value = 0
-        if (preset.steps.isNotEmpty()) {
+        if (autoExecuteFirstStep && preset.steps.isNotEmpty()) {
             executeStep(preset.steps.first())
+            stepDispatchedOnLoad = true
         } else {
             _playbackState.value = PlaybackState.IDLE
+            stepDispatchedOnLoad = false
         }
     }
 
@@ -209,6 +213,7 @@ object FlowDebuggerController {
     fun stepNext() {
         val steps = _activePreset.value.steps
         if (steps.isEmpty()) return
+        stepDispatchedOnLoad = false
         val wasIdleAtStart = _playbackState.value == PlaybackState.IDLE && _currentStepIndex.value == 0
         pause()
         if (wasIdleAtStart) {
@@ -227,6 +232,7 @@ object FlowDebuggerController {
     fun stepPrevious() {
         val steps = _activePreset.value.steps
         if (steps.isEmpty()) return
+        stepDispatchedOnLoad = false
         pause()
         val prevIndex = _currentStepIndex.value - 1
         if (prevIndex >= 0) {
@@ -236,6 +242,7 @@ object FlowDebuggerController {
     }
 
     fun jumpToStep(index: Int) {
+        stepDispatchedOnLoad = false
         pause()
         if (index in 0 until _activePreset.value.steps.size) {
             _currentStepIndex.value = index
@@ -252,7 +259,9 @@ object FlowDebuggerController {
                 return@launch
             }
 
-            if (_currentStepIndex.value >= initialSteps.size - 1 && !wasIdleOrCompleted) {
+            if (stepDispatchedOnLoad) {
+                stepDispatchedOnLoad = false
+            } else if (_currentStepIndex.value >= initialSteps.size - 1 && !wasIdleOrCompleted) {
                 _currentStepIndex.value = 0
                 initialSteps.firstOrNull()?.let { executeStep(it) }
             } else if (wasIdleOrCompleted) {

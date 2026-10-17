@@ -2,9 +2,12 @@ package com.jefferyforbes.flowdebugger.ui.lifecycle
 
 import android.app.Activity
 import android.app.Application
+import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
@@ -29,12 +32,20 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
 
         @Volatile
         internal var lastResumedActivityClass: String? = null
+
+        @Volatile
+        internal var sdkIntOverride: Int? = null
     }
+
+    private val effectiveSdkInt: Int
+        get() = sdkIntOverride ?: Build.VERSION.SDK_INT
 
     private val supervisorJob = SupervisorJob()
     private val ioScope = CoroutineScope(supervisorJob + Dispatchers.IO)
     private var observerJob: Job? = null
+    private var backJob: Job? = null
     private var activeActivityClass: String? = null
+    private var backCallbackHelper: Api33BackCallbackHelper? = null
 
     override fun onActivityResumed(activity: Activity) {
         PlatformDispatcher.attachActivity(activity)
@@ -69,81 +80,126 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
         }
 
         // Wrap Window.Callback to intercept shortcuts (Cmd+M, F12, F2, Ctrl+D)
-        val currentCallback = activity.window.callback
-        if (currentCallback != null && currentCallback !is WindowCallbackWrapper) {
-            activity.window.callback = WindowCallbackWrapper(currentCallback)
+        try {
+            val currentCallback = activity.window.callback
+            if (currentCallback != null && currentCallback !is WindowCallbackWrapper) {
+                activity.window.callback = WindowCallbackWrapper(currentCallback)
+            }
+        } catch (_: Throwable) {
+            // Ignored if window callback is unavailable in mocks
         }
 
+        setupPredictiveBackNavigation(activity)
         attachOverlays(activity)
     }
 
+    private fun setupPredictiveBackNavigation(activity: Activity) {
+        if (effectiveSdkInt < Build.VERSION_CODES.TIRAMISU) return
+        backCallbackHelper?.unregister()
+        val helper = Api33BackCallbackHelper(activity) {
+            FlowDebuggerController.close()
+        }
+        backCallbackHelper = helper
+
+        backJob?.cancel()
+        backJob = CoroutineScope(supervisorJob + Dispatchers.Main.immediate).launch {
+            try {
+                FlowDebuggerController.isOpen.collect { isOpen ->
+                    if (isOpen) {
+                        helper.register()
+                    } else {
+                        helper.unregister()
+                    }
+                }
+            } finally {
+                helper.unregister()
+            }
+        }
+    }
+
     private fun attachOverlays(activity: Activity) {
-        val decorView = activity.window.decorView as? ViewGroup ?: return
+        val decorView = try {
+            activity.window.decorView as? ViewGroup
+        } catch (_: Throwable) {
+            null
+        } ?: return
 
         var touchTargetOverlay =
             decorView.findViewWithTag<TouchTargetOverlayView>(TAG_TOUCH_TARGET_OVERLAY)
         if (touchTargetOverlay == null) {
-            touchTargetOverlay = TouchTargetOverlayView(activity, activity).apply {
-                tag = TAG_TOUCH_TARGET_OVERLAY
-                elevation = 999f
-                translationZ = 999f
-                layoutParams = ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-                visibility =
-                    if (FlowDebuggerController.isTouchTargetOverlayEnabled.value) View.VISIBLE else View.GONE
+            try {
+                touchTargetOverlay = TouchTargetOverlayView(activity, activity).apply {
+                    tag = TAG_TOUCH_TARGET_OVERLAY
+                    elevation = 999f
+                    translationZ = 999f
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    visibility =
+                        if (FlowDebuggerController.isTouchTargetOverlayEnabled.value) View.VISIBLE else View.GONE
+                }
+                decorView.addView(touchTargetOverlay)
+            } catch (_: Throwable) {
+                // Best effort on mock/headless environments
             }
-            decorView.addView(touchTargetOverlay)
         }
 
         var layoutBoundsOverlay =
             decorView.findViewWithTag<LayoutBoundsOverlayView>(TAG_LAYOUT_BOUNDS_OVERLAY)
         if (layoutBoundsOverlay == null) {
-            layoutBoundsOverlay = LayoutBoundsOverlayView(activity, activity).apply {
-                tag = TAG_LAYOUT_BOUNDS_OVERLAY
-                elevation = 999f
-                translationZ = 999f
-                layoutParams = ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-                visibility =
-                    if (FlowDebuggerController.isLayoutBoundsEnabled.value) View.VISIBLE else View.GONE
+            try {
+                layoutBoundsOverlay = LayoutBoundsOverlayView(activity, activity).apply {
+                    tag = TAG_LAYOUT_BOUNDS_OVERLAY
+                    elevation = 999f
+                    translationZ = 999f
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    visibility =
+                        if (FlowDebuggerController.isLayoutBoundsEnabled.value) View.VISIBLE else View.GONE
+                }
+                decorView.addView(layoutBoundsOverlay)
+            } catch (_: Throwable) {
+                // Best effort on mock/headless environments
             }
-            decorView.addView(layoutBoundsOverlay)
         }
 
         val existingComposeOverlay = decorView.findViewWithTag<View>(TAG_FLOW_OVERLAY)
         if (existingComposeOverlay == null) {
-            val composeOverlay = ComposeView(activity).apply {
-                tag = TAG_FLOW_OVERLAY
-                elevation = 1000f
-                translationZ = 1000f
-                layoutParams = ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-                setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool)
-                setContent {
-                    FlowDebuggerOverlay()
+            try {
+                val composeOverlay = ComposeView(activity).apply {
+                    tag = TAG_FLOW_OVERLAY
+                    elevation = 1000f
+                    translationZ = 1000f
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool)
+                    setContent {
+                        FlowDebuggerOverlay()
+                    }
                 }
+                decorView.addView(composeOverlay)
+            } catch (_: Throwable) {
+                // Best effort on mock/headless environments
             }
-            decorView.addView(composeOverlay)
         }
 
         observerJob?.cancel()
         observerJob = CoroutineScope(supervisorJob + Dispatchers.Main.immediate).launch {
             launch {
                 FlowDebuggerController.isTouchTargetOverlayEnabled.collect { isEnabled ->
-                    touchTargetOverlay.visibility = if (isEnabled) View.VISIBLE else View.GONE
-                    touchTargetOverlay.invalidate()
+                    touchTargetOverlay?.visibility = if (isEnabled) View.VISIBLE else View.GONE
+                    touchTargetOverlay?.invalidate()
                 }
             }
             launch {
                 FlowDebuggerController.isLayoutBoundsEnabled.collect { isEnabled ->
-                    layoutBoundsOverlay.visibility = if (isEnabled) View.VISIBLE else View.GONE
-                    layoutBoundsOverlay.invalidate()
+                    layoutBoundsOverlay?.visibility = if (isEnabled) View.VISIBLE else View.GONE
+                    layoutBoundsOverlay?.invalidate()
                 }
             }
         }
@@ -151,6 +207,11 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
 
     override fun onActivityPaused(activity: Activity) {
         if (activeActivityClass == resolveCanonicalActivityClass(activity)) {
+            activeActivityClass = null
+            backJob?.cancel()
+            backJob = null
+            backCallbackHelper?.unregister()
+            backCallbackHelper = null
             observerJob?.cancel()
             observerJob = null
         }
@@ -166,5 +227,58 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
     override fun onActivityStarted(activity: Activity) = Unit
     override fun onActivityStopped(activity: Activity) = Unit
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-    override fun onActivityDestroyed(activity: Activity) = Unit
+
+    override fun onActivityDestroyed(activity: Activity) {
+        if (activeActivityClass == resolveCanonicalActivityClass(activity)) {
+            activeActivityClass = null
+            backJob?.cancel()
+            backJob = null
+            backCallbackHelper?.unregister()
+            backCallbackHelper = null
+            observerJob?.cancel()
+            observerJob = null
+        }
+        PlatformDispatcher.detachActivity(activity)
+    }
+
+    internal fun cancelScopeForTesting() {
+        backJob?.cancel()
+        backJob = null
+        observerJob?.cancel()
+        observerJob = null
+        supervisorJob.cancel()
+    }
+
+    private class Api33BackCallbackHelper(
+        private val activity: Activity,
+        private val onBack: () -> Unit
+    ) {
+        private var isRegistered = false
+        private val callback = OnBackInvokedCallback { onBack() }
+
+        fun register() {
+            if (!isRegistered && !activity.isFinishing && !activity.isDestroyed) {
+                try {
+                    activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                        OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                        callback
+                    )
+                    isRegistered = true
+                } catch (_: Throwable) {
+                    // Ignored on mock/unsupported environments
+                }
+            }
+        }
+
+        fun unregister() {
+            if (isRegistered) {
+                try {
+                    activity.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback)
+                } catch (_: Throwable) {
+                    // Ignored if dispatcher was already released
+                }
+                isRegistered = false
+            }
+        }
+    }
 }

@@ -1,0 +1,305 @@
+package com.jefferyforbes.flowdebugger
+
+import android.app.Activity
+import android.content.Context
+import android.content.res.Resources
+import android.os.Build
+import android.util.DisplayMetrics
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewTreeObserver
+import android.view.Window
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
+import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
+import com.jefferyforbes.flowdebugger.inspector.LayoutBoundsOverlayView
+import com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView
+import com.jefferyforbes.flowdebugger.model.FlowStep
+import com.jefferyforbes.flowdebugger.model.StepType
+import com.jefferyforbes.flowdebugger.ui.lifecycle.FlowDebuggerLifecycleCallbacks
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.slot
+import io.mockk.spyk
+import io.mockk.unmockkAll
+import io.mockk.verify
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import org.assertj.core.api.Assertions.assertThat
+import org.junit.After
+import org.junit.Before
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class FlowDebuggerLifecycleCallbacksTest {
+
+    private val testDispatcher = StandardTestDispatcher()
+    private var currentCallbacks: FlowDebuggerLifecycleCallbacks? = null
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(testDispatcher)
+        FlowDebuggerController.resetForTesting()
+        PlatformDispatcher.clearActivityForTesting()
+        FlowDebuggerLifecycleCallbacks.lastResumedActivityClass = null
+        FlowDebuggerLifecycleCallbacks.sdkIntOverride = null
+    }
+
+    @After
+    fun tearDown() {
+        currentCallbacks?.cancelScopeForTesting()
+        currentCallbacks = null
+        unmockkAll()
+        FlowDebuggerController.resetForTesting()
+        PlatformDispatcher.clearActivityForTesting()
+        FlowDebuggerLifecycleCallbacks.lastResumedActivityClass = null
+        FlowDebuggerLifecycleCallbacks.sdkIntOverride = null
+        Dispatchers.resetMain()
+    }
+
+    open class TestActivityA : Activity()
+    open class TestActivityB : Activity()
+
+    private inline fun <reified T : Activity> createTypedMockActivity(
+        isFinishing: Boolean = false,
+        isDestroyed: Boolean = false
+    ): T {
+        val activity = mockk<T>(relaxed = true)
+        val window = mockk<Window>(relaxed = true)
+        val decorView = mockk<ViewGroup>(relaxed = true)
+        val vto = mockk<ViewTreeObserver>(relaxed = true)
+        val resources = mockk<Resources>(relaxed = true)
+        val displayMetrics = DisplayMetrics().apply {
+            density = 2.0f
+            widthPixels = 1080
+            heightPixels = 1920
+        }
+        every { resources.displayMetrics } returns displayMetrics
+        every { activity.resources } returns resources
+        every { vto.isAlive } returns true
+        every { decorView.viewTreeObserver } returns vto
+        every { window.decorView } returns decorView
+        every { activity.window } returns window
+        every { activity.isFinishing } returns isFinishing
+        every { activity.isDestroyed } returns isDestroyed
+        every { activity.packageName } returns "com.example.host"
+        return activity
+    }
+
+    private fun createMockActivity(isFinishing: Boolean = false, isDestroyed: Boolean = false): Activity {
+        return createTypedMockActivity<Activity>(isFinishing, isDestroyed)
+    }
+
+    @Test
+    fun `predictive back callback registers on API 33 when drawer opens and unregisters when drawer closes`() {
+        FlowDebuggerLifecycleCallbacks.sdkIntOverride = Build.VERSION_CODES.TIRAMISU
+        val activity = createMockActivity()
+        val dispatcher = mockk<OnBackInvokedDispatcher>(relaxed = true)
+        val callbackSlot = slot<OnBackInvokedCallback>()
+        every { activity.onBackInvokedDispatcher } returns dispatcher
+        every {
+            dispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                capture(callbackSlot)
+            )
+        } returns Unit
+
+        val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
+        callbacks.onActivityResumed(activity)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        // 1. Drawer is initially closed -> not registered
+        assertThat(callbackSlot.isCaptured).isFalse()
+
+        // 2. Open drawer -> registers callback
+        FlowDebuggerController.open()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertThat(callbackSlot.isCaptured).isTrue()
+        verify(exactly = 1) {
+            dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, any())
+        }
+
+        // 3. Invoking callback closes drawer
+        callbackSlot.captured.onBackInvoked()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertThat(FlowDebuggerController.isOpen.value).isFalse()
+
+        // 4. Drawer is closed -> callback is unregistered
+        verify(exactly = 1) {
+            dispatcher.unregisterOnBackInvokedCallback(callbackSlot.captured)
+        }
+    }
+
+    @Test
+    fun `predictive back callback unregisters when activity pauses or destroys`() {
+        FlowDebuggerLifecycleCallbacks.sdkIntOverride = Build.VERSION_CODES.TIRAMISU
+        val activity = createMockActivity()
+        val dispatcher = mockk<OnBackInvokedDispatcher>(relaxed = true)
+        val callbackSlot = slot<OnBackInvokedCallback>()
+        every { activity.onBackInvokedDispatcher } returns dispatcher
+        every {
+            dispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                capture(callbackSlot)
+            )
+        } returns Unit
+
+        val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
+        callbacks.onActivityResumed(activity)
+        FlowDebuggerController.open()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertThat(callbackSlot.isCaptured).isTrue()
+
+        // Pause unregisters
+        callbacks.onActivityPaused(activity)
+        testDispatcher.scheduler.advanceUntilIdle()
+        verify(atLeast = 1) {
+            dispatcher.unregisterOnBackInvokedCallback(callbackSlot.captured)
+        }
+    }
+
+    @Test
+    fun `predictive back callback unregisters when activity is destroyed with drawer open`() {
+        FlowDebuggerLifecycleCallbacks.sdkIntOverride = Build.VERSION_CODES.TIRAMISU
+        val activity = createMockActivity()
+        val dispatcher = mockk<OnBackInvokedDispatcher>(relaxed = true)
+        val callbackSlot = slot<OnBackInvokedCallback>()
+        every { activity.onBackInvokedDispatcher } returns dispatcher
+        every {
+            dispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                capture(callbackSlot)
+            )
+        } returns Unit
+
+        val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
+        callbacks.onActivityResumed(activity)
+        FlowDebuggerController.open()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertThat(callbackSlot.isCaptured).isTrue()
+
+        // Destroy unregisters
+        callbacks.onActivityDestroyed(activity)
+        testDispatcher.scheduler.advanceUntilIdle()
+        verify(atLeast = 1) {
+            dispatcher.unregisterOnBackInvokedCallback(callbackSlot.captured)
+        }
+    }
+
+    @Test
+    fun `rapid multi-activity transitions unregister and re-register back callback on topmost activity`() {
+        FlowDebuggerLifecycleCallbacks.sdkIntOverride = Build.VERSION_CODES.TIRAMISU
+        val activityA = createTypedMockActivity<TestActivityA>()
+        val dispatcherA = mockk<OnBackInvokedDispatcher>(relaxed = true)
+        val callbackSlotA = slot<OnBackInvokedCallback>()
+        every { activityA.onBackInvokedDispatcher } returns dispatcherA
+        every {
+            dispatcherA.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                capture(callbackSlotA)
+            )
+        } returns Unit
+
+        val activityB = createTypedMockActivity<TestActivityB>()
+        val dispatcherB = mockk<OnBackInvokedDispatcher>(relaxed = true)
+        val callbackSlotB = slot<OnBackInvokedCallback>()
+        every { activityB.onBackInvokedDispatcher } returns dispatcherB
+        every {
+            dispatcherB.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                capture(callbackSlotB)
+            )
+        } returns Unit
+
+        val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
+
+        // 1. Resume Activity A and open drawer
+        callbacks.onActivityResumed(activityA)
+        FlowDebuggerController.open()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertThat(callbackSlotA.isCaptured).isTrue()
+        verify(exactly = 1) { dispatcherA.registerOnBackInvokedCallback(any(), any()) }
+
+        // 2. Transition: Pause Activity A -> callback unregisters on A
+        callbacks.onActivityPaused(activityA)
+        testDispatcher.scheduler.advanceUntilIdle()
+        verify(atLeast = 1) { dispatcherA.unregisterOnBackInvokedCallback(callbackSlotA.captured) }
+
+        // 3. Resume Activity B -> callback registers on B because drawer remains open
+        callbacks.onActivityResumed(activityB)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertThat(callbackSlotB.isCaptured).isTrue()
+        verify(exactly = 1) { dispatcherB.registerOnBackInvokedCallback(any(), any()) }
+
+        // 4. Activity B finishes/destroys -> unregisters on B and detaches B
+        callbacks.onActivityPaused(activityB)
+        callbacks.onActivityDestroyed(activityB)
+        testDispatcher.scheduler.advanceUntilIdle()
+        verify(atLeast = 1) { dispatcherB.unregisterOnBackInvokedCallback(callbackSlotB.captured) }
+
+        // 5. Back to Activity A: Resume Activity A -> re-registers callback on A
+        callbacks.onActivityResumed(activityA)
+        testDispatcher.scheduler.advanceUntilIdle()
+        verify(exactly = 2) { dispatcherA.registerOnBackInvokedCallback(any(), any()) }
+    }
+
+    @Test
+    fun `onActivityDestroyed detaches activity from PlatformDispatcher`() {
+        val activity = createMockActivity()
+        val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
+
+        callbacks.onActivityResumed(activity)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertThat(PlatformDispatcher.auditLayout()).doesNotContain("No active activity")
+
+        callbacks.onActivityDestroyed(activity)
+        assertThat(PlatformDispatcher.auditLayout()).isEqualTo("""{"error": "No active activity"}""")
+    }
+
+    @Test
+    fun `PlatformDispatcher guards dispatchStep and auditLayout against finishing or destroyed activities`() {
+        val activity = createMockActivity(isFinishing = true)
+        PlatformDispatcher.attachActivity(activity)
+
+        val step = FlowStep(name = "Test", type = StepType.ROUTE, target = "home")
+        PlatformDispatcher.dispatchStep(step)
+        verify(exactly = 0) { activity.sendBroadcast(any()) }
+
+        val auditResult = PlatformDispatcher.auditLayout()
+        assertThat(auditResult).isEqualTo("""{"error": "No active activity"}""")
+    }
+
+    @Test
+    fun `overlay tree observers attach only when visible and detach when gone`() {
+        val context = mockk<Context>(relaxed = true)
+        val activity = createMockActivity()
+        val vto = mockk<ViewTreeObserver>(relaxed = true)
+        every { vto.isAlive } returns true
+
+        val touchOverlay = spyk(TouchTargetOverlayView(context, activity))
+        every { touchOverlay.viewTreeObserver } returns vto
+
+        touchOverlay.onVisibilityChanged(touchOverlay, View.VISIBLE)
+        verify(exactly = 1) { vto.addOnScrollChangedListener(touchOverlay) }
+        verify(exactly = 1) { vto.addOnGlobalLayoutListener(touchOverlay) }
+
+        touchOverlay.onVisibilityChanged(touchOverlay, View.GONE)
+        verify(exactly = 1) { vto.removeOnScrollChangedListener(touchOverlay) }
+        verify(exactly = 1) { vto.removeOnGlobalLayoutListener(touchOverlay) }
+
+        val layoutOverlay = spyk(LayoutBoundsOverlayView(context, activity))
+        every { layoutOverlay.viewTreeObserver } returns vto
+
+        layoutOverlay.onVisibilityChanged(layoutOverlay, View.VISIBLE)
+        verify(exactly = 1) { vto.addOnScrollChangedListener(layoutOverlay) }
+        verify(exactly = 1) { vto.addOnGlobalLayoutListener(layoutOverlay) }
+
+        layoutOverlay.onVisibilityChanged(layoutOverlay, View.GONE)
+        verify(exactly = 1) { vto.removeOnScrollChangedListener(layoutOverlay) }
+        verify(exactly = 1) { vto.removeOnGlobalLayoutListener(layoutOverlay) }
+    }
+}

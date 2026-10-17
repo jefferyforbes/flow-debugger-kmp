@@ -21,12 +21,19 @@ actual object PlatformDispatcher {
         currentActivityRef = WeakReference(activity)
     }
 
+    fun detachActivity(activity: Activity) {
+        if (currentActivityRef?.get() === activity) {
+            currentActivityRef = null
+        }
+    }
+
     internal fun clearActivityForTesting() {
         currentActivityRef = null
     }
 
     actual fun dispatchStep(step: FlowStep) {
         val activity = currentActivityRef?.get() ?: return
+        if (activity.isFinishing || activity.isDestroyed) return
         when (step.type) {
             StepType.ACTIVITY -> {
                 try {
@@ -77,7 +84,7 @@ actual object PlatformDispatcher {
 
     actual fun auditLayout(): String {
         val activity = currentActivityRef?.get()
-        return if (activity != null) {
+        return if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
             LayoutAuditor.audit(activity)
         } else {
             """{"error": "No active activity"}"""
