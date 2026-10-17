@@ -12,15 +12,20 @@ A developer and autonomous agent debugging suite built with **Kotlin Multiplatfo
 ## 🌟 Key Features
 
 * **Universal Journey Runner**: Step forward, step backward, or auto-play through user flows with configurable countdown intervals.
-* **Declarative Multi-Source Manifests**: Ingest journeys from bundled `assets/flows.json` or hot-reload on-the-fly via `/data/local/tmp/flows.json` without rebuilding the app.
+* **Declarative Multi-Source Manifests**: Ingest journeys from bundled `assets/flows.json` or hot-reload on-the-fly via `/data/local/tmp/flows.json` without rebuilding the app (with secure path traversal validation).
 * **Universal Dispatch Engine**: Supports navigating to arbitrary Activities (with extras), Jetpack Compose / Navigation routes, deep link URIs, and simulated hardware/broadcast events.
-* **48dp Touch Target Gate**: Visual green/red highlights and programmatic JSON auditing to enforce Google Material ($48\text{dp}$) and Apple HIG ($44\text{pt}$) minimum hit targets.
+* **Jetpack Compose Semantics Inspection**: Directly traverses both traditional Android View hierarchies and modern Jetpack Compose `SemanticsOwner` / `SemanticsNode` trees, extracting exact Compose bounding boxes, touch target coordinates, accessibility labels, and clickable nodes.
+* **48dp Touch Target Gate**: Visual green/red highlights and programmatic JSON auditing to enforce Google Material ($48\times 48\text{dp}$) and Apple HIG ($44\text{pt}$) minimum hit targets, featuring subpixel rounding on fractional display densities (e.g. 2.625 on modern Google Pixel devices) to prevent false positives.
 * **Layout Bounds & Spacing Inspector**:
   * 🟦 **Cyan Bounding Boxes (`#00BCD4`)**: Outer component limits.
   * 🔷 **Blue Padding Insets (`#222196F3`)**: Internal view padding.
   * 🟧 **Orange Sibling Spacing Lines (`#FF9800`)**: Dashed measurement guides with exact dp chips.
   * 🏷️ **Dimension Badges**: Live `$W \times H\text{ dp}$` labels on interactive components.
+* **In-App Inspector Tab & Drawer UI**: Slide-out Compose drawer featuring:
+  * **Player Tab**: Flow selection, live playback state machine, delay adjustment slider, and stepper controls (Prev / Next / Play / Pause / Reset).
+  * **Inspector Tab**: Real-time layout audit summary card (total views, touch violations, screen resolution in dp, density), interactive violation status badges, quick overlay toggles, and one-tap re-audit triggers.
 * **Zero Mouse / Headless Ergonomics**: Slide-out Compose drawer dismissable with `Back` and toggleable via `Cmd+M` / `Ctrl+M` (`KEYCODE_MENU`), `F12`, or `F2`.
+* **Standalone Native CLI (`audit_layout`)**: High-performance Kotlin/Native binary compiled for host architectures (macOS ARM64/x64, Linux ARM64/x64, Windows) providing zero-dependency CLI execution for headless CI and autonomous agent workflows.
 * **Agent Automation Ready**: Full ADB broadcast interface and companion Antigravity Agent Skill (`android-layout-auditor`) for headless continuous integration checks.
 
 ---
@@ -30,7 +35,7 @@ A developer and autonomous agent debugging suite built with **Kotlin Multiplatfo
 ```
 flow-debugger-kmp/
 ├── commonMain/         # 100% Shared: Flow Models, Playback State Machine, Compose Multiplatform Drawer
-├── androidMain/        # Android Production: DecorView Auditor, Overlays, Shortcuts, ADB Receiver
+├── androidMain/        # Android Production: DecorView Auditor, Compose Semantics, Overlays, Shortcuts, ADB Receiver
 ├── iosMain/            # iOS (Phase 2): UIKit UIView Auditor (44pt HIG), URL Scheme Dispatcher
 └── desktopMain/        # Desktop (Phase 3): Compose Semantics Auditor, Window Navigation
 ```
@@ -57,6 +62,8 @@ dependencies {
     debugImplementation("com.jefferyforbes.flowdebugger:flow-debugger:1.0.0")
 }
 ```
+
+> **Note**: Consumer ProGuard/R8 rules (`consumer-rules.pro`) are automatically packaged with the library.
 
 ### 2. Initialize in Application Class (Android) or Register Step Listener (KMP)
 
@@ -117,6 +124,12 @@ Place a `flows.json` manifest in your app's `src/main/assets/` directory:
 }
 ```
 
+Supported step types (`type`):
+* `"activity"`: Starts target Activity class name with optional extras.
+* `"route"`: Emits navigation route string via broadcast or registered step listener.
+* `"deeplink"`: Launches URI intent (`ACTION_VIEW`).
+* `"broadcast"`: Sends custom broadcast Intent with optional extras.
+
 ---
 
 ## ⚡ Dynamic Flow Hot-Reloading via ADB
@@ -129,13 +142,16 @@ adb push my_test_flows.json /data/local/tmp/flows.json
 
 # Instantly trigger hot-reload in the active app
 adb shell am broadcast -a com.jefferyforbes.flowdebugger.HOT_RELOAD -p <package>
+
+# Or hot-reload an alternate file path inside /data/local/tmp
+adb shell am broadcast -a com.jefferyforbes.flowdebugger.HOT_RELOAD --es file /data/local/tmp/edge_cases.json -p <package>
 ```
 
 ---
 
-## 🤖 Headless Agent Automation & CLI
+## 🤖 Headless Agent Automation & Native CLI
 
-The library pairs natively with the global Antigravity Agent Skill `android-layout-auditor`:
+The repository includes a compiled Kotlin/Native CLI (`tools/audit_layout`) that interfaces with connected Android devices and emulators. It pairs natively with the Antigravity Agent Skill `android-layout-auditor`:
 
 ```bash
 # 1. Run full screen layout & 48dp touch audit (formatted human summary)
@@ -144,37 +160,67 @@ The library pairs natively with the global Antigravity Agent Skill `android-layo
 # 2. Programmatic assertion in agent loops (exits with code 1 if <48dp violations exist)
 ./tools/audit_layout audit --assert-touch
 
-# 3. Capture annotated layout bounding box screenshot (auto-enables overlays, captures, reverts)
+# 3. Export structured JSON audit report
+./tools/audit_layout audit --json -o /tmp/layout_report.json
+
+# 4. Toggle visual overlay states directly from the command line
+./tools/audit_layout overlay on -t bounds
+./tools/audit_layout overlay on -t touch
+./tools/audit_layout overlay off
+
+# 5. Capture annotated layout bounding box screenshot (auto-enables overlays, captures, reverts)
 ./tools/audit_layout capture -o /tmp/screen_audit.png
 ```
 
-### Raw ADB Broadcast Reference
+### CLI Global Options
 
-| Action | ADB Command |
-|---|---|
-| **Toggle Drawer** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOGGLE -p <package>` |
-| **Next Step** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.STEP_NEXT -p <package>` |
-| **Previous Step** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.STEP_PREV -p <package>` |
-| **Enable Layout Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.LAYOUT_BOUNDS_ON -p <package>` |
-| **Disable Layout Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.LAYOUT_BOUNDS_OFF -p <package>` |
-| **Enable Touch Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_ON -p <package>` |
-| **Disable Touch Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_OFF -p <package>` |
-| **Run Programmatic Audit** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.AUDIT_LAYOUT -p <package>` |
-| **Pull Audit JSON** | `adb shell run-as <package> cat files/layout_audit.json` |
+* `-s, --device <serial>`: Target specific ADB device or emulator.
+* `-p, --package <pkg>`: Target application package (auto-detected from top resumed activity if omitted).
+
+---
+
+## 📡 Raw ADB Broadcast Reference
+
+Control the debugger programmatically from shell scripts, CI runners, or agent loops:
+
+| Action | ADB Command | Description |
+|---|---|---|
+| **Toggle Drawer** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOGGLE -p <package>` | Toggle slide-out drawer open / closed |
+| **Next Step** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.STEP_NEXT -p <package>` | Advance to next journey step |
+| **Previous Step** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.STEP_PREV -p <package>` | Step back to previous journey step |
+| **Set Delay** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.SET_DELAY --ei delay 3 -p <package>` | Set playback interval in seconds |
+| **Enable Layout Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.LAYOUT_BOUNDS_ON -p <package>` | Show cyan bounding boxes & spacing |
+| **Disable Layout Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.LAYOUT_BOUNDS_OFF -p <package>` | Hide cyan bounding boxes |
+| **Toggle Layout Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOGGLE_LAYOUT_BOUNDS -p <package>` | Toggle layout bounds overlay |
+| **Enable Touch Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_ON -p <package>` | Show green/red touch target badges |
+| **Disable Touch Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_OFF -p <package>` | Hide touch target badges |
+| **Toggle Touch Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOGGLE_TOUCH_BOUNDS -p <package>` | Toggle touch bounds overlay |
+| **Run Layout Audit** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.AUDIT_LAYOUT -p <package>` | Run audit & write report to storage / Logcat |
+| **Hot Reload Flows** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.HOT_RELOAD -p <package>` | Reload `/data/local/tmp/flows.json` |
+| **Atomic Action Dispatch** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.ACTION --es action play --es preset checkout_flow --ei delay 2 -p <package>` | Unified parameter dispatch |
+| **Pull Audit JSON** | `adb shell run-as <package> cat files/layout_audit.json` | Read audit JSON from internal storage |
+
+### Atomic `ACTION` Parameters
+
+* `--es action <play|pause|stop|step_next|step_prev|toggle_drawer|open_drawer|close_drawer|toggle_touch_bounds|toggle_layout_bounds|audit_layout>`
+* `--es preset <flow_id>`: Loads specified flow by ID before executing action.
+* `--ei delay <seconds>`: Updates playback interval in seconds.
+* `--ez touch_bounds <true|false>`: Explicitly enables or disables touch target overlay.
+* `--ez layout_bounds <true|false>`: Explicitly enables or disables layout bounds overlay.
 
 ---
 
 ## 📄 Structured Audit JSON Schema
 
-The `AUDIT_LAYOUT` action outputs structured JSON to Logcat (`FLOW_DEBUGGER_AUDIT`) and app storage:
+The `AUDIT_LAYOUT` action outputs structured JSON to Logcat (`FLOW_DEBUGGER_AUDIT`), internal app storage (`files/layout_audit.json`), and external storage:
 
 ```json
 {
   "activity": "BasketActivity",
-  "density": 1.5,
-  "screen_width_dp": 320,
-  "screen_height_dp": 509,
-  "touch_target_violations_count": 0,
+  "density": 2.625,
+  "screen_width_dp": 412,
+  "screen_height_dp": 892,
+  "touch_target_violations_count": 1,
   "total_interactive_elements": 12,
   "total_views_inspected": 62,
   "interactive_elements": [
@@ -184,13 +230,24 @@ The `AUDIT_LAYOUT` action outputs structured JSON to Logcat (`FLOW_DEBUGGER_AUDI
       "width_dp": 139,
       "height_dp": 48,
       "passes_48dp": true
+    },
+    {
+      "id": "dismiss_icon",
+      "class": "ImageView",
+      "width_dp": 32,
+      "height_dp": 32,
+      "passes_48dp": false,
+      "deficit_dp": {
+        "width_deficit_dp": 16,
+        "height_deficit_dp": 16
+      }
     }
   ],
   "views": [
     {
       "id": "item_container",
       "class": "LinearLayout",
-      "bounds_dp": { "left": 0, "top": 54, "right": 320, "bottom": 138, "width": 320, "height": 84 },
+      "bounds_dp": { "left": 0, "top": 54, "right": 412, "bottom": 138, "width": 412, "height": 84 },
       "padding_dp": { "left": 16, "top": 8, "right": 16, "bottom": 8 },
       "margin_dp": { "left": 0, "top": 0, "right": 0, "bottom": 8 }
     }
@@ -212,14 +269,20 @@ When the Android emulator window is focused, use standard developer keyboard sho
 ## 📦 Building & Testing the Library
 
 ```bash
-# Run Android host unit tests & common tests
+# Run Android host unit tests (Robolectric-free host tests with mockk & assertj)
 ./gradlew :flow-debugger:testAndroidHostTest
 
 # Run Desktop Compose UI & common tests
 ./gradlew :flow-debugger:desktopTest
 
+# Run Kotlin/Native CLI unit tests
+./gradlew :cli:hostTest
+
 # Build Native CLI binary (outputs to ./tools/audit_layout)
 ./gradlew :cli:assemble
+
+# Run Atlas architectural integrity and single declaration audit
+atlas audit --project flow-debugger-kmp
 
 # Publish to Maven Local
 ./gradlew :flow-debugger:publishToMavenLocal
