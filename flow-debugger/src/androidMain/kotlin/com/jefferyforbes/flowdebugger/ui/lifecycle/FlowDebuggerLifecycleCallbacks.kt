@@ -1,4 +1,4 @@
-package com.jefferyforbes.flowdebugger.lifecycle
+package com.jefferyforbes.flowdebugger.ui.lifecycle
 
 import android.app.Activity
 import android.app.Application
@@ -8,7 +8,7 @@ import android.view.ViewGroup
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
-import com.jefferyforbes.flowdebugger.dispatch.getPlatformDispatcher
+import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.inspector.LayoutBoundsOverlayView
 import com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView
 import com.jefferyforbes.flowdebugger.ui.FlowDebuggerOverlay
@@ -19,33 +19,41 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.io.File
 
-class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCallbacks {
+internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCallbacks {
 
     companion object {
         private const val TAG_FLOW_OVERLAY = "TAG_FLOW_DEBUGGER_COMPOSE_OVERLAY"
         private const val TAG_TOUCH_TARGET_OVERLAY = "TAG_TOUCH_TARGET_OVERLAY"
         private const val TAG_LAYOUT_BOUNDS_OVERLAY = "TAG_LAYOUT_BOUNDS_OVERLAY"
-        private const val HOT_RELOAD_PATH = "/data/local/tmp/flows.json"
+
+        @Volatile
+        internal var lastResumedActivityClass: String? = null
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val supervisorJob = SupervisorJob()
     private var observerJob: Job? = null
-    private var lastHotReloadModified: Long = -1L
+    private var activeActivityClass: String? = null
 
     override fun onActivityResumed(activity: Activity) {
-        val dispatcher = getPlatformDispatcher()
-        dispatcher.attachActivity(activity)
-        if (FlowDebuggerController.activeScreenName.value == "Unknown") {
-            FlowDebuggerController.updateActiveScreen(activity.javaClass.simpleName)
+        PlatformDispatcher.attachActivity(activity)
+
+        val currentActivityClass = resolveCanonicalActivityClass(activity)
+        if (FlowDebuggerController.activeScreenName.value == "Unknown" ||
+            currentActivityClass != lastResumedActivityClass
+        ) {
+            val simpleName = currentActivityClass.substringAfterLast('.').substringAfterLast('$')
+            FlowDebuggerController.updateActiveScreen(simpleName)
         }
+        lastResumedActivityClass = currentActivityClass
+        activeActivityClass = currentActivityClass
 
         // Hot-reload dynamic flows if file exists on device and has changed
         try {
-            val file = File(HOT_RELOAD_PATH)
-            if (file.exists()) {
+            val file = File(FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH)
+            if (file.exists() && file.isFile) {
                 val modified = file.lastModified()
-                if (modified != lastHotReloadModified) {
-                    lastHotReloadModified = modified
+                if (modified != FlowDebuggerController.lastHotReloadModifiedMs) {
+                    FlowDebuggerController.lastHotReloadModifiedMs = modified
                     FlowDebuggerController.loadManifestJson(file.readText())
                 }
             }
@@ -70,6 +78,8 @@ class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCallbacks {
         if (touchTargetOverlay == null) {
             touchTargetOverlay = TouchTargetOverlayView(activity, activity).apply {
                 tag = TAG_TOUCH_TARGET_OVERLAY
+                elevation = 999f
+                translationZ = 999f
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -85,6 +95,8 @@ class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCallbacks {
         if (layoutBoundsOverlay == null) {
             layoutBoundsOverlay = LayoutBoundsOverlayView(activity, activity).apply {
                 tag = TAG_LAYOUT_BOUNDS_OVERLAY
+                elevation = 999f
+                translationZ = 999f
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -99,6 +111,8 @@ class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCallbacks {
         if (existingComposeOverlay == null) {
             val composeOverlay = ComposeView(activity).apply {
                 tag = TAG_FLOW_OVERLAY
+                elevation = 1000f
+                translationZ = 1000f
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -112,7 +126,7 @@ class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCallbacks {
         }
 
         observerJob?.cancel()
-        observerJob = scope.launch {
+        observerJob = CoroutineScope(supervisorJob + Dispatchers.Main.immediate).launch {
             launch {
                 FlowDebuggerController.isTouchTargetOverlayEnabled.collect { isEnabled ->
                     touchTargetOverlay.visibility = if (isEnabled) View.VISIBLE else View.GONE
@@ -129,8 +143,16 @@ class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCallbacks {
     }
 
     override fun onActivityPaused(activity: Activity) {
-        observerJob?.cancel()
-        observerJob = null
+        if (activeActivityClass == resolveCanonicalActivityClass(activity)) {
+            observerJob?.cancel()
+            observerJob = null
+        }
+    }
+
+    private fun resolveCanonicalActivityClass(activity: Activity): String {
+        return activity.javaClass.name
+            .substringBefore("\$ByteBuddy\$")
+            .substringBefore("\$Subclass")
     }
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit

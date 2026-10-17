@@ -1,0 +1,653 @@
+package com.jefferyforbes.flowdebugger
+
+import android.app.Activity
+import android.content.Context
+import android.content.res.Resources
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.util.DisplayMetrics
+import android.view.View
+import android.view.ViewGroup
+import android.view.Window
+import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
+import com.jefferyforbes.flowdebugger.inspector.LayoutBoundsOverlayView
+import com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.verify
+import org.assertj.core.api.Assertions.assertThat
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Before
+import org.junit.Test
+import java.nio.file.Files
+
+class LayoutAuditorTest {
+
+    interface SemanticsOwnerContract {
+        fun getUnmergedRootSemanticsNode(): SemanticsNodeContract
+    }
+
+    interface SemanticsNodeContract {
+        fun getId(): Int
+        fun getBoundsInRoot(): BoundsRectContract
+        fun getTouchBoundsInRoot(): BoundsRectContract?
+        fun getConfig(): Iterable<SemanticsEntryContract>
+        fun getReplacedChildren(): List<SemanticsNodeContract>
+    }
+
+    interface BoundsRectContract {
+        fun getLeft(): Float
+        fun getTop(): Float
+        fun getRight(): Float
+        fun getBottom(): Float
+    }
+
+    interface SemanticsEntryContract {
+        fun getKey(): SemanticsKeyContract
+        fun getValue(): Any?
+    }
+
+    interface SemanticsKeyContract {
+        fun getName(): String
+    }
+
+    abstract class ComposeHostViewContract(context: Context) : View(context) {
+        abstract fun getSemanticsOwner(): SemanticsOwnerContract
+    }
+
+    @Before
+    fun setUp() {
+        FlowDebuggerController.resetForTesting()
+    }
+
+    @After
+    fun tearDown() {
+        FlowDebuggerController.resetForTesting()
+    }
+
+    @Test
+    fun `hasOrthogonalOverlap rejects diagonally separated views and accepts overlapping spans`() {
+        // Overlapping spans: [10, 100] and [50, 140] -> overlap [50, 100]
+        assertThat(LayoutBoundsOverlayView.hasOrthogonalOverlap(10f, 100f, 50f, 140f)).isTrue()
+        // Diagonally separated spans: [10, 100] and [120, 200] -> no overlap
+        assertThat(LayoutBoundsOverlayView.hasOrthogonalOverlap(10f, 100f, 120f, 200f)).isFalse()
+        // Touching edge spans: [10, 100] and [100, 180] -> zero overlap
+        assertThat(LayoutBoundsOverlayView.hasOrthogonalOverlap(10f, 100f, 100f, 180f)).isFalse()
+    }
+
+    @Test
+    fun `audit returns error json when decorView is not a viewGroup`() {
+        val activity = mockk<Activity>()
+        val window = mockk<Window>()
+        val view = mockk<View>()
+
+        every { activity.window } returns window
+        every { window.decorView } returns view
+
+        val jsonResult = LayoutAuditor.audit(activity)
+        val json = JSONObject(jsonResult)
+
+        assertThat(json.has("error")).isTrue()
+    }
+
+    @Test
+    fun `audit correctly identifies touch target violations below 48dp and updates lastAuditReport`() {
+        val tempDir = Files.createTempDirectory("layout_audit_test").toFile()
+        try {
+            val activity = mockk<Activity>()
+            val window = mockk<Window>()
+            val decorView = mockk<ViewGroup>()
+            val resources = mockk<Resources>()
+            val displayMetrics = DisplayMetrics().apply {
+                density = 2f
+                widthPixels = 720
+                heightPixels = 1280
+            }
+
+            every { activity.window } returns window
+            every { window.decorView } returns decorView
+            every { activity.resources } returns resources
+            every { activity.filesDir } returns tempDir
+            every { activity.getExternalFilesDir(null) } returns null
+            every { resources.displayMetrics } returns displayMetrics
+            every { decorView.isShown } returns true
+            every { decorView.tag } returns null
+            every { decorView.getLocationInWindow(any()) } answers {
+                val arr = firstArg<IntArray>()
+                arr[0] = 0
+                arr[1] = 0
+            }
+
+            // Subview 1: Non-compliant button: 30dp x 30dp (60px x 60px)
+            val smallButton = mockk<View>()
+            every { smallButton.isShown } returns true
+            every { smallButton.tag } returns null
+            every { smallButton.id } returns 101
+            every { smallButton.isClickable } returns true
+            every { smallButton.isLongClickable } returns false
+            every { smallButton.isFocusable } returns false
+            every { smallButton.hasOnClickListeners() } returns false
+            every { smallButton.width } returns 60
+            every { smallButton.height } returns 60
+            every { smallButton.paddingLeft } returns 0
+            every { smallButton.paddingTop } returns 0
+            every { smallButton.paddingRight } returns 0
+            every { smallButton.paddingBottom } returns 0
+            every { smallButton.layoutParams } returns null
+            every { smallButton.resources } returns resources
+            every { resources.getResourceEntryName(101) } returns "btn_small"
+            every { smallButton.getLocationInWindow(any()) } answers {
+                val arr = firstArg<IntArray>()
+                arr[0] = 20
+                arr[1] = 40
+            }
+
+            // Subview 2: Compliant button via hasOnClickListeners(): 50dp x 50dp (100px x 100px)
+            val largeButton = mockk<View>()
+            every { largeButton.isShown } returns true
+            every { largeButton.tag } returns null
+            every { largeButton.id } returns 102
+            every { largeButton.isClickable } returns false
+            every { largeButton.isLongClickable } returns false
+            every { largeButton.isFocusable } returns false
+            every { largeButton.hasOnClickListeners() } returns true
+            every { largeButton.width } returns 100
+            every { largeButton.height } returns 100
+            every { largeButton.paddingLeft } returns 0
+            every { largeButton.paddingTop } returns 0
+            every { largeButton.paddingRight } returns 0
+            every { largeButton.paddingBottom } returns 0
+            every { largeButton.layoutParams } returns null
+            every { largeButton.resources } returns resources
+            every { resources.getResourceEntryName(102) } returns "btn_large"
+            every { largeButton.getLocationInWindow(any()) } answers {
+                val arr = firstArg<IntArray>()
+                arr[0] = 20
+                arr[1] = 120
+            }
+
+            every { decorView.childCount } returns 2
+            every { decorView.getChildAt(0) } returns smallButton
+            every { decorView.getChildAt(1) } returns largeButton
+            every { decorView.width } returns 720
+            every { decorView.height } returns 1280
+            every { decorView.id } returns 0
+            every { decorView.isClickable } returns false
+            every { decorView.isLongClickable } returns false
+            every { decorView.isFocusable } returns false
+            every { decorView.hasOnClickListeners() } returns false
+            every { decorView.paddingLeft } returns 0
+            every { decorView.paddingTop } returns 0
+            every { decorView.paddingRight } returns 0
+            every { decorView.paddingBottom } returns 0
+            every { decorView.layoutParams } returns null
+
+            val jsonResult = LayoutAuditor.audit(activity)
+            val json = JSONObject(jsonResult)
+
+            assertThat(json.getInt("touch_target_violations_count")).isEqualTo(1)
+            assertThat(json.getInt("total_interactive_elements")).isEqualTo(2)
+
+            val interactive = json.getJSONArray("interactive_elements")
+            val item0 = interactive.getJSONObject(0)
+            assertThat(item0.getString("id")).isEqualTo("btn_small")
+            assertThat(item0.getBoolean("passes_48dp")).isFalse()
+            assertThat(item0.getInt("width_dp")).isEqualTo(30)
+            assertThat(item0.getInt("height_dp")).isEqualTo(30)
+
+            val item1 = interactive.getJSONObject(1)
+            assertThat(item1.getString("id")).isEqualTo("btn_large")
+            assertThat(item1.getBoolean("passes_48dp")).isTrue()
+            assertThat(item1.getInt("width_dp")).isEqualTo(50)
+            assertThat(item1.getInt("height_dp")).isEqualTo(50)
+
+            // Verify live report is published to FlowDebuggerController
+            val liveReport = FlowDebuggerController.lastAuditReport.value
+            assertThat(liveReport).isNotNull()
+            assertThat(liveReport?.touchTargetViolationsCount).isEqualTo(1)
+            assertThat(liveReport?.totalInteractiveElements).isEqualTo(2)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `audit inspects Compose SemanticsOwner nodes and detects 48dp violations inside Compose hierarchies`() {
+        val activity = mockk<Activity>()
+        val window = mockk<Window>()
+        val decorView = mockk<ViewGroup>()
+        val resources = mockk<Resources>()
+        val displayMetrics = DisplayMetrics().apply {
+            density = 2f
+            widthPixels = 720
+            heightPixels = 1280
+        }
+
+        every { activity.window } returns window
+        every { window.decorView } returns decorView
+        every { activity.resources } returns resources
+        every { activity.filesDir } returns null
+        every { activity.getExternalFilesDir(null) } returns null
+        every { resources.displayMetrics } returns displayMetrics
+
+        every { decorView.isShown } returns true
+        every { decorView.tag } returns null
+        every { decorView.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+        every { decorView.width } returns 720
+        every { decorView.height } returns 1280
+        every { decorView.id } returns 0
+        every { decorView.isClickable } returns false
+        every { decorView.isLongClickable } returns false
+        every { decorView.isFocusable } returns false
+        every { decorView.hasOnClickListeners() } returns false
+        every { decorView.paddingLeft } returns 0
+        every { decorView.paddingTop } returns 0
+        every { decorView.paddingRight } returns 0
+        every { decorView.paddingBottom } returns 0
+        every { decorView.layoutParams } returns null
+
+        // Host view exposing a SemanticsOwner with 3 child nodes:
+        // 1. Small interactive chip: 36dp x 32dp (72px x 64px) -> violation
+        // 2. Compliant button with Text fallback ID: 60dp x 48dp (120px x 96px) -> passes
+        // 3. Icon button with visual bounds 24dp x 24dp (48px x 48px) but expanded touchBoundsInRoot 48dp x 48dp (96px x 96px)
+        val smallChipNode = mockSemanticsNode(
+            id = 11,
+            left = 10f,
+            top = 20f,
+            right = 82f,
+            bottom = 84f,
+            props = mapOf(
+                "TestTag" to "chip_filter",
+                "Role" to "Button",
+                "OnClick" to "action"
+            )
+        )
+        val compliantButtonNode = mockSemanticsNode(
+            id = 12,
+            left = 10f,
+            top = 100f,
+            right = 130f,
+            bottom = 196f,
+            props = mapOf(
+                "Text" to listOf("Checkout"),
+                "OnClick" to "action"
+            )
+        )
+        val expandedTouchIconNode = mockSemanticsNode(
+            id = 13,
+            left = 24f,
+            top = 224f,
+            right = 72f, // visual width = 48px (24dp)
+            bottom = 272f, // visual height = 48px (24dp)
+            touchLeft = 0f,
+            touchTop = 200f,
+            touchRight = 96f, // touch width = 96px (48dp)
+            touchBottom = 296f, // touch height = 96px (48dp)
+            props = mapOf(
+                "ContentDescription" to listOf("Close dialog"),
+                "OnClick" to "action"
+            )
+        )
+        val rootSemanticsNode = mockSemanticsNode(
+            id = 1,
+            left = 0f,
+            top = 0f,
+            right = 720f,
+            bottom = 1280f,
+            props = emptyMap(),
+            children = listOf(smallChipNode, compliantButtonNode, expandedTouchIconNode)
+        )
+        val semanticsOwner = mockk<SemanticsOwnerContract>()
+        every { semanticsOwner.getUnmergedRootSemanticsNode() } returns rootSemanticsNode
+
+        val composeHostView = mockk<ComposeHostViewContract>(relaxed = true)
+        every { composeHostView.isShown } returns true
+        every { composeHostView.tag } returns null
+        every { composeHostView.id } returns -1
+        every { composeHostView.width } returns 720
+        every { composeHostView.height } returns 600
+        every { composeHostView.isClickable } returns false
+        every { composeHostView.isLongClickable } returns false
+        every { composeHostView.isFocusable } returns false
+        every { composeHostView.hasOnClickListeners() } returns false
+        every { composeHostView.getSemanticsOwner() } returns semanticsOwner
+        every { composeHostView.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+
+        every { decorView.childCount } returns 1
+        every { decorView.getChildAt(0) } returns composeHostView
+
+        val jsonResult = LayoutAuditor.audit(activity)
+        val json = JSONObject(jsonResult)
+
+        assertThat(json.getInt("touch_target_violations_count")).isEqualTo(1)
+        assertThat(json.getInt("total_interactive_elements")).isEqualTo(3)
+        // Views inspected: decorView + composeHostView + 3 Compose SemanticsNodes = 5
+        assertThat(json.getInt("total_views_inspected")).isEqualTo(5)
+
+        val interactive = json.getJSONArray("interactive_elements")
+        val chip = interactive.getJSONObject(0)
+        assertThat(chip.getString("id")).isEqualTo("chip_filter")
+        assertThat(chip.getString("class")).isEqualTo("ComposeSemanticsNode(Button)")
+        assertThat(chip.getInt("width_dp")).isEqualTo(36)
+        assertThat(chip.getInt("height_dp")).isEqualTo(32)
+        assertThat(chip.getBoolean("passes_48dp")).isFalse()
+
+        val checkout = interactive.getJSONObject(1)
+        assertThat(checkout.getString("id")).isEqualTo("Checkout")
+        assertThat(checkout.getBoolean("passes_48dp")).isTrue()
+
+        val closeIcon = interactive.getJSONObject(2)
+        assertThat(closeIcon.getString("id")).isEqualTo("Close dialog")
+        assertThat(closeIcon.getInt("width_dp")).isEqualTo(48)
+        assertThat(closeIcon.getInt("height_dp")).isEqualTo(48)
+        assertThat(closeIcon.getBoolean("passes_48dp")).isTrue()
+
+        // Visual bounds for Close dialog in views array should still reflect visual 24x24dp
+        val views = json.getJSONArray("views")
+        val closeIconView = views.getJSONObject(4)
+        assertThat(closeIconView.getString("id")).isEqualTo("Close dialog")
+        assertThat(closeIconView.getJSONObject("bounds_dp").getInt("width")).isEqualTo(24)
+        assertThat(closeIconView.getJSONObject("bounds_dp").getInt("height")).isEqualTo(24)
+    }
+
+    @Test
+    fun `TouchTargetOverlayView onDraw renders green and red rects and badges onto canvas`() {
+        val context = mockk<Context>(relaxed = true)
+        val activity = mockk<Activity>(relaxed = true)
+        val window = mockk<Window>(relaxed = true)
+        val decorView = mockk<ViewGroup>(relaxed = true)
+        val resources = mockk<Resources>(relaxed = true)
+        val displayMetrics = DisplayMetrics().apply {
+            density = 2f
+            widthPixels = 720
+            heightPixels = 1280
+        }
+
+        every { context.resources } returns resources
+        every { activity.resources } returns resources
+        every { resources.displayMetrics } returns displayMetrics
+        every { activity.window } returns window
+        every { window.decorView } returns decorView
+
+        val smallBtn = mockk<View>(relaxed = true)
+        every { smallBtn.isShown } returns true
+        every { smallBtn.tag } returns null
+        every { smallBtn.id } returns 201
+        every { smallBtn.isClickable } returns true
+        every { smallBtn.width } returns 60 // 30dp (< 48dp -> red)
+        every { smallBtn.height } returns 60
+        every { smallBtn.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 10
+            arr[1] = 20
+        }
+
+        val largeBtn = mockk<View>(relaxed = true)
+        every { largeBtn.isShown } returns true
+        every { largeBtn.tag } returns null
+        every { largeBtn.id } returns 202
+        every { largeBtn.isClickable } returns true
+        every { largeBtn.width } returns 120 // 60dp (>= 48dp -> green)
+        every { largeBtn.height } returns 100
+        every { largeBtn.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 10
+            arr[1] = 100
+        }
+
+        every { decorView.isShown } returns true
+        every { decorView.tag } returns null
+        every { decorView.childCount } returns 2
+        every { decorView.getChildAt(0) } returns smallBtn
+        every { decorView.getChildAt(1) } returns largeBtn
+
+        val overlay = TouchTargetOverlayView(context, activity)
+        val canvas = mockk<Canvas>(relaxed = true)
+
+        overlay.onDraw(canvas)
+
+        // Each interactive button draws a fill rect + stroke rect (2 buttons * 2 = 4 drawRect calls)
+        verify(atLeast = 2) { canvas.drawRect(10f, 20f, 70f, 80f, any<Paint>()) }
+        verify(atLeast = 2) { canvas.drawRect(10f, 100f, 130f, 200f, any<Paint>()) }
+        verify(atLeast = 2) { canvas.drawRoundRect(any(), 4f, 4f, any<Paint>()) }
+        verify(atLeast = 2) { canvas.drawText(any<String>(), any(), any(), any<Paint>()) }
+    }
+
+    @Test
+    fun `LayoutBoundsOverlayView onDraw renders outer bounds, padding inset, and sibling spacing lines onto canvas`() {
+        val context = mockk<Context>(relaxed = true)
+        val activity = mockk<Activity>(relaxed = true)
+        val window = mockk<Window>(relaxed = true)
+        val decorView = mockk<ViewGroup>(relaxed = true)
+        val resources = mockk<Resources>(relaxed = true)
+        val displayMetrics = DisplayMetrics().apply {
+            density = 2f
+            widthPixels = 720
+            heightPixels = 1280
+        }
+
+        every { context.resources } returns resources
+        every { activity.resources } returns resources
+        every { resources.displayMetrics } returns displayMetrics
+        every { activity.window } returns window
+        every { window.decorView } returns decorView
+
+        // Sibling 1 with padding at y=[20, 100], x=[10, 210]
+        val child1 = mockk<View>(relaxed = true)
+        every { child1.isShown } returns true
+        every { child1.visibility } returns View.VISIBLE
+        every { child1.tag } returns null
+        every { child1.id } returns 301
+        every { child1.width } returns 200
+        every { child1.height } returns 80
+        every { child1.paddingLeft } returns 8
+        every { child1.paddingTop } returns 8
+        every { child1.paddingRight } returns 8
+        every { child1.paddingBottom } returns 8
+        every { child1.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 10
+            arr[1] = 20
+        }
+
+        // Sibling 2 vertically below child1 at y=[116, 196], x=[10, 210] -> vertical gap = 16px (8dp)
+        val child2 = mockk<View>(relaxed = true)
+        every { child2.isShown } returns true
+        every { child2.visibility } returns View.VISIBLE
+        every { child2.tag } returns null
+        every { child2.id } returns 302
+        every { child2.width } returns 200
+        every { child2.height } returns 80
+        every { child2.paddingLeft } returns 0
+        every { child2.paddingTop } returns 0
+        every { child2.paddingRight } returns 0
+        every { child2.paddingBottom } returns 0
+        every { child2.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 10
+            arr[1] = 116
+        }
+
+        every { decorView.isShown } returns true
+        every { decorView.visibility } returns View.VISIBLE
+        every { decorView.tag } returns null
+        every { decorView.width } returns 720
+        every { decorView.height } returns 1280
+        every { decorView.childCount } returns 2
+        every { decorView.getChildAt(0) } returns child1
+        every { decorView.getChildAt(1) } returns child2
+
+        val overlay = LayoutBoundsOverlayView(context, activity)
+        val canvas = mockk<Canvas>(relaxed = true)
+
+        overlay.onDraw(canvas)
+
+        // Verify outer bounding box for child1 (10, 20, 210, 100) and padding inset (18, 28, 202, 92)
+        verify(atLeast = 1) { canvas.drawRect(10f, 20f, 210f, 100f, any<Paint>()) }
+        verify(atLeast = 1) { canvas.drawRect(18f, 28f, 202f, 92f, any<Paint>()) }
+        // Verify outer bounding box for child2 (10, 116, 210, 196)
+        verify(atLeast = 1) { canvas.drawRect(10f, 116f, 210f, 196f, any<Paint>()) }
+        // Verify vertical sibling spacing line from bottom1 (100f) to top2 (116f) at midX (110f)
+        verify(atLeast = 1) { canvas.drawLine(110f, 100f, 110f, 116f, any<Paint>()) }
+    }
+
+    @Test
+    fun `overlays render Compose SemanticsNode bounds, touch targets, and horizontal spacing onto canvas`() {
+        val context = mockk<Context>(relaxed = true)
+        val activity = mockk<Activity>(relaxed = true)
+        val window = mockk<Window>(relaxed = true)
+        val decorView = mockk<ViewGroup>(relaxed = true)
+        val resources = mockk<Resources>(relaxed = true)
+        val displayMetrics = DisplayMetrics().apply {
+            density = 2f
+            widthPixels = 720
+            heightPixels = 1280
+        }
+
+        every { context.resources } returns resources
+        every { activity.resources } returns resources
+        every { resources.displayMetrics } returns displayMetrics
+        every { activity.window } returns window
+        every { window.decorView } returns decorView
+
+        // Two horizontally adjacent Compose sibling nodes at y=[30, 110], plus a nested child inside node1:
+        // Node 1: x=[10, 80] (70px = 35dp -> touch target violation), contains nestedIcon at x=[20, 40]
+        // Node 2: x=[100, 220] (120px = 60dp -> compliant, horizontal gap from sibling Node 1 = 20px = 10dp)
+        val nestedIcon = mockSemanticsNode(
+            id = 210,
+            left = 20f,
+            top = 40f,
+            right = 40f,
+            bottom = 60f,
+            props = mapOf("TestTag" to "icon_prev")
+        )
+        val node1 = mockSemanticsNode(
+            id = 21,
+            left = 10f,
+            top = 30f,
+            right = 80f,
+            bottom = 110f,
+            props = mapOf("TestTag" to "btn_prev", "OnClick" to "action"),
+            children = listOf(nestedIcon)
+        )
+        val node2 = mockSemanticsNode(
+            id = 22,
+            left = 100f,
+            top = 30f,
+            right = 220f,
+            bottom = 110f,
+            props = mapOf("TestTag" to "btn_next", "OnClick" to "action")
+        )
+        val rootSemanticsNode = mockSemanticsNode(
+            id = 1,
+            left = 0f,
+            top = 0f,
+            right = 720f,
+            bottom = 1280f,
+            props = emptyMap(),
+            children = listOf(node1, node2)
+        )
+        val semanticsOwner = mockk<SemanticsOwnerContract>()
+        every { semanticsOwner.getUnmergedRootSemanticsNode() } returns rootSemanticsNode
+
+        val composeHostView = mockk<ComposeHostViewContract>(relaxed = true)
+        every { composeHostView.isShown } returns true
+        every { composeHostView.visibility } returns View.VISIBLE
+        every { composeHostView.tag } returns null
+        every { composeHostView.id } returns 501
+        every { composeHostView.width } returns 720
+        every { composeHostView.height } returns 400
+        every { composeHostView.getSemanticsOwner() } returns semanticsOwner
+        every { composeHostView.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+
+        // Also include FlowDebugger's own overlay view to ensure it is skipped
+        val debuggerOverlay = mockk<View>(relaxed = true)
+        every { debuggerOverlay.isShown } returns true
+        every { debuggerOverlay.tag } returns "TAG_FLOW_DEBUGGER_COMPOSE_OVERLAY"
+
+        every { decorView.isShown } returns true
+        every { decorView.visibility } returns View.VISIBLE
+        every { decorView.tag } returns null
+        every { decorView.width } returns 720
+        every { decorView.height } returns 1280
+        every { decorView.childCount } returns 2
+        every { decorView.getChildAt(0) } returns composeHostView
+        every { decorView.getChildAt(1) } returns debuggerOverlay
+
+        val touchOverlay = TouchTargetOverlayView(context, activity)
+        val touchCanvas = mockk<Canvas>(relaxed = true)
+        touchOverlay.onDraw(touchCanvas)
+
+        // Both interactive Compose nodes are rendered on TouchTargetOverlayView
+        verify(atLeast = 2) { touchCanvas.drawRect(10f, 30f, 80f, 110f, any<Paint>()) }
+        verify(atLeast = 2) { touchCanvas.drawRect(100f, 30f, 220f, 110f, any<Paint>()) }
+
+        val boundsOverlay = LayoutBoundsOverlayView(context, activity)
+        val boundsCanvas = mockk<Canvas>(relaxed = true)
+        boundsOverlay.onDraw(boundsCanvas)
+
+        // Outer bounds + horizontal spacing line from sibling node1 right (80f) to sibling node2 left (100f) at midY (70f)
+        // (even though nestedIcon was traversed in between node1 and node2!)
+        verify(atLeast = 1) { boundsCanvas.drawRect(10f, 30f, 80f, 110f, any<Paint>()) }
+        verify(atLeast = 1) { boundsCanvas.drawRect(20f, 40f, 40f, 60f, any<Paint>()) }
+        verify(atLeast = 1) { boundsCanvas.drawRect(100f, 30f, 220f, 110f, any<Paint>()) }
+        verify(atLeast = 1) { boundsCanvas.drawLine(80f, 70f, 100f, 70f, any<Paint>()) }
+    }
+
+    private fun mockSemanticsNode(
+        id: Int,
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+        touchLeft: Float = left,
+        touchTop: Float = top,
+        touchRight: Float = right,
+        touchBottom: Float = bottom,
+        props: Map<String, Any?>,
+        children: List<SemanticsNodeContract> = emptyList()
+    ): SemanticsNodeContract {
+        val rect = mockk<BoundsRectContract>()
+        every { rect.getLeft() } returns left
+        every { rect.getTop() } returns top
+        every { rect.getRight() } returns right
+        every { rect.getBottom() } returns bottom
+
+        val touchRect = mockk<BoundsRectContract>()
+        every { touchRect.getLeft() } returns touchLeft
+        every { touchRect.getTop() } returns touchTop
+        every { touchRect.getRight() } returns touchRight
+        every { touchRect.getBottom() } returns touchBottom
+
+        val entries = props.map { (k, v) ->
+            val key = mockk<SemanticsKeyContract>()
+            every { key.getName() } returns k
+            val entry = mockk<SemanticsEntryContract>()
+            every { entry.getKey() } returns key
+            every { entry.getValue() } returns v
+            entry
+        }
+
+        val node = mockk<SemanticsNodeContract>()
+        every { node.getId() } returns id
+        every { node.getBoundsInRoot() } returns rect
+        every { node.getTouchBoundsInRoot() } returns touchRect
+        every { node.getConfig() } returns entries
+        every { node.getReplacedChildren() } returns children
+        return node
+    }
+}

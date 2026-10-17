@@ -1,4 +1,4 @@
-package com.jefferyforbes.flowdebugger.lifecycle
+package com.jefferyforbes.flowdebugger.ui.lifecycle
 
 import android.view.ActionMode
 import android.view.KeyEvent
@@ -12,7 +12,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 
-class WindowCallbackWrapper(
+internal class WindowCallbackWrapper(
     private val wrapped: Window.Callback
 ) : Window.Callback {
 

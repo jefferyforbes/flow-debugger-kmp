@@ -4,16 +4,37 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import com.jefferyforbes.flowdebugger.FlowDebugger
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import java.io.File
 
 class FlowDebuggerBroadcastReceiver : BroadcastReceiver() {
 
+    companion object {
+        private const val DEFAULT_ALLOWED_TMP_DIR = "/data/local/tmp"
+
+        internal fun isPathWithinAllowedDirectory(
+            candidateFile: File,
+            allowedDirectory: File = File(DEFAULT_ALLOWED_TMP_DIR)
+        ): Boolean {
+            return try {
+                val canonicalCandidate = candidateFile.canonicalFile
+                val canonicalBase = allowedDirectory.canonicalFile
+                val basePrefix = "${canonicalBase.path}${File.separator}"
+                canonicalCandidate.parentFile == canonicalBase ||
+                    canonicalCandidate.path.startsWith(basePrefix)
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
+
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent == null) return
+        if (intent == null || !FlowDebugger.isInitialized) return
 
         // Drop broadcast if application is not running in debuggable mode
-        val isDebuggable = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val appInfo = context.applicationInfo ?: return
+        val isDebuggable = (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         if (!isDebuggable) return
 
         when (intent.action) {
@@ -69,16 +90,20 @@ class FlowDebuggerBroadcastReceiver : BroadcastReceiver() {
                 FlowDebuggerController.auditLayout()
             }
             "com.jefferyforbes.flowdebugger.HOT_RELOAD" -> {
-                val rawPath = intent.getStringExtra("file") ?: "/data/local/tmp/flows.json"
+                val rawPath = intent.getStringExtra("file") ?: FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH
                 try {
                     val file = File(rawPath).canonicalFile
-                    val allowedBase = File("/data/local/tmp").canonicalFile
-                    // Restrict path strictly to /data/local/tmp/ to prevent arbitrary file reading
-                    if (file.path.startsWith(allowedBase.path) && file.exists() && file.isFile) {
+                    val allowedBase = File(DEFAULT_ALLOWED_TMP_DIR).canonicalFile
+                    if (isPathWithinAllowedDirectory(file, allowedBase) && file.exists() && file.isFile) {
+                        if (file.path == File(FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH).canonicalPath) {
+                            FlowDebuggerController.lastHotReloadModifiedMs = file.lastModified()
+                        }
                         val content = file.readText()
                         FlowDebuggerController.loadManifestJson(content)
                     }
-                } catch (_: Exception) {}
+                } catch (_: Exception) {
+                    // Best effort
+                }
             }
             "com.jefferyforbes.flowdebugger.ACTION",
             "com.tesco.says.action.FLOW_DEBUGGER" -> {

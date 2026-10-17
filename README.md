@@ -58,7 +58,7 @@ dependencies {
 }
 ```
 
-### 2. Initialize in Application Class
+### 2. Initialize in Application Class (Android) or Register Step Listener (KMP)
 
 ```kotlin
 // Android Application
@@ -68,6 +68,13 @@ class MyApplication : Application() {
         if (BuildConfig.DEBUG) {
             FlowDebugger.init(this)
         }
+    }
+}
+
+// Optional: Cross-platform Compose Navigation / Desktop / iOS step listener
+FlowDebuggerController.setOnStepDispatchedListener { step ->
+    if (step.type == StepType.ROUTE) {
+        navController.navigate(step.target)
     }
 }
 ```
@@ -205,11 +212,14 @@ When the Android emulator window is focused, use standard developer keyboard sho
 ## 📦 Building & Testing the Library
 
 ```bash
-# Run multiplatform common tests
-./gradlew :flow-debugger:test
+# Run Android host unit tests & common tests
+./gradlew :flow-debugger:testAndroidHostTest
 
-# Run Android unit tests
-./gradlew :flow-debugger:testDebugUnitTest
+# Run Desktop Compose UI & common tests
+./gradlew :flow-debugger:desktopTest
+
+# Build Native CLI binary (outputs to ./tools/audit_layout)
+./gradlew :cli:assemble
 
 # Publish to Maven Local
 ./gradlew :flow-debugger:publishToMavenLocal

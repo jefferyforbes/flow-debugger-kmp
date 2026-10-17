@@ -1,17 +1,23 @@
 package com.jefferyforbes.flowdebugger.controller
 
-import com.jefferyforbes.flowdebugger.dispatch.getPlatformDispatcher
+import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.model.FlowDefinition
 import com.jefferyforbes.flowdebugger.model.FlowManifest
 import com.jefferyforbes.flowdebugger.model.FlowStep
+import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.PlaybackState
+import com.jefferyforbes.flowdebugger.model.StepType
+import kotlin.concurrent.Volatile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
@@ -24,8 +30,9 @@ object FlowDebuggerController {
         prettyPrint = true
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val supervisorJob = SupervisorJob()
     private var playbackJob: Job? = null
+    private var onStepDispatchedListener: ((FlowStep) -> Unit)? = null
 
     private val defaultPreset = FlowDefinition(
         id = "default_empty",
@@ -65,24 +72,69 @@ object FlowDebuggerController {
     private val _activeScreenName = MutableStateFlow("Unknown")
     val activeScreenName: StateFlow<String> = _activeScreenName.asStateFlow()
 
+    private val _lastAuditReport = MutableStateFlow<LayoutAuditReport?>(null)
+    val lastAuditReport: StateFlow<LayoutAuditReport?> = _lastAuditReport.asStateFlow()
+
+    private val _dispatchedSteps = MutableSharedFlow<FlowStep>(extraBufferCapacity = 16)
+    val dispatchedSteps: SharedFlow<FlowStep> = _dispatchedSteps.asSharedFlow()
+
+    internal const val DEFAULT_HOT_RELOAD_PATH = "/data/local/tmp/flows.json"
+
+    @Volatile
+    internal var lastHotReloadModifiedMs: Long = -1L
+
     fun open() { _isOpen.value = true }
     fun close() { _isOpen.value = false }
     fun toggle() { _isOpen.value = !_isOpen.value }
 
+    fun setOnStepDispatchedListener(listener: ((FlowStep) -> Unit)?) {
+        onStepDispatchedListener = listener
+    }
+
     fun setDelaySeconds(seconds: Int) {
-        _delaySeconds.value = seconds.coerceAtLeast(1)
+        val coerced = seconds.coerceAtLeast(1)
+        _delaySeconds.value = coerced
         isUserDelayOverride = true
+        if (_playbackState.value == PlaybackState.PLAYING && _remainingCountdown.value > coerced) {
+            _remainingCountdown.value = coerced
+        }
     }
 
     fun resetDelayToDefault() {
         isUserDelayOverride = false
         _delaySeconds.value = 3
     }
-    fun updateActiveScreen(name: String) { _activeScreenName.value = name }
+
+    fun updateActiveScreen(name: String) {
+        _activeScreenName.value = name
+    }
+
+    internal fun updateLastAuditReport(report: LayoutAuditReport?) {
+        _lastAuditReport.value = report
+    }
+
+    internal fun resetForTesting() {
+        playbackJob?.cancel()
+        playbackJob = null
+        onStepDispatchedListener = null
+        _isOpen.value = false
+        _allPresets.value = listOf(defaultPreset)
+        _activePreset.value = defaultPreset
+        _currentStepIndex.value = 0
+        _playbackState.value = PlaybackState.IDLE
+        isUserDelayOverride = false
+        _delaySeconds.value = 3
+        _remainingCountdown.value = 0
+        _isTouchTargetOverlayEnabled.value = false
+        _isLayoutBoundsEnabled.value = false
+        _activeScreenName.value = "Unknown"
+        _lastAuditReport.value = null
+        lastHotReloadModifiedMs = -1L
+    }
 
     fun setTouchTargetOverlayEnabled(enabled: Boolean) {
         _isTouchTargetOverlayEnabled.value = enabled
-        getPlatformDispatcher().setTouchTargetOverlay(enabled)
+        PlatformDispatcher.setTouchTargetOverlay(enabled)
     }
 
     fun toggleTouchTargetOverlay() {
@@ -91,7 +143,7 @@ object FlowDebuggerController {
 
     fun setLayoutBoundsEnabled(enabled: Boolean) {
         _isLayoutBoundsEnabled.value = enabled
-        getPlatformDispatcher().setLayoutBoundsOverlay(enabled)
+        PlatformDispatcher.setLayoutBoundsOverlay(enabled)
     }
 
     fun toggleLayoutBounds() {
@@ -99,7 +151,16 @@ object FlowDebuggerController {
     }
 
     fun auditLayout(): String {
-        return getPlatformDispatcher().auditLayout()
+        val resultJson = PlatformDispatcher.auditLayout()
+        try {
+            val parsed = json.decodeFromString<LayoutAuditReport>(resultJson)
+            if (parsed.activityName.isNotBlank()) {
+                _lastAuditReport.value = parsed
+            }
+        } catch (_: Exception) {
+            // Keep existing report if platform returned stub/error JSON
+        }
+        return resultJson
     }
 
     fun loadManifestJson(manifestJson: String) {
@@ -123,13 +184,19 @@ object FlowDebuggerController {
         _currentStepIndex.value = 0
         if (preset.steps.isNotEmpty()) {
             executeStep(preset.steps.first())
+        } else {
+            _playbackState.value = PlaybackState.IDLE
         }
     }
 
     fun play() {
+        val steps = _activePreset.value.steps
+        if (steps.isEmpty()) return
         if (_playbackState.value == PlaybackState.PLAYING) return
+        val wasIdleOrCompleted = _playbackState.value == PlaybackState.IDLE ||
+            _playbackState.value == PlaybackState.COMPLETED
         _playbackState.value = PlaybackState.PLAYING
-        startPlaybackLoop()
+        startPlaybackLoop(wasIdleOrCompleted)
     }
 
     fun pause() {
@@ -140,10 +207,11 @@ object FlowDebuggerController {
     }
 
     fun stepNext() {
+        val steps = _activePreset.value.steps
+        if (steps.isEmpty()) return
         val wasIdleAtStart = _playbackState.value == PlaybackState.IDLE && _currentStepIndex.value == 0
         pause()
-        val steps = _activePreset.value.steps
-        if (wasIdleAtStart && steps.isNotEmpty()) {
+        if (wasIdleAtStart) {
             executeStep(steps[0])
             return
         }
@@ -157,11 +225,13 @@ object FlowDebuggerController {
     }
 
     fun stepPrevious() {
+        val steps = _activePreset.value.steps
+        if (steps.isEmpty()) return
         pause()
         val prevIndex = _currentStepIndex.value - 1
         if (prevIndex >= 0) {
             _currentStepIndex.value = prevIndex
-            executeStep(_activePreset.value.steps[prevIndex])
+            executeStep(steps[prevIndex])
         }
     }
 
@@ -173,35 +243,40 @@ object FlowDebuggerController {
         }
     }
 
-    private fun startPlaybackLoop() {
+    private fun startPlaybackLoop(wasIdleOrCompleted: Boolean) {
         playbackJob?.cancel()
-        playbackJob = scope.launch {
-            if (_currentStepIndex.value >= _activePreset.value.steps.size - 1) {
+        playbackJob = CoroutineScope(supervisorJob + Dispatchers.Main).launch {
+            val initialSteps = _activePreset.value.steps
+            if (initialSteps.isEmpty()) {
+                _playbackState.value = PlaybackState.IDLE
+                return@launch
+            }
+
+            if (_currentStepIndex.value >= initialSteps.size - 1 && !wasIdleOrCompleted) {
                 _currentStepIndex.value = 0
-                _activePreset.value.steps.firstOrNull()?.let { executeStep(it) }
-            } else if (_currentStepIndex.value == 0) {
-                _activePreset.value.steps.firstOrNull()?.let { executeStep(it) }
+                initialSteps.firstOrNull()?.let { executeStep(it) }
+            } else if (wasIdleOrCompleted) {
+                if (_currentStepIndex.value >= initialSteps.size - 1) {
+                    _currentStepIndex.value = 0
+                }
+                initialSteps.getOrNull(_currentStepIndex.value)?.let { executeStep(it) }
             }
 
             while (_currentStepIndex.value < _activePreset.value.steps.size) {
-                val stepInterval = _activePreset.value.steps.getOrNull(_currentStepIndex.value)?.delaySec
-                val totalSeconds = if (isUserDelayOverride) {
-                    _delaySeconds.value
-                } else {
-                    stepInterval ?: _delaySeconds.value
-                }
-                val interval = if (totalSeconds > 0) totalSeconds else 1
-
-                for (s in interval downTo 1) {
-                    _remainingCountdown.value = s
+                var elapsedSeconds = 0
+                while (elapsedSeconds < resolveCurrentStepInterval()) {
+                    val remaining = (resolveCurrentStepInterval() - elapsedSeconds).coerceAtLeast(1)
+                    _remainingCountdown.value = remaining
                     delay(1000L)
+                    elapsedSeconds++
                 }
                 _remainingCountdown.value = 0
 
+                val steps = _activePreset.value.steps
                 val nextIndex = _currentStepIndex.value + 1
-                if (nextIndex < _activePreset.value.steps.size) {
+                if (nextIndex < steps.size) {
                     _currentStepIndex.value = nextIndex
-                    executeStep(_activePreset.value.steps[nextIndex])
+                    executeStep(steps[nextIndex])
                 } else {
                     _playbackState.value = PlaybackState.COMPLETED
                     break
@@ -210,7 +285,30 @@ object FlowDebuggerController {
         }
     }
 
+    private fun resolveCurrentStepInterval(): Int {
+        val stepInterval = _activePreset.value.steps.getOrNull(_currentStepIndex.value)?.delaySec
+        val totalSeconds = if (isUserDelayOverride) {
+            _delaySeconds.value
+        } else {
+            stepInterval ?: _delaySeconds.value
+        }
+        return totalSeconds.coerceAtLeast(1)
+    }
+
     private fun executeStep(step: FlowStep) {
-        getPlatformDispatcher().dispatchStep(step)
+        if (step.target.isNotBlank()) {
+            when (step.type) {
+                StepType.ACTIVITY -> {
+                    _activeScreenName.value = step.target.substringAfterLast('.')
+                }
+                StepType.ROUTE -> {
+                    _activeScreenName.value = step.target
+                }
+                else -> Unit
+            }
+        }
+        onStepDispatchedListener?.invoke(step)
+        _dispatchedSteps.tryEmit(step)
+        PlatformDispatcher.dispatchStep(step)
     }
 }

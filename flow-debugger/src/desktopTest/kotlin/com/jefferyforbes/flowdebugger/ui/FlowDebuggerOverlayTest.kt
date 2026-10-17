@@ -17,6 +17,10 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.model.DeficitDp
+import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
+import com.jefferyforbes.flowdebugger.model.TouchTargetViolation
+import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -28,7 +32,12 @@ class FlowDebuggerOverlayTest {
 
     @BeforeTest
     fun setUp() {
-        FlowDebuggerController.close()
+        FlowDebuggerController.resetForTesting()
+    }
+
+    @AfterTest
+    fun tearDown() {
+        FlowDebuggerController.resetForTesting()
     }
 
     @Test
@@ -48,6 +57,9 @@ class FlowDebuggerOverlayTest {
         assertTrue(FlowDebuggerController.isOpen.value)
         onNodeWithTag(TAG_DEBUGGER_DRAWER).assertIsDisplayed()
         onNodeWithTag(TAG_DEBUGGER_SCRIM).assertIsDisplayed()
+
+        // Empty preset displays "No steps loaded" instead of "Step 1 of 1"
+        onNodeWithText("No steps loaded").assertIsDisplayed()
 
         // Tap on the left side of the screen (outside the 360dp right-aligned drawer)
         onNodeWithTag(TAG_DEBUGGER_SCRIM).performTouchInput {
@@ -148,5 +160,43 @@ class FlowDebuggerOverlayTest {
 
         assertFalse(FlowDebuggerController.isOpen.value)
     }
-}
 
+    @Test
+    fun inspectorTabDisplaysLiveAuditSummaryWhenReportIsAvailable() = runComposeUiTest {
+        FlowDebuggerController.open()
+        FlowDebuggerController.updateLastAuditReport(
+            LayoutAuditReport(
+                activityName = "CheckoutActivity",
+                density = 2f,
+                screenWidthDp = 360,
+                screenHeightDp = 800,
+                touchTargetViolationsCount = 1,
+                totalInteractiveElements = 3,
+                totalViewsInspected = 24,
+                interactiveElements = listOf(
+                    TouchTargetViolation(
+                        id = "btn_icon_close",
+                        className = "AppCompatImageButton",
+                        widthDp = 32,
+                        heightDp = 32,
+                        passes48dp = false,
+                        deficitDp = DeficitDp(widthDeficit = 16, heightDeficit = 16)
+                    )
+                )
+            )
+        )
+
+        setContent {
+            FlowDebuggerOverlay(modifier = Modifier.size(width = 800.dp, height = 600.dp))
+        }
+        waitForIdle()
+
+        onNodeWithText("Inspector").performClick()
+        waitForIdle()
+
+        onNodeWithTag(TAG_AUDIT_SUMMARY_CARD).assertIsDisplayed()
+        onNodeWithText("Audit Summary: CheckoutActivity").assertIsDisplayed()
+        onNodeWithText("1 Violations").assertIsDisplayed()
+        onNodeWithText("btn_icon_close (AppCompatImageButton)").assertIsDisplayed()
+    }
+}

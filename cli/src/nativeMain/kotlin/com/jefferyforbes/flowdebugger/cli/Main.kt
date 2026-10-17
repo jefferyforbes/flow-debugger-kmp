@@ -13,14 +13,22 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import platform.posix.fclose
+import platform.posix.fflush
 import platform.posix.fgets
 import platform.posix.fopen
 import platform.posix.fputs
 import platform.posix.pclose
 import platform.posix.popen
+import platform.posix.stderr
 import platform.posix.system
 import platform.posix.usleep
 import kotlin.system.exitProcess
+
+@OptIn(ExperimentalForeignApi::class)
+private fun printError(message: String) {
+    fputs("$message\n", stderr)
+    fflush(stderr)
+}
 
 @OptIn(ExperimentalForeignApi::class)
 private fun executeShellCommand(cmd: String): Pair<Int, String> {
@@ -61,9 +69,8 @@ private fun sleepMs(ms: Long) {
 @OptIn(ExperimentalForeignApi::class)
 private fun writeTextFile(path: String, content: String): Boolean {
     val fp = fopen(path, "w") ?: return false
-    try {
-        fputs(content, fp)
-        return true
+    return try {
+        fputs(content, fp) >= 0
     } finally {
         fclose(fp)
     }
@@ -99,25 +106,21 @@ private fun getActivePackage(device: String? = null): String? {
         }
     }
 
-    return "com.jefferyforbes.relay"
+    return null
 }
 
 private fun triggerAudit(pkg: String, device: String? = null): Boolean {
     runAdb(listOf("logcat", "-c"), device)
 
-    val actions = listOf(
-        "com.jefferyforbes.flowdebugger.AUDIT_LAYOUT",
-        "com.jefferyforbes.flowdebugger.ACTION",
-        "com.tesco.says.flowdebugger.AUDIT_LAYOUT",
-        "com.tesco.says.action.AUDIT_LAYOUT",
-        "com.tesco.says.action.FLOW_DEBUGGER"
+    val (code, out) = runAdb(
+        listOf("shell", "am", "broadcast", "-a", "com.jefferyforbes.flowdebugger.AUDIT_LAYOUT", "-p", pkg),
+        device
     )
-    for (action in actions) {
-        if (action in listOf("com.jefferyforbes.flowdebugger.ACTION", "com.tesco.says.action.FLOW_DEBUGGER")) {
-            runAdb(listOf("shell", "am", "broadcast", "-a", action, "--es", "action", "audit_layout", "-p", pkg), device)
-        } else {
-            runAdb(listOf("shell", "am", "broadcast", "-a", action, "-p", pkg), device)
-        }
+    if (code != 0 || !out.contains("Broadcast completed")) {
+        runAdb(
+            listOf("shell", "am", "broadcast", "-a", "com.tesco.says.flowdebugger.AUDIT_LAYOUT", "-p", pkg),
+            device
+        )
     }
 
     sleepMs(500)
@@ -166,7 +169,7 @@ private fun cmdAudit(
 ): Int {
     val pkg = explicitPackage ?: getActivePackage(device)
     if (pkg.isNullOrBlank()) {
-        println("[-] Error: Unable to detect active application package. Please specify --package.")
+        printError("[-] Error: Unable to detect active application package. Please specify --package.")
         return 1
     }
 
@@ -174,7 +177,7 @@ private fun cmdAudit(
     val rawJson = pullAuditJson(pkg, device)
 
     if (rawJson.isNullOrBlank()) {
-        println("[-] Error: Failed to retrieve layout audit JSON from device.")
+        printError("[-] Error: Failed to retrieve layout audit JSON from device.")
         return 1
     }
 
@@ -184,7 +187,7 @@ private fun cmdAudit(
     val rootElement: JsonElement = try {
         jsonParser.parseToJsonElement(rawJson)
     } catch (e: Exception) {
-        println("[-] Error: Malformed audit JSON received: ${e.message}")
+        printError("[-] Error: Malformed audit JSON received: ${e.message}")
         return 1
     }
 
@@ -238,8 +241,14 @@ private fun cmdAudit(
     }
 
     if (!outputPath.isNullOrBlank()) {
-        writeTextFile(outputPath, formattedJson)
-        println("[+] Audit JSON saved to: $outputPath")
+        if (writeTextFile(outputPath, formattedJson)) {
+            if (!asJson) {
+                println("[+] Audit JSON saved to: $outputPath")
+            }
+        } else {
+            printError("[-] Error: Failed to write audit JSON to: $outputPath")
+            return 1
+        }
     }
 
     val violationCount = obj["touch_target_violations_count"]?.jsonPrimitive?.intOrNull ?: 0
@@ -257,7 +266,7 @@ private fun cmdOverlay(
     type: String
 ): Int {
     val pkg = explicitPackage ?: getActivePackage(device) ?: run {
-        println("[-] Error: Unable to detect active application package.")
+        printError("[-] Error: Unable to detect active application package.")
         return 1
     }
 
@@ -287,7 +296,7 @@ private fun cmdCapture(
     keepOverlays: Boolean
 ): Int {
     val pkg = explicitPackage ?: getActivePackage(device) ?: run {
-        println("[-] Error: Unable to detect active application package.")
+        printError("[-] Error: Unable to detect active application package.")
         return 1
     }
 
@@ -302,7 +311,7 @@ private fun cmdCapture(
     if (status == 0) {
         println("[+] Annotated layout screenshot captured: $outputPath")
     } else {
-        println("[-] Error capturing screenshot (status: $status)")
+        printError("[-] Error capturing screenshot (status: $status)")
     }
 
     if (!keepOverlays) {
@@ -374,7 +383,7 @@ fun main(args: Array<String>) {
     }
 
     if (command == null) {
-        println("[-] Error: No command specified.")
+        printError("[-] Error: No command specified.")
         printUsage()
         exitProcess(1)
     }
@@ -430,7 +439,7 @@ fun main(args: Array<String>) {
             cmdCapture(device, targetPackage, outputPath, keepOverlays)
         }
         else -> {
-            println("[-] Error: Unknown command '$command'.")
+            printError("[-] Error: Unknown command '$command'.")
             printUsage()
             1
         }

@@ -14,14 +14,16 @@ class TouchTargetOverlayView(
     context: Context,
     private val activity: Activity
 ) : View(context),
-    ViewTreeObserver.OnPreDrawListener,
     ViewTreeObserver.OnScrollChangedListener,
     ViewTreeObserver.OnGlobalLayoutListener {
+
+    private val densityFactor: Float
+        get() = resources?.displayMetrics?.density?.takeIf { it > 0f } ?: 1f
 
     private val greenPaint = Paint().apply {
         color = Color.parseColor("#00A859")
         style = Paint.Style.STROKE
-        strokeWidth = 2.5f * resources.displayMetrics.density
+        strokeWidth = 2.5f * densityFactor
         isAntiAlias = true
     }
 
@@ -33,7 +35,7 @@ class TouchTargetOverlayView(
     private val redPaint = Paint().apply {
         color = Color.parseColor("#EE1C2E")
         style = Paint.Style.STROKE
-        strokeWidth = 3f * resources.displayMetrics.density
+        strokeWidth = 3f * densityFactor
         isAntiAlias = true
     }
 
@@ -44,7 +46,7 @@ class TouchTargetOverlayView(
 
     private val textPaint = Paint().apply {
         color = Color.WHITE
-        textSize = 9.5f * resources.displayMetrics.density
+        textSize = 9.5f * densityFactor
         isAntiAlias = true
         setShadowLayer(3f, 0f, 0f, Color.BLACK)
     }
@@ -58,6 +60,11 @@ class TouchTargetOverlayView(
         color = Color.parseColor("#D9B71C1C")
         style = Paint.Style.FILL
     }
+
+    private val rootLocation = IntArray(2)
+    private val viewLocation = IntArray(2)
+    private val tempRect = RectF()
+    private val visibleViewsBuffer = mutableListOf<View>()
 
     private var isTreeObserverAttached = false
 
@@ -78,9 +85,8 @@ class TouchTargetOverlayView(
 
     private fun attachTreeObserver() {
         if (!isTreeObserverAttached) {
-            val vto = activity.window.decorView.viewTreeObserver
+            val vto = viewTreeObserver
             if (vto.isAlive) {
-                vto.addOnPreDrawListener(this)
                 vto.addOnScrollChangedListener(this)
                 vto.addOnGlobalLayoutListener(this)
                 isTreeObserverAttached = true
@@ -90,19 +96,13 @@ class TouchTargetOverlayView(
 
     private fun detachTreeObserver() {
         if (isTreeObserverAttached) {
-            val vto = activity.window.decorView.viewTreeObserver
+            val vto = viewTreeObserver
             if (vto.isAlive) {
-                vto.removeOnPreDrawListener(this)
                 vto.removeOnScrollChangedListener(this)
                 vto.removeOnGlobalLayoutListener(this)
             }
             isTreeObserverAttached = false
         }
-    }
-
-    override fun onPreDraw(): Boolean {
-        if (visibility == VISIBLE) postInvalidate()
-        return true
     }
 
     override fun onScrollChanged() {
@@ -113,84 +113,107 @@ class TouchTargetOverlayView(
         if (visibility == VISIBLE) postInvalidate()
     }
 
-    override fun onDraw(canvas: Canvas) {
+    public override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (visibility != VISIBLE) return
 
-        val density = resources.displayMetrics.density
+        val density = activity.resources?.displayMetrics?.density?.takeIf { it > 0f } ?: densityFactor
         val decorView = activity.window.decorView as? ViewGroup ?: return
-        val rootLocation = IntArray(2)
         getLocationInWindow(rootLocation)
 
-        val interactiveViews = mutableListOf<View>()
-        collectInteractiveViews(decorView, interactiveViews)
+        visibleViewsBuffer.clear()
+        collectVisibleViews(decorView, visibleViewsBuffer)
 
-        for (v in interactiveViews) {
-            if (v == this || v.id == android.R.id.content) continue
-            val viewLocation = IntArray(2)
-            v.getLocationInWindow(viewLocation)
+        for (v in visibleViewsBuffer) {
+            if (v == this || v == decorView || v.id == android.R.id.content) continue
 
-            val left = (viewLocation[0] - rootLocation[0]).toFloat()
-            val top = (viewLocation[1] - rootLocation[1]).toFloat()
-            val right = left + v.width
-            val bottom = top + v.height
+            if (LayoutAuditor.isInteractiveView(v)) {
+                v.getLocationInWindow(viewLocation)
+                val left = (viewLocation[0] - rootLocation[0]).toFloat()
+                val top = (viewLocation[1] - rootLocation[1]).toFloat()
+                val right = left + v.width
+                val bottom = top + v.height
 
-            val widthDp = v.width / density
-            val heightDp = v.height / density
-            val passes = widthDp >= 48f && heightDp >= 48f
-
-            val stroke = if (passes) greenPaint else redPaint
-            val fill = if (passes) greenFillPaint else redFillPaint
-            val badgePaint = if (passes) greenBadgePaint else redBadgePaint
-
-            canvas.drawRect(left, top, right, bottom, fill)
-            canvas.drawRect(left, top, right, bottom, stroke)
-
-            val label = "${widthDp.toInt()}x${heightDp.toInt()}dp"
-            val textWidth = textPaint.measureText(label)
-            val textHeight = textPaint.textSize
-            val badgePadding = 3f * density
-
-            var badgeX = left + 2f
-            if (badgeX + textWidth + (badgePadding * 2f) > width) {
-                badgeX = maxOf(0f, right - textWidth - (badgePadding * 2f) - 2f)
+                drawTouchTargetBox(
+                    canvas = canvas,
+                    left = left,
+                    top = top,
+                    right = right,
+                    bottom = bottom,
+                    widthPx = v.width.toFloat(),
+                    heightPx = v.height.toFloat(),
+                    density = density
+                )
             }
-            val badgeY = maxOf(0f, top + 2f)
 
-            val rect = RectF(
-                badgeX,
-                badgeY,
-                badgeX + textWidth + (badgePadding * 2f),
-                badgeY + textHeight + badgePadding
-            )
-            canvas.drawRoundRect(rect, 4f, 4f, badgePaint)
-            canvas.drawText(label, badgeX + badgePadding, badgeY + textHeight, textPaint)
+            for (composeNode in LayoutAuditor.extractComposeNodes(v, rootLocation)) {
+                if (!composeNode.isInteractive) continue
+                if (composeNode.touchWidthPx <= 0f || composeNode.touchHeightPx <= 0f) continue
+                drawTouchTargetBox(
+                    canvas = canvas,
+                    left = composeNode.touchLeftPx,
+                    top = composeNode.touchTopPx,
+                    right = composeNode.touchLeftPx + composeNode.touchWidthPx,
+                    bottom = composeNode.touchTopPx + composeNode.touchHeightPx,
+                    widthPx = composeNode.touchWidthPx,
+                    heightPx = composeNode.touchHeightPx,
+                    density = density
+                )
+            }
         }
     }
 
-    private fun collectInteractiveViews(view: View, result: MutableList<View>) {
+    private fun drawTouchTargetBox(
+        canvas: Canvas,
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+        widthPx: Float,
+        heightPx: Float,
+        density: Float
+    ) {
+        val widthDp = (widthPx / density).toInt()
+        val heightDp = (heightPx / density).toInt()
+        val passes = widthDp >= 48 && heightDp >= 48
+
+        val stroke = if (passes) greenPaint else redPaint
+        val fill = if (passes) greenFillPaint else redFillPaint
+        val badgePaint = if (passes) greenBadgePaint else redBadgePaint
+
+        canvas.drawRect(left, top, right, bottom, fill)
+        canvas.drawRect(left, top, right, bottom, stroke)
+
+        val label = "${widthDp}x${heightDp}dp"
+        val textWidth = textPaint.measureText(label)
+        val textHeight = textPaint.textSize
+        val badgePadding = 3f * density
+
+        var badgeX = left + 2f
+        if (width > 0 && badgeX + textWidth + (badgePadding * 2f) > width) {
+            badgeX = maxOf(0f, right - textWidth - (badgePadding * 2f) - 2f)
+        }
+        val badgeY = maxOf(0f, top + 2f)
+
+        tempRect.set(
+            badgeX,
+            badgeY,
+            badgeX + textWidth + (badgePadding * 2f),
+            badgeY + textHeight + badgePadding
+        )
+        canvas.drawRoundRect(tempRect, 4f, 4f, badgePaint)
+        canvas.drawText(label, badgeX + badgePadding, badgeY + textHeight, textPaint)
+    }
+
+    private fun collectVisibleViews(view: View, result: MutableList<View>) {
         if (!view.isShown) return
+        if (LayoutAuditor.isDebuggerOverlayView(view)) return
 
-        val tagStr = view.tag?.toString().orEmpty()
-        if (tagStr.startsWith("TAG_FLOW_DEBUGGER") ||
-            tagStr.startsWith("TAG_TOUCH_TARGET") ||
-            tagStr.startsWith("TAG_LAYOUT_BOUNDS")
-        ) {
-            return
-        }
-
-        val isInteractive = view.isClickable ||
-            view.isLongClickable ||
-            view.isFocusable ||
-            view.hasOnClickListeners()
-
-        if (isInteractive) {
-            result.add(view)
-        }
+        result.add(view)
 
         if (view is ViewGroup) {
             for (i in 0 until view.childCount) {
-                collectInteractiveViews(view.getChildAt(i), result)
+                collectVisibleViews(view.getChildAt(i), result)
             }
         }
     }

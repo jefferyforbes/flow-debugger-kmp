@@ -56,11 +56,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
-import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.PlaybackState
 
 private val BrandBlue = Color(0xFF00539F)
 private val BrandRed = Color(0xFFEE1C2E)
+private val BrandGreen = Color(0xFF00A859)
 private val DarkText = Color(0xFF1E293B)
 private val GrayBg = Color(0xFFF8FAFC)
 private val BorderColor = Color(0xFFE2E8F0)
@@ -69,8 +69,9 @@ private val ScrimColor = Color(0x52000000)
 internal const val TAG_DEBUGGER_PULL_TAB = "flow_debugger_pull_tab"
 internal const val TAG_DEBUGGER_SCRIM = "flow_debugger_scrim"
 internal const val TAG_DEBUGGER_DRAWER = "flow_debugger_drawer"
+internal const val TAG_AUDIT_SUMMARY_CARD = "flow_debugger_audit_summary"
 
-internal enum class DebuggerTab {
+private enum class DebuggerTab {
     PLAYER,
     PRESETS,
     INSPECTOR
@@ -143,7 +144,7 @@ fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
 }
 
 @Composable
-internal fun FlowDebuggerDrawer(
+private fun FlowDebuggerDrawer(
     activeScreen: String,
     onClose: () -> Unit,
     modifier: Modifier = Modifier
@@ -285,8 +286,13 @@ private fun PlayerTabContent() {
                         color = DarkText
                     )
                     Spacer(modifier = Modifier.height(2.dp))
+                    val stepProgressText = if (preset.steps.isEmpty()) {
+                        "No steps loaded"
+                    } else {
+                        "Step ${currentIndex + 1} of ${preset.steps.size}"
+                    }
                     Text(
-                        text = "Step ${currentIndex + 1} of ${preset.steps.size.coerceAtLeast(1)}",
+                        text = stepProgressText,
                         fontSize = 12.sp,
                         color = Color.Gray
                     )
@@ -503,6 +509,7 @@ private fun PresetsTabContent() {
 private fun InspectorTabContent() {
     val isTouchEnabled by FlowDebuggerController.isTouchTargetOverlayEnabled.collectAsState()
     val isLayoutBoundsEnabled by FlowDebuggerController.isLayoutBoundsEnabled.collectAsState()
+    val lastAuditReport by FlowDebuggerController.lastAuditReport.collectAsState()
 
     Column(
         modifier = Modifier
@@ -637,6 +644,85 @@ private fun InspectorTabContent() {
                     colors = ButtonDefaults.buttonColors(backgroundColor = BrandBlue)
                 ) {
                     Text(text = "Run Audit", color = Color.White, fontSize = 12.sp)
+                }
+            }
+        }
+
+        val report = lastAuditReport
+        if (report != null) {
+            val hasViolations = report.touchTargetViolationsCount > 0
+            val statusColor = if (hasViolations) BrandRed else BrandGreen
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(
+                        width = 1.dp,
+                        color = statusColor.copy(alpha = 0.4f),
+                        shape = RoundedCornerShape(8.dp)
+                    )
+                    .testTag(TAG_AUDIT_SUMMARY_CARD),
+                backgroundColor = statusColor.copy(alpha = 0.06f),
+                elevation = 0.dp
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Audit Summary: ${report.activityName}",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = DarkText
+                        )
+                        Box(
+                            modifier = Modifier
+                                .background(
+                                    color = statusColor,
+                                    shape = RoundedCornerShape(4.dp)
+                                )
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = if (hasViolations) "${report.touchTargetViolationsCount} Violations" else "PASS",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Views: ${report.totalViewsInspected} | Interactive: ${report.totalInteractiveElements} | Screen: ${report.screenWidthDp}x${report.screenHeightDp}dp",
+                        fontSize = 11.sp,
+                        color = Color.Gray
+                    )
+
+                    val failingElements = report.interactiveElements.filter { !it.passes48dp }
+                    if (failingElements.isNotEmpty()) {
+                        Divider(color = BorderColor)
+                        failingElements.forEach { item ->
+                            val wDef = item.deficitDp?.widthDeficit ?: 0
+                            val hDef = item.deficitDp?.heightDeficit ?: 0
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    text = "${item.id} (${item.className})",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = BrandRed
+                                )
+                                Text(
+                                    text = "${item.widthDp}x${item.heightDp}dp (deficit: W=${wDef}dp, H=${hDef}dp)",
+                                    fontSize = 10.sp,
+                                    color = DarkText
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

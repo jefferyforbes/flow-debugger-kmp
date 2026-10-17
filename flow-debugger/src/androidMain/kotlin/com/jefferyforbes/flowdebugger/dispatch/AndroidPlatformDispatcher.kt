@@ -3,12 +3,15 @@ package com.jefferyforbes.flowdebugger.dispatch
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.util.Log
 import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.StepType
 import java.lang.ref.WeakReference
 
-actual class PlatformDispatcher {
+actual object PlatformDispatcher {
+
+    private const val TAG = "FlowDebugger"
 
     private var currentActivityRef: WeakReference<Activity>? = null
     private var isTouchOverlayEnabled = false
@@ -18,6 +21,10 @@ actual class PlatformDispatcher {
         currentActivityRef = WeakReference(activity)
     }
 
+    internal fun clearActivityForTesting() {
+        currentActivityRef = null
+    }
+
     actual fun dispatchStep(step: FlowStep) {
         val activity = currentActivityRef?.get() ?: return
         when (step.type) {
@@ -25,50 +32,45 @@ actual class PlatformDispatcher {
                 try {
                     val targetClass = Class.forName(step.target)
                     val intent = Intent(activity, targetClass).apply {
-                        step.extras.forEach { (k, v) -> putExtra(k, v) }
+                        putStepExtras(step)
                     }
                     activity.startActivity(intent)
-                } catch (_: Exception) {
-                    // Class not found or failed to start
+                } catch (e: Exception) {
+                    logDispatchFailure(step, e)
                 }
             }
             StepType.DEEPLINK -> {
                 try {
                     val intent = Intent(Intent.ACTION_VIEW, Uri.parse(step.target)).apply {
-                        step.extras.forEach { (k, v) -> putExtra(k, v) }
+                        putStepExtras(step)
                     }
                     activity.startActivity(intent)
-                } catch (_: Exception) {
-                    // Failed to handle deep link
+                } catch (e: Exception) {
+                    logDispatchFailure(step, e)
                 }
             }
             StepType.BROADCAST -> {
                 try {
                     val intent = Intent(step.target).apply {
                         setPackage(activity.packageName)
-                        if (!step.scenarioId.isNullOrBlank()) {
-                            putExtra("scenario_id", step.scenarioId)
-                        }
-                        step.stateToggles.forEach { (k, v) -> putExtra("toggle_$k", v) }
-                        step.extras.forEach { (k, v) -> putExtra(k, v) }
+                        putStepExtras(step)
                     }
                     activity.sendBroadcast(intent)
-                } catch (_: Exception) {
-                    // Failed to send broadcast
+                } catch (e: Exception) {
+                    logDispatchFailure(step, e)
                 }
             }
             StepType.ROUTE -> {
-                // Route navigation: Send internal broadcast or route intent
-                val intent = Intent("com.jefferyforbes.flowdebugger.NAVIGATE_ROUTE").apply {
-                    setPackage(activity.packageName)
-                    putExtra("route", step.target)
-                    if (!step.scenarioId.isNullOrBlank()) {
-                        putExtra("scenario_id", step.scenarioId)
+                try {
+                    val intent = Intent("com.jefferyforbes.flowdebugger.NAVIGATE_ROUTE").apply {
+                        setPackage(activity.packageName)
+                        putExtra("route", step.target)
+                        putStepExtras(step)
                     }
-                    step.stateToggles.forEach { (k, v) -> putExtra("toggle_$k", v) }
-                    step.extras.forEach { (k, v) -> putExtra(k, v) }
+                    activity.sendBroadcast(intent)
+                } catch (e: Exception) {
+                    logDispatchFailure(step, e)
                 }
-                activity.sendBroadcast(intent)
             }
         }
     }
@@ -89,8 +91,20 @@ actual class PlatformDispatcher {
     actual fun setLayoutBoundsOverlay(enabled: Boolean) {
         isLayoutOverlayEnabled = enabled
     }
+
+    private fun Intent.putStepExtras(step: FlowStep) {
+        if (!step.scenarioId.isNullOrBlank()) {
+            putExtra("scenario_id", step.scenarioId)
+        }
+        step.stateToggles.forEach { (k, v) -> putExtra("toggle_$k", v) }
+        step.extras.forEach { (k, v) -> putExtra(k, v) }
+    }
+
+    private fun logDispatchFailure(step: FlowStep, error: Exception) {
+        try {
+            Log.w(TAG, "Failed to dispatch step '${step.name}' (${step.type}: ${step.target})", error)
+        } catch (_: Throwable) {
+            // Ignored in JVM host unit tests without Android Log stub
+        }
+    }
 }
-
-private val androidDispatcherInstance = PlatformDispatcher()
-
-actual fun getPlatformDispatcher(): PlatformDispatcher = androidDispatcherInstance

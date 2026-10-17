@@ -17,6 +17,7 @@ kotlin {
         minSdk = 24
         withHostTest {
             isIncludeAndroidResources = true
+            isReturnDefaultValues = true
         }
     }
 
@@ -32,6 +33,10 @@ kotlin {
     }
 
     jvm("desktop")
+
+    compilerOptions {
+        freeCompilerArgs.add("-Xexpect-actual-classes")
+    }
 
     jvmToolchain(21)
 
@@ -50,10 +55,7 @@ kotlin {
         }
 
         androidMain.dependencies {
-            implementation(libs.androidx.appcompat)
-            implementation(libs.androidx.lifecycle.runtimeKtx)
-            implementation(libs.androidx.lifecycle.viewModelKtx)
-            implementation(libs.google.material)
+            // Core Android views and Compose interop provided by commonMain compose.foundation
         }
 
         getByName("androidHostTest").dependencies {

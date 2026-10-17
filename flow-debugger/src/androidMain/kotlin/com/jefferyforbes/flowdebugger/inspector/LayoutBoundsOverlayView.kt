@@ -15,14 +15,16 @@ class LayoutBoundsOverlayView(
     context: Context,
     private val activity: Activity
 ) : View(context),
-    ViewTreeObserver.OnPreDrawListener,
     ViewTreeObserver.OnScrollChangedListener,
     ViewTreeObserver.OnGlobalLayoutListener {
+
+    private val densityFactor: Float
+        get() = resources?.displayMetrics?.density?.takeIf { it > 0f } ?: 1f
 
     private val boundsPaint = Paint().apply {
         color = Color.parseColor("#00BCD4")
         style = Paint.Style.STROKE
-        strokeWidth = 1.5f * resources.displayMetrics.density
+        strokeWidth = 1.5f * densityFactor
         isAntiAlias = true
     }
 
@@ -34,14 +36,14 @@ class LayoutBoundsOverlayView(
     private val spacingLinePaint = Paint().apply {
         color = Color.parseColor("#FF9800")
         style = Paint.Style.STROKE
-        strokeWidth = 1.5f * resources.displayMetrics.density
+        strokeWidth = 1.5f * densityFactor
         pathEffect = DashPathEffect(floatArrayOf(6f, 4f), 0f)
         isAntiAlias = true
     }
 
     private val textPaint = Paint().apply {
         color = Color.WHITE
-        textSize = 9f * resources.displayMetrics.density
+        textSize = 9f * densityFactor
         isAntiAlias = true
         setShadowLayer(3f, 0f, 0f, Color.BLACK)
     }
@@ -55,6 +57,14 @@ class LayoutBoundsOverlayView(
         color = Color.parseColor("#E6E65100")
         style = Paint.Style.FILL
     }
+
+    private val rootLocation = IntArray(2)
+    private val viewLocation = IntArray(2)
+    private val siblingLocation1 = IntArray(2)
+    private val siblingLocation2 = IntArray(2)
+    private val tempRect = RectF()
+    private val visibleViewsBuffer = mutableListOf<View>()
+    private val siblingChildrenBuffer = mutableListOf<View>()
 
     private var isTreeObserverAttached = false
 
@@ -75,9 +85,8 @@ class LayoutBoundsOverlayView(
 
     private fun attachTreeObserver() {
         if (!isTreeObserverAttached) {
-            val vto = activity.window.decorView.viewTreeObserver
+            val vto = viewTreeObserver
             if (vto.isAlive) {
-                vto.addOnPreDrawListener(this)
                 vto.addOnScrollChangedListener(this)
                 vto.addOnGlobalLayoutListener(this)
                 isTreeObserverAttached = true
@@ -87,19 +96,13 @@ class LayoutBoundsOverlayView(
 
     private fun detachTreeObserver() {
         if (isTreeObserverAttached) {
-            val vto = activity.window.decorView.viewTreeObserver
+            val vto = viewTreeObserver
             if (vto.isAlive) {
-                vto.removeOnPreDrawListener(this)
                 vto.removeOnScrollChangedListener(this)
                 vto.removeOnGlobalLayoutListener(this)
             }
             isTreeObserverAttached = false
         }
-    }
-
-    override fun onPreDraw(): Boolean {
-        if (visibility == VISIBLE) postInvalidate()
-        return true
     }
 
     override fun onScrollChanged() {
@@ -110,21 +113,19 @@ class LayoutBoundsOverlayView(
         if (visibility == VISIBLE) postInvalidate()
     }
 
-    override fun onDraw(canvas: Canvas) {
+    public override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (visibility != VISIBLE) return
 
-        val density = resources.displayMetrics.density
+        val density = activity.resources?.displayMetrics?.density?.takeIf { it > 0f } ?: densityFactor
         val decorView = activity.window.decorView as? ViewGroup ?: return
-        val rootLocation = IntArray(2)
         getLocationInWindow(rootLocation)
 
-        val visibleViews = mutableListOf<View>()
-        collectVisibleViews(decorView, visibleViews)
+        visibleViewsBuffer.clear()
+        collectVisibleViews(decorView, visibleViewsBuffer)
 
-        for (v in visibleViews) {
+        for (v in visibleViewsBuffer) {
             if (v == this || v.id == android.R.id.content) continue
-            val viewLocation = IntArray(2)
             v.getLocationInWindow(viewLocation)
 
             val left = (viewLocation[0] - rootLocation[0]).toFloat()
@@ -148,7 +149,7 @@ class LayoutBoundsOverlayView(
 
             // 3. Draw Size Badge for interactive / leaf elements
             val isLeaf = v !is ViewGroup || v.childCount == 0
-            val isInteractive = v.isClickable || v.isLongClickable || v.isFocusable
+            val isInteractive = LayoutAuditor.isInteractiveView(v)
             if (isLeaf || isInteractive) {
                 val widthDp = (v.width / density).toInt()
                 val heightDp = (v.height / density).toInt()
@@ -162,6 +163,33 @@ class LayoutBoundsOverlayView(
             if (v is ViewGroup && v.childCount > 1) {
                 drawSiblingSpacing(canvas, v, rootLocation, density)
             }
+
+            // 5. Draw Compose SemanticsNodes if hosted inside this view
+            val composeNodes = LayoutAuditor.extractComposeNodes(v, rootLocation)
+                .filter { it.widthPx > 0f && it.heightPx > 0f }
+            for (composeNode in composeNodes) {
+                val cLeft = composeNode.leftPx
+                val cTop = composeNode.topPx
+                val cRight = cLeft + composeNode.widthPx
+                val cBottom = cTop + composeNode.heightPx
+                canvas.drawRect(cLeft, cTop, cRight, cBottom, boundsPaint)
+
+                val cWidthDp = (composeNode.widthPx / density).toInt()
+                val cHeightDp = (composeNode.heightPx / density).toInt()
+                if (cWidthDp > 12 && cHeightDp > 10) {
+                    val sizeLabel = "${cWidthDp}x${cHeightDp}dp"
+                    drawBadge(canvas, sizeLabel, cLeft + 2f, cTop + 2f, badgeBackgroundPaint)
+                }
+            }
+            if (composeNodes.size > 1) {
+                drawComposeSiblingSpacing(canvas, composeNodes, density)
+            }
+        }
+    }
+
+    companion object {
+        internal fun hasOrthogonalOverlap(start1: Float, end1: Float, start2: Float, end2: Float): Boolean {
+            return minOf(end1, end2) > maxOf(start1, start2)
         }
     }
 
@@ -171,55 +199,141 @@ class LayoutBoundsOverlayView(
         rootLocation: IntArray,
         density: Float
     ) {
-        val children = mutableListOf<View>()
+        siblingChildrenBuffer.clear()
         for (i in 0 until parent.childCount) {
             val child = parent.getChildAt(i)
-            if (child.isShown && child.visibility == VISIBLE && child.width > 0 && child.height > 0) {
-                children.add(child)
+            if (child.isShown &&
+                child.visibility == VISIBLE &&
+                child.width > 0 &&
+                child.height > 0 &&
+                !LayoutAuditor.isDebuggerOverlayView(child)
+            ) {
+                siblingChildrenBuffer.add(child)
             }
         }
 
-        for (i in 0 until children.size - 1) {
-            val v1 = children[i]
-            val v2 = children[i + 1]
+        for (i in 0 until siblingChildrenBuffer.size - 1) {
+            val v1 = siblingChildrenBuffer[i]
+            val v2 = siblingChildrenBuffer[i + 1]
 
-            val loc1 = IntArray(2).also { v1.getLocationInWindow(it) }
-            val loc2 = IntArray(2).also { v2.getLocationInWindow(it) }
+            v1.getLocationInWindow(siblingLocation1)
+            v2.getLocationInWindow(siblingLocation2)
 
-            val left1 = (loc1[0] - rootLocation[0]).toFloat()
-            val top1 = (loc1[1] - rootLocation[1]).toFloat()
+            val left1 = (siblingLocation1[0] - rootLocation[0]).toFloat()
+            val top1 = (siblingLocation1[1] - rootLocation[1]).toFloat()
             val bottom1 = top1 + v1.height
             val right1 = left1 + v1.width
 
-            val left2 = (loc2[0] - rootLocation[0]).toFloat()
-            val top2 = (loc2[1] - rootLocation[1]).toFloat()
+            val left2 = (siblingLocation2[0] - rootLocation[0]).toFloat()
+            val top2 = (siblingLocation2[1] - rootLocation[1]).toFloat()
+            val bottom2 = top2 + v2.height
             val right2 = left2 + v2.width
 
-            // Vertical gap check
+            // Vertical gap check (require horizontal overlap between sibling views)
             val verticalGap = top2 - bottom1
-            if (verticalGap in 2f..(80f * density)) {
-                val midX = (maxOf(left1, left2) + minOf(right1, right2)) / 2f
-                if (midX > 0) {
-                    canvas.drawLine(midX, bottom1, midX, top2, spacingLinePaint)
-                    val gapDp = (verticalGap / density).toInt()
-                    if (gapDp >= 2) {
-                        val gapLabel = "${gapDp}dp"
-                        val badgeY = bottom1 + (verticalGap / 2f) - (textPaint.textSize / 2f)
-                        drawBadge(canvas, gapLabel, midX + 4f, badgeY, spacingBadgePaint)
-                    }
+            val overlapLeft = maxOf(left1, left2)
+            val overlapRight = minOf(right1, right2)
+            if (verticalGap in 2f..(80f * density) && hasOrthogonalOverlap(left1, right1, left2, right2)) {
+                val midX = (overlapLeft + overlapRight) / 2f
+                canvas.drawLine(midX, bottom1, midX, top2, spacingLinePaint)
+                val gapDp = (verticalGap / density).toInt()
+                if (gapDp >= 2) {
+                    val gapLabel = "${gapDp}dp"
+                    val badgeY = bottom1 + (verticalGap / 2f) - (textPaint.textSize / 2f)
+                    drawBadge(canvas, gapLabel, midX + 4f, badgeY, spacingBadgePaint)
                 }
             }
 
-            // Horizontal gap check
+            // Horizontal gap check (require vertical overlap between sibling views)
             val horizontalGap = left2 - right1
-            if (horizontalGap in 2f..(80f * density)) {
-                val midY = (top1 + bottom1) / 2f
+            val overlapTop = maxOf(top1, top2)
+            val overlapBottom = minOf(bottom1, bottom2)
+            if (horizontalGap in 2f..(80f * density) && hasOrthogonalOverlap(top1, bottom1, top2, bottom2)) {
+                val midY = (overlapTop + overlapBottom) / 2f
                 canvas.drawLine(right1, midY, left2, midY, spacingLinePaint)
                 val gapDp = (horizontalGap / density).toInt()
                 if (gapDp >= 2) {
                     val gapLabel = "${gapDp}dp"
-                    drawBadge(canvas, gapLabel, right1 + (horizontalGap / 2f) - 10f, midY - textPaint.textSize - 2f, spacingBadgePaint)
+                    drawBadge(
+                        canvas,
+                        gapLabel,
+                        right1 + (horizontalGap / 2f) - 10f,
+                        midY - textPaint.textSize - 2f,
+                        spacingBadgePaint
+                    )
                 }
+            }
+        }
+    }
+
+    private fun drawComposeSiblingSpacing(
+        canvas: Canvas,
+        nodes: List<LayoutAuditor.ComposeNodeSnapshot>,
+        density: Float
+    ) {
+        val siblingsByParent = nodes.groupBy { it.parentNodeId }
+        for (siblings in siblingsByParent.values) {
+            for (i in 0 until siblings.size - 1) {
+                val n1 = siblings[i]
+                val n2 = siblings[i + 1]
+                drawGapIfOrthogonal(
+                    canvas = canvas,
+                    left1 = n1.leftPx,
+                    top1 = n1.topPx,
+                    right1 = n1.leftPx + n1.widthPx,
+                    bottom1 = n1.topPx + n1.heightPx,
+                    left2 = n2.leftPx,
+                    top2 = n2.topPx,
+                    right2 = n2.leftPx + n2.widthPx,
+                    bottom2 = n2.topPx + n2.heightPx,
+                    density = density
+                )
+            }
+        }
+    }
+
+    private fun drawGapIfOrthogonal(
+        canvas: Canvas,
+        left1: Float,
+        top1: Float,
+        right1: Float,
+        bottom1: Float,
+        left2: Float,
+        top2: Float,
+        right2: Float,
+        bottom2: Float,
+        density: Float
+    ) {
+        val verticalGap = top2 - bottom1
+        val overlapLeft = maxOf(left1, left2)
+        val overlapRight = minOf(right1, right2)
+        if (verticalGap in 2f..(80f * density) && hasOrthogonalOverlap(left1, right1, left2, right2)) {
+            val midX = (overlapLeft + overlapRight) / 2f
+            canvas.drawLine(midX, bottom1, midX, top2, spacingLinePaint)
+            val gapDp = (verticalGap / density).toInt()
+            if (gapDp >= 2) {
+                val gapLabel = "${gapDp}dp"
+                val badgeY = bottom1 + (verticalGap / 2f) - (textPaint.textSize / 2f)
+                drawBadge(canvas, gapLabel, midX + 4f, badgeY, spacingBadgePaint)
+            }
+        }
+
+        val horizontalGap = left2 - right1
+        val overlapTop = maxOf(top1, top2)
+        val overlapBottom = minOf(bottom1, bottom2)
+        if (horizontalGap in 2f..(80f * density) && hasOrthogonalOverlap(top1, bottom1, top2, bottom2)) {
+            val midY = (overlapTop + overlapBottom) / 2f
+            canvas.drawLine(right1, midY, left2, midY, spacingLinePaint)
+            val gapDp = (horizontalGap / density).toInt()
+            if (gapDp >= 2) {
+                val gapLabel = "${gapDp}dp"
+                drawBadge(
+                    canvas,
+                    gapLabel,
+                    right1 + (horizontalGap / 2f) - 10f,
+                    midY - textPaint.textSize - 2f,
+                    spacingBadgePaint
+                )
             }
         }
     }
@@ -227,28 +341,21 @@ class LayoutBoundsOverlayView(
     private fun drawBadge(canvas: Canvas, text: String, x: Float, y: Float, bgPaint: Paint) {
         val textWidth = textPaint.measureText(text)
         val textHeight = textPaint.textSize
-        val padding = 3f * resources.displayMetrics.density
+        val padding = 3f * densityFactor
 
-        val rect = RectF(
+        tempRect.set(
             x,
             y,
             x + textWidth + (padding * 2f),
             y + textHeight + padding
         )
-        canvas.drawRoundRect(rect, 4f, 4f, bgPaint)
+        canvas.drawRoundRect(tempRect, 4f, 4f, bgPaint)
         canvas.drawText(text, x + padding, y + textHeight, textPaint)
     }
 
     private fun collectVisibleViews(view: View, result: MutableList<View>) {
         if (!view.isShown) return
-
-        val tagStr = view.tag?.toString().orEmpty()
-        if (tagStr.startsWith("TAG_FLOW_DEBUGGER") ||
-            tagStr.startsWith("TAG_TOUCH_TARGET") ||
-            tagStr.startsWith("TAG_LAYOUT_BOUNDS")
-        ) {
-            return
-        }
+        if (LayoutAuditor.isDebuggerOverlayView(view)) return
 
         result.add(view)
 
