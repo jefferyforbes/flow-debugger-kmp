@@ -107,6 +107,28 @@ class FlowDebuggerBroadcastReceiver : BroadcastReceiver() {
             }
             "com.jefferyforbes.flowdebugger.ACTION",
             "com.tesco.says.action.FLOW_DEBUGGER" -> {
+                val presetId = intent.getStringExtra("preset")
+                if (!presetId.isNullOrBlank()) {
+                    val preset = FlowDebuggerController.allPresets.value.firstOrNull {
+                        it.id.equals(presetId, ignoreCase = true)
+                    }
+                    if (preset != null) {
+                        FlowDebuggerController.loadPreset(preset)
+                    }
+                }
+
+                if (intent.hasExtra("touch_bounds")) {
+                    FlowDebuggerController.setTouchTargetOverlayEnabled(intent.getBooleanExtra("touch_bounds", false))
+                }
+                if (intent.hasExtra("layout_bounds")) {
+                    FlowDebuggerController.setLayoutBoundsEnabled(intent.getBooleanExtra("layout_bounds", false))
+                }
+
+                val delaySec = intent.getIntExtra("delay", -1)
+                if (delaySec > 0) {
+                    FlowDebuggerController.setDelaySeconds(delaySec)
+                }
+
                 val action = intent.getStringExtra("action") ?: "toggle"
                 when (action.lowercase()) {
                     "open" -> FlowDebuggerController.open()
@@ -117,7 +139,6 @@ class FlowDebuggerBroadcastReceiver : BroadcastReceiver() {
                     "next" -> FlowDebuggerController.stepNext()
                     "prev" -> FlowDebuggerController.stepPrevious()
                     "set_delay" -> {
-                        val delaySec = intent.getIntExtra("delay", -1)
                         if (delaySec > 0) {
                             FlowDebuggerController.setDelaySeconds(delaySec)
                         }
@@ -129,28 +150,6 @@ class FlowDebuggerBroadcastReceiver : BroadcastReceiver() {
                     "layout_bounds_off" -> FlowDebuggerController.setLayoutBoundsEnabled(false)
                     "toggle_layout_bounds" -> FlowDebuggerController.toggleLayoutBounds()
                     "audit_layout" -> FlowDebuggerController.auditLayout()
-                }
-
-                if (intent.hasExtra("touch_bounds")) {
-                    FlowDebuggerController.setTouchTargetOverlayEnabled(intent.getBooleanExtra("touch_bounds", false))
-                }
-                if (intent.hasExtra("layout_bounds")) {
-                    FlowDebuggerController.setLayoutBoundsEnabled(intent.getBooleanExtra("layout_bounds", false))
-                }
-
-                val presetId = intent.getStringExtra("preset")
-                if (!presetId.isNullOrBlank()) {
-                    val preset = FlowDebuggerController.allPresets.value.firstOrNull {
-                        it.id.equals(presetId, ignoreCase = true)
-                    }
-                    if (preset != null) {
-                        FlowDebuggerController.loadPreset(preset)
-                    }
-                }
-
-                val delaySec = intent.getIntExtra("delay", -1)
-                if (delaySec > 0) {
-                    FlowDebuggerController.setDelaySeconds(delaySec)
                 }
             }
         }

@@ -7,9 +7,14 @@ group = "com.jefferyforbes.flowdebugger"
 version = "1.0.0"
 
 kotlin {
+    val isAarch64 = System.getProperty("os.arch") in listOf("aarch64", "arm64")
     val hostTarget = when {
-        org.gradle.internal.os.OperatingSystem.current().isMacOsX -> macosArm64("host")
-        org.gradle.internal.os.OperatingSystem.current().isLinux -> linuxX64("host")
+        org.gradle.internal.os.OperatingSystem.current().isMacOsX -> {
+            if (isAarch64) macosArm64("host") else macosX64("host")
+        }
+        org.gradle.internal.os.OperatingSystem.current().isLinux -> {
+            if (isAarch64) linuxArm64("host") else linuxX64("host")
+        }
         else -> mingwX64("host")
     }
 
@@ -26,6 +31,9 @@ kotlin {
         commonMain.dependencies {
             implementation(libs.kotlinx.serialization.json)
         }
+        commonTest.dependencies {
+            implementation(kotlin("test"))
+        }
     }
 }
 
@@ -35,8 +43,9 @@ val installAuditLayoutBinary by tasks.registering(Copy::class) {
     dependsOn(binary.linkTaskProvider)
     from(binary.outputDirectory)
     into(rootProject.file("tools"))
-    include("audit_layout.kexe")
-    rename { "audit_layout" }
+    val isWindows = org.gradle.internal.os.OperatingSystem.current().isWindows
+    include("audit_layout.kexe", "audit_layout.exe")
+    rename { if (isWindows) "audit_layout.exe" else "audit_layout" }
 }
 
 tasks.named("assemble") {

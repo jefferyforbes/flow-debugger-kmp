@@ -9,6 +9,7 @@ import android.graphics.RectF
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import kotlin.math.roundToInt
 
 class TouchTargetOverlayView(
     context: Context,
@@ -173,8 +174,8 @@ class TouchTargetOverlayView(
         heightPx: Float,
         density: Float
     ) {
-        val widthDp = (widthPx / density).toInt()
-        val heightDp = (heightPx / density).toInt()
+        val widthDp = (widthPx / density).roundToInt()
+        val heightDp = (heightPx / density).roundToInt()
         val passes = widthDp >= 48 && heightDp >= 48
 
         val stroke = if (passes) greenPaint else redPaint

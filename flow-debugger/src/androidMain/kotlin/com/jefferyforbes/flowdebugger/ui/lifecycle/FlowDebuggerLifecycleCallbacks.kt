@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCallbacks {
@@ -31,6 +32,7 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
     }
 
     private val supervisorJob = SupervisorJob()
+    private val ioScope = CoroutineScope(supervisorJob + Dispatchers.IO)
     private var observerJob: Job? = null
     private var activeActivityClass: String? = null
 
@@ -47,18 +49,23 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
         lastResumedActivityClass = currentActivityClass
         activeActivityClass = currentActivityClass
 
-        // Hot-reload dynamic flows if file exists on device and has changed
-        try {
-            val file = File(FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH)
-            if (file.exists() && file.isFile) {
-                val modified = file.lastModified()
-                if (modified != FlowDebuggerController.lastHotReloadModifiedMs) {
-                    FlowDebuggerController.lastHotReloadModifiedMs = modified
-                    FlowDebuggerController.loadManifestJson(file.readText())
+        // Hot-reload dynamic flows on IO dispatcher if file exists on device and has changed
+        ioScope.launch {
+            try {
+                val file = File(FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH)
+                if (file.exists() && file.isFile) {
+                    val modified = file.lastModified()
+                    if (modified != FlowDebuggerController.lastHotReloadModifiedMs) {
+                        FlowDebuggerController.lastHotReloadModifiedMs = modified
+                        val content = file.readText()
+                        withContext(Dispatchers.Main) {
+                            FlowDebuggerController.loadManifestJson(content)
+                        }
+                    }
                 }
+            } catch (_: Exception) {
+                // Best effort
             }
-        } catch (_: Exception) {
-            // Best effort
         }
 
         // Wrap Window.Callback to intercept shortcuts (Cmd+M, F12, F2, Ctrl+D)

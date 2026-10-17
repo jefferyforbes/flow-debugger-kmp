@@ -214,6 +214,140 @@ class LayoutAuditorTest {
     }
 
     @Test
+    fun `audit correctly rounds subpixel dimensions on fractional display densities avoiding false positive violations for 48dp controls`() {
+        val activity = mockk<Activity>()
+        val window = mockk<Window>()
+        val decorView = mockk<ViewGroup>()
+        val resources = mockk<Resources>()
+        val displayMetrics = DisplayMetrics().apply {
+            density = 2.625f // Fractional density e.g. Pixel 7 / Pixel 8
+            widthPixels = 1080
+            heightPixels = 2400
+        }
+
+        every { activity.window } returns window
+        every { window.decorView } returns decorView
+        every { activity.resources } returns resources
+        every { activity.filesDir } returns null
+        every { activity.getExternalFilesDir(null) } returns null
+        every { resources.displayMetrics } returns displayMetrics
+
+        every { decorView.isShown } returns true
+        every { decorView.tag } returns null
+        every { decorView.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+        every { decorView.width } returns 1080
+        every { decorView.height } returns 2400
+        every { decorView.id } returns 0
+        every { decorView.isClickable } returns false
+        every { decorView.isLongClickable } returns false
+        every { decorView.isFocusable } returns false
+        every { decorView.hasOnClickListeners() } returns false
+        every { decorView.paddingLeft } returns 0
+        every { decorView.paddingTop } returns 0
+        every { decorView.paddingRight } returns 0
+        every { decorView.paddingBottom } returns 0
+        every { decorView.layoutParams } returns null
+
+        // Compose node with fractional subpixel dimensions:
+        // 48dp * 2.625 = 126px. Float layout bounds: 125.998px x 125.998px
+        // 125.998 / 2.625 = 47.9992dp. Without roundToInt(), .toInt() would truncate to 47dp and fail!
+        val subpixelButton = mockSemanticsNode(
+            id = 55,
+            left = 10f,
+            top = 10f,
+            right = 135.998f, // width = 125.998px
+            bottom = 135.998f, // height = 125.998px
+            props = mapOf(
+                "TestTag" to "subpixel_btn",
+                "Role" to "Button",
+                "OnClick" to "action"
+            )
+        )
+        val rootNode = mockSemanticsNode(
+            id = 1,
+            left = 0f,
+            top = 0f,
+            right = 1080f,
+            bottom = 2400f,
+            props = emptyMap(),
+            children = listOf(subpixelButton)
+        )
+        val semanticsOwner = mockk<SemanticsOwnerContract>()
+        every { semanticsOwner.getUnmergedRootSemanticsNode() } returns rootNode
+
+        val composeHostView = mockk<ComposeHostViewContract>(relaxed = true)
+        every { composeHostView.isShown } returns true
+        every { composeHostView.tag } returns null
+        every { composeHostView.id } returns -1
+        every { composeHostView.width } returns 1080
+        every { composeHostView.height } returns 600
+        every { composeHostView.isClickable } returns false
+        every { composeHostView.isLongClickable } returns false
+        every { composeHostView.isFocusable } returns false
+        every { composeHostView.hasOnClickListeners() } returns false
+        every { composeHostView.getSemanticsOwner() } returns semanticsOwner
+        every { composeHostView.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+
+        every { decorView.childCount } returns 1
+        every { decorView.getChildAt(0) } returns composeHostView
+
+        val jsonResult = LayoutAuditor.audit(activity)
+        val json = JSONObject(jsonResult)
+
+        // Must NOT be flagged as a violation!
+        assertThat(json.getInt("touch_target_violations_count")).isEqualTo(0)
+        assertThat(json.getInt("total_interactive_elements")).isEqualTo(1)
+
+        val interactive = json.getJSONArray("interactive_elements")
+        val btn = interactive.getJSONObject(0)
+        assertThat(btn.getString("id")).isEqualTo("subpixel_btn")
+        assertThat(btn.getInt("width_dp")).isEqualTo(48)
+        assertThat(btn.getInt("height_dp")).isEqualTo(48)
+        assertThat(btn.getBoolean("passes_48dp")).isTrue()
+    }
+
+    @Test
+    fun `extractComposeNodes bails out instantly for non-Compose views without reflection`() {
+        val nonComposeView = mockk<View>()
+        val result = LayoutAuditor.extractComposeNodes(nonComposeView, IntArray(2))
+        assertThat(result).isEmpty()
+        verify(exactly = 0) { nonComposeView.getLocationInWindow(any()) }
+    }
+
+    @Test
+    fun `extractComposeNodes reuses cached reflection lookups`() {
+        LayoutAuditor.clearCacheForTesting()
+        val composeHost = mockk<ComposeHostViewContract>(relaxed = true)
+        val semanticsOwner = mockk<SemanticsOwnerContract>()
+        val rootNode = mockSemanticsNode(
+            id = 1,
+            left = 0f,
+            top = 0f,
+            right = 100f,
+            bottom = 100f,
+            props = emptyMap<String, Any?>()
+        )
+        every { composeHost.getSemanticsOwner() } returns semanticsOwner
+        every { semanticsOwner.getUnmergedRootSemanticsNode() } returns rootNode
+
+        val loc = IntArray(2)
+        val firstResult = LayoutAuditor.extractComposeNodes(composeHost, loc)
+        val secondResult = LayoutAuditor.extractComposeNodes(composeHost, loc)
+
+        assertThat(firstResult).isNotNull()
+        assertThat(secondResult).isNotNull()
+        verify(atLeast = 2) { composeHost.getSemanticsOwner() }
+    }
+
+    @Test
     fun `audit inspects Compose SemanticsOwner nodes and detects 48dp violations inside Compose hierarchies`() {
         val activity = mockk<Activity>()
         val window = mockk<Window>()

@@ -15,6 +15,9 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.lang.reflect.Field
+import java.lang.reflect.Method
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToInt
 
 object LayoutAuditor {
 
@@ -45,8 +48,8 @@ object LayoutAuditor {
             ?: return """{"error": "DecorView is not a ViewGroup"}"""
 
         val density = activity.resources.displayMetrics.density
-        val screenWidthDp = (activity.resources.displayMetrics.widthPixels / density).toInt()
-        val screenHeightDp = (activity.resources.displayMetrics.heightPixels / density).toInt()
+        val screenWidthDp = (activity.resources.displayMetrics.widthPixels / density).roundToInt()
+        val screenHeightDp = (activity.resources.displayMetrics.heightPixels / density).roundToInt()
 
         val rootLocation = IntArray(2)
         decorView.getLocationInWindow(rootLocation)
@@ -62,10 +65,10 @@ object LayoutAuditor {
         for (v in allViews) {
             v.getLocationInWindow(location)
 
-            val leftDp = ((location[0] - rootLocation[0]) / density).toInt()
-            val topDp = ((location[1] - rootLocation[1]) / density).toInt()
-            val widthDp = (v.width / density).toInt()
-            val heightDp = (v.height / density).toInt()
+            val leftDp = ((location[0] - rootLocation[0]) / density).roundToInt()
+            val topDp = ((location[1] - rootLocation[1]) / density).roundToInt()
+            val widthDp = (v.width / density).roundToInt()
+            val heightDp = (v.height / density).roundToInt()
 
             val entryName = getViewIdName(v)
             val className = v.javaClass.simpleName.ifEmpty { "View" }
@@ -73,10 +76,10 @@ object LayoutAuditor {
             val lp = v.layoutParams as? ViewGroup.MarginLayoutParams
             val marginInsets = if (lp != null) {
                 SpacingInsets(
-                    left = (lp.leftMargin / density).toInt(),
-                    top = (lp.topMargin / density).toInt(),
-                    right = (lp.rightMargin / density).toInt(),
-                    bottom = (lp.bottomMargin / density).toInt()
+                    left = (lp.leftMargin / density).roundToInt(),
+                    top = (lp.topMargin / density).roundToInt(),
+                    right = (lp.rightMargin / density).roundToInt(),
+                    bottom = (lp.bottomMargin / density).roundToInt()
                 )
             } else {
                 null
@@ -95,10 +98,10 @@ object LayoutAuditor {
                         height = heightDp
                     ),
                     paddingDp = SpacingInsets(
-                        left = (v.paddingLeft / density).toInt(),
-                        top = (v.paddingTop / density).toInt(),
-                        right = (v.paddingRight / density).toInt(),
-                        bottom = (v.paddingBottom / density).toInt()
+                        left = (v.paddingLeft / density).roundToInt(),
+                        top = (v.paddingTop / density).roundToInt(),
+                        right = (v.paddingRight / density).roundToInt(),
+                        bottom = (v.paddingBottom / density).roundToInt()
                     ),
                     marginDp = marginInsets
                 )
@@ -117,10 +120,10 @@ object LayoutAuditor {
             }
 
             for (composeNode in extractComposeNodes(v, rootLocation)) {
-                val cLeftDp = (composeNode.leftPx / density).toInt()
-                val cTopDp = (composeNode.topPx / density).toInt()
-                val cWidthDp = (composeNode.widthPx / density).toInt()
-                val cHeightDp = (composeNode.heightPx / density).toInt()
+                val cLeftDp = (composeNode.leftPx / density).roundToInt()
+                val cTopDp = (composeNode.topPx / density).roundToInt()
+                val cWidthDp = (composeNode.widthPx / density).roundToInt()
+                val cHeightDp = (composeNode.heightPx / density).roundToInt()
                 if (cWidthDp <= 0 || cHeightDp <= 0) continue
 
                 viewList.add(
@@ -141,8 +144,8 @@ object LayoutAuditor {
                 )
 
                 if (composeNode.isInteractive) {
-                    val touchWidthDp = (composeNode.touchWidthPx / density).toInt().takeIf { it > 0 } ?: cWidthDp
-                    val touchHeightDp = (composeNode.touchHeightPx / density).toInt().takeIf { it > 0 } ?: cHeightDp
+                    val touchWidthDp = (composeNode.touchWidthPx / density).roundToInt().takeIf { it > 0 } ?: cWidthDp
+                    val touchHeightDp = (composeNode.touchHeightPx / density).roundToInt().takeIf { it > 0 } ?: cHeightDp
                     val isViolation = recordInteractiveElement(
                         entryName = composeNode.id,
                         className = composeNode.className,
@@ -250,6 +253,7 @@ object LayoutAuditor {
     }
 
     internal fun extractComposeNodes(view: View, rootLocation: IntArray): List<ComposeNodeSnapshot> {
+        if (!view.javaClass.name.contains("Compose")) return emptyList()
         val semanticsOwner = resolveSemanticsOwner(view) ?: return emptyList()
         val rootNode = invokeNoArg(semanticsOwner, "getUnmergedRootSemanticsNode")
             ?: invokeNoArg(semanticsOwner, "getRootSemanticsNode")
@@ -397,15 +401,78 @@ object LayoutAuditor {
         return result
     }
 
-    private fun invokeNoArg(target: Any, methodName: String): Any? {
-        return try {
-            val method = target.javaClass.methods.firstOrNull {
-                it.name == methodName && it.parameterCount == 0
-            } ?: target.javaClass.declaredMethods.firstOrNull {
-                it.name == methodName && it.parameterCount == 0
+    private val NO_METHOD_SENTINEL = Any()
+    private val NO_FIELD_SENTINEL = Any()
+
+    private val methodCache = ConcurrentHashMap<String, Any>()
+    private val fieldCache = ConcurrentHashMap<String, Any>()
+
+    internal fun clearCacheForTesting() {
+        methodCache.clear()
+        fieldCache.clear()
+    }
+
+    private fun getCachedMethod(clazz: Class<*>, methodName: String): Method? {
+        val key = "${clazz.name}#$methodName"
+        val cached = methodCache[key]
+        if (cached != null) {
+            return if (cached === NO_METHOD_SENTINEL) null else cached as Method
+        }
+        val found = clazz.methods.firstOrNull {
+            it.name == methodName && it.parameterCount == 0
+        } ?: run {
+            var current: Class<*>? = clazz
+            var match: Method? = null
+            while (current != null && current != Any::class.java) {
+                match = current.declaredMethods.firstOrNull {
+                    it.name == methodName && it.parameterCount == 0
+                }
+                if (match != null) break
+                current = current.superclass
             }
-            method?.isAccessible = true
-            method?.invoke(target)
+            match
+        }
+        if (found != null) {
+            found.isAccessible = true
+            methodCache[key] = found
+            return found
+        } else {
+            methodCache[key] = NO_METHOD_SENTINEL
+            return null
+        }
+    }
+
+    private fun getCachedField(clazz: Class<*>?, fieldName: String): Field? {
+        if (clazz == null || clazz == Any::class.java) return null
+        val key = "${clazz.name}#$fieldName"
+        val cached = fieldCache[key]
+        if (cached != null) {
+            return if (cached === NO_FIELD_SENTINEL) null else cached as Field
+        }
+        var current: Class<*>? = clazz
+        var match: Field? = null
+        while (current != null && current != Any::class.java) {
+            try {
+                match = current.getDeclaredField(fieldName)
+                break
+            } catch (_: NoSuchFieldException) {
+                current = current.superclass
+            }
+        }
+        if (match != null) {
+            match.isAccessible = true
+            fieldCache[key] = match
+            return match
+        } else {
+            fieldCache[key] = NO_FIELD_SENTINEL
+            return null
+        }
+    }
+
+    private fun invokeNoArg(target: Any, methodName: String): Any? {
+        val method = getCachedMethod(target.javaClass, methodName) ?: return null
+        return try {
+            method.invoke(target)
         } catch (_: Throwable) {
             null
         }
@@ -415,7 +482,6 @@ object LayoutAuditor {
         (invokeNoArg(target, getterName) as? Number)?.let { return it.toFloat() }
         return try {
             val field = findFieldInHierarchy(target.javaClass, fieldName)
-            field?.isAccessible = true
             (field?.get(target) as? Number)?.toFloat() ?: 0f
         } catch (_: Throwable) {
             0f
@@ -423,15 +489,7 @@ object LayoutAuditor {
     }
 
     private fun findFieldInHierarchy(clazz: Class<*>?, fieldName: String): Field? {
-        var current = clazz
-        while (current != null && current != Any::class.java) {
-            try {
-                return current.getDeclaredField(fieldName)
-            } catch (_: NoSuchFieldException) {
-                current = current.superclass
-            }
-        }
-        return null
+        return getCachedField(clazz, fieldName)
     }
 
     private val INTERACTIVE_SEMANTICS_KEYS = setOf(

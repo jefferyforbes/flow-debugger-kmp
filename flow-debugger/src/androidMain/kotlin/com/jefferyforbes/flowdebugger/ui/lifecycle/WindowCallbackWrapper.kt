@@ -2,6 +2,7 @@ package com.jefferyforbes.flowdebugger.ui.lifecycle
 
 import android.view.ActionMode
 import android.view.KeyEvent
+import android.view.KeyboardShortcutGroup
 import android.view.Menu
 import android.view.MenuItem
 import android.view.MotionEvent
@@ -60,4 +61,10 @@ internal class WindowCallbackWrapper(
     override fun onWindowStartingActionMode(callback: ActionMode.Callback?, type: Int): ActionMode? = wrapped.onWindowStartingActionMode(callback, type)
     override fun onActionModeStarted(mode: ActionMode?) = wrapped.onActionModeStarted(mode)
     override fun onActionModeFinished(mode: ActionMode?) = wrapped.onActionModeFinished(mode)
+    override fun onPointerCaptureChanged(hasCapture: Boolean) = wrapped.onPointerCaptureChanged(hasCapture)
+    override fun onProvideKeyboardShortcuts(
+        data: MutableList<KeyboardShortcutGroup>?,
+        menu: Menu?,
+        deviceId: Int
+    ) = wrapped.onProvideKeyboardShortcuts(data, menu, deviceId)
 }

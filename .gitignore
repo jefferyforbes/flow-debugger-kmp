@@ -13,3 +13,4 @@
 *.apk
 *.aab
 .kotlin
+/tools/audit_layout*

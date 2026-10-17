@@ -1,3 +1,8 @@
+@file:OptIn(
+    ExperimentalForeignApi::class,
+    ExperimentalNativeApi::class
+)
+
 package com.jefferyforbes.flowdebugger.cli
 
 import kotlinx.cinterop.ByteVar
@@ -22,15 +27,15 @@ import platform.posix.popen
 import platform.posix.stderr
 import platform.posix.system
 import platform.posix.usleep
+import kotlin.experimental.ExperimentalNativeApi
+import kotlin.native.OsFamily
 import kotlin.system.exitProcess
 
-@OptIn(ExperimentalForeignApi::class)
 private fun printError(message: String) {
     fputs("$message\n", stderr)
     fflush(stderr)
 }
 
-@OptIn(ExperimentalForeignApi::class)
 private fun executeShellCommand(cmd: String): Pair<Int, String> {
     val fp = popen("$cmd 2>&1", "r") ?: return Pair(-1, "")
     val output = StringBuilder()
@@ -42,12 +47,8 @@ private fun executeShellCommand(cmd: String): Pair<Int, String> {
         }
     }
     val status = pclose(fp)
-    val exitCode = if (status >= 0) status shr 8 else -1
+    val exitCode = CliPlatformUtils.computeExitCode(status)
     return Pair(exitCode, output.toString().trim())
-}
-
-private fun escapeShellArg(arg: String): String {
-    return "'" + arg.replace("'", "'\\''") + "'"
 }
 
 private fun runAdb(args: List<String>, device: String? = null): Pair<Int, String> {
@@ -57,16 +58,14 @@ private fun runAdb(args: List<String>, device: String? = null): Pair<Int, String
         cmdParts.add(device)
     }
     cmdParts.addAll(args)
-    val cmdLine = cmdParts.joinToString(" ") { escapeShellArg(it) }
+    val cmdLine = cmdParts.joinToString(" ") { CliPlatformUtils.escapeShellArg(it) }
     return executeShellCommand(cmdLine)
 }
 
-@OptIn(ExperimentalForeignApi::class)
 private fun sleepMs(ms: Long) {
     usleep((ms * 1000).toUInt())
 }
 
-@OptIn(ExperimentalForeignApi::class)
 private fun writeTextFile(path: String, content: String): Boolean {
     val fp = fopen(path, "w") ?: return false
     return try {
@@ -304,8 +303,8 @@ private fun cmdCapture(
     runAdb(listOf("shell", "am", "broadcast", "-a", "com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_ON", "-p", pkg), device)
     sleepMs(500)
 
-    val deviceArg = if (!device.isNullOrBlank()) "-s ${escapeShellArg(device)}" else ""
-    val captureCmd = "adb $deviceArg exec-out screencap -p > ${escapeShellArg(outputPath)}"
+    val deviceArg = if (!device.isNullOrBlank()) "-s ${CliPlatformUtils.escapeShellArg(device)}" else ""
+    val captureCmd = "adb $deviceArg exec-out screencap -p > ${CliPlatformUtils.escapeShellArg(outputPath)}"
     val status = system(captureCmd)
 
     if (status == 0) {

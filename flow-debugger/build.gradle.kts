@@ -15,6 +15,10 @@ kotlin {
         namespace = "com.jefferyforbes.flowdebugger"
         compileSdk = 35
         minSdk = 24
+        optimization {
+            consumerKeepRules.files("consumer-rules.pro")
+            consumerKeepRules.publish = true
+        }
         withHostTest {
             isIncludeAndroidResources = true
             isReturnDefaultValues = true

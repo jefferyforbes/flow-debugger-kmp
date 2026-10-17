@@ -9,10 +9,15 @@ object FlowDebugger {
         "com.jefferyforbes.flowdebugger.ui.lifecycle.FlowDebuggerLifecycleCallbacks"
 
     @Volatile
-    internal var isInitialized = true
+    internal var isInitialized = false
 
     @Volatile
     private var hasRegisteredCallbacks = false
+
+    internal fun resetForTesting() {
+        isInitialized = false
+        hasRegisteredCallbacks = false
+    }
 
     @JvmStatic
     @JvmOverloads

@@ -10,6 +10,7 @@ import android.graphics.RectF
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import kotlin.math.roundToInt
 
 class LayoutBoundsOverlayView(
     context: Context,
@@ -151,8 +152,8 @@ class LayoutBoundsOverlayView(
             val isLeaf = v !is ViewGroup || v.childCount == 0
             val isInteractive = LayoutAuditor.isInteractiveView(v)
             if (isLeaf || isInteractive) {
-                val widthDp = (v.width / density).toInt()
-                val heightDp = (v.height / density).toInt()
+                val widthDp = (v.width / density).roundToInt()
+                val heightDp = (v.height / density).roundToInt()
                 if (widthDp > 12 && heightDp > 10) {
                     val sizeLabel = "${widthDp}x${heightDp}dp"
                     drawBadge(canvas, sizeLabel, left + 2f, top + 2f, badgeBackgroundPaint)
@@ -166,7 +167,6 @@ class LayoutBoundsOverlayView(
 
             // 5. Draw Compose SemanticsNodes if hosted inside this view
             val composeNodes = LayoutAuditor.extractComposeNodes(v, rootLocation)
-                .filter { it.widthPx > 0f && it.heightPx > 0f }
             for (composeNode in composeNodes) {
                 val cLeft = composeNode.leftPx
                 val cTop = composeNode.topPx
@@ -174,8 +174,8 @@ class LayoutBoundsOverlayView(
                 val cBottom = cTop + composeNode.heightPx
                 canvas.drawRect(cLeft, cTop, cRight, cBottom, boundsPaint)
 
-                val cWidthDp = (composeNode.widthPx / density).toInt()
-                val cHeightDp = (composeNode.heightPx / density).toInt()
+                val cWidthDp = (composeNode.widthPx / density).roundToInt()
+                val cHeightDp = (composeNode.heightPx / density).roundToInt()
                 if (cWidthDp > 12 && cHeightDp > 10) {
                     val sizeLabel = "${cWidthDp}x${cHeightDp}dp"
                     drawBadge(canvas, sizeLabel, cLeft + 2f, cTop + 2f, badgeBackgroundPaint)
@@ -236,7 +236,7 @@ class LayoutBoundsOverlayView(
             if (verticalGap in 2f..(80f * density) && hasOrthogonalOverlap(left1, right1, left2, right2)) {
                 val midX = (overlapLeft + overlapRight) / 2f
                 canvas.drawLine(midX, bottom1, midX, top2, spacingLinePaint)
-                val gapDp = (verticalGap / density).toInt()
+                val gapDp = (verticalGap / density).roundToInt()
                 if (gapDp >= 2) {
                     val gapLabel = "${gapDp}dp"
                     val badgeY = bottom1 + (verticalGap / 2f) - (textPaint.textSize / 2f)
@@ -251,7 +251,7 @@ class LayoutBoundsOverlayView(
             if (horizontalGap in 2f..(80f * density) && hasOrthogonalOverlap(top1, bottom1, top2, bottom2)) {
                 val midY = (overlapTop + overlapBottom) / 2f
                 canvas.drawLine(right1, midY, left2, midY, spacingLinePaint)
-                val gapDp = (horizontalGap / density).toInt()
+                val gapDp = (horizontalGap / density).roundToInt()
                 if (gapDp >= 2) {
                     val gapLabel = "${gapDp}dp"
                     drawBadge(
@@ -271,23 +271,27 @@ class LayoutBoundsOverlayView(
         nodes: List<LayoutAuditor.ComposeNodeSnapshot>,
         density: Float
     ) {
-        val siblingsByParent = nodes.groupBy { it.parentNodeId }
-        for (siblings in siblingsByParent.values) {
-            for (i in 0 until siblings.size - 1) {
-                val n1 = siblings[i]
-                val n2 = siblings[i + 1]
-                drawGapIfOrthogonal(
-                    canvas = canvas,
-                    left1 = n1.leftPx,
-                    top1 = n1.topPx,
-                    right1 = n1.leftPx + n1.widthPx,
-                    bottom1 = n1.topPx + n1.heightPx,
-                    left2 = n2.leftPx,
-                    top2 = n2.topPx,
-                    right2 = n2.leftPx + n2.widthPx,
-                    bottom2 = n2.topPx + n2.heightPx,
-                    density = density
-                )
+        val size = nodes.size
+        for (i in 0 until size - 1) {
+            val n1 = nodes[i]
+            val parentId = n1.parentNodeId
+            for (j in i + 1 until size) {
+                val n2 = nodes[j]
+                if (n2.parentNodeId == parentId) {
+                    drawGapIfOrthogonal(
+                        canvas = canvas,
+                        left1 = n1.leftPx,
+                        top1 = n1.topPx,
+                        right1 = n1.leftPx + n1.widthPx,
+                        bottom1 = n1.topPx + n1.heightPx,
+                        left2 = n2.leftPx,
+                        top2 = n2.topPx,
+                        right2 = n2.leftPx + n2.widthPx,
+                        bottom2 = n2.topPx + n2.heightPx,
+                        density = density
+                    )
+                    break
+                }
             }
         }
     }
@@ -310,7 +314,7 @@ class LayoutBoundsOverlayView(
         if (verticalGap in 2f..(80f * density) && hasOrthogonalOverlap(left1, right1, left2, right2)) {
             val midX = (overlapLeft + overlapRight) / 2f
             canvas.drawLine(midX, bottom1, midX, top2, spacingLinePaint)
-            val gapDp = (verticalGap / density).toInt()
+            val gapDp = (verticalGap / density).roundToInt()
             if (gapDp >= 2) {
                 val gapLabel = "${gapDp}dp"
                 val badgeY = bottom1 + (verticalGap / 2f) - (textPaint.textSize / 2f)
@@ -324,7 +328,7 @@ class LayoutBoundsOverlayView(
         if (horizontalGap in 2f..(80f * density) && hasOrthogonalOverlap(top1, bottom1, top2, bottom2)) {
             val midY = (overlapTop + overlapBottom) / 2f
             canvas.drawLine(right1, midY, left2, midY, spacingLinePaint)
-            val gapDp = (horizontalGap / density).toInt()
+            val gapDp = (horizontalGap / density).roundToInt()
             if (gapDp >= 2) {
                 val gapLabel = "${gapDp}dp"
                 drawBadge(

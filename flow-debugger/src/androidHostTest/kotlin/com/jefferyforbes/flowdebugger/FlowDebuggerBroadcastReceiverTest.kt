@@ -11,12 +11,14 @@ import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.StepType
 import com.jefferyforbes.flowdebugger.receiver.FlowDebuggerBroadcastReceiver
 import com.jefferyforbes.flowdebugger.ui.lifecycle.FlowDebuggerLifecycleCallbacks
+import io.mockk.Ordering
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.slot
 import io.mockk.unmockkAll
 import io.mockk.verify
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.After
 import org.junit.Before
@@ -39,7 +41,7 @@ class FlowDebuggerBroadcastReceiverTest {
     @After
     fun tearDown() {
         unmockkAll()
-        FlowDebugger.isInitialized = true
+        FlowDebugger.resetForTesting()
         FlowDebuggerController.resetForTesting()
         PlatformDispatcher.clearActivityForTesting()
     }
@@ -225,5 +227,38 @@ class FlowDebuggerBroadcastReceiverTest {
         // 3. Transitioning to SecondHostActivity updates activeScreenName to "SecondHostActivity"
         callbacks.onActivityResumed(secondActivity)
         assertThat(FlowDebuggerController.activeScreenName.value).isEqualTo("SecondHostActivity")
+    }
+
+    @Test
+    fun `ACTION broadcast loads preset before executing action`() {
+        val context = mockk<Context>()
+        val appInfo = ApplicationInfo().apply {
+            flags = ApplicationInfo.FLAG_DEBUGGABLE
+        }
+        every { context.applicationInfo } returns appInfo
+
+        val testPreset = FlowDefinition(
+            id = "checkout_flow",
+            name = "Checkout Flow",
+            steps = listOf(FlowStep(name = "Step 1", type = StepType.ROUTE))
+        )
+        every { FlowDebuggerController.allPresets } returns MutableStateFlow(listOf(testPreset))
+        every { FlowDebuggerController.loadPreset(any()) } returns Unit
+        every { FlowDebuggerController.play() } returns Unit
+
+        val intent = mockk<Intent>()
+        every { intent.action } returns "com.jefferyforbes.flowdebugger.ACTION"
+        every { intent.getStringExtra("action") } returns "play"
+        every { intent.getStringExtra("preset") } returns "checkout_flow"
+        every { intent.hasExtra("touch_bounds") } returns false
+        every { intent.hasExtra("layout_bounds") } returns false
+        every { intent.getIntExtra("delay", -1) } returns -1
+
+        receiver.onReceive(context, intent)
+
+        verify(ordering = Ordering.ORDERED) {
+            FlowDebuggerController.loadPreset(match { it.id == "checkout_flow" })
+            FlowDebuggerController.play()
+        }
     }
 }
