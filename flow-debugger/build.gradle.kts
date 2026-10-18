@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "com.jefferyforbes.flowdebugger"
-version = "1.0.0"
+version = "1.0.1"
 
 kotlin {
     androidLibrary {
@@ -87,3 +87,32 @@ kotlin {
         }
     }
 }
+
+publishing {
+    publications.withType<MavenPublication> {
+        pom {
+            name.set("Flow Debugger")
+            description.set("Kotlin Multiplatform and Jetpack Compose runtime flow debugger, layout auditor, and accessibility inspector.")
+            url.set("https://github.com/jefferyforbes/flow-debugger-kmp")
+            licenses {
+                license {
+                    name.set("The Apache License, Version 2.0")
+                    url.set("http://www.apache.org/licenses/LICENSE-2.0.txt")
+                }
+            }
+            developers {
+                developer {
+                    id.set("jefferyforbes")
+                    name.set("Jeffery Forbes")
+                    email.set("jefferyforbes.1@outlook.com")
+                }
+            }
+            scm {
+                connection.set("scm:git:git://github.com/jefferyforbes/flow-debugger-kmp.git")
+                developerConnection.set("scm:git:ssh://github.com:jefferyforbes/flow-debugger-kmp.git")
+                url.set("https://github.com/jefferyforbes/flow-debugger-kmp")
+            }
+        }
+    }
+}
+
