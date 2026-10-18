@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "com.jefferyforbes.flowdebugger"
-version = "1.0.1"
+version = "1.0.2"
 
 kotlin {
     val isAarch64 = System.getProperty("os.arch") in listOf("aarch64", "arm64")
@@ -46,6 +46,14 @@ val installAuditLayoutBinary by tasks.registering(Copy::class) {
     val isWindows = org.gradle.internal.os.OperatingSystem.current().isWindows
     include("audit_layout.kexe", "audit_layout.exe")
     rename { if (isWindows) "audit_layout.exe" else "audit_layout" }
+    doLast {
+        if (org.gradle.internal.os.OperatingSystem.current().isMacOsX) {
+            val binaryFile = rootProject.file("tools/audit_layout")
+            if (binaryFile.exists()) {
+                ProcessBuilder("codesign", "-f", "-s", "-", binaryFile.absolutePath).inheritIO().start().waitFor()
+            }
+        }
+    }
 }
 
 val installFlowDebuggerBinary by tasks.registering(Copy::class) {
@@ -57,6 +65,14 @@ val installFlowDebuggerBinary by tasks.registering(Copy::class) {
     val isWindows = org.gradle.internal.os.OperatingSystem.current().isWindows
     include("audit_layout.kexe", "audit_layout.exe")
     rename { if (isWindows) "flow_debugger.exe" else "flow_debugger" }
+    doLast {
+        if (org.gradle.internal.os.OperatingSystem.current().isMacOsX) {
+            val binaryFile = rootProject.file("tools/flow_debugger")
+            if (binaryFile.exists()) {
+                ProcessBuilder("codesign", "-f", "-s", "-", binaryFile.absolutePath).inheritIO().start().waitFor()
+            }
+        }
+    }
 }
 
 tasks.named("assemble") {

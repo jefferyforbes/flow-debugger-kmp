@@ -153,5 +153,57 @@ class WindowCallbackWrapperTest {
         assertThat(wrapper.dispatchKeyEvent(escUp)).isTrue()
         verify(exactly = 0) { wrapped.dispatchKeyEvent(any()) }
     }
+
+    @Test
+    fun `ctrl m shortcut toggles drawer and consumes ACTION_UP`() {
+        assertThat(FlowDebuggerController.isOpen.value).isFalse()
+
+        val ctrlMDown = mockk<KeyEvent>()
+        every { ctrlMDown.action } returns KeyEvent.ACTION_DOWN
+        every { ctrlMDown.keyCode } returns KeyEvent.KEYCODE_M
+        every { ctrlMDown.isCtrlPressed } returns true
+        every { ctrlMDown.isMetaPressed } returns false
+        every { ctrlMDown.repeatCount } returns 0
+
+        val handledDown = wrapper.dispatchKeyEvent(ctrlMDown)
+        assertThat(handledDown).isTrue()
+        assertThat(FlowDebuggerController.isOpen.value).isTrue()
+
+        val ctrlMUp = mockk<KeyEvent>()
+        every { ctrlMUp.action } returns KeyEvent.ACTION_UP
+        every { ctrlMUp.keyCode } returns KeyEvent.KEYCODE_M
+        every { ctrlMUp.isCtrlPressed } returns true
+        every { ctrlMUp.isMetaPressed } returns false
+
+        val handledUp = wrapper.dispatchKeyEvent(ctrlMUp)
+        assertThat(handledUp).isTrue()
+        verify(exactly = 0) { wrapped.dispatchKeyEvent(any()) }
+    }
+
+    @Test
+    fun `meta m shortcut toggles drawer and consumes ACTION_UP`() {
+        assertThat(FlowDebuggerController.isOpen.value).isFalse()
+
+        val metaMDown = mockk<KeyEvent>()
+        every { metaMDown.action } returns KeyEvent.ACTION_DOWN
+        every { metaMDown.keyCode } returns KeyEvent.KEYCODE_M
+        every { metaMDown.isCtrlPressed } returns false
+        every { metaMDown.isMetaPressed } returns true
+        every { metaMDown.repeatCount } returns 0
+
+        val handledDown = wrapper.dispatchKeyEvent(metaMDown)
+        assertThat(handledDown).isTrue()
+        assertThat(FlowDebuggerController.isOpen.value).isTrue()
+
+        val metaMUp = mockk<KeyEvent>()
+        every { metaMUp.action } returns KeyEvent.ACTION_UP
+        every { metaMUp.keyCode } returns KeyEvent.KEYCODE_M
+        every { metaMUp.isCtrlPressed } returns false
+        every { metaMUp.isMetaPressed } returns true
+
+        val handledUp = wrapper.dispatchKeyEvent(metaMUp)
+        assertThat(handledUp).isTrue()
+        verify(exactly = 0) { wrapped.dispatchKeyEvent(any()) }
+    }
 }
 

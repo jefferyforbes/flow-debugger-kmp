@@ -94,4 +94,95 @@ class FlowDebuggerControllerTest {
         assertNotNull(FlowDebuggerController.lastError.value)
         assertTrue(FlowDebuggerController.lastError.value!!.contains("Fatal playback loop exception"))
     }
+
+    @Test
+    fun testLoadManifestJsonWithMatchingAppId() {
+        FlowDebuggerController.setTargetAppId("com.jefferyforbes.relay")
+
+        val relayManifest = """
+            {
+              "app_id": "com.jefferyforbes.relay",
+              "flows": [
+                {
+                  "id": "relay_journey",
+                  "name": "Relay Journey",
+                  "steps": [{"name": "Step 1", "type": "route", "target": "voice"}]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val accepted = FlowDebuggerController.loadManifestJson(relayManifest)
+        assertTrue(accepted)
+        assertEquals("relay_journey", FlowDebuggerController.activePreset.value.id)
+    }
+
+    @Test
+    fun testLoadManifestJsonRejectsMismatchedAppId() {
+        FlowDebuggerController.setTargetAppId("com.jefferyforbes.relay")
+
+        val initialPreset = FlowDebuggerController.activePreset.value
+
+        val reflectManifest = """
+            {
+              "app_id": "com.jefferyforbes.reflect",
+              "flows": [
+                {
+                  "id": "reflect_soap_journey",
+                  "name": "Reflect SOAP Journey",
+                  "steps": [{"name": "Step 1", "type": "route", "target": "SoapReview"}]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val accepted = FlowDebuggerController.loadManifestJson(reflectManifest, validateAppId = true)
+        assertFalse(accepted)
+        // Active preset must not be replaced with Reflect preset
+        assertEquals(initialPreset.id, FlowDebuggerController.activePreset.value.id)
+    }
+
+    @Test
+    fun testLoadManifestJsonAllowsBlankAppIdForCompatibility() {
+        FlowDebuggerController.setTargetAppId("com.jefferyforbes.relay")
+
+        val genericManifest = """
+            {
+              "app_id": "",
+              "flows": [
+                {
+                  "id": "generic_flow",
+                  "name": "Generic Flow",
+                  "steps": [{"name": "Generic Step", "type": "route", "target": "home"}]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val accepted = FlowDebuggerController.loadManifestJson(genericManifest, validateAppId = true)
+        assertTrue(accepted)
+        assertEquals("generic_flow", FlowDebuggerController.activePreset.value.id)
+    }
+
+    @Test
+    fun testLoadManifestJsonAllowsBypassValidation() {
+        FlowDebuggerController.setTargetAppId("com.jefferyforbes.relay")
+
+        val reflectManifest = """
+            {
+              "app_id": "com.jefferyforbes.reflect",
+              "flows": [
+                {
+                  "id": "forced_flow",
+                  "name": "Forced Flow",
+                  "steps": [{"name": "Step 1", "type": "route", "target": "forced"}]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val accepted = FlowDebuggerController.loadManifestJson(reflectManifest, validateAppId = false)
+        assertTrue(accepted)
+        assertEquals("forced_flow", FlowDebuggerController.activePreset.value.id)
+    }
 }

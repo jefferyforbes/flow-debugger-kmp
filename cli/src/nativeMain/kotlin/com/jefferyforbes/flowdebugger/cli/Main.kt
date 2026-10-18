@@ -51,11 +51,26 @@ private fun executeShellCommand(cmd: String): Pair<Int, String> {
     return Pair(exitCode, output.toString().trim())
 }
 
+private fun resolveTargetDevice(explicitDevice: String?): String? {
+    if (!explicitDevice.isNullOrBlank()) return explicitDevice
+
+    val envSerial = platform.posix.getenv("ANDROID_SERIAL")?.toKString()
+    if (!envSerial.isNullOrBlank()) return envSerial
+
+    val (code, out) = executeShellCommand("adb devices")
+    if (code == 0 && out.isNotBlank()) {
+        val serials = CliPlatformUtils.parseDeviceSerials(out)
+        return CliPlatformUtils.selectPreferredDevice(serials)
+    }
+    return null
+}
+
 private fun runAdb(args: List<String>, device: String? = null): Pair<Int, String> {
+    val targetDevice = resolveTargetDevice(device)
     val cmdParts = mutableListOf("adb")
-    if (!device.isNullOrBlank()) {
+    if (!targetDevice.isNullOrBlank()) {
         cmdParts.add("-s")
-        cmdParts.add(device)
+        cmdParts.add(targetDevice)
     }
     cmdParts.addAll(args)
     val cmdLine = cmdParts.joinToString(" ") { CliPlatformUtils.escapeShellArg(it) }
@@ -237,6 +252,10 @@ private fun cmdAudit(
                     val hDef = deficit?.get("height_deficit")?.jsonPrimitive?.intOrNull ?: 0
                     println(" [FAIL] ID: $id ($className)")
                     println("        Dimensions: ${w}x${h} dp  |  Deficit: W=${wDef}dp, H=${hDef}dp")
+                    val remediation = elem["suggested_remediation"]?.jsonPrimitive?.content
+                    if (!remediation.isNullOrBlank()) {
+                        println("        Remediation: $remediation")
+                    }
                 }
             }
             println("--------------------------------------------------------------------------------")
@@ -281,13 +300,11 @@ private fun cmdOverlay(
     val stateUpper = normalizedState.uppercase()
 
     if (normalizedType in listOf("bounds", "all")) {
-        val act = "com.jefferyforbes.flowdebugger.LAYOUT_BOUNDS_$stateUpper"
-        runAdb(listOf("shell", "am", "broadcast", "-a", act, "-p", pkg), device)
+        cmdBroadcast("LAYOUT_BOUNDS_$stateUpper", device, pkg)
     }
 
     if (normalizedType in listOf("touch", "all")) {
-        val act = "com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_$stateUpper"
-        runAdb(listOf("shell", "am", "broadcast", "-a", act, "-p", pkg), device)
+        cmdBroadcast("TOUCH_BOUNDS_$stateUpper", device, pkg)
     }
 
     println("[+] Overlay '$normalizedType' set to '$normalizedState' for $pkg.")
@@ -336,8 +353,8 @@ private fun cmdCapture(
         return 1
     }
 
-    runAdb(listOf("shell", "am", "broadcast", "-a", "com.jefferyforbes.flowdebugger.LAYOUT_BOUNDS_ON", "-p", pkg), device)
-    runAdb(listOf("shell", "am", "broadcast", "-a", "com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_ON", "-p", pkg), device)
+    cmdBroadcast("LAYOUT_BOUNDS_ON", device, pkg)
+    cmdBroadcast("TOUCH_BOUNDS_ON", device, pkg)
     sleepMs(500)
 
     val tempDevicePath = "/sdcard/flow_debugger_capture.png"
@@ -357,8 +374,8 @@ private fun cmdCapture(
     }
 
     if (!keepOverlays) {
-        runAdb(listOf("shell", "am", "broadcast", "-a", "com.jefferyforbes.flowdebugger.LAYOUT_BOUNDS_OFF", "-p", pkg), device)
-        runAdb(listOf("shell", "am", "broadcast", "-a", "com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_OFF", "-p", pkg), device)
+        cmdBroadcast("LAYOUT_BOUNDS_OFF", device, pkg)
+        cmdBroadcast("TOUCH_BOUNDS_OFF", device, pkg)
     }
 
     return status
@@ -387,17 +404,20 @@ private fun cmdPush(
         return 1
     }
 
-    val (pushCode, pushOut) = runAdb(listOf("push", filePath, DEFAULT_DEVICE_HOT_RELOAD_PATH), device)
+    val packageSpecificPath = "/data/local/tmp/flows_${pkg}.json"
+    val (pushCode, pushOut) = runAdb(listOf("push", filePath, packageSpecificPath), device)
     if (pushCode != 0) {
         printError("[-] Error: Failed to push manifest '$filePath' to device: $pushOut")
         return 1
     }
+    // Also push to default path for backwards compatibility
+    runAdb(listOf("push", filePath, DEFAULT_DEVICE_HOT_RELOAD_PATH), device)
 
     return cmdBroadcast(
         actionName = "HOT_RELOAD",
         device = device,
         explicitPackage = pkg,
-        extraArgs = emptyList(),
+        extraArgs = listOf("--es", "file", packageSpecificPath),
         successMessage = "[+] Successfully pushed manifest '$filePath' to $pkg."
     )
 }
@@ -531,7 +551,7 @@ private fun printUsage() {
 fun main(args: Array<String>) {
     val rawArgs = args.toList()
     if (rawArgs.contains("-v") || rawArgs.contains("--version")) {
-        println("audit_layout 1.0.1")
+        println("audit_layout 1.0.2")
         exitProcess(0)
     }
 

@@ -34,6 +34,9 @@ object LayoutAuditor {
     }
 
     internal fun isInteractiveView(view: View): Boolean {
+        if (isComposeView(view.javaClass)) {
+            return false
+        }
         return view.isClickable ||
             view.isLongClickable ||
             view.isFocusable ||
@@ -263,6 +266,16 @@ object LayoutAuditor {
             null
         }
 
+        val remediation = if (!passes) {
+            if (className.startsWith("ComposeSemanticsNode") || className.contains("Compose")) {
+                "Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)"
+            } else {
+                "android:minWidth=\"48dp\" android:minHeight=\"48dp\""
+            }
+        } else {
+            null
+        }
+
         interactiveList.add(
             TouchTargetViolation(
                 id = entryName,
@@ -270,7 +283,8 @@ object LayoutAuditor {
                 widthDp = widthDp,
                 heightDp = heightDp,
                 passes48dp = passes,
-                deficitDp = deficit
+                deficitDp = deficit,
+                suggestedRemediation = remediation
             )
         )
         return !passes

@@ -452,7 +452,7 @@ class FlowDebuggerBroadcastReceiverTest {
         every { context.applicationInfo } returns appInfo
 
         mockkObject(FlowDebuggerController)
-        every { FlowDebuggerController.loadManifestJson(any()) } returns Unit
+        every { FlowDebuggerController.loadManifestJson(any(), any()) } returns true
 
         val directJson = """{"flows":[{"id":"direct_flow","name":"Direct","steps":[]}]}"""
         val intent = mockk<Intent>()
@@ -463,7 +463,7 @@ class FlowDebuggerBroadcastReceiverTest {
 
         receiver.onReceive(context, intent)
 
-        verify(exactly = 1) { FlowDebuggerController.loadManifestJson(directJson) }
+        verify(exactly = 1) { FlowDebuggerController.loadManifestJson(directJson, validateAppId = true) }
     }
 
     @Test
@@ -475,7 +475,7 @@ class FlowDebuggerBroadcastReceiverTest {
         every { context.applicationInfo } returns appInfo
 
         mockkObject(FlowDebuggerController)
-        every { FlowDebuggerController.loadManifestJson(any()) } returns Unit
+        every { FlowDebuggerController.loadManifestJson(any(), any()) } returns true
         every { FlowDebuggerController.allPresets } returns MutableStateFlow(emptyList())
         every { FlowDebuggerController.toggle() } returns Unit
 
@@ -493,7 +493,7 @@ class FlowDebuggerBroadcastReceiverTest {
         receiver.onReceive(context, intent)
 
         verify(ordering = Ordering.ORDERED) {
-            FlowDebuggerController.loadManifestJson(directJson)
+            FlowDebuggerController.loadManifestJson(directJson, validateAppId = true)
             FlowDebuggerController.toggle()
         }
     }

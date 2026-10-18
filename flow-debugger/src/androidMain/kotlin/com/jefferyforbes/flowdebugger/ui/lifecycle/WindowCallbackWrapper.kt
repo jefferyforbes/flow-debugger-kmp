@@ -31,7 +31,8 @@ internal class WindowCallbackWrapper(
         val isF12 = event.keyCode == KeyEvent.KEYCODE_F12
         val isF2 = event.keyCode == KeyEvent.KEYCODE_F2
         val isCtrlD = event.keyCode == KeyEvent.KEYCODE_D && (event.isCtrlPressed || event.isMetaPressed)
-        val isShortcutKey = isMenuKey || isF12 || isF2 || isCtrlD
+        val isCtrlM = event.keyCode == KeyEvent.KEYCODE_M && (event.isCtrlPressed || event.isMetaPressed)
+        val isShortcutKey = isMenuKey || isF12 || isF2 || isCtrlD || isCtrlM
 
         when (event.action) {
             KeyEvent.ACTION_DOWN -> {
