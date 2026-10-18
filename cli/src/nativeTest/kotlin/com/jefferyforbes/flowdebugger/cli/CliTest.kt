@@ -67,4 +67,10 @@ class CliTest {
         assertEquals(null, CliPlatformUtils.extractLastJsonPayload("{ unmatched opening"))
         assertEquals(null, CliPlatformUtils.extractLastJsonPayload("unmatched closing }"))
     }
+
+    @Test
+    fun testExtractLastJsonPayloadWithEscapedQuotesAndBracesInStrings() {
+        val input = "Log: {\"message\": \"Closing brace } inside string \\\"with quote\\\"\", \"count\": 1}"
+        assertEquals("{\"message\": \"Closing brace } inside string \\\"with quote\\\"\", \"count\": 1}", CliPlatformUtils.extractLastJsonPayload(input))
+    }
 }
