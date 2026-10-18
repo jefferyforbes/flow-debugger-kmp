@@ -39,16 +39,19 @@ import androidx.compose.material.Button
 import androidx.compose.material.ButtonDefaults
 import androidx.compose.material.Card
 import androidx.compose.material.Divider
+import androidx.compose.material.OutlinedTextField
 import androidx.compose.material.ScrollableTabRow
 import androidx.compose.material.Tab
 import androidx.compose.material.TabRowDefaults
 import androidx.compose.material.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material.Text
+import androidx.compose.material.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,6 +69,7 @@ private val BrandBlue = Color(0xFF00539F)
 private val BrandRed = Color(0xFFEE1C2E)
 private val BrandGreen = Color(0xFF00A859)
 private val DarkText = Color(0xFF1E293B)
+private val SubtitleText = Color(0xFF64748B)
 private val GrayBg = Color(0xFFF8FAFC)
 private val BorderColor = Color(0xFFE2E8F0)
 private val ScrimColor = Color(0x52000000)
@@ -153,7 +157,7 @@ private fun FlowDebuggerDrawer(
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var activeTab by remember { mutableStateOf(DebuggerTab.PLAYER) }
+    var activeTab by rememberSaveable { mutableStateOf(DebuggerTab.PLAYER) }
 
     Box(
         modifier = modifier
@@ -254,10 +258,68 @@ private fun FlowDebuggerDrawer(
                     .weight(1f)
                     .windowInsetsPadding(WindowInsets.navigationBars)
             ) {
-                when (activeTab) {
-                    DebuggerTab.PLAYER -> PlayerTabContent()
-                    DebuggerTab.PRESETS -> PresetsTabContent()
-                    DebuggerTab.INSPECTOR -> InspectorTabContent()
+                Column(modifier = Modifier.fillMaxSize()) {
+                    val lastError by FlowDebuggerController.lastError.collectAsState()
+                    if (!lastError.isNullOrBlank()) {
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                                .testTag("flow_debugger_error_banner"),
+                            backgroundColor = BrandRed.copy(alpha = 0.08f),
+                            shape = RoundedCornerShape(8.dp),
+                            elevation = 0.dp
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(
+                                        width = 1.dp,
+                                        color = BrandRed.copy(alpha = 0.4f),
+                                        shape = RoundedCornerShape(8.dp)
+                                    )
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Flow Execution Error",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = BrandRed
+                                    )
+                                    Text(
+                                        text = lastError.orEmpty(),
+                                        fontSize = 10.sp,
+                                        color = DarkText,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                        .clickable { FlowDebuggerController.clearError() },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "Dismiss",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = BrandBlue
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                        when (activeTab) {
+                            DebuggerTab.PLAYER -> PlayerTabContent()
+                            DebuggerTab.PRESETS -> PresetsTabContent()
+                            DebuggerTab.INSPECTOR -> InspectorTabContent()
+                        }
+                    }
                 }
             }
         }
@@ -300,7 +362,7 @@ private fun PlayerTabContent() {
                     Text(
                         text = stepProgressText,
                         fontSize = 12.sp,
-                        color = Color.Gray
+                        color = SubtitleText
                     )
                 }
             }
@@ -359,6 +421,7 @@ private fun PlayerTabContent() {
 
         // Delay selector
         item {
+            val isUserOverride by FlowDebuggerController.isUserDelayOverride.collectAsState()
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -402,8 +465,34 @@ private fun PlayerTabContent() {
                     )
                 }
 
+                // Default delay chip
+                val isDefaultSelected = !isUserOverride
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .background(
+                            color = if (isDefaultSelected) BrandBlue else Color.White,
+                            shape = RoundedCornerShape(4.dp)
+                        )
+                        .border(
+                            width = 1.dp,
+                            color = if (isDefaultSelected) BrandBlue else BorderColor,
+                            shape = RoundedCornerShape(4.dp)
+                        )
+                        .clickable { FlowDebuggerController.resetDelayToDefault() }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Default",
+                        fontSize = 11.sp,
+                        color = if (isDefaultSelected) Color.White else DarkText,
+                        fontWeight = if (isDefaultSelected) FontWeight.Bold else FontWeight.Normal
+                    )
+                }
+
                 listOf(1, 2, 3, 5, 10).forEach { sec ->
-                    val isSelected = sec == delaySeconds
+                    val isSelected = isUserOverride && sec == delaySeconds
                     Box(
                         modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
@@ -468,7 +557,7 @@ private fun PlayerTabContent() {
                     Text(
                         text = "${step.type} • ${step.target.substringAfterLast('.')}",
                         fontSize = 10.sp,
-                        color = Color.Gray
+                        color = SubtitleText
                     )
                 }
             }
@@ -480,6 +569,19 @@ private fun PlayerTabContent() {
 private fun PresetsTabContent() {
     val allPresets by FlowDebuggerController.allPresets.collectAsState()
     val activePreset by FlowDebuggerController.activePreset.collectAsState()
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+
+    val filteredPresets = remember(allPresets, searchQuery) {
+        if (searchQuery.isBlank()) {
+            allPresets
+        } else {
+            allPresets.filter {
+                it.name.contains(searchQuery, ignoreCase = true) ||
+                    it.id.contains(searchQuery, ignoreCase = true) ||
+                    it.description.contains(searchQuery, ignoreCase = true)
+            }
+        }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -487,8 +589,44 @@ private fun PresetsTabContent() {
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        item {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("flow_debugger_presets_search"),
+                placeholder = {
+                    Text(
+                        text = "Search presets...",
+                        fontSize = 12.sp,
+                        color = SubtitleText
+                    )
+                },
+                singleLine = true,
+                colors = TextFieldDefaults.outlinedTextFieldColors(
+                    backgroundColor = Color.White,
+                    focusedBorderColor = BrandBlue,
+                    unfocusedBorderColor = BorderColor,
+                    cursorColor = BrandBlue
+                )
+            )
+        }
+
+        if (filteredPresets.isEmpty()) {
+            item {
+                Text(
+                    text = "No presets found matching '$searchQuery'",
+                    fontSize = 12.sp,
+                    color = SubtitleText,
+                    modifier = Modifier.padding(vertical = 12.dp)
+                )
+            }
+        }
+
         itemsIndexed(
-            items = allPresets,
+            items = filteredPresets,
             key = { _, preset -> preset.id }
         ) { _, preset ->
             val isSelected = preset.id == activePreset.id
@@ -517,7 +655,7 @@ private fun PresetsTabContent() {
                         Text(
                             text = preset.description,
                             fontSize = 11.sp,
-                            color = Color.Gray
+                            color = SubtitleText
                         )
                     }
                 }
@@ -569,7 +707,7 @@ private fun InspectorTabContent() {
                     Text(
                         text = "Green: >=48dp | Red: <48dp",
                         fontSize = 11.sp,
-                        color = Color.Gray
+                        color = SubtitleText
                     )
                 }
 
@@ -612,7 +750,7 @@ private fun InspectorTabContent() {
                     Text(
                         text = "Cyan bounds, blue padding, orange spacing",
                         fontSize = 11.sp,
-                        color = Color.Gray
+                        color = SubtitleText
                     )
                 }
 
@@ -655,7 +793,7 @@ private fun InspectorTabContent() {
                     Text(
                         text = "Dumps hierarchy and checks violations",
                         fontSize = 11.sp,
-                        color = Color.Gray
+                        color = SubtitleText
                     )
                 }
 
@@ -720,7 +858,7 @@ private fun InspectorTabContent() {
                     Text(
                         text = "Views: ${report.totalViewsInspected} | Interactive: ${report.totalInteractiveElements} | Screen: ${report.screenWidthDp}x${report.screenHeightDp}dp",
                         fontSize = 11.sp,
-                        color = Color.Gray
+                        color = SubtitleText
                     )
 
                     val failingElements = report.interactiveElements.filter { !it.passes48dp }
