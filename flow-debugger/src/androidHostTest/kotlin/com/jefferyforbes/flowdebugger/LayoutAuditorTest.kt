@@ -795,4 +795,66 @@ class LayoutAuditorTest {
         assertThat(LayoutAuditor.isComposeView(View::class.java)).isFalse()
         assertThat(LayoutAuditor.isComposeView(ViewGroup::class.java)).isFalse()
     }
+
+    @Test
+    fun `audit skips zero dimension views avoiding false positive touch target violations`() {
+        val activity = mockk<Activity>()
+        val window = mockk<Window>()
+        val decorView = mockk<ViewGroup>()
+        val resources = mockk<Resources>()
+        val displayMetrics = DisplayMetrics().apply {
+            density = 2f
+            widthPixels = 720
+            heightPixels = 1280
+        }
+
+        every { activity.window } returns window
+        every { window.decorView } returns decorView
+        every { activity.resources } returns resources
+        every { activity.filesDir } returns null
+        every { activity.getExternalFilesDir(null) } returns null
+        every { resources.displayMetrics } returns displayMetrics
+
+        every { decorView.isShown } returns true
+        every { decorView.tag } returns null
+        every { decorView.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+        every { decorView.width } returns 720
+        every { decorView.height } returns 1280
+        every { decorView.id } returns 0
+        every { decorView.isClickable } returns false
+        every { decorView.isLongClickable } returns false
+        every { decorView.isFocusable } returns false
+        every { decorView.hasOnClickListeners() } returns false
+        every { decorView.paddingLeft } returns 0
+        every { decorView.paddingTop } returns 0
+        every { decorView.paddingRight } returns 0
+        every { decorView.paddingBottom } returns 0
+        every { decorView.layoutParams } returns null
+
+        // Subview with 0x0 dimension (unmeasured / stub)
+        val zeroView = mockk<View>()
+        every { zeroView.isShown } returns true
+        every { zeroView.tag } returns null
+        every { zeroView.id } returns 999
+        every { zeroView.isClickable } returns true
+        every { zeroView.isLongClickable } returns false
+        every { zeroView.isFocusable } returns false
+        every { zeroView.hasOnClickListeners() } returns false
+        every { zeroView.width } returns 0
+        every { zeroView.height } returns 0
+
+        every { decorView.childCount } returns 1
+        every { decorView.getChildAt(0) } returns zeroView
+
+        val jsonResult = LayoutAuditor.audit(activity)
+        val json = JSONObject(jsonResult)
+
+        // 0x0 view must be ignored, avoiding false positive touch target violations
+        assertThat(json.getInt("touch_target_violations_count")).isEqualTo(0)
+        assertThat(json.getInt("total_interactive_elements")).isEqualTo(0)
+    }
 }

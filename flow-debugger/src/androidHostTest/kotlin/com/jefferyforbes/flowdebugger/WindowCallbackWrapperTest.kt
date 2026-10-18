@@ -48,33 +48,67 @@ class WindowCallbackWrapperTest {
     }
 
     @Test
-    fun `back press closes drawer when open`() {
+    fun `back press closes drawer when open and consumes ACTION_UP`() {
         FlowDebuggerController.open()
         assertThat(FlowDebuggerController.isOpen.value).isTrue()
 
-        val backEvent = mockk<KeyEvent>()
-        every { backEvent.action } returns KeyEvent.ACTION_DOWN
-        every { backEvent.keyCode } returns KeyEvent.KEYCODE_BACK
+        val backDown = mockk<KeyEvent>()
+        every { backDown.action } returns KeyEvent.ACTION_DOWN
+        every { backDown.keyCode } returns KeyEvent.KEYCODE_BACK
 
-        val handled = wrapper.dispatchKeyEvent(backEvent)
-
-        assertThat(handled).isTrue()
+        val handledDown = wrapper.dispatchKeyEvent(backDown)
+        assertThat(handledDown).isTrue()
         assertThat(FlowDebuggerController.isOpen.value).isFalse()
+
+        val backUp = mockk<KeyEvent>()
+        every { backUp.action } returns KeyEvent.ACTION_UP
+        every { backUp.keyCode } returns KeyEvent.KEYCODE_BACK
+
+        val handledUp = wrapper.dispatchKeyEvent(backUp)
+        assertThat(handledUp).isTrue()
         verify(exactly = 0) { wrapped.dispatchKeyEvent(any()) }
     }
 
     @Test
-    fun `menu shortcut toggles drawer`() {
+    fun `escape press closes drawer when open and consumes ACTION_UP`() {
+        FlowDebuggerController.open()
+        assertThat(FlowDebuggerController.isOpen.value).isTrue()
+
+        val escDown = mockk<KeyEvent>()
+        every { escDown.action } returns KeyEvent.ACTION_DOWN
+        every { escDown.keyCode } returns KeyEvent.KEYCODE_ESCAPE
+
+        val handledDown = wrapper.dispatchKeyEvent(escDown)
+        assertThat(handledDown).isTrue()
         assertThat(FlowDebuggerController.isOpen.value).isFalse()
 
-        val menuEvent = mockk<KeyEvent>()
-        every { menuEvent.action } returns KeyEvent.ACTION_DOWN
-        every { menuEvent.keyCode } returns KeyEvent.KEYCODE_MENU
+        val escUp = mockk<KeyEvent>()
+        every { escUp.action } returns KeyEvent.ACTION_UP
+        every { escUp.keyCode } returns KeyEvent.KEYCODE_ESCAPE
 
-        val handled = wrapper.dispatchKeyEvent(menuEvent)
+        val handledUp = wrapper.dispatchKeyEvent(escUp)
+        assertThat(handledUp).isTrue()
+        verify(exactly = 0) { wrapped.dispatchKeyEvent(any()) }
+    }
 
-        assertThat(handled).isTrue()
+    @Test
+    fun `menu shortcut toggles drawer and consumes ACTION_UP`() {
+        assertThat(FlowDebuggerController.isOpen.value).isFalse()
+
+        val menuDown = mockk<KeyEvent>()
+        every { menuDown.action } returns KeyEvent.ACTION_DOWN
+        every { menuDown.keyCode } returns KeyEvent.KEYCODE_MENU
+
+        val handledDown = wrapper.dispatchKeyEvent(menuDown)
+        assertThat(handledDown).isTrue()
         assertThat(FlowDebuggerController.isOpen.value).isTrue()
+
+        val menuUp = mockk<KeyEvent>()
+        every { menuUp.action } returns KeyEvent.ACTION_UP
+        every { menuUp.keyCode } returns KeyEvent.KEYCODE_MENU
+
+        val handledUp = wrapper.dispatchKeyEvent(menuUp)
+        assertThat(handledUp).isTrue()
         verify(exactly = 0) { wrapped.dispatchKeyEvent(any()) }
     }
 
@@ -90,4 +124,34 @@ class WindowCallbackWrapperTest {
 
         verify(exactly = 1) { wrapped.dispatchKeyEvent(event) }
     }
+
+    @Test
+    fun `repeated key events while consuming are consumed without double trigger`() {
+        FlowDebuggerController.open()
+        assertThat(FlowDebuggerController.isOpen.value).isTrue()
+
+        val escDown1 = mockk<KeyEvent>()
+        every { escDown1.action } returns KeyEvent.ACTION_DOWN
+        every { escDown1.keyCode } returns KeyEvent.KEYCODE_ESCAPE
+        every { escDown1.repeatCount } returns 0
+
+        assertThat(wrapper.dispatchKeyEvent(escDown1)).isTrue()
+        assertThat(FlowDebuggerController.isOpen.value).isFalse()
+
+        val escDown2 = mockk<KeyEvent>()
+        every { escDown2.action } returns KeyEvent.ACTION_DOWN
+        every { escDown2.keyCode } returns KeyEvent.KEYCODE_ESCAPE
+        every { escDown2.repeatCount } returns 1
+
+        assertThat(wrapper.dispatchKeyEvent(escDown2)).isTrue()
+        assertThat(FlowDebuggerController.isOpen.value).isFalse()
+
+        val escUp = mockk<KeyEvent>()
+        every { escUp.action } returns KeyEvent.ACTION_UP
+        every { escUp.keyCode } returns KeyEvent.KEYCODE_ESCAPE
+
+        assertThat(wrapper.dispatchKeyEvent(escUp)).isTrue()
+        verify(exactly = 0) { wrapped.dispatchKeyEvent(any()) }
+    }
 }
+

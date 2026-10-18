@@ -40,8 +40,8 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
     private val effectiveSdkInt: Int
         get() = sdkIntOverride ?: Build.VERSION.SDK_INT
 
-    private val supervisorJob = SupervisorJob()
-    private val ioScope = CoroutineScope(supervisorJob + Dispatchers.IO)
+    private var supervisorJob = SupervisorJob()
+    private var ioScope = CoroutineScope(supervisorJob + Dispatchers.IO)
     private var observerJob: Job? = null
     private var backJob: Job? = null
     private var activeActivityClass: String? = null
@@ -124,8 +124,11 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
             null
         } ?: return
 
-        var touchTargetOverlay =
-            decorView.findViewWithTag<TouchTargetOverlayView>(TAG_TOUCH_TARGET_OVERLAY)
+        var touchTargetOverlay: TouchTargetOverlayView? = try {
+            decorView.findViewWithTag(TAG_TOUCH_TARGET_OVERLAY) as? TouchTargetOverlayView
+        } catch (_: Throwable) {
+            null
+        }
         if (touchTargetOverlay == null) {
             try {
                 touchTargetOverlay = TouchTargetOverlayView(activity, activity).apply {
@@ -145,8 +148,11 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
             }
         }
 
-        var layoutBoundsOverlay =
-            decorView.findViewWithTag<LayoutBoundsOverlayView>(TAG_LAYOUT_BOUNDS_OVERLAY)
+        var layoutBoundsOverlay: LayoutBoundsOverlayView? = try {
+            decorView.findViewWithTag(TAG_LAYOUT_BOUNDS_OVERLAY) as? LayoutBoundsOverlayView
+        } catch (_: Throwable) {
+            null
+        }
         if (layoutBoundsOverlay == null) {
             try {
                 layoutBoundsOverlay = LayoutBoundsOverlayView(activity, activity).apply {
@@ -188,18 +194,28 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
             }
         }
 
+        val targetOverlay = touchTargetOverlay
+        val boundsOverlay = layoutBoundsOverlay
         observerJob?.cancel()
         observerJob = CoroutineScope(supervisorJob + Dispatchers.Main.immediate).launch {
             launch {
                 FlowDebuggerController.isTouchTargetOverlayEnabled.collect { isEnabled ->
-                    touchTargetOverlay?.visibility = if (isEnabled) View.VISIBLE else View.GONE
-                    touchTargetOverlay?.invalidate()
+                    try {
+                        targetOverlay?.visibility = if (isEnabled) View.VISIBLE else View.GONE
+                        targetOverlay?.invalidate()
+                    } catch (_: Throwable) {
+                        // Best effort
+                    }
                 }
             }
             launch {
                 FlowDebuggerController.isLayoutBoundsEnabled.collect { isEnabled ->
-                    layoutBoundsOverlay?.visibility = if (isEnabled) View.VISIBLE else View.GONE
-                    layoutBoundsOverlay?.invalidate()
+                    try {
+                        boundsOverlay?.visibility = if (isEnabled) View.VISIBLE else View.GONE
+                        boundsOverlay?.invalidate()
+                    } catch (_: Throwable) {
+                        // Best effort
+                    }
                 }
             }
         }
@@ -255,6 +271,8 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
         observerJob?.cancel()
         observerJob = null
         supervisorJob.cancel()
+        supervisorJob = SupervisorJob()
+        ioScope = CoroutineScope(supervisorJob + Dispatchers.IO)
     }
 
     private class Api33BackCallbackHelper(

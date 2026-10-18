@@ -18,7 +18,7 @@ object FlowDebugger {
     @Volatile
     private var hasRegisteredCallbacks = false
 
-    internal fun resetForTesting() {
+    fun resetForTesting() {
         isInitialized = false
         isEnabledInRelease = false
         hasRegisteredCallbacks = false

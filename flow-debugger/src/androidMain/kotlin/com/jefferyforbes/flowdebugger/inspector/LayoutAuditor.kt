@@ -63,12 +63,14 @@ object LayoutAuditor {
         val location = IntArray(2)
 
         for (v in allViews) {
+            if (v.width <= 0 || v.height <= 0) continue
             v.getLocationInWindow(location)
 
             val leftDp = ((location[0] - rootLocation[0]) / density).roundToInt()
             val topDp = ((location[1] - rootLocation[1]) / density).roundToInt()
             val widthDp = (v.width / density).roundToInt()
             val heightDp = (v.height / density).roundToInt()
+            if (widthDp <= 0 || heightDp <= 0) continue
 
             val entryName = getViewIdName(v)
             val className = v.javaClass.simpleName.ifEmpty { "View" }
@@ -201,9 +203,15 @@ object LayoutAuditor {
             }
 
             try {
-                File(AUDIT_FILE_PATH).writeText(jsonString)
+                val tmpFile = File(AUDIT_FILE_PATH)
+                val parent = tmpFile.parentFile
+                val canWriteToTmp = (parent != null && parent.exists() && parent.canWrite()) ||
+                    (tmpFile.exists() && tmpFile.canWrite())
+                if (canWriteToTmp) {
+                    tmpFile.writeText(jsonString)
+                }
             } catch (_: Throwable) {
-                // Best effort file write on device
+                // Best effort file write on device; inaccessible on non-rooted Android 10+
             }
         }.apply {
             isDaemon = true

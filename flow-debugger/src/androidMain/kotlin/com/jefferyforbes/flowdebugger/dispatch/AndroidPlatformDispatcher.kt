@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.util.Log
+import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.StepType
@@ -68,6 +69,7 @@ actual object PlatformDispatcher {
                 }
             }
             StepType.ROUTE -> {
+                if (FlowDebuggerController.hasStepDispatchedListener()) return
                 try {
                     val intent = Intent("com.jefferyforbes.flowdebugger.NAVIGATE_ROUTE").apply {
                         setPackage(activity.packageName)

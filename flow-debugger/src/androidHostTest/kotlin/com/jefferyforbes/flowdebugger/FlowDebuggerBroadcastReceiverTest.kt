@@ -442,4 +442,68 @@ class FlowDebuggerBroadcastReceiverTest {
         assertThat(dispatchedSteps).hasSize(1)
         assertThat(dispatchedSteps[0].name).isEqualTo("Step 0")
     }
+
+    @Test
+    fun `HOT_RELOAD broadcast loads manifest directly from manifest or json extra without disk read`() {
+        val context = mockk<Context>()
+        val appInfo = ApplicationInfo().apply {
+            flags = ApplicationInfo.FLAG_DEBUGGABLE
+        }
+        every { context.applicationInfo } returns appInfo
+
+        mockkObject(FlowDebuggerController)
+        every { FlowDebuggerController.loadManifestJson(any()) } returns Unit
+
+        val directJson = """{"flows":[{"id":"direct_flow","name":"Direct","steps":[]}]}"""
+        val intent = mockk<Intent>()
+        every { intent.action } returns "com.jefferyforbes.flowdebugger.HOT_RELOAD"
+        every { intent.getStringExtra("manifest") } returns directJson
+        every { intent.getStringExtra("json") } returns null
+        every { intent.getStringExtra("file") } returns null
+
+        receiver.onReceive(context, intent)
+
+        verify(exactly = 1) { FlowDebuggerController.loadManifestJson(directJson) }
+    }
+
+    @Test
+    fun `ACTION broadcast loads manifest directly from json extra before applying actions`() {
+        val context = mockk<Context>()
+        val appInfo = ApplicationInfo().apply {
+            flags = ApplicationInfo.FLAG_DEBUGGABLE
+        }
+        every { context.applicationInfo } returns appInfo
+
+        mockkObject(FlowDebuggerController)
+        every { FlowDebuggerController.loadManifestJson(any()) } returns Unit
+        every { FlowDebuggerController.allPresets } returns MutableStateFlow(emptyList())
+        every { FlowDebuggerController.toggle() } returns Unit
+
+        val directJson = """{"flows":[{"id":"action_flow","name":"Action Flow","steps":[]}]}"""
+        val intent = mockk<Intent>()
+        every { intent.action } returns "com.jefferyforbes.flowdebugger.ACTION"
+        every { intent.getStringExtra("manifest") } returns null
+        every { intent.getStringExtra("json") } returns directJson
+        every { intent.getStringExtra("action") } returns "toggle"
+        every { intent.getStringExtra("preset") } returns null
+        every { intent.hasExtra("touch_bounds") } returns false
+        every { intent.hasExtra("layout_bounds") } returns false
+        every { intent.getIntExtra("delay", -1) } returns -1
+
+        receiver.onReceive(context, intent)
+
+        verify(ordering = Ordering.ORDERED) {
+            FlowDebuggerController.loadManifestJson(directJson)
+            FlowDebuggerController.toggle()
+        }
+    }
+
+    @Test
+    fun `STATUS broadcast builds and formats status JSON from controller state`() {
+        val statusJson = FlowDebuggerBroadcastReceiver.buildStatusJson()
+        assertThat(statusJson).contains("\"isOpen\":")
+        assertThat(statusJson).contains("\"playbackState\":")
+        assertThat(statusJson).contains("\"activePreset\":")
+        assertThat(statusJson).contains("\"delaySeconds\":")
+    }
 }
