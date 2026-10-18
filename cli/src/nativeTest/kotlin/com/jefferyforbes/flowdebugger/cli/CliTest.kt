@@ -112,4 +112,36 @@ class CliTest {
         val parsed = CliPlatformUtils.parseLogcatAuditOutput(logcat)
         assertEquals(expected, parsed)
     }
+
+    @Test
+    fun testParseDeviceSerialsFiltersOnlyOnlineDevices() {
+        val output = """
+            List of devices attached
+            adb-5B240DLCQ0010G-vWITiF._adb-tls-connect._tcp	device
+            emulator-5554	device
+            offline-device	offline
+            unauthorized-device	unauthorized
+        """.trimIndent()
+
+        val serials = CliPlatformUtils.parseDeviceSerials(output)
+        assertEquals(listOf("adb-5B240DLCQ0010G-vWITiF._adb-tls-connect._tcp", "emulator-5554"), serials)
+    }
+
+    @Test
+    fun testSelectPreferredDevicePrioritizesEmulatorWhenMultipleAttached() {
+        val devices = listOf("adb-5B240DLCQ0010G-vWITiF._adb-tls-connect._tcp", "emulator-5554")
+        val selected = CliPlatformUtils.selectPreferredDevice(devices)
+        assertEquals("emulator-5554", selected)
+    }
+
+    @Test
+    fun testSelectPreferredDeviceReturnsSingleDevice() {
+        val devices = listOf("single-phone-serial")
+        assertEquals("single-phone-serial", CliPlatformUtils.selectPreferredDevice(devices))
+    }
+
+    @Test
+    fun testSelectPreferredDeviceReturnsNullOnEmpty() {
+        assertEquals(null, CliPlatformUtils.selectPreferredDevice(emptyList()))
+    }
 }

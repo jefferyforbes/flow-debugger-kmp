@@ -80,4 +80,16 @@ internal object CliPlatformUtils {
         val rawJson = lines.joinToString("\n").trim()
         return extractLastJsonPayload(rawJson)
     }
+
+    fun parseDeviceSerials(adbDevicesOutput: String): List<String> {
+        val lines = adbDevicesOutput.lines().drop(1).map { it.trim() }.filter { it.endsWith("device") }
+        return lines.map { it.substringBefore("\t").trim() }.filter { it.isNotBlank() }
+    }
+
+    fun selectPreferredDevice(devices: List<String>): String? {
+        if (devices.isEmpty()) return null
+        if (devices.size == 1) return devices.first()
+        val emulator = devices.firstOrNull { it.startsWith("emulator-") }
+        return emulator ?: devices.first()
+    }
 }

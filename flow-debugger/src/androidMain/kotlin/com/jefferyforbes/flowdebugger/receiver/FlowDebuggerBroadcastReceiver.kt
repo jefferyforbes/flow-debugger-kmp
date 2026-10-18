@@ -161,21 +161,24 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
             "com.tesco.says.flowdebugger.HOT_RELOAD" -> {
                 val directManifest = intent.optString("manifest") ?: intent.optString("json")
                 if (!directManifest.isNullOrBlank()) {
-                    FlowDebuggerController.loadManifestJson(directManifest)
+                    FlowDebuggerController.loadManifestJson(directManifest, validateAppId = true)
                     return
                 }
-                val rawPath = intent.optString("file") ?: FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH
+                val pkgName = try { context.packageName } catch (_: Throwable) { null }
+                val pkgFile = if (!pkgName.isNullOrBlank()) File("/data/local/tmp/flows_${pkgName}.json") else null
+                val defaultPath = if (pkgFile != null && pkgFile.exists() && pkgFile.isFile) pkgFile.path else FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH
+                val rawPath = intent.optString("file") ?: defaultPath
                 val pendingResult = try { goAsync() } catch (_: Throwable) { null }
                 CoroutineScope(ioDispatcher).launch {
                     try {
                         val file = File(rawPath).canonicalFile
                         val allowedBase = File(DEFAULT_ALLOWED_TMP_DIR).canonicalFile
                         if (isPathWithinAllowedDirectory(file, allowedBase) && file.exists() && file.isFile) {
-                            if (file.path == File(FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH).canonicalPath) {
+                            val content = file.readText()
+                            val accepted = FlowDebuggerController.loadManifestJson(content, validateAppId = true)
+                            if (accepted && file.path == File(FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH).canonicalPath) {
                                 FlowDebuggerController.lastHotReloadModifiedMs = file.lastModified()
                             }
-                            val content = file.readText()
-                            FlowDebuggerController.loadManifestJson(content)
                         }
                     } catch (_: Exception) {
                         // Best effort
@@ -192,7 +195,7 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
             "com.tesco.says.action.FLOW_DEBUGGER" -> {
                 val directManifest = intent.optString("manifest") ?: intent.optString("json")
                 if (!directManifest.isNullOrBlank()) {
-                    FlowDebuggerController.loadManifestJson(directManifest)
+                    FlowDebuggerController.loadManifestJson(directManifest, validateAppId = true)
                 }
 
                 val action = (intent.optString("action") ?: "toggle").trim()

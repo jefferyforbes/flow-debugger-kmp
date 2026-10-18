@@ -91,6 +91,12 @@ object FlowDebuggerController {
 
     private val _dispatchedSteps = MutableSharedFlow<FlowStep>(extraBufferCapacity = 16)
     val dispatchedSteps: SharedFlow<FlowStep> = _dispatchedSteps.asSharedFlow()
+    private val _targetAppId = MutableStateFlow<String?>(null)
+    val targetAppId: StateFlow<String?> = _targetAppId.asStateFlow()
+
+    fun setTargetAppId(appId: String?) {
+        _targetAppId.value = appId
+    }
 
     internal const val DEFAULT_HOT_RELOAD_PATH = "/data/local/tmp/flows.json"
 
@@ -150,6 +156,7 @@ object FlowDebuggerController {
         _activeScreenName.value = "Unknown"
         _lastAuditReport.value = null
         _lastError.value = null
+        _targetAppId.value = null
         lastHotReloadModifiedMs = -1L
         stepDispatchedOnLoad = false
     }
@@ -185,18 +192,27 @@ object FlowDebuggerController {
         return resultJson
     }
 
-    fun loadManifestJson(manifestJson: String) {
-        try {
+    fun loadManifestJson(manifestJson: String, validateAppId: Boolean = true): Boolean {
+        return try {
             val manifest = json.decodeFromString<FlowManifest>(manifestJson)
+            val expected = _targetAppId.value
+            if (validateAppId && !expected.isNullOrBlank() && manifest.appId.isNotBlank() && manifest.appId != expected) {
+                // Reject manifest intended for a different app to prevent cross-app contamination
+                return false
+            }
             if (manifest.flows.isNotEmpty()) {
                 pause()
                 _allPresets.value = manifest.flows
                 _activePreset.value = manifest.flows[0]
                 _currentStepIndex.value = 0
                 _playbackState.value = PlaybackState.IDLE
+                true
+            } else {
+                false
             }
         } catch (_: Exception) {
             // Keep current presets on parse failure
+            false
         }
     }
 

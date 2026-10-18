@@ -51,11 +51,26 @@ private fun executeShellCommand(cmd: String): Pair<Int, String> {
     return Pair(exitCode, output.toString().trim())
 }
 
+private fun resolveTargetDevice(explicitDevice: String?): String? {
+    if (!explicitDevice.isNullOrBlank()) return explicitDevice
+
+    val envSerial = platform.posix.getenv("ANDROID_SERIAL")?.toKString()
+    if (!envSerial.isNullOrBlank()) return envSerial
+
+    val (code, out) = executeShellCommand("adb devices")
+    if (code == 0 && out.isNotBlank()) {
+        val serials = CliPlatformUtils.parseDeviceSerials(out)
+        return CliPlatformUtils.selectPreferredDevice(serials)
+    }
+    return null
+}
+
 private fun runAdb(args: List<String>, device: String? = null): Pair<Int, String> {
+    val targetDevice = resolveTargetDevice(device)
     val cmdParts = mutableListOf("adb")
-    if (!device.isNullOrBlank()) {
+    if (!targetDevice.isNullOrBlank()) {
         cmdParts.add("-s")
-        cmdParts.add(device)
+        cmdParts.add(targetDevice)
     }
     cmdParts.addAll(args)
     val cmdLine = cmdParts.joinToString(" ") { CliPlatformUtils.escapeShellArg(it) }
@@ -387,17 +402,20 @@ private fun cmdPush(
         return 1
     }
 
-    val (pushCode, pushOut) = runAdb(listOf("push", filePath, DEFAULT_DEVICE_HOT_RELOAD_PATH), device)
+    val packageSpecificPath = "/data/local/tmp/flows_${pkg}.json"
+    val (pushCode, pushOut) = runAdb(listOf("push", filePath, packageSpecificPath), device)
     if (pushCode != 0) {
         printError("[-] Error: Failed to push manifest '$filePath' to device: $pushOut")
         return 1
     }
+    // Also push to default path for backwards compatibility
+    runAdb(listOf("push", filePath, DEFAULT_DEVICE_HOT_RELOAD_PATH), device)
 
     return cmdBroadcast(
         actionName = "HOT_RELOAD",
         device = device,
         explicitPackage = pkg,
-        extraArgs = emptyList(),
+        extraArgs = listOf("--es", "file", packageSpecificPath),
         successMessage = "[+] Successfully pushed manifest '$filePath' to $pkg."
     )
 }

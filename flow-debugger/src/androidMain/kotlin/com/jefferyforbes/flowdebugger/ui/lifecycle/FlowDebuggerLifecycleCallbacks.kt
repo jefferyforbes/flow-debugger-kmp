@@ -35,6 +35,9 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
 
         @Volatile
         internal var sdkIntOverride: Int? = null
+
+        @Volatile
+        internal var lastRejectedModifiedMs: Long = -1L
     }
 
     private val effectiveSdkInt: Int
@@ -60,17 +63,30 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
         lastResumedActivityClass = currentActivityClass
         activeActivityClass = currentActivityClass
 
-        // Hot-reload dynamic flows on IO dispatcher if file exists on device and has changed
+        // Hot-reload dynamic flows on IO dispatcher if package-specific or shared manifest exists on device
         ioScope.launch {
             try {
-                val file = File(FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH)
-                if (file.exists() && file.isFile) {
-                    val modified = file.lastModified()
-                    if (modified != FlowDebuggerController.lastHotReloadModifiedMs) {
-                        FlowDebuggerController.lastHotReloadModifiedMs = modified
-                        val content = file.readText()
+                val pkgName = activity.packageName
+                val packageSpecificFile = File("/data/local/tmp/flows_${pkgName}.json")
+                val defaultFile = File(FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH)
+                val targetFile = when {
+                    packageSpecificFile.exists() && packageSpecificFile.isFile -> packageSpecificFile
+                    defaultFile.exists() && defaultFile.isFile -> defaultFile
+                    else -> null
+                }
+                if (targetFile != null) {
+                    val modified = targetFile.lastModified()
+                    if (modified != FlowDebuggerController.lastHotReloadModifiedMs &&
+                        modified != lastRejectedModifiedMs
+                    ) {
+                        val content = targetFile.readText()
                         withContext(Dispatchers.Main) {
-                            FlowDebuggerController.loadManifestJson(content)
+                            val accepted = FlowDebuggerController.loadManifestJson(content, validateAppId = true)
+                            if (accepted) {
+                                FlowDebuggerController.lastHotReloadModifiedMs = modified
+                            } else {
+                                lastRejectedModifiedMs = modified
+                            }
                         }
                     }
                 }

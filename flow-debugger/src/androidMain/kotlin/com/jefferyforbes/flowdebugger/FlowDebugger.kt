@@ -20,6 +20,7 @@ object FlowDebugger {
         isInitialized = false
         isEnabledInRelease = false
         hasRegisteredCallbacks = false
+        FlowDebuggerController.setTargetAppId(null)
     }
 
     @JvmStatic
@@ -40,7 +41,10 @@ object FlowDebugger {
         if (hasRegisteredCallbacks) return
         hasRegisteredCallbacks = true
 
-        // 1. Try loading user-provided manifest string
+        // 1. Establish host application target app ID for flow manifest isolation
+        FlowDebuggerController.setTargetAppId(application.packageName)
+
+        // 2. Try loading user-provided manifest string
         if (!defaultManifestJson.isNullOrBlank()) {
             FlowDebuggerController.loadManifestJson(defaultManifestJson)
         } else {
