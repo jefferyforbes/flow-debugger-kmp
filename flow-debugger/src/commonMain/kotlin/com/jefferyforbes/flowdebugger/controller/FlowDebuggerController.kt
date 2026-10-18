@@ -7,7 +7,8 @@ import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.PlaybackState
 import com.jefferyforbes.flowdebugger.model.StepType
-import kotlin.concurrent.Volatile
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -21,6 +22,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+import kotlin.concurrent.Volatile
 
 object FlowDebuggerController {
 
@@ -30,9 +32,19 @@ object FlowDebuggerController {
         prettyPrint = true
     }
 
+    private val _lastError = MutableStateFlow<String?>(null)
+    val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        _lastError.value = throwable.message ?: throwable.toString()
+    }
+
     private val supervisorJob = SupervisorJob()
+    @Volatile
     private var playbackJob: Job? = null
+    @Volatile
     private var onStepDispatchedListener: ((FlowStep) -> Unit)? = null
+    @Volatile
     private var stepDispatchedOnLoad = false
 
     private val defaultPreset = FlowDefinition(
@@ -59,7 +71,8 @@ object FlowDebuggerController {
 
     private val _delaySeconds = MutableStateFlow(3)
     val delaySeconds: StateFlow<Int> = _delaySeconds.asStateFlow()
-    private var isUserDelayOverride = false
+    private val _isUserDelayOverride = MutableStateFlow(false)
+    val isUserDelayOverride: StateFlow<Boolean> = _isUserDelayOverride.asStateFlow()
 
     private val _remainingCountdown = MutableStateFlow(0)
     val remainingCountdown: StateFlow<Int> = _remainingCountdown.asStateFlow()
@@ -92,18 +105,24 @@ object FlowDebuggerController {
         onStepDispatchedListener = listener
     }
 
+    fun hasStepDispatchedListener(): Boolean = onStepDispatchedListener != null
+
     fun setDelaySeconds(seconds: Int) {
         val coerced = seconds.coerceAtLeast(1)
         _delaySeconds.value = coerced
-        isUserDelayOverride = true
+        _isUserDelayOverride.value = true
         if (_playbackState.value == PlaybackState.PLAYING && _remainingCountdown.value > coerced) {
             _remainingCountdown.value = coerced
         }
     }
 
     fun resetDelayToDefault() {
-        isUserDelayOverride = false
+        _isUserDelayOverride.value = false
         _delaySeconds.value = 3
+    }
+
+    fun clearError() {
+        _lastError.value = null
     }
 
     fun updateActiveScreen(name: String) {
@@ -114,7 +133,7 @@ object FlowDebuggerController {
         _lastAuditReport.value = report
     }
 
-    internal fun resetForTesting() {
+    fun resetForTesting() {
         playbackJob?.cancel()
         playbackJob = null
         onStepDispatchedListener = null
@@ -123,13 +142,14 @@ object FlowDebuggerController {
         _activePreset.value = defaultPreset
         _currentStepIndex.value = 0
         _playbackState.value = PlaybackState.IDLE
-        isUserDelayOverride = false
+        _isUserDelayOverride.value = false
         _delaySeconds.value = 3
         _remainingCountdown.value = 0
         _isTouchTargetOverlayEnabled.value = false
         _isLayoutBoundsEnabled.value = false
         _activeScreenName.value = "Unknown"
         _lastAuditReport.value = null
+        _lastError.value = null
         lastHotReloadModifiedMs = -1L
         stepDispatchedOnLoad = false
     }
@@ -261,7 +281,7 @@ object FlowDebuggerController {
 
     private fun startPlaybackLoop(wasIdleOrCompleted: Boolean) {
         playbackJob?.cancel()
-        playbackJob = CoroutineScope(supervisorJob + Dispatchers.Main).launch {
+        playbackJob = CoroutineScope(supervisorJob + Dispatchers.Main + exceptionHandler).launch {
             val initialSteps = _activePreset.value.steps
             if (initialSteps.isEmpty()) {
                 _playbackState.value = PlaybackState.IDLE
@@ -305,7 +325,7 @@ object FlowDebuggerController {
 
     private fun resolveCurrentStepInterval(): Int {
         val stepInterval = _activePreset.value.steps.getOrNull(_currentStepIndex.value)?.delaySec
-        val totalSeconds = if (isUserDelayOverride) {
+        val totalSeconds = if (_isUserDelayOverride.value) {
             _delaySeconds.value
         } else {
             stepInterval ?: _delaySeconds.value
@@ -314,19 +334,24 @@ object FlowDebuggerController {
     }
 
     private fun executeStep(step: FlowStep) {
-        if (step.target.isNotBlank()) {
-            when (step.type) {
-                StepType.ACTIVITY -> {
-                    _activeScreenName.value = step.target.substringAfterLast('.')
+        try {
+            if (step.target.isNotBlank()) {
+                when (step.type) {
+                    StepType.ACTIVITY -> {
+                        _activeScreenName.value = step.target.substringAfterLast('.')
+                    }
+                    StepType.ROUTE -> {
+                        _activeScreenName.value = step.target
+                    }
+                    else -> Unit
                 }
-                StepType.ROUTE -> {
-                    _activeScreenName.value = step.target
-                }
-                else -> Unit
             }
+            onStepDispatchedListener?.invoke(step)
+            _dispatchedSteps.tryEmit(step)
+            PlatformDispatcher.dispatchStep(step)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            _lastError.value = t.message ?: t.toString()
         }
-        onStepDispatchedListener?.invoke(step)
-        _dispatchedSteps.tryEmit(step)
-        PlatformDispatcher.dispatchStep(step)
     }
 }

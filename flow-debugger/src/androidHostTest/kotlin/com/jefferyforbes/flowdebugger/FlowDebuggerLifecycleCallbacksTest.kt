@@ -274,6 +274,42 @@ class FlowDebuggerLifecycleCallbacksTest {
     }
 
     @Test
+    fun `PlatformDispatcher skips broadcast for StepType ROUTE when in-process listener is registered`() {
+        val activity = createMockActivity(isFinishing = false)
+        PlatformDispatcher.attachActivity(activity)
+
+        FlowDebuggerController.setOnStepDispatchedListener { }
+
+        val step = FlowStep(name = "Test", type = StepType.ROUTE, target = "voice")
+        PlatformDispatcher.dispatchStep(step)
+        verify(exactly = 0) { activity.sendBroadcast(any()) }
+    }
+
+    @Test
+    fun `PlatformDispatcher sends broadcast for StepType ROUTE when no in-process listener is registered`() {
+        val activity = createMockActivity(isFinishing = false)
+        PlatformDispatcher.attachActivity(activity)
+
+        FlowDebuggerController.setOnStepDispatchedListener(null)
+
+        val step = FlowStep(name = "Test", type = StepType.ROUTE, target = "voice")
+        PlatformDispatcher.dispatchStep(step)
+        verify(exactly = 1) { activity.sendBroadcast(any()) }
+    }
+
+    @Test
+    fun `PlatformDispatcher preserves broadcast for StepType BROADCAST even when in-process listener is registered`() {
+        val activity = createMockActivity(isFinishing = false)
+        PlatformDispatcher.attachActivity(activity)
+
+        FlowDebuggerController.setOnStepDispatchedListener { }
+
+        val step = FlowStep(name = "Test Broadcast", type = StepType.BROADCAST, target = "com.example.CUSTOM_ACTION")
+        PlatformDispatcher.dispatchStep(step)
+        verify(exactly = 1) { activity.sendBroadcast(any()) }
+    }
+
+    @Test
     fun `overlay tree observers attach only when visible and detach when gone`() {
         val context = mockk<Context>(relaxed = true)
         val activity = createMockActivity()

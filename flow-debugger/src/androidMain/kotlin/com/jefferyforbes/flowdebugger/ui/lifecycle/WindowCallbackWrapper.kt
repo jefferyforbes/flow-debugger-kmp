@@ -17,23 +17,53 @@ internal class WindowCallbackWrapper(
     internal val wrapped: Window.Callback
 ) : Window.Callback {
 
+    private var consumedDismissOnDown = false
+    private var consumedShortcutOnDown = false
+
     override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
-        if (event?.action == KeyEvent.ACTION_DOWN) {
-            // Dismiss drawer on back press if open
-            if (event.keyCode == KeyEvent.KEYCODE_BACK && FlowDebuggerController.isOpen.value) {
-                FlowDebuggerController.close()
-                return true
+        if (event == null) return wrapped.dispatchKeyEvent(null)
+
+        val isBack = event.keyCode == KeyEvent.KEYCODE_BACK
+        val isEscape = event.keyCode == KeyEvent.KEYCODE_ESCAPE
+        val isDismissKey = isBack || isEscape
+
+        val isMenuKey = event.keyCode == KeyEvent.KEYCODE_MENU
+        val isF12 = event.keyCode == KeyEvent.KEYCODE_F12
+        val isF2 = event.keyCode == KeyEvent.KEYCODE_F2
+        val isCtrlD = event.keyCode == KeyEvent.KEYCODE_D && (event.isCtrlPressed || event.isMetaPressed)
+        val isShortcutKey = isMenuKey || isF12 || isF2 || isCtrlD
+
+        when (event.action) {
+            KeyEvent.ACTION_DOWN -> {
+                val repeat = event.safeRepeatCount
+                if (isDismissKey) {
+                    if (FlowDebuggerController.isOpen.value && repeat == 0) {
+                        consumedDismissOnDown = true
+                        FlowDebuggerController.close()
+                        return true
+                    } else if (consumedDismissOnDown) {
+                        return true
+                    }
+                }
+                if (isShortcutKey) {
+                    if (repeat == 0) {
+                        consumedShortcutOnDown = true
+                        FlowDebuggerController.toggle()
+                        return true
+                    } else if (consumedShortcutOnDown) {
+                        return true
+                    }
+                }
             }
-
-            // Shortcut toggles: KEYCODE_MENU (Cmd+M / Ctrl+M), F12, F2
-            val isMenuKey = event.keyCode == KeyEvent.KEYCODE_MENU
-            val isF12 = event.keyCode == KeyEvent.KEYCODE_F12
-            val isF2 = event.keyCode == KeyEvent.KEYCODE_F2
-            val isCtrlD = event.keyCode == KeyEvent.KEYCODE_D && (event.isCtrlPressed || event.isMetaPressed)
-
-            if (isMenuKey || isF12 || isF2 || isCtrlD) {
-                FlowDebuggerController.toggle()
-                return true
+            KeyEvent.ACTION_UP -> {
+                if (consumedDismissOnDown && isDismissKey) {
+                    consumedDismissOnDown = false
+                    return true
+                }
+                if (consumedShortcutOnDown && isShortcutKey) {
+                    consumedShortcutOnDown = false
+                    return true
+                }
             }
         }
         return wrapped.dispatchKeyEvent(event)
@@ -68,3 +98,10 @@ internal class WindowCallbackWrapper(
         deviceId: Int
     ) = wrapped.onProvideKeyboardShortcuts(data, menu, deviceId)
 }
+
+private val KeyEvent.safeRepeatCount: Int
+    get() = try {
+        repeatCount
+    } catch (_: Throwable) {
+        0
+    }
