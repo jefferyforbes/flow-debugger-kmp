@@ -157,14 +157,7 @@ private fun pullAuditJson(pkg: String, device: String? = null): String? {
     // Strategy 4: logcat FLOW_DEBUGGER_AUDIT
     val (code4, out4) = runAdb(listOf("logcat", "-d", "-s", "FLOW_DEBUGGER_AUDIT:I"), device)
     if (code4 == 0 && out4.isNotBlank()) {
-        val lines = mutableListOf<String>()
-        for (line in out4.lines()) {
-            if (line.contains("FLOW_DEBUGGER_AUDIT:")) {
-                lines.add(line.substringAfter("FLOW_DEBUGGER_AUDIT:"))
-            }
-        }
-        val rawJson = lines.joinToString("\n").trim()
-        val extracted = CliPlatformUtils.extractLastJsonPayload(rawJson)
+        val extracted = CliPlatformUtils.parseLogcatAuditOutput(out4)
         if (extracted != null) {
             return extracted
         }
@@ -371,6 +364,8 @@ private fun cmdCapture(
     return status
 }
 
+private const val DEFAULT_DEVICE_HOT_RELOAD_PATH = "/data/local/tmp/flows.json"
+
 private fun cmdPush(
     device: String?,
     explicitPackage: String?,
@@ -392,12 +387,18 @@ private fun cmdPush(
         return 1
     }
 
+    val (pushCode, pushOut) = runAdb(listOf("push", filePath, DEFAULT_DEVICE_HOT_RELOAD_PATH), device)
+    if (pushCode != 0) {
+        printError("[-] Error: Failed to push manifest '$filePath' to device: $pushOut")
+        return 1
+    }
+
     return cmdBroadcast(
         actionName = "HOT_RELOAD",
         device = device,
         explicitPackage = pkg,
-        extraArgs = listOf("--es", "manifest", content),
-        successMessage = "[+] Successfully pushed manifest '$filePath' to $pkg via broadcast injection."
+        extraArgs = emptyList(),
+        successMessage = "[+] Successfully pushed manifest '$filePath' to $pkg."
     )
 }
 
@@ -505,7 +506,7 @@ private fun printUsage() {
           toggle                 Toggle slide-out debugger drawer
           preset <id> [--play]   Load journey preset by ID (optionally start playback)
           delay <seconds>        Set playback interval in seconds
-          push <manifest-path>   Push flow manifest JSON directly via broadcast injection
+          push <manifest-path>   Push flow manifest JSON to device via ADB file transfer
 
         Global Options:
           -s, --device <serial>   Specific adb device serial

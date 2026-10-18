@@ -20,10 +20,6 @@ internal object CliPlatformUtils {
         }
     }
 
-    fun escapeRemoteShellArg(arg: String): String {
-        return "'" + arg.replace("'", "'\\''") + "'"
-    }
-
     fun extractLastJsonPayload(text: String): String? {
         var inString = false
         var isEscaped = false
@@ -63,5 +59,25 @@ internal object CliPlatformUtils {
         }
 
         return lastValidPayload
+    }
+
+    fun parseLogcatAuditOutput(logcatOutput: String): String? {
+        val lines = mutableListOf<String>()
+        var inAuditBlock = false
+        for (line in logcatOutput.lines()) {
+            if (line.startsWith("---------")) continue
+            if (line.contains("FLOW_DEBUGGER_AUDIT:")) {
+                inAuditBlock = true
+                var content = line.substringAfter("FLOW_DEBUGGER_AUDIT:")
+                if (content.startsWith(" ")) {
+                    content = content.substring(1)
+                }
+                lines.add(content)
+            } else if (inAuditBlock && line.isNotBlank()) {
+                lines.add(line)
+            }
+        }
+        val rawJson = lines.joinToString("\n").trim()
+        return extractLastJsonPayload(rawJson)
     }
 }

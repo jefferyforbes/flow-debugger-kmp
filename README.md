@@ -210,6 +210,8 @@ The repository includes high-performance compiled Kotlin/Native CLI binaries (`t
 | **Audit Layout** | `audit [--json] [-o <path>] [--assert-touch]` | Run full layout & $48\times 48\text{dp}$ touch target audit on the active screen |
 | **Set Overlays** | `overlay <on\|off> [-t <bounds\|touch\|all>]` | Programmatically toggle visual bounding box and touch target overlays |
 | **Capture Screen** | `capture [-o <path>] [--keep-overlays]` | Auto-enable overlays, capture annotated PNG screenshot, and revert overlays |
+| **Flow Status** | `status [--json]` | Query flow debugger status and active journey state |
+| **Push Manifest** | `push <manifest-path>` | Push flow manifest JSON to device via ADB file transfer |
 | **Play Flow** | `play` | Start or resume automated journey playback |
 | **Pause Flow** | `pause` | Pause automated playback |
 | **Stop Flow** | `stop` | Stop playback and rewind active flow to Step 0 (IDLE) |
@@ -239,7 +241,10 @@ The repository includes high-performance compiled Kotlin/Native CLI binaries (`t
 # 5. Capture annotated layout bounding box screenshot (auto-enables overlays, captures, reverts)
 ./tools/flow_debugger capture -o /tmp/screen_audit.png
 
-# 6. Journey Playback Automation via CLI
+# 6. Journey Playback & Hot-Reload Automation via CLI
+./tools/flow_debugger push sample_flows.json  # Push updated flow manifest to device via ADB
+./tools/flow_debugger status                 # Query live debugger state and active preset
+./tools/flow_debugger status --json          # Query debugger state as raw JSON
 ./tools/flow_debugger play                   # Start automated journey playback
 ./tools/flow_debugger pause                  # Pause automated journey playback
 ./tools/flow_debugger stop                   # Stop playback and rewind to Step 0
@@ -254,6 +259,7 @@ The repository includes high-performance compiled Kotlin/Native CLI binaries (`t
 
 * `-s, --device <serial>`: Target specific ADB device or emulator.
 * `-p, --package <pkg>`: Target application package (auto-detected from top resumed activity if omitted).
+* `-v, --version`: Print CLI version and exit.
 
 ---
 
@@ -277,6 +283,7 @@ Control the debugger programmatically from shell scripts, CI runners, or agent l
 | **Disable Touch Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_OFF -p <package>` | Hide touch target badges |
 | **Toggle Touch Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOGGLE_TOUCH_BOUNDS -p <package>` | Toggle touch bounds overlay |
 | **Run Layout Audit** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.AUDIT_LAYOUT -p <package>` | Run audit & write report to storage / Logcat |
+| **Query Status** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.STATUS -p <package>` | Emit current state JSON to Logcat (`FLOW_DEBUGGER_STATUS`) |
 | **Hot Reload Flows** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.HOT_RELOAD -p <package>` | Reload `/data/local/tmp/flows.json` |
 | **Atomic Action Dispatch** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.ACTION --es action play --es preset checkout_flow --ei delay 2 -p <package>` | Unified parameter dispatch |
 | **Pull Audit JSON** | `adb shell run-as <package> cat files/layout_audit.json` | Read audit JSON from internal storage |

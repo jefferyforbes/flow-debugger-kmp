@@ -15,8 +15,6 @@ actual object PlatformDispatcher {
     private const val TAG = "FlowDebugger"
 
     private var currentActivityRef: WeakReference<Activity>? = null
-    private var isTouchOverlayEnabled = false
-    private var isLayoutOverlayEnabled = false
 
     fun attachActivity(activity: Activity) {
         currentActivityRef = WeakReference(activity)
@@ -93,13 +91,9 @@ actual object PlatformDispatcher {
         }
     }
 
-    actual fun setTouchTargetOverlay(enabled: Boolean) {
-        isTouchOverlayEnabled = enabled
-    }
+    actual fun setTouchTargetOverlay(enabled: Boolean) = Unit
 
-    actual fun setLayoutBoundsOverlay(enabled: Boolean) {
-        isLayoutOverlayEnabled = enabled
-    }
+    actual fun setLayoutBoundsOverlay(enabled: Boolean) = Unit
 
     private fun Intent.putStepExtras(step: FlowStep) {
         if (!step.scenarioId.isNullOrBlank()) {

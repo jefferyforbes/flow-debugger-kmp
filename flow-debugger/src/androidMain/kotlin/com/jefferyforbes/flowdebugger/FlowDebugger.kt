@@ -3,11 +3,9 @@ package com.jefferyforbes.flowdebugger
 import android.app.Application
 import android.content.pm.ApplicationInfo
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.ui.lifecycle.FlowDebuggerLifecycleCallbacks
 
 object FlowDebugger {
-
-    private const val LIFECYCLE_CALLBACKS_CLASS =
-        "com.jefferyforbes.flowdebugger.ui.lifecycle.FlowDebuggerLifecycleCallbacks"
 
     @Volatile
     internal var isInitialized = false
@@ -59,12 +57,8 @@ object FlowDebugger {
 
         // 3. Register lifecycle callbacks to auto-attach overlays and shortcuts
         try {
-            val callbacks = Class.forName(LIFECYCLE_CALLBACKS_CLASS)
-                .getDeclaredConstructor()
-                .newInstance() as? Application.ActivityLifecycleCallbacks
-            if (callbacks != null) {
-                application.registerActivityLifecycleCallbacks(callbacks)
-            }
+            val callbacks: Application.ActivityLifecycleCallbacks = FlowDebuggerLifecycleCallbacks()
+            application.registerActivityLifecycleCallbacks(callbacks)
         } catch (_: Exception) {
             // Best effort registration
         }
