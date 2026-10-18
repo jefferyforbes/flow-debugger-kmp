@@ -20,29 +20,48 @@ internal object CliPlatformUtils {
         }
     }
 
-    fun extractLastJsonPayload(text: String): String? {
-        val lastClose = text.lastIndexOf('}')
-        if (lastClose == -1) return null
+    fun escapeRemoteShellArg(arg: String): String {
+        return "'" + arg.replace("'", "'\\''") + "'"
+    }
 
+    fun extractLastJsonPayload(text: String): String? {
+        var inString = false
+        var isEscaped = false
         var depth = 0
-        var startIdx = -1
-        for (i in lastClose downTo 0) {
+        var currentStart = -1
+        var lastValidPayload: String? = null
+
+        for (i in text.indices) {
             val c = text[i]
-            if (c == '}') {
-                depth++
-            } else if (c == '{') {
-                depth--
-                if (depth == 0) {
-                    startIdx = i
-                    break
+            if (inString) {
+                if (isEscaped) {
+                    isEscaped = false
+                } else if (c == '\\') {
+                    isEscaped = true
+                } else if (c == '"') {
+                    inString = false
+                }
+            } else {
+                when (c) {
+                    '"' -> inString = true
+                    '{' -> {
+                        if (depth == 0) {
+                            currentStart = i
+                        }
+                        depth++
+                    }
+                    '}' -> {
+                        if (depth > 0) {
+                            depth--
+                            if (depth == 0 && currentStart != -1) {
+                                lastValidPayload = text.substring(currentStart, i + 1).trim()
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        return if (startIdx != -1) {
-            text.substring(startIdx, lastClose + 1).trim()
-        } else {
-            null
-        }
+        return lastValidPayload
     }
 }
