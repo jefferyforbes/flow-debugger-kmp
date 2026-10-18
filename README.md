@@ -90,12 +90,13 @@ flow-debugger-kmp/
 
 | Capability | Android (`androidMain`) | iOS (`iosMain`) | Desktop (`desktopMain`) |
 |---|---|---|---|
-| **Core State & Playback** | Shared (`commonMain`) | Shared (`commonMain`) | Shared (`commonMain`) |
-| **Drawer UI (Compose)** | Shared (`commonMain`) | Shared (`commonMain`) | Shared (`commonMain`) |
-| **Screen Navigation** | Activity Intent, Routes, DeepLinks | URL Scheme / UIViewController | Compose NavHost |
-| **Touch Target Standard** | Google Material $\ge 48\times 48\text{dp}$ | Apple HIG $\ge 44\times 44\text{pt}$ | Mouse pointer $\ge 24\text{dp}$ |
-| **Layout Bounding Overlays** | Live Custom View Overlay | Transparent UIWindow Overlay | Compose Canvas Overlay |
-| **Automation Interface** | ADB Broadcasts (`am broadcast`) | Simctl URL schemes | CLI Socket / Hotkeys |
+| **Status** | **Production (GA)** | **Phase 2 (In Development)** | **Phase 2 (In Development)** |
+| **Core State & Playback** | ✅ Shared (`commonMain`) | ✅ Shared (`commonMain`) | ✅ Shared (`commonMain`) |
+| **Drawer UI (Compose)** | ✅ Shared (`commonMain`) | ✅ Shared (`commonMain`) | ✅ Shared (`commonMain`) |
+| **Screen Navigation** | ✅ Activity Intent, Routes, DeepLinks | ⏳ URL Scheme / UIViewController *(stubbed)* | ⏳ Compose NavHost *(stubbed)* |
+| **Touch Target Standard** | ✅ Google Material $\ge 48\times 48\text{dp}$ | ⏳ Apple HIG $\ge 44\times 44\text{pt}$ *(roadmap)* | ⏳ Mouse pointer $\ge 24\text{dp}$ *(roadmap)* |
+| **Layout Bounding Overlays** | ✅ Live Custom View & Compose Overlays | ⏳ Transparent UIWindow Overlay *(roadmap)* | ⏳ Compose Canvas Overlay *(roadmap)* |
+| **Automation Interface** | ✅ ADB Broadcasts (`am broadcast`) | ⏳ Simctl URL schemes *(roadmap)* | ⏳ CLI Socket / Hotkeys *(roadmap)* |
 
 ---
 
@@ -107,7 +108,7 @@ flow-debugger-kmp/
 // build.gradle.kts (Host App)
 dependencies {
     // Include in debug builds only
-    debugImplementation("com.jefferyforbes.flowdebugger:flow-debugger:1.0.1")
+    debugImplementation("com.jefferyforbes.flowdebugger:flow-debugger:1.0.2")
 }
 ```
 
@@ -328,7 +329,20 @@ The `AUDIT_LAYOUT` action outputs structured JSON to Logcat (`FLOW_DEBUGGER_AUDI
       "deficit_dp": {
         "width_deficit": 16,
         "height_deficit": 16
-      }
+      },
+      "suggested_remediation": "android:minWidth=\"48dp\" android:minHeight=\"48dp\""
+    },
+    {
+      "id": "filter_chip",
+      "class": "ComposeSemanticsNode(Button)",
+      "width_dp": 36,
+      "height_dp": 32,
+      "passes_48dp": false,
+      "deficit_dp": {
+        "width_deficit": 12,
+        "height_deficit": 16
+      },
+      "suggested_remediation": "Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)"
     }
   ],
   "views": [
@@ -348,8 +362,8 @@ The `AUDIT_LAYOUT` action outputs structured JSON to Logcat (`FLOW_DEBUGGER_AUDI
 ## ⌨️ Emulator Keyboard Shortcuts
 
 When the Android emulator window is focused, use standard developer keyboard shortcuts:
-* **`Cmd+M` / `Ctrl+M`**: Toggle debugger drawer open / closed.
-* **`F12` / `F2`**: Toggle debugger drawer open / closed.
+* **`Cmd+M` / `Ctrl+M` / `Ctrl+D`**: Toggle debugger drawer open / closed.
+* **`F12` / `F2` / `Menu`**: Toggle debugger drawer open / closed.
 * **`Back Button` (`Esc`)**: Automatically dismisses the drawer if open without exiting the host activity.
 
 ---

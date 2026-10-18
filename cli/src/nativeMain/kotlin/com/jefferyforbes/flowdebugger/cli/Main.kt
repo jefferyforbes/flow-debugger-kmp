@@ -252,6 +252,10 @@ private fun cmdAudit(
                     val hDef = deficit?.get("height_deficit")?.jsonPrimitive?.intOrNull ?: 0
                     println(" [FAIL] ID: $id ($className)")
                     println("        Dimensions: ${w}x${h} dp  |  Deficit: W=${wDef}dp, H=${hDef}dp")
+                    val remediation = elem["suggested_remediation"]?.jsonPrimitive?.content
+                    if (!remediation.isNullOrBlank()) {
+                        println("        Remediation: $remediation")
+                    }
                 }
             }
             println("--------------------------------------------------------------------------------")
@@ -296,13 +300,11 @@ private fun cmdOverlay(
     val stateUpper = normalizedState.uppercase()
 
     if (normalizedType in listOf("bounds", "all")) {
-        val act = "com.jefferyforbes.flowdebugger.LAYOUT_BOUNDS_$stateUpper"
-        runAdb(listOf("shell", "am", "broadcast", "-a", act, "-p", pkg), device)
+        cmdBroadcast("LAYOUT_BOUNDS_$stateUpper", device, pkg)
     }
 
     if (normalizedType in listOf("touch", "all")) {
-        val act = "com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_$stateUpper"
-        runAdb(listOf("shell", "am", "broadcast", "-a", act, "-p", pkg), device)
+        cmdBroadcast("TOUCH_BOUNDS_$stateUpper", device, pkg)
     }
 
     println("[+] Overlay '$normalizedType' set to '$normalizedState' for $pkg.")
@@ -351,8 +353,8 @@ private fun cmdCapture(
         return 1
     }
 
-    runAdb(listOf("shell", "am", "broadcast", "-a", "com.jefferyforbes.flowdebugger.LAYOUT_BOUNDS_ON", "-p", pkg), device)
-    runAdb(listOf("shell", "am", "broadcast", "-a", "com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_ON", "-p", pkg), device)
+    cmdBroadcast("LAYOUT_BOUNDS_ON", device, pkg)
+    cmdBroadcast("TOUCH_BOUNDS_ON", device, pkg)
     sleepMs(500)
 
     val tempDevicePath = "/sdcard/flow_debugger_capture.png"
@@ -372,8 +374,8 @@ private fun cmdCapture(
     }
 
     if (!keepOverlays) {
-        runAdb(listOf("shell", "am", "broadcast", "-a", "com.jefferyforbes.flowdebugger.LAYOUT_BOUNDS_OFF", "-p", pkg), device)
-        runAdb(listOf("shell", "am", "broadcast", "-a", "com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_OFF", "-p", pkg), device)
+        cmdBroadcast("LAYOUT_BOUNDS_OFF", device, pkg)
+        cmdBroadcast("TOUCH_BOUNDS_OFF", device, pkg)
     }
 
     return status
@@ -549,7 +551,7 @@ private fun printUsage() {
 fun main(args: Array<String>) {
     val rawArgs = args.toList()
     if (rawArgs.contains("-v") || rawArgs.contains("--version")) {
-        println("audit_layout 1.0.1")
+        println("audit_layout 1.0.2")
         exitProcess(0)
     }
 

@@ -114,6 +114,54 @@ class CliTest {
     }
 
     @Test
+    fun testParseLogcatAuditOutputWithTrailingLogcatEntriesAndBraces() {
+        val logcat = """
+            --------- beginning of main
+            04-18 10:20:30.123  1234  5678 I FLOW_DEBUGGER_AUDIT: {
+              "activity": "MainActivity",
+              "density": 2.0,
+              "total_views": 10
+            }
+            04-18 10:20:30.150  1000  1001 I ActivityManager: ActivityRecord{4a1b2c3 u0 com.example/com.example.MainActivity t123}
+            04-18 10:20:30.155  1000  1001 D WindowManager: win=Window{9f8e7d6 u0 com.example}
+        """.trimIndent()
+        val expected = "{\n  \"activity\": \"MainActivity\",\n  \"density\": 2.0,\n  \"total_views\": 10\n}"
+        val parsed = CliPlatformUtils.parseLogcatAuditOutput(logcat)
+        assertEquals(expected, parsed)
+    }
+
+    @Test
+    fun testParseLogcatAuditOutputSelectsLastAuditBlockWhenMultiplePresent() {
+        val logcat = """
+            04-18 10:20:30.123  1234  5678 I FLOW_DEBUGGER_AUDIT: {
+            04-18 10:20:30.124  1234  5678 I FLOW_DEBUGGER_AUDIT:   "run": 1
+            04-18 10:20:30.125  1234  5678 I FLOW_DEBUGGER_AUDIT: }
+            04-18 10:20:35.000  1000  1001 I ActivityManager: ActivityRecord{4a1b2c3}
+            04-18 10:20:40.123  1234  5678 I FLOW_DEBUGGER_AUDIT: {
+            04-18 10:20:40.124  1234  5678 I FLOW_DEBUGGER_AUDIT:   "run": 2
+            04-18 10:20:40.125  1234  5678 I FLOW_DEBUGGER_AUDIT: }
+        """.trimIndent()
+        val expected = "{\n  \"run\": 2\n}"
+        val parsed = CliPlatformUtils.parseLogcatAuditOutput(logcat)
+        assertEquals(expected, parsed)
+    }
+
+    @Test
+    fun testParseLogcatAuditOutputRecoversFromTruncatedPriorAudit() {
+        val logcat = """
+            04-18 10:20:30.123  1234  5678 I FLOW_DEBUGGER_AUDIT: {
+            04-18 10:20:30.124  1234  5678 I FLOW_DEBUGGER_AUDIT:   "incomplete": true
+            04-18 10:20:35.000  1000  1001 I ActivityManager: Process crashed
+            04-18 10:20:40.123  1234  5678 I FLOW_DEBUGGER_AUDIT: {
+            04-18 10:20:40.124  1234  5678 I FLOW_DEBUGGER_AUDIT:   "run": 3
+            04-18 10:20:40.125  1234  5678 I FLOW_DEBUGGER_AUDIT: }
+        """.trimIndent()
+        val expected = "{\n  \"run\": 3\n}"
+        val parsed = CliPlatformUtils.parseLogcatAuditOutput(logcat)
+        assertEquals(expected, parsed)
+    }
+
+    @Test
     fun testParseDeviceSerialsFiltersOnlyOnlineDevices() {
         val output = """
             List of devices attached

@@ -196,12 +196,14 @@ class LayoutAuditorTest {
             assertThat(item0.getBoolean("passes_48dp")).isFalse()
             assertThat(item0.getInt("width_dp")).isEqualTo(30)
             assertThat(item0.getInt("height_dp")).isEqualTo(30)
+            assertThat(item0.getString("suggested_remediation")).isEqualTo("android:minWidth=\"48dp\" android:minHeight=\"48dp\"")
 
             val item1 = interactive.getJSONObject(1)
             assertThat(item1.getString("id")).isEqualTo("btn_large")
             assertThat(item1.getBoolean("passes_48dp")).isTrue()
             assertThat(item1.getInt("width_dp")).isEqualTo(50)
             assertThat(item1.getInt("height_dp")).isEqualTo(50)
+            assertThat(item1.isNull("suggested_remediation")).isTrue()
 
             // Verify live report is published to FlowDebuggerController
             val liveReport = FlowDebuggerController.lastAuditReport.value
@@ -475,10 +477,12 @@ class LayoutAuditorTest {
         assertThat(chip.getInt("width_dp")).isEqualTo(36)
         assertThat(chip.getInt("height_dp")).isEqualTo(32)
         assertThat(chip.getBoolean("passes_48dp")).isFalse()
+        assertThat(chip.getString("suggested_remediation")).isEqualTo("Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)")
 
         val checkout = interactive.getJSONObject(1)
         assertThat(checkout.getString("id")).isEqualTo("Checkout")
         assertThat(checkout.getBoolean("passes_48dp")).isTrue()
+        assertThat(checkout.isNull("suggested_remediation")).isTrue()
 
         val closeIcon = interactive.getJSONObject(2)
         assertThat(closeIcon.getString("id")).isEqualTo("Close dialog")
@@ -927,5 +931,127 @@ class LayoutAuditorTest {
 
         assertThat(json.getInt("total_interactive_elements")).isEqualTo(1)
         assertThat(json.getInt("touch_target_violations_count")).isEqualTo(0)
+    }
+
+    @Test
+    fun `LayoutBoundsOverlayView draws sibling spacing only between adjacent Compose items for 3 or more children`() {
+        val context = mockk<Context>(relaxed = true)
+        val activity = mockk<Activity>()
+        val window = mockk<Window>()
+        val decorView = mockk<ViewGroup>(relaxed = true)
+        val resources = mockk<Resources>()
+        val displayMetrics = DisplayMetrics().apply {
+            density = 1.0f
+            widthPixels = 1080
+            heightPixels = 2400
+        }
+
+        every { activity.window } returns window
+        every { window.decorView } returns decorView
+        every { activity.resources } returns resources
+        every { resources.displayMetrics } returns displayMetrics
+        every { decorView.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+
+        // 3 items in a row: item1 at x=[10, 30], item2 at x=[40, 60], item3 at x=[70, 90], all at y=[20, 50]
+        val item1 = mockSemanticsNode(1, 10f, 20f, 30f, 50f, props = mapOf("TestTag" to "item1"), children = emptyList())
+        val item2 = mockSemanticsNode(2, 40f, 20f, 60f, 50f, props = mapOf("TestTag" to "item2"), children = emptyList())
+        val item3 = mockSemanticsNode(3, 70f, 20f, 90f, 50f, props = mapOf("TestTag" to "item3"), children = emptyList())
+
+        val parentOwner = mockk<SemanticsOwnerContract>()
+        val parentRoot = mockSemanticsNode(0, 0f, 0f, 200f, 100f, props = emptyMap(), children = listOf(item1, item2, item3))
+        every { parentOwner.getUnmergedRootSemanticsNode() } returns parentRoot
+
+        val composeHost = mockk<ComposeHostViewContract>(relaxed = true)
+        every { composeHost.isShown } returns true
+        every { composeHost.visibility } returns View.VISIBLE
+        every { composeHost.tag } returns null
+        every { composeHost.width } returns 200
+        every { composeHost.height } returns 100
+        every { composeHost.getSemanticsOwner() } returns parentOwner
+        every { composeHost.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+
+        every { decorView.isShown } returns true
+        every { decorView.visibility } returns View.VISIBLE
+        every { decorView.tag } returns null
+        every { decorView.childCount } returns 1
+        every { decorView.getChildAt(0) } returns composeHost
+        every { decorView.width } returns 1080
+        every { decorView.height } returns 2400
+
+        val boundsOverlay = LayoutBoundsOverlayView(context, activity)
+        val canvas = mockk<Canvas>(relaxed = true)
+        boundsOverlay.onDraw(canvas)
+
+        // Mid-Y for y=[20, 50] is (20+50)/2 = 35f
+        // Spacing between item1 and item2: right1=30f to left2=40f at midY=35f
+        verify(atLeast = 1) { canvas.drawLine(30f, 35f, 40f, 35f, any<Paint>()) }
+        // Spacing between item2 and item3: right2=60f to left3=70f at midY=35f
+        verify(atLeast = 1) { canvas.drawLine(60f, 35f, 70f, 35f, any<Paint>()) }
+        // Verify spacing is NOT drawn across item2 (i.e. from item1 right=30f to item3 left=70f)
+        verify(exactly = 0) { canvas.drawLine(30f, 35f, 70f, 35f, any<Paint>()) }
+    }
+
+    @Test
+    fun `TouchTargetOverlayView and LayoutBoundsOverlayView do not re-extract Compose nodes on subsequent draw frames`() {
+        val context = mockk<Context>(relaxed = true)
+        val activity = mockk<Activity>()
+        val window = mockk<Window>()
+        val decorView = mockk<ViewGroup>(relaxed = true)
+        val resources = mockk<Resources>()
+        val displayMetrics = DisplayMetrics().apply {
+            density = 1.0f
+            widthPixels = 720
+            heightPixels = 1280
+        }
+
+        every { activity.window } returns window
+        every { window.decorView } returns decorView
+        every { activity.resources } returns resources
+        every { resources.displayMetrics } returns displayMetrics
+        every { decorView.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+
+        val parentOwner = mockk<SemanticsOwnerContract>()
+        val parentRoot = mockSemanticsNode(1, 10f, 20f, 50f, 60f, props = emptyMap(), children = emptyList())
+        every { parentOwner.getUnmergedRootSemanticsNode() } returns parentRoot
+
+        val composeHost = mockk<ComposeHostViewContract>(relaxed = true)
+        every { composeHost.isShown } returns true
+        every { composeHost.visibility } returns View.VISIBLE
+        every { composeHost.getSemanticsOwner() } returns parentOwner
+        every { composeHost.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+
+        every { decorView.isShown } returns true
+        every { decorView.visibility } returns View.VISIBLE
+        every { decorView.childCount } returns 1
+        every { decorView.getChildAt(0) } returns composeHost
+        every { decorView.width } returns 720
+        every { decorView.height } returns 1280
+
+        val touchOverlay = TouchTargetOverlayView(context, activity)
+        val canvas = mockk<Canvas>(relaxed = true)
+
+        // First draw frame populates cache
+        touchOverlay.onDraw(canvas)
+        // Subsequent frames should reuse cached snapshot without calling getSemanticsOwner again
+        touchOverlay.onDraw(canvas)
+        touchOverlay.onDraw(canvas)
+
+        verify(exactly = 1) { composeHost.getSemanticsOwner() }
     }
 }

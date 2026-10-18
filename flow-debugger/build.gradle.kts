@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "com.jefferyforbes.flowdebugger"
-version = "1.0.1"
+version = "1.0.2"
 
 composeCompiler {
     stabilityConfigurationFiles.add(rootProject.layout.projectDirectory.file("stability_config.conf"))

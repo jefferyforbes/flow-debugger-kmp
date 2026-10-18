@@ -64,17 +64,80 @@ internal object CliPlatformUtils {
     fun parseLogcatAuditOutput(logcatOutput: String): String? {
         val lines = mutableListOf<String>()
         var inAuditBlock = false
+        var depth = 0
+        var sawOpeningBrace = false
+        var inString = false
+        var isEscaped = false
+
         for (line in logcatOutput.lines()) {
             if (line.startsWith("---------")) continue
-            if (line.contains("FLOW_DEBUGGER_AUDIT:")) {
+            val hasAuditTag = line.contains("FLOW_DEBUGGER_AUDIT:")
+
+            if (hasAuditTag) {
+                if (!inAuditBlock || (sawOpeningBrace && depth == 0)) {
+                    lines.clear()
+                    depth = 0
+                    sawOpeningBrace = false
+                    inString = false
+                    isEscaped = false
+                }
                 inAuditBlock = true
                 var content = line.substringAfter("FLOW_DEBUGGER_AUDIT:")
                 if (content.startsWith(" ")) {
                     content = content.substring(1)
                 }
                 lines.add(content)
+                for (c in content) {
+                    if (inString) {
+                        if (isEscaped) isEscaped = false
+                        else if (c == '\\') isEscaped = true
+                        else if (c == '"') inString = false
+                    } else {
+                        when (c) {
+                            '"' -> inString = true
+                            '{' -> {
+                                depth++
+                                sawOpeningBrace = true
+                            }
+                            '}' -> {
+                                if (depth > 0) depth--
+                            }
+                        }
+                    }
+                }
+                if (sawOpeningBrace && depth == 0) {
+                    inAuditBlock = false
+                }
             } else if (inAuditBlock && line.isNotBlank()) {
+                val isAnotherLogHeader = (line.matches(Regex("""^[0-9]{2}-[0-9]{2}\s.*""")) ||
+                    line.matches(Regex("""^[VDIWEAF]/.*"""))) && !line.startsWith(" ")
+                if (isAnotherLogHeader) {
+                    inAuditBlock = false
+                    continue
+                }
+
                 lines.add(line)
+                for (c in line) {
+                    if (inString) {
+                        if (isEscaped) isEscaped = false
+                        else if (c == '\\') isEscaped = true
+                        else if (c == '"') inString = false
+                    } else {
+                        when (c) {
+                            '"' -> inString = true
+                            '{' -> {
+                                depth++
+                                sawOpeningBrace = true
+                            }
+                            '}' -> {
+                                if (depth > 0) depth--
+                            }
+                        }
+                    }
+                }
+                if (sawOpeningBrace && depth == 0) {
+                    inAuditBlock = false
+                }
             }
         }
         val rawJson = lines.joinToString("\n").trim()

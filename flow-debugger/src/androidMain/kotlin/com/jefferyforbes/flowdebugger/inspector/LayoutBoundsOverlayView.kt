@@ -78,11 +78,13 @@ class LayoutBoundsOverlayView(
         super.onAttachedToWindow()
         if (visibility == VISIBLE) {
             attachTreeObserver()
+            updateComposeNodeCache()
         }
     }
 
     override fun onDetachedFromWindow() {
         detachTreeObserver()
+        isCacheValid = false
         super.onDetachedFromWindow()
     }
 
@@ -91,8 +93,11 @@ class LayoutBoundsOverlayView(
         if (changedView === this) {
             if (visibility == VISIBLE) {
                 attachTreeObserver()
+                updateComposeNodeCache()
+                postInvalidate()
             } else {
                 detachTreeObserver()
+                isCacheValid = false
             }
         }
     }
@@ -119,12 +124,40 @@ class LayoutBoundsOverlayView(
         }
     }
 
+    private val cachedComposeNodes = mutableListOf<LayoutAuditor.ComposeNodeSnapshot>()
+    private val composeViewsBuffer = mutableListOf<View>()
+    private var isCacheValid = false
+    private var lastScrollUpdateMs = 0L
+
+    internal fun updateComposeNodeCache() {
+        val decorView = activity.window.decorView as? ViewGroup ?: return
+        getLocationInWindow(rootLocation)
+        composeViewsBuffer.clear()
+        collectVisibleViews(decorView, composeViewsBuffer)
+        cachedComposeNodes.clear()
+        for (v in composeViewsBuffer) {
+            if (v == this || v == decorView || v.id == android.R.id.content) continue
+            cachedComposeNodes.addAll(LayoutAuditor.extractComposeNodes(v, rootLocation))
+        }
+        isCacheValid = true
+    }
+
     override fun onScrollChanged() {
-        if (visibility == VISIBLE) postInvalidate()
+        if (visibility == VISIBLE) {
+            val now = System.currentTimeMillis()
+            if (now - lastScrollUpdateMs > 100L) {
+                lastScrollUpdateMs = now
+                updateComposeNodeCache()
+            }
+            postInvalidate()
+        }
     }
 
     override fun onGlobalLayout() {
-        if (visibility == VISIBLE) postInvalidate()
+        if (visibility == VISIBLE) {
+            updateComposeNodeCache()
+            postInvalidate()
+        }
     }
 
     public override fun onDraw(canvas: Canvas) {
@@ -177,26 +210,29 @@ class LayoutBoundsOverlayView(
             if (v is ViewGroup && v.childCount > 1) {
                 drawSiblingSpacing(canvas, v, rootLocation, density)
             }
+        }
 
-            // 5. Draw Compose SemanticsNodes if hosted inside this view
-            val composeNodes = LayoutAuditor.extractComposeNodes(v, rootLocation)
-            for (composeNode in composeNodes) {
-                val cLeft = composeNode.leftPx
-                val cTop = composeNode.topPx
-                val cRight = cLeft + composeNode.widthPx
-                val cBottom = cTop + composeNode.heightPx
-                canvas.drawRect(cLeft, cTop, cRight, cBottom, boundsPaint)
+        // 5. Draw Compose SemanticsNodes from cache outside onDraw
+        if (!isCacheValid) {
+            updateComposeNodeCache()
+        }
 
-                val cWidthDp = (composeNode.widthPx / density).roundToInt()
-                val cHeightDp = (composeNode.heightPx / density).roundToInt()
-                if (cWidthDp > 12 && cHeightDp > 10) {
-                    val sizeLabel = "${cWidthDp}x${cHeightDp}dp"
-                    drawBadge(canvas, sizeLabel, cLeft + 2f, cTop + 2f, badgeBackgroundPaint)
-                }
+        for (composeNode in cachedComposeNodes) {
+            val cLeft = composeNode.leftPx
+            val cTop = composeNode.topPx
+            val cRight = cLeft + composeNode.widthPx
+            val cBottom = cTop + composeNode.heightPx
+            canvas.drawRect(cLeft, cTop, cRight, cBottom, boundsPaint)
+
+            val cWidthDp = (composeNode.widthPx / density).roundToInt()
+            val cHeightDp = (composeNode.heightPx / density).roundToInt()
+            if (cWidthDp > 12 && cHeightDp > 10) {
+                val sizeLabel = "${cWidthDp}x${cHeightDp}dp"
+                drawBadge(canvas, sizeLabel, cLeft + 2f, cTop + 2f, badgeBackgroundPaint)
             }
-            if (composeNodes.size > 1) {
-                drawComposeSiblingSpacing(canvas, composeNodes, density)
-            }
+        }
+        if (cachedComposeNodes.size > 1) {
+            drawComposeSiblingSpacing(canvas, cachedComposeNodes, density)
         }
     }
 
@@ -288,9 +324,49 @@ class LayoutBoundsOverlayView(
         for (i in 0 until size - 1) {
             val n1 = nodes[i]
             val parentId = n1.parentNodeId
+            var closestHorizontalSibling: LayoutAuditor.ComposeNodeSnapshot? = null
+            var minHorizontalGap = Float.MAX_VALUE
+            var closestVerticalSibling: LayoutAuditor.ComposeNodeSnapshot? = null
+            var minVerticalGap = Float.MAX_VALUE
+
             for (j in i + 1 until size) {
                 val n2 = nodes[j]
                 if (n2.parentNodeId == parentId) {
+                    val hGap = n2.leftPx - (n1.leftPx + n1.widthPx)
+                    if (hGap in 2f..(80f * density) && hasOrthogonalOverlap(n1.topPx, n1.topPx + n1.heightPx, n2.topPx, n2.topPx + n2.heightPx)) {
+                        if (hGap < minHorizontalGap) {
+                            minHorizontalGap = hGap
+                            closestHorizontalSibling = n2
+                        }
+                    }
+
+                    val vGap = n2.topPx - (n1.topPx + n1.heightPx)
+                    if (vGap in 2f..(80f * density) && hasOrthogonalOverlap(n1.leftPx, n1.leftPx + n1.widthPx, n2.leftPx, n2.leftPx + n2.widthPx)) {
+                        if (vGap < minVerticalGap) {
+                            minVerticalGap = vGap
+                            closestVerticalSibling = n2
+                        }
+                    }
+                }
+            }
+
+            closestHorizontalSibling?.let { n2 ->
+                drawGapIfOrthogonal(
+                    canvas = canvas,
+                    left1 = n1.leftPx,
+                    top1 = n1.topPx,
+                    right1 = n1.leftPx + n1.widthPx,
+                    bottom1 = n1.topPx + n1.heightPx,
+                    left2 = n2.leftPx,
+                    top2 = n2.topPx,
+                    right2 = n2.leftPx + n2.widthPx,
+                    bottom2 = n2.topPx + n2.heightPx,
+                    density = density
+                )
+            }
+
+            closestVerticalSibling?.let { n2 ->
+                if (n2 != closestHorizontalSibling) {
                     drawGapIfOrthogonal(
                         canvas = canvas,
                         left1 = n1.leftPx,
@@ -303,7 +379,6 @@ class LayoutBoundsOverlayView(
                         bottom2 = n2.topPx + n2.heightPx,
                         density = density
                     )
-                    break
                 }
             }
         }

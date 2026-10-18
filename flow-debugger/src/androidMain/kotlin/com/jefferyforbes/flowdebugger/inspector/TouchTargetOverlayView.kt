@@ -78,11 +78,13 @@ class TouchTargetOverlayView(
         super.onAttachedToWindow()
         if (visibility == VISIBLE) {
             attachTreeObserver()
+            updateComposeNodeCache()
         }
     }
 
     override fun onDetachedFromWindow() {
         detachTreeObserver()
+        isCacheValid = false
         super.onDetachedFromWindow()
     }
 
@@ -91,8 +93,11 @@ class TouchTargetOverlayView(
         if (changedView === this) {
             if (visibility == VISIBLE) {
                 attachTreeObserver()
+                updateComposeNodeCache()
+                postInvalidate()
             } else {
                 detachTreeObserver()
+                isCacheValid = false
             }
         }
     }
@@ -119,12 +124,40 @@ class TouchTargetOverlayView(
         }
     }
 
+    private val cachedComposeNodes = mutableListOf<LayoutAuditor.ComposeNodeSnapshot>()
+    private val composeViewsBuffer = mutableListOf<View>()
+    private var isCacheValid = false
+    private var lastScrollUpdateMs = 0L
+
+    internal fun updateComposeNodeCache() {
+        val decorView = activity.window.decorView as? ViewGroup ?: return
+        getLocationInWindow(rootLocation)
+        composeViewsBuffer.clear()
+        collectVisibleViews(decorView, composeViewsBuffer)
+        cachedComposeNodes.clear()
+        for (v in composeViewsBuffer) {
+            if (v == this || v == decorView || v.id == android.R.id.content) continue
+            cachedComposeNodes.addAll(LayoutAuditor.extractComposeNodes(v, rootLocation))
+        }
+        isCacheValid = true
+    }
+
     override fun onScrollChanged() {
-        if (visibility == VISIBLE) postInvalidate()
+        if (visibility == VISIBLE) {
+            val now = System.currentTimeMillis()
+            if (now - lastScrollUpdateMs > 100L) {
+                lastScrollUpdateMs = now
+                updateComposeNodeCache()
+            }
+            postInvalidate()
+        }
     }
 
     override fun onGlobalLayout() {
-        if (visibility == VISIBLE) postInvalidate()
+        if (visibility == VISIBLE) {
+            updateComposeNodeCache()
+            postInvalidate()
+        }
     }
 
     public override fun onDraw(canvas: Canvas) {
@@ -159,21 +192,25 @@ class TouchTargetOverlayView(
                     density = density
                 )
             }
+        }
 
-            for (composeNode in LayoutAuditor.extractComposeNodes(v, rootLocation)) {
-                if (!composeNode.isInteractive) continue
-                if (composeNode.touchWidthPx <= 0f || composeNode.touchHeightPx <= 0f) continue
-                drawTouchTargetBox(
-                    canvas = canvas,
-                    left = composeNode.touchLeftPx,
-                    top = composeNode.touchTopPx,
-                    right = composeNode.touchLeftPx + composeNode.touchWidthPx,
-                    bottom = composeNode.touchTopPx + composeNode.touchHeightPx,
-                    widthPx = composeNode.touchWidthPx,
-                    heightPx = composeNode.touchHeightPx,
-                    density = density
-                )
-            }
+        if (!isCacheValid) {
+            updateComposeNodeCache()
+        }
+
+        for (composeNode in cachedComposeNodes) {
+            if (!composeNode.isInteractive) continue
+            if (composeNode.touchWidthPx <= 0f || composeNode.touchHeightPx <= 0f) continue
+            drawTouchTargetBox(
+                canvas = canvas,
+                left = composeNode.touchLeftPx,
+                top = composeNode.touchTopPx,
+                right = composeNode.touchLeftPx + composeNode.touchWidthPx,
+                bottom = composeNode.touchTopPx + composeNode.touchHeightPx,
+                widthPx = composeNode.touchWidthPx,
+                heightPx = composeNode.touchHeightPx,
+                density = density
+            )
         }
     }
 
