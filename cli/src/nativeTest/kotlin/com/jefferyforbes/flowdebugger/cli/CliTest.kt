@@ -73,4 +73,43 @@ class CliTest {
         val input = "Log: {\"message\": \"Closing brace } inside string \\\"with quote\\\"\", \"count\": 1}"
         assertEquals("{\"message\": \"Closing brace } inside string \\\"with quote\\\"\", \"count\": 1}", CliPlatformUtils.extractLastJsonPayload(input))
     }
+
+    @Test
+    fun testExtractLastJsonPayloadChunkedMultilineLogcat() {
+        val chunk1 = "{\n  \"activity\": \"MainActivity\",\n  \"density\": 2.0,"
+        val chunk2 = "\n  \"total_views\": 42\n}"
+        val joined = (chunk1 + chunk2).trim()
+        val extracted = CliPlatformUtils.extractLastJsonPayload(joined)
+        assertEquals(joined, extracted)
+    }
+
+    @Test
+    fun testParseLogcatAuditOutputWithTaggedPerLine() {
+        val logcat = """
+            --------- beginning of main
+            04-18 10:20:30.123  1234  5678 I FLOW_DEBUGGER_AUDIT: {
+            04-18 10:20:30.124  1234  5678 I FLOW_DEBUGGER_AUDIT:   "activity": "MainActivity",
+            04-18 10:20:30.125  1234  5678 I FLOW_DEBUGGER_AUDIT:   "density": 2.0,
+            04-18 10:20:30.126  1234  5678 I FLOW_DEBUGGER_AUDIT:   "total_views": 10
+            04-18 10:20:30.127  1234  5678 I FLOW_DEBUGGER_AUDIT: }
+        """.trimIndent()
+        val expected = "{\n  \"activity\": \"MainActivity\",\n  \"density\": 2.0,\n  \"total_views\": 10\n}"
+        val parsed = CliPlatformUtils.parseLogcatAuditOutput(logcat)
+        assertEquals(expected, parsed)
+    }
+
+    @Test
+    fun testParseLogcatAuditOutputWithUntaggedContinuations() {
+        val logcat = """
+            --------- beginning of main
+            04-18 10:20:30.123  1234  5678 I FLOW_DEBUGGER_AUDIT: {
+              "activity": "MainActivity",
+              "density": 2.0,
+              "total_views": 10
+            }
+        """.trimIndent()
+        val expected = "{\n  \"activity\": \"MainActivity\",\n  \"density\": 2.0,\n  \"total_views\": 10\n}"
+        val parsed = CliPlatformUtils.parseLogcatAuditOutput(logcat)
+        assertEquals(expected, parsed)
+    }
 }

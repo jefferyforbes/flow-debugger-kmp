@@ -857,4 +857,75 @@ class LayoutAuditorTest {
         assertThat(json.getInt("touch_target_violations_count")).isEqualTo(0)
         assertThat(json.getInt("total_interactive_elements")).isEqualTo(0)
     }
+
+    @Test
+    fun `audit handles null child gracefully when getChildAt returns null`() {
+        val activity = mockk<Activity>()
+        val window = mockk<Window>()
+        val decorView = mockk<ViewGroup>()
+        val validButton = mockk<View>()
+        val metrics = DisplayMetrics().apply {
+            density = 2.0f
+            widthPixels = 1080
+            heightPixels = 2400
+        }
+
+        every { activity.window } returns window
+        every { activity.resources.displayMetrics } returns metrics
+        every { activity.localClassName } returns "NullChildActivity"
+        every { activity.filesDir } returns null
+        every { activity.getExternalFilesDir(null) } returns null
+
+        every { window.decorView } returns decorView
+        every { decorView.isShown } returns true
+        every { decorView.tag } returns null
+        every { decorView.id } returns 100
+        every { decorView.isClickable } returns false
+        every { decorView.isLongClickable } returns false
+        every { decorView.isFocusable } returns false
+        every { decorView.hasOnClickListeners() } returns false
+        every { decorView.width } returns 1080
+        every { decorView.height } returns 2400
+        every { decorView.layoutParams } returns null
+        every { decorView.paddingLeft } returns 0
+        every { decorView.paddingTop } returns 0
+        every { decorView.paddingRight } returns 0
+        every { decorView.paddingBottom } returns 0
+        every { decorView.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+
+        every { validButton.isShown } returns true
+        every { validButton.tag } returns null
+        every { validButton.id } returns 101
+        every { validButton.isClickable } returns true
+        every { validButton.isLongClickable } returns false
+        every { validButton.isFocusable } returns false
+        every { validButton.hasOnClickListeners() } returns false
+        every { validButton.width } returns 96 // 48dp at 2.0x
+        every { validButton.height } returns 96
+        every { validButton.layoutParams } returns null
+        every { validButton.paddingLeft } returns 0
+        every { validButton.paddingTop } returns 0
+        every { validButton.paddingRight } returns 0
+        every { validButton.paddingBottom } returns 0
+        every { validButton.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 100
+            arr[1] = 100
+        }
+
+        // Child 0 is null (e.g. concurrent mutation / detachment), Child 1 is valid
+        every { decorView.childCount } returns 2
+        every { decorView.getChildAt(0) } returns null
+        every { decorView.getChildAt(1) } returns validButton
+
+        val jsonResult = LayoutAuditor.audit(activity)
+        val json = JSONObject(jsonResult)
+
+        assertThat(json.getInt("total_interactive_elements")).isEqualTo(1)
+        assertThat(json.getInt("touch_target_violations_count")).isEqualTo(0)
+    }
 }

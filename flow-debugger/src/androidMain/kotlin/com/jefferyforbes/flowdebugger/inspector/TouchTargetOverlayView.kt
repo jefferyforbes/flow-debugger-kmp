@@ -219,15 +219,17 @@ class TouchTargetOverlayView(
         canvas.drawText(label, badgeX + badgePadding, badgeY + textHeight, textPaint)
     }
 
-    private fun collectVisibleViews(view: View, result: MutableList<View>) {
-        if (!view.isShown) return
+    private fun collectVisibleViews(view: View?, result: MutableList<View>) {
+        if (view == null || !view.isShown) return
         if (LayoutAuditor.isDebuggerOverlayView(view)) return
 
         result.add(view)
 
         if (view is ViewGroup) {
             for (i in 0 until view.childCount) {
-                collectVisibleViews(view.getChildAt(i), result)
+                view.getChildAt(i)?.let { child ->
+                    collectVisibleViews(child, result)
+                }
             }
         }
     }

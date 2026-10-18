@@ -214,7 +214,7 @@ class LayoutBoundsOverlayView(
     ) {
         siblingChildrenBuffer.clear()
         for (i in 0 until parent.childCount) {
-            val child = parent.getChildAt(i)
+            val child = parent.getChildAt(i) ?: continue
             if (child.isShown &&
                 child.visibility == VISIBLE &&
                 child.width > 0 &&
@@ -370,15 +370,17 @@ class LayoutBoundsOverlayView(
         canvas.drawText(text, x + padding, y + textHeight, textPaint)
     }
 
-    private fun collectVisibleViews(view: View, result: MutableList<View>) {
-        if (!view.isShown) return
+    private fun collectVisibleViews(view: View?, result: MutableList<View>) {
+        if (view == null || !view.isShown) return
         if (LayoutAuditor.isDebuggerOverlayView(view)) return
 
         result.add(view)
 
         if (view is ViewGroup) {
             for (i in 0 until view.childCount) {
-                collectVisibleViews(view.getChildAt(i), result)
+                view.getChildAt(i)?.let { child ->
+                    collectVisibleViews(child, result)
+                }
             }
         }
     }

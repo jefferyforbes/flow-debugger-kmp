@@ -11,6 +11,10 @@ import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.SpacingInsets
 import com.jefferyforbes.flowdebugger.model.TouchTargetViolation
 import com.jefferyforbes.flowdebugger.model.ViewInspection
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -176,13 +180,22 @@ object LayoutAuditor {
 
         val jsonString = jsonSerializer.encodeToString(report)
         try {
-            Log.i(TAG, jsonString)
+            val maxLineLength = 3500
+            for (line in jsonString.lines()) {
+                if (line.length > maxLineLength) {
+                    for (part in line.chunked(maxLineLength)) {
+                        Log.i(TAG, part)
+                    }
+                } else {
+                    Log.i(TAG, line)
+                }
+            }
         } catch (_: Throwable) {
             println(jsonString)
         }
 
-        // Offload disk file writing to a background daemon thread to avoid StrictMode violations on main thread
-        Thread {
+        // Offload disk file writing to Dispatchers.IO to avoid StrictMode violations on main thread
+        CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
             try {
                 activity.getExternalFilesDir(null)?.let { dir ->
                     if (dir.path.isNotBlank()) {
@@ -213,10 +226,6 @@ object LayoutAuditor {
             } catch (_: Throwable) {
                 // Best effort file write on device; inaccessible on non-rooted Android 10+
             }
-        }.apply {
-            isDaemon = true
-            name = "LayoutAuditor-DiskWriter"
-            start()
         }
 
         return jsonString
@@ -536,15 +545,17 @@ object LayoutAuditor {
         "ScrollBy"
     )
 
-    private fun collectVisibleViews(view: View, result: MutableList<View>) {
-        if (!view.isShown) return
+    private fun collectVisibleViews(view: View?, result: MutableList<View>) {
+        if (view == null || !view.isShown) return
         if (isDebuggerOverlayView(view)) return
 
         result.add(view)
 
         if (view is ViewGroup) {
             for (i in 0 until view.childCount) {
-                collectVisibleViews(view.getChildAt(i), result)
+                view.getChildAt(i)?.let { child ->
+                    collectVisibleViews(child, result)
+                }
             }
         }
     }
