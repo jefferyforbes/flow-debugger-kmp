@@ -1,32 +1,72 @@
 # Flow Debugger (KMP)
 
-[![Kotlin](https://img.shields.io/badge/Kotlin-2.1.0-blue.svg?logo=kotlin)](https://kotlinlang.org)
-[![Compose Multiplatform](https://img.shields.io/badge/Compose_Multiplatform-1.7.1-4285F4.svg?logo=jetpackcompose)](https://www.jetbrains.com/lp/compose-multiplatform/)
-[![Platform](https://img.shields.io/badge/Platform-Android%20%7C%20iOS%20%7C%20Desktop-green.svg)](https://kotlinlang.org/docs/multiplatform.html)
+[![Kotlin](https://img.shields.io/badge/Kotlin-2.3.21-blue.svg?logo=kotlin)](https://kotlinlang.org)
+[![Compose Multiplatform](https://img.shields.io/badge/Compose_Multiplatform-1.10.3-4285F4.svg?logo=jetpackcompose)](https://www.jetbrains.com/lp/compose-multiplatform/)
+[![Platform](https://img.shields.io/badge/Platform-Android%20%7C%20iOS%20%7C%20Desktop%20%7C%20Native%20CLI-green.svg)](https://kotlinlang.org/docs/multiplatform.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 A developer and autonomous agent debugging suite built with **Kotlin Multiplatform (KMP)** and **Compose Multiplatform**. Provides live journey playback, dynamic flow hot-reloading, $48\times 48\text{dp}$ touch target accessibility auditing, and visual layout geometry overlays (cyan bounds, blue padding, orange sibling spacing with exact dp badges).
 
 ---
 
+## 🎬 Visual Showcase & Demo
+
+> 🎥 **Interactive Tour**: Live journey playback, dynamic ADB hot-reloading, on-device $48\times 48\text{dp}$ touch target & spacing inspection, and sub-15ms headless CLI assertions.
+
+<p align="center">
+  <a href="https://github.com/jefferyforbes/flow-debugger-kmp/releases/tag/v1.0.0">
+    <img src="https://raw.githubusercontent.com/jefferyforbes/flow-debugger-kmp/main/docs/media/video_poster.png" alt="Flow Debugger Architecture & Feature Walkthrough Demo" width="850" style="max-width: 100%; border-radius: 8px; box-shadow: 0 4px 16px rgba(0,0,0,0.18);" />
+  </a>
+</p>
+
+| 🎮 In-App 3-Tab Compose Drawer | 📐 Real-Time Layout & 48dp Overlays | 🤖 Sub-15ms Kotlin/Native CLI |
+|:---:|:---:|:---:|
+| Slide-out Player, Presets catalog, and live Inspector summary | Cyan bounds (`#00BCD4`), blue padding, orange sibling spacing, and green/red touch badges | Zero-dependency ADB runner with `--assert-touch` exit-code gates for CI |
+
+---
+
+## 💡 Why Flow Debugger?
+
+Modern mobile teams and autonomous AI agents face two pervasive workflow bottlenecks: **The 5-Minute Rebuild Tax** and **Late-Breaking Accessibility Regressions**. Flow Debugger unifies interactive developer ergonomics with deterministic agentic CI pipelines:
+
+| Persona | Friction Eliminated | Flow Debugger Capability |
+|---|---|---|
+| 📱 **For Mobile Engineers & QA** | • Recompiling the app (3–5 min) just to test a screen 5 steps deep into an onboarding or checkout flow.<br>• Uncaught $<48\times 48\text{dp}$ touch target defects surfaced late during QA or Google Play accessibility pre-launch audits.<br>• Invasive debug code cluttering production architectures or leaking Activity lifecycles. | **Instant Hot-Reload Replay**<br>Push updated journeys directly via `adb push` in $<1\text{s}$ without rebuilding.<br><br>**Live In-App Geometry Overlays**<br>Instant visual audit of cyan bounds, padding insets, and green/red touch badges with exact dp chips.<br><br>**Zero Production Footprint**<br>Isolated `debugImplementation`, Android 15 edge-to-edge support, and smooth Predictive Back dismiss. |
+| 🤖 **For Autonomous AI Agents & CI** | • Brittle UI automation scripts relying on flaky coordinate taps and arbitrary sleeps.<br>• Inability to inspect Compose semantics trees headlessly during autonomous coding loops.<br>• Heavy JVM cold starts slowing down agent execution loops. | **Deterministic Broadcast Protocol**<br>Atomic ADB state actions (`play`, `pause`, `stop`, `preset`, `audit`) with structured settlement.<br><br>**Sub-15ms Native Host CLI**<br>Standalone AOT-compiled binary with `--assert-touch` CI exit-code gating.<br><br>**Structured JSON Audit Reports**<br>Machine-readable geometry and violation deficit breakdown for regression assertions. |
+
+---
+
 ## 🌟 Key Features
 
-* **Universal Journey Runner**: Step forward, step backward, or auto-play through user flows with configurable countdown intervals.
-* **Declarative Multi-Source Manifests**: Ingest journeys from bundled `assets/flows.json` or hot-reload on-the-fly via `/data/local/tmp/flows.json` without rebuilding the app (with secure path traversal validation).
-* **Universal Dispatch Engine**: Supports navigating to arbitrary Activities (with extras), Jetpack Compose / Navigation routes, deep link URIs, and simulated hardware/broadcast events.
-* **Jetpack Compose Semantics Inspection**: Directly traverses both traditional Android View hierarchies and modern Jetpack Compose `SemanticsOwner` / `SemanticsNode` trees, extracting exact Compose bounding boxes, touch target coordinates, accessibility labels, and clickable nodes.
-* **48dp Touch Target Gate**: Visual green/red highlights and programmatic JSON auditing to enforce Google Material ($48\times 48\text{dp}$) and Apple HIG ($44\text{pt}$) minimum hit targets, featuring subpixel rounding on fractional display densities (e.g. 2.625 on modern Google Pixel devices) to prevent false positives.
-* **Layout Bounds & Spacing Inspector**:
-  * 🟦 **Cyan Bounding Boxes (`#00BCD4`)**: Outer component limits.
-  * 🔷 **Blue Padding Insets (`#222196F3`)**: Internal view padding.
-  * 🟧 **Orange Sibling Spacing Lines (`#FF9800`)**: Dashed measurement guides with exact dp chips.
-  * 🏷️ **Dimension Badges**: Live `$W \times H\text{ dp}$` labels on interactive components.
-* **In-App Inspector Tab & Drawer UI**: Slide-out Compose drawer featuring:
-  * **Player Tab**: Flow selection, live playback state machine, delay adjustment slider, and stepper controls (Prev / Next / Play / Pause / Reset).
-  * **Inspector Tab**: Real-time layout audit summary card (total views, touch violations, screen resolution in dp, density), interactive violation status badges, quick overlay toggles, and one-tap re-audit triggers.
-* **Zero Mouse / Headless Ergonomics**: Slide-out Compose drawer dismissable with `Back` and toggleable via `Cmd+M` / `Ctrl+M` (`KEYCODE_MENU`), `F12`, or `F2`.
-* **Standalone Native CLI (`audit_layout`)**: High-performance Kotlin/Native binary compiled for host architectures (macOS ARM64/x64, Linux ARM64/x64, Windows) providing zero-dependency CLI execution for headless CI and autonomous agent workflows.
-* **Agent Automation Ready**: Full ADB broadcast interface and companion Antigravity Agent Skill (`android-layout-auditor`) for headless continuous integration checks.
+### 1. 🕹️ Universal Journey Runner & Dynamic Hot-Reload
+* **Interactive State Machine**: Full playback lifecycle management (`IDLE`, `PLAYING`, `PAUSED`, `COMPLETED`) with configurable countdown intervals, real-time timer updates, and dedicated stop/rewind.
+* **Dynamic ADB Hot-Reloading**: Ingest journeys from bundled `assets/flows.json` or hot-reload on-the-fly via `/data/local/tmp/flows.json` without recompiling or reinstalling (with path traversal security checks and debounced disk reads).
+* **Multi-Target Dispatch Engine**: Seamlessly navigates to arbitrary Activity class names (with Intent extras), Jetpack Compose / Navigation routes, deep link URIs, or custom system broadcasts.
+
+### 2. 📐 Real-Time Layout & 48dp Accessibility Auditing
+* **Compose Semantics Reflection Engine**: Directly traverses both traditional Android View hierarchies and modern Jetpack Compose `SemanticsOwner` / `SemanticsNode` trees via reflection, capturing exact Compose bounding boxes, touch target coordinates, accessibility labels, and clickable nodes without code changes.
+* **48dp Touch Target Gate**: Programmatically enforces Google Material ($48\times 48\text{dp}$) and Apple HIG ($44\text{pt}$) minimum hit targets, featuring subpixel density rounding on fractional displays (e.g. 2.625 on Google Pixel) to eliminate false positives.
+* **Multi-Layer Geometry Overlays**:
+  * 🟦 **Cyan Bounding Boxes (`#00BCD4`)**: Outer component boundaries.
+  * 🔷 **Blue Padding Insets (`#222196F3`)**: Internal element padding.
+  * 🟧 **Orange Sibling Spacing Lines (`#FF9800`)**: Dashed measurement guides with live dp distance chips.
+  * 🏷️ **Interactive Dimension Badges**: Live `$W \times H\text{ dp}$` labels and deficit counters on touch targets.
+
+### 3. 📱 Production-Grade In-App Compose Drawer
+* **3-Tab Slide-Out UI**:
+  * 🎮 **Player Tab**: Flow title/description, countdown timer, stepper controls (`Prev`, `Play / Pause`, `Stop`, `Next`), active step index indicator, and delay slider (1s–10s+).
+  * 📑 **Presets Tab**: Journey flow catalog selector, search filtering, quick loading with auto-play or manual inspection, and instant hot-reloaded flow manifests.
+  * 🔍 **Inspector Tab**: Real-time layout audit summary card (Activity name, display density, dp resolution, total views inspected, interactive element count, touch target violation count), violation deficit breakdown chips, and quick toggles for visual overlays.
+* **Android 15 Edge-to-Edge & System Insets**: Built with Compose `WindowInsets.statusBars` and `WindowInsets.navigationBars` padding so the drawer and floating pull-tab seamlessly adapt to camera cutouts, display notches, and gesture navigation bars.
+* **Predictive Back Navigation (Android 13+ to 15)**: Integrated with Android's `OnBackInvokedDispatcher` to smoothly dismiss the drawer on back swipe or `Esc` without popping host Activities.
+* **StrictMode Disk I/O Offloading**: Flow manifests and hot-reload file operations run strictly on `Dispatchers.IO`, eliminating main-thread StrictMode disk read violations.
+* **Zero-Mouse Developer Shortcuts**: Slide-out Compose drawer dismissable with `Back` / gesture and toggleable via `Cmd+M` / `Ctrl+M` (`KEYCODE_MENU`), `F12`, or `F2`.
+
+### 4. 🤖 Autonomous Agent & Headless Native CLI
+* **Standalone Native Host CLI (`tools/flow_debugger`)**: High-performance Kotlin/Native binary compiled ahead-of-time for macOS (ARM64/x64), Linux (ARM64/x64), and Windows, providing sub-15ms startup and zero-dependency execution.
+* **Headless CI Assertion Gate**: Run `./tools/flow_debugger audit --assert-touch` in CI pipelines to automatically fail builds with exit code 1 if $<48\times 48\text{dp}$ touch target violations exist on the active screen.
+* **Automated Screen Capture**: `./tools/flow_debugger capture -o screen.png` automatically turns on overlays, captures an annotated screenshot, and cleanly reverts the overlay state.
+* **Companion Agent Skill**: Pre-integrated with the Antigravity Agent Skill `android-layout-auditor` for autonomous agent visual regression testing and mobile UI navigation.
 
 ---
 
@@ -34,10 +74,18 @@ A developer and autonomous agent debugging suite built with **Kotlin Multiplatfo
 
 ```
 flow-debugger-kmp/
-├── commonMain/         # 100% Shared: Flow Models, Playback State Machine, Compose Multiplatform Drawer
-├── androidMain/        # Android Production: DecorView Auditor, Compose Semantics, Overlays, Shortcuts, ADB Receiver
-├── iosMain/            # iOS (Phase 2): UIKit UIView Auditor (44pt HIG), URL Scheme Dispatcher
-└── desktopMain/        # Desktop (Phase 3): Compose Semantics Auditor, Window Navigation
+├── flow-debugger/                 # Core Multiplatform Library Module
+│   ├── src/commonMain/            # Flow Models, Playback State Machine, Compose Multiplatform 3-Tab Drawer
+│   ├── src/androidMain/           # DecorView Auditor, Compose Semantics, Overlays, Shortcuts, ADB Receiver, Predictive Back
+│   ├── src/iosMain/               # UIKit UIView Auditor (44pt HIG), URL Scheme Dispatcher
+│   ├── src/desktopMain/           # Compose Desktop Semantics Auditor, Window Navigation
+│   └── src/androidHostTest/       # Robolectric-free fast JVM host tests (MockK & AssertJ)
+├── cli/                           # Kotlin/Native CLI Executable Module
+│   ├── src/nativeMain/            # Standalone Native CLI entry point, ADB bridge, JSON parser
+│   └── src/nativeTest/            # Native CLI unit tests
+└── tools/                         # Pre-compiled host binaries
+    ├── audit_layout               # Standalone native CLI binary
+    └── flow_debugger              # CLI alias symlink/binary
 ```
 
 | Capability | Android (`androidMain`) | iOS (`iosMain`) | Desktop (`desktopMain`) |
@@ -153,7 +201,25 @@ adb shell am broadcast -a com.jefferyforbes.flowdebugger.HOT_RELOAD --es file /d
 
 ## 🤖 Headless Agent Automation & Native CLI
 
-The repository includes a compiled Kotlin/Native CLI (`tools/audit_layout` or alias `tools/flow_debugger`) that interfaces with connected Android devices and emulators. It pairs natively with the Antigravity Agent Skill `android-layout-auditor`:
+The repository includes high-performance compiled Kotlin/Native CLI binaries (`tools/audit_layout` and symlink/alias `tools/flow_debugger`) that interface directly with connected Android devices and emulators via ADB. It pairs natively with the Antigravity Agent Skill `android-layout-auditor` for CI gating and automated visual regression testing.
+
+### Command Reference
+
+| Command | Syntax | Description |
+|---|---|---|
+| **Audit Layout** | `audit [--json] [-o <path>] [--assert-touch]` | Run full layout & $48\times 48\text{dp}$ touch target audit on the active screen |
+| **Set Overlays** | `overlay <on\|off> [-t <bounds\|touch\|all>]` | Programmatically toggle visual bounding box and touch target overlays |
+| **Capture Screen** | `capture [-o <path>] [--keep-overlays]` | Auto-enable overlays, capture annotated PNG screenshot, and revert overlays |
+| **Play Flow** | `play` | Start or resume automated journey playback |
+| **Pause Flow** | `pause` | Pause automated playback |
+| **Stop Flow** | `stop` | Stop playback and rewind active flow to Step 0 (IDLE) |
+| **Next Step** | `next` | Step forward to the next flow step |
+| **Previous Step** | `prev` | Step backward to the previous flow step |
+| **Toggle Drawer** | `toggle` | Toggle in-app Compose debugger drawer open / closed |
+| **Load Preset** | `preset <flow_id> [--play]` | Load specific flow preset by ID (optionally begin playback immediately) |
+| **Set Delay** | `delay <seconds>` | Set playback interval countdown in seconds |
+
+### CLI Usage Examples
 
 ```bash
 # 1. Run full screen layout & 48dp touch audit (formatted human summary)
@@ -174,14 +240,14 @@ The repository includes a compiled Kotlin/Native CLI (`tools/audit_layout` or al
 ./tools/flow_debugger capture -o /tmp/screen_audit.png
 
 # 6. Journey Playback Automation via CLI
-./tools/flow_debugger play               # Start automated journey playback
-./tools/flow_debugger pause              # Pause automated journey playback
-./tools/flow_debugger stop               # Stop playback and rewind to Step 0
-./tools/flow_debugger next               # Advance to next step
-./tools/flow_debugger prev               # Return to previous step
-./tools/flow_debugger toggle             # Toggle in-app drawer
+./tools/flow_debugger play                   # Start automated journey playback
+./tools/flow_debugger pause                  # Pause automated journey playback
+./tools/flow_debugger stop                   # Stop playback and rewind to Step 0
+./tools/flow_debugger next                   # Advance to next step
+./tools/flow_debugger prev                   # Return to previous step
+./tools/flow_debugger toggle                 # Toggle in-app drawer
 ./tools/flow_debugger preset checkout --play # Load preset and start playback
-./tools/flow_debugger delay 2            # Update playback delay to 2 seconds
+./tools/flow_debugger delay 2                # Update playback delay to 2 seconds
 ```
 
 ### CLI Global Options
@@ -293,7 +359,7 @@ When the Android emulator window is focused, use standard developer keyboard sho
 # Run Kotlin/Native CLI unit tests
 ./gradlew :cli:hostTest
 
-# Build Native CLI binary (outputs to ./tools/audit_layout)
+# Build Native CLI binaries (outputs to ./tools/audit_layout and ./tools/flow_debugger)
 ./gradlew :cli:assemble
 
 # Run Atlas architectural integrity and single declaration audit
