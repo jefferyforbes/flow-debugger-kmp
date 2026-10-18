@@ -107,7 +107,7 @@ flow-debugger-kmp/
 // build.gradle.kts (Host App)
 dependencies {
     // Include in debug builds only
-    debugImplementation("com.jefferyforbes.flowdebugger:flow-debugger:1.0.0")
+    debugImplementation("com.jefferyforbes.flowdebugger:flow-debugger:1.0.1")
 }
 ```
 

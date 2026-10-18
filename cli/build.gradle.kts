@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "com.jefferyforbes.flowdebugger"
-version = "1.0.0"
+version = "1.0.1"
 
 kotlin {
     val isAarch64 = System.getProperty("os.arch") in listOf("aarch64", "arm64")

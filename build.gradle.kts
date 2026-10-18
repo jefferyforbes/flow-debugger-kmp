@@ -5,3 +5,16 @@ plugins {
     alias(libs.plugins.composeCompiler) apply false
     alias(libs.plugins.kotlinSerialization) apply false
 }
+
+tasks.register("check") {
+    group = "verification"
+    description = "Runs all verification tasks across all subprojects."
+    dependsOn(":flow-debugger:check", ":cli:check")
+}
+
+tasks.register("test") {
+    group = "verification"
+    description = "Runs all unit tests across all subprojects."
+    dependsOn(":flow-debugger:allTests", ":cli:allTests")
+}
+
