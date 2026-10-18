@@ -14,8 +14,8 @@ A developer and autonomous agent debugging suite built with **Kotlin Multiplatfo
 > 🎥 **Interactive Tour**: Live journey playback, dynamic ADB hot-reloading, on-device $48\times 48\text{dp}$ touch target & spacing inspection, and sub-15ms headless CLI assertions.
 
 <p align="center">
-  <a href="https://github.com/jefferyforbes/flow-debugger-kmp/releases/tag/v1.0.0">
-    <img src="https://raw.githubusercontent.com/jefferyforbes/flow-debugger-kmp/main/docs/media/video_poster.png" alt="Flow Debugger Architecture & Feature Walkthrough Demo" width="850" style="max-width: 100%; border-radius: 8px; box-shadow: 0 4px 16px rgba(0,0,0,0.18);" />
+  <a href="#-headless-agent-automation--native-cli">
+    <img src="docs/media/demo_showcase.svg" alt="Flow Debugger Architecture & Feature Walkthrough Demo" width="850" style="max-width: 100%; border-radius: 8px; box-shadow: 0 4px 16px rgba(0,0,0,0.18);" />
   </a>
 </p>
 
