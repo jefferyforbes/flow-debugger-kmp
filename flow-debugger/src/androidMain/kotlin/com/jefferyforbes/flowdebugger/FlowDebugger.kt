@@ -27,7 +27,10 @@ object FlowDebugger {
     private var hasRegisteredCallbacks = false
 
     @Volatile
-    internal var ioDispatcher: CoroutineDispatcher = defaultDispatcher()
+    internal var ioDispatcher: CoroutineDispatcher = defaultIoDispatcher()
+
+    @Volatile
+    internal var mainDispatcher: CoroutineDispatcher = defaultMainDispatcher()
 
     @Volatile
     internal var initJob: Job? = null
@@ -38,10 +41,22 @@ object FlowDebugger {
     private val supervisorJob = SupervisorJob()
     private val scope = CoroutineScope(supervisorJob + Dispatchers.IO)
 
-    private fun defaultDispatcher(): CoroutineDispatcher {
+    private fun defaultIoDispatcher(): CoroutineDispatcher {
         return try {
             if (Looper.getMainLooper() != null) {
                 Dispatchers.IO
+            } else {
+                Dispatchers.Unconfined
+            }
+        } catch (_: Throwable) {
+            Dispatchers.Unconfined
+        }
+    }
+
+    private fun defaultMainDispatcher(): CoroutineDispatcher {
+        return try {
+            if (Looper.getMainLooper() != null) {
+                Dispatchers.Main.immediate
             } else {
                 Dispatchers.Unconfined
             }
@@ -69,9 +84,19 @@ object FlowDebugger {
         isInitialized = false
         isEnabledInRelease = false
         hasRegisteredCallbacks = false
-        ioDispatcher = defaultDispatcher()
+        ioDispatcher = defaultIoDispatcher()
+        mainDispatcher = defaultMainDispatcher()
         lifecycleBridge = createDefaultLifecycleBridge()
         FlowDebuggerController.setTargetAppId(null)
+        try {
+            val clazz = Class.forName("com.jefferyforbes.flowdebugger.ui.lifecycle.FlowDebuggerLifecycleCallbacks")
+            clazz.getDeclaredMethod("resetCompanionStateForTesting").apply {
+                isAccessible = true
+                invoke(null)
+            }
+        } catch (_: Exception) {
+            // Best effort reset
+        }
     }
 
     @JvmStatic
@@ -81,39 +106,46 @@ object FlowDebugger {
         defaultManifestJson: String? = null,
         enableInRelease: Boolean = false
     ) {
-        val appInfo = application.applicationInfo
-        val isDebuggable = appInfo != null && (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-        if (!isDebuggable && !enableInRelease) {
-            return
-        }
+        if (!isInitializationAllowed(application, enableInRelease)) return
 
         isEnabledInRelease = enableInRelease
         isInitialized = true
         if (hasRegisteredCallbacks) return
         hasRegisteredCallbacks = true
 
-        // 1. Establish host application target app ID for flow manifest isolation
         FlowDebuggerController.setTargetAppId(application.packageName)
-
-        // 2. Offload manifest reading and JSON deserialization to Dispatchers.IO
         initJob = scope.launch(ioDispatcher) {
-            if (!defaultManifestJson.isNullOrBlank()) {
-                FlowDebuggerController.loadManifestJson(defaultManifestJson)
-            } else {
-                try {
-                    val content = withContext(ioDispatcher) {
-                        application.assets.open("flows.json").use { stream ->
-                            stream.bufferedReader().readText()
-                        }
-                    }
-                    FlowDebuggerController.loadManifestJson(content)
-                } catch (_: Exception) {
-                    // No default assets/flows.json found
-                }
-            }
+            loadInitialManifestAsync(application, defaultManifestJson)
         }
+        registerLifecycleBridgeSafely(application)
+    }
 
-        // 3. Register lifecycle callbacks via decoupled bridge
+    private fun isInitializationAllowed(application: Application, enableInRelease: Boolean): Boolean {
+        if (enableInRelease) return true
+        val appInfo = application.applicationInfo ?: return false
+        return (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    }
+
+    private suspend fun loadInitialManifestAsync(application: Application, defaultManifestJson: String?) {
+        val rawJson = readDefaultOrBundledManifest(application, defaultManifestJson) ?: return
+        val parsed = FlowDebuggerController.parseAndValidateManifest(rawJson) ?: return
+        withContext(mainDispatcher) {
+            FlowDebuggerController.applyManifest(parsed)
+        }
+    }
+
+    private fun readDefaultOrBundledManifest(application: Application, defaultManifestJson: String?): String? {
+        if (!defaultManifestJson.isNullOrBlank()) return defaultManifestJson
+        return try {
+            application.assets.open("flows.json").use { stream ->
+                stream.bufferedReader().readText()
+            }.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun registerLifecycleBridgeSafely(application: Application) {
         try {
             lifecycleBridge.register(application)
         } catch (_: Exception) {

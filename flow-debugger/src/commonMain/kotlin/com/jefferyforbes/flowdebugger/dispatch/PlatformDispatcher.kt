@@ -2,9 +2,11 @@ package com.jefferyforbes.flowdebugger.dispatch
 
 import com.jefferyforbes.flowdebugger.model.FlowStep
 
+/**
+ * Multiplatform dispatcher responsible for executing journey [FlowStep] navigation
+ * and performing platform-specific layout and accessibility audits.
+ */
 expect object PlatformDispatcher {
     fun dispatchStep(step: FlowStep)
     fun auditLayout(): String
-    fun setTouchTargetOverlay(enabled: Boolean)
-    fun setLayoutBoundsOverlay(enabled: Boolean)
 }

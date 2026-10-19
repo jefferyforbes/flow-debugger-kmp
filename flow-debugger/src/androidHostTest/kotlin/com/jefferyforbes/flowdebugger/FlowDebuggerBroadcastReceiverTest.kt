@@ -290,7 +290,7 @@ class FlowDebuggerBroadcastReceiverTest {
     }
 
     @Test
-    fun `handles standalone play, pause, and stop broadcasts including Tesco aliases`() {
+    fun `handles standalone play, pause, and stop broadcasts and rejects unknown prefixes`() {
         val context = mockk<Context>()
         val appInfo = ApplicationInfo().apply {
             flags = ApplicationInfo.FLAG_DEBUGGABLE
@@ -300,41 +300,57 @@ class FlowDebuggerBroadcastReceiverTest {
         every { FlowDebuggerController.pause() } returns Unit
         every { FlowDebuggerController.stop() } returns Unit
 
-        val playActions = listOf(
-            "com.jefferyforbes.flowdebugger.PLAY",
-            "com.tesco.says.flowdebugger.PLAY",
-            "com.tesco.says.action.PLAY"
-        )
-        for (action in playActions) {
-            val intent = mockk<Intent>()
-            every { intent.action } returns action
-            receiver.onReceive(context, intent)
-        }
-        verify(exactly = 3) { FlowDebuggerController.play() }
+        val playIntent = mockk<Intent>()
+        every { playIntent.action } returns "com.jefferyforbes.flowdebugger.PLAY"
+        receiver.onReceive(context, playIntent)
+        verify(exactly = 1) { FlowDebuggerController.play() }
 
-        val pauseActions = listOf(
-            "com.jefferyforbes.flowdebugger.PAUSE",
-            "com.tesco.says.flowdebugger.PAUSE",
-            "com.tesco.says.action.PAUSE"
-        )
-        for (action in pauseActions) {
-            val intent = mockk<Intent>()
-            every { intent.action } returns action
-            receiver.onReceive(context, intent)
-        }
-        verify(exactly = 3) { FlowDebuggerController.pause() }
+        val pauseIntent = mockk<Intent>()
+        every { pauseIntent.action } returns "com.jefferyforbes.flowdebugger.PAUSE"
+        receiver.onReceive(context, pauseIntent)
+        verify(exactly = 1) { FlowDebuggerController.pause() }
 
-        val stopActions = listOf(
-            "com.jefferyforbes.flowdebugger.STOP",
-            "com.tesco.says.flowdebugger.STOP",
-            "com.tesco.says.action.STOP"
-        )
-        for (action in stopActions) {
-            val intent = mockk<Intent>()
-            every { intent.action } returns action
-            receiver.onReceive(context, intent)
+        val stopIntent = mockk<Intent>()
+        every { stopIntent.action } returns "com.jefferyforbes.flowdebugger.STOP"
+        receiver.onReceive(context, stopIntent)
+        verify(exactly = 1) { FlowDebuggerController.stop() }
+
+        val unknownPrefixIntent = mockk<Intent>()
+        every { unknownPrefixIntent.action } returns "com.example.other.PLAY"
+        receiver.onReceive(context, unknownPrefixIntent)
+        verify(exactly = 1) { FlowDebuggerController.play() }
+    }
+
+    @Test
+    fun `ACTION broadcast reports error and does not play when preset ID is unknown`() {
+        val context = mockk<Context>()
+        val appInfo = ApplicationInfo().apply {
+            flags = ApplicationInfo.FLAG_DEBUGGABLE
         }
-        verify(exactly = 3) { FlowDebuggerController.stop() }
+        every { context.applicationInfo } returns appInfo
+
+        val testPreset = FlowDefinition(
+            id = "checkout_flow",
+            name = "Checkout Flow",
+            steps = listOf(FlowStep(name = "Step 1", type = StepType.ROUTE))
+        )
+        every { FlowDebuggerController.allPresets } returns MutableStateFlow(listOf(testPreset))
+        every { FlowDebuggerController.reportError(any()) } returns Unit
+        every { FlowDebuggerController.play() } returns Unit
+
+        val intent = mockk<Intent>()
+        every { intent.action } returns "com.jefferyforbes.flowdebugger.ACTION"
+        every { intent.getStringExtra("action") } returns "play"
+        every { intent.getStringExtra("preset") } returns "missing_preset"
+        every { intent.hasExtra("touch_bounds") } returns false
+        every { intent.hasExtra("layout_bounds") } returns false
+        every { intent.getIntExtra("delay", -1) } returns -1
+
+        receiver.onReceive(context, intent)
+
+        verify(exactly = 1) { FlowDebuggerController.reportError("Preset 'missing_preset' not found") }
+        verify(exactly = 0) { FlowDebuggerController.loadPreset(any(), any()) }
+        verify(exactly = 0) { FlowDebuggerController.play() }
     }
 
     @Test

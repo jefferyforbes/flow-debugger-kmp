@@ -261,13 +261,19 @@ class FlowDebuggerLifecycleCallbacksTest {
     }
 
     @Test
-    fun `PlatformDispatcher guards dispatchStep and auditLayout against finishing or destroyed activities`() {
+    fun `PlatformDispatcher guards dispatchStep and auditLayout against finishing or destroyed activities and reports error`() {
         val activity = createMockActivity(isFinishing = true)
         PlatformDispatcher.attachActivity(activity)
 
         val step = FlowStep(name = "Test", type = StepType.ROUTE, target = "home")
         PlatformDispatcher.dispatchStep(step)
         verify(exactly = 0) { activity.sendBroadcast(any()) }
+        assertThat(FlowDebuggerController.lastError.value).contains("Cannot dispatch step 'Test': no active Activity")
+
+        FlowDebuggerController.clearError()
+        PlatformDispatcher.clearActivityForTesting()
+        PlatformDispatcher.dispatchStep(step)
+        assertThat(FlowDebuggerController.lastError.value).contains("Cannot dispatch step 'Test': no active Activity")
 
         val auditResult = PlatformDispatcher.auditLayout()
         assertThat(auditResult).isEqualTo("""{"error": "No active activity"}""")
@@ -356,5 +362,34 @@ class FlowDebuggerLifecycleCallbacksTest {
         callbacks.onActivityDestroyed(activity)
 
         assertThat(window.callback).isSameAs(originalCallback)
+    }
+
+    @Test
+    fun `same-class Activity transition ignores old instance pause when new instance is already resumed`() {
+        FlowDebuggerLifecycleCallbacks.sdkIntOverride = Build.VERSION_CODES.TIRAMISU
+        val instance1 = createTypedMockActivity<TestActivityA>()
+        val instance2 = createTypedMockActivity<TestActivityA>()
+        val dispatcher2 = mockk<OnBackInvokedDispatcher>(relaxed = true)
+        val callbackSlot2 = slot<OnBackInvokedCallback>()
+        every { instance2.onBackInvokedDispatcher } returns dispatcher2
+        every {
+            dispatcher2.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                capture(callbackSlot2)
+            )
+        } returns Unit
+
+        val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
+        FlowDebuggerController.open()
+
+        callbacks.onActivityResumed(instance1)
+        callbacks.onActivityResumed(instance2)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertThat(callbackSlot2.isCaptured).isTrue()
+
+        // Pausing the older instance of the same class must not unregister instance2's callback
+        callbacks.onActivityPaused(instance1)
+        testDispatcher.scheduler.advanceUntilIdle()
+        verify(exactly = 0) { dispatcher2.unregisterOnBackInvokedCallback(any()) }
     }
 }

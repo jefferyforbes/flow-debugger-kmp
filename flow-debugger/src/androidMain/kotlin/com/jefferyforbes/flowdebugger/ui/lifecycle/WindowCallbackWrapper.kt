@@ -13,6 +13,10 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 
+/**
+ * Window.Callback decorator that intercepts hardware and emulator keyboard shortcuts
+ * (Back, Escape, Menu, F12, F2, Ctrl/Cmd+D, Ctrl/Cmd+M) to control the Flow Debugger drawer.
+ */
 internal class WindowCallbackWrapper(
     internal val wrapped: Window.Callback
 ) : Window.Callback {
@@ -23,51 +27,80 @@ internal class WindowCallbackWrapper(
     override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
         if (event == null) return wrapped.dispatchKeyEvent(null)
 
-        val isBack = event.keyCode == KeyEvent.KEYCODE_BACK
-        val isEscape = event.keyCode == KeyEvent.KEYCODE_ESCAPE
-        val isDismissKey = isBack || isEscape
+        val isDismissKey = isDismissKeyEvent(event)
+        val isShortcutKey = !isDismissKey && isShortcutKeyEvent(event)
 
-        val isMenuKey = event.keyCode == KeyEvent.KEYCODE_MENU
-        val isF12 = event.keyCode == KeyEvent.KEYCODE_F12
-        val isF2 = event.keyCode == KeyEvent.KEYCODE_F2
-        val isCtrlD = event.keyCode == KeyEvent.KEYCODE_D && (event.isCtrlPressed || event.isMetaPressed)
-        val isCtrlM = event.keyCode == KeyEvent.KEYCODE_M && (event.isCtrlPressed || event.isMetaPressed)
-        val isShortcutKey = isMenuKey || isF12 || isF2 || isCtrlD || isCtrlM
-
-        when (event.action) {
-            KeyEvent.ACTION_DOWN -> {
-                val repeat = event.safeRepeatCount
-                if (isDismissKey) {
-                    if (FlowDebuggerController.isOpen.value && repeat == 0) {
-                        consumedDismissOnDown = true
-                        FlowDebuggerController.close()
-                        return true
-                    } else if (consumedDismissOnDown) {
-                        return true
-                    }
-                }
-                if (isShortcutKey) {
-                    if (repeat == 0) {
-                        consumedShortcutOnDown = true
-                        FlowDebuggerController.toggle()
-                        return true
-                    } else if (consumedShortcutOnDown) {
-                        return true
-                    }
-                }
-            }
+        val consumed = when (event.action) {
+            KeyEvent.ACTION_DOWN -> handleKeyDown(event.safeRepeatCount, isDismissKey, isShortcutKey)
             KeyEvent.ACTION_UP -> {
-                if (consumedDismissOnDown && isDismissKey) {
-                    consumedDismissOnDown = false
-                    return true
-                }
-                if (consumedShortcutOnDown && isShortcutKey) {
-                    consumedShortcutOnDown = false
-                    return true
+                if (event.safeIsCanceled) {
+                    resetConsumedFlags()
+                    false
+                } else {
+                    handleKeyUp(isDismissKey, isShortcutKey)
                 }
             }
+            else -> false
         }
-        return wrapped.dispatchKeyEvent(event)
+        return if (consumed) true else wrapped.dispatchKeyEvent(event)
+    }
+
+    private fun isDismissKeyEvent(event: KeyEvent): Boolean {
+        return event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_ESCAPE
+    }
+
+    private fun isShortcutKeyEvent(event: KeyEvent): Boolean {
+        val code = event.keyCode
+        if (code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_F12 || code == KeyEvent.KEYCODE_F2) {
+            return true
+        }
+        val hasModifier = event.isCtrlPressed || event.isMetaPressed
+        return hasModifier && (code == KeyEvent.KEYCODE_D || code == KeyEvent.KEYCODE_M)
+    }
+
+    private fun handleKeyDown(repeatCount: Int, isDismissKey: Boolean, isShortcutKey: Boolean): Boolean {
+        if (isDismissKey) {
+            return handleDismissKeyDown(repeatCount)
+        }
+        if (isShortcutKey) {
+            return handleShortcutKeyDown(repeatCount)
+        }
+        return false
+    }
+
+    private fun handleDismissKeyDown(repeatCount: Int): Boolean {
+        if (FlowDebuggerController.isOpen.value && repeatCount == 0) {
+            consumedDismissOnDown = true
+            FlowDebuggerController.close()
+            return true
+        }
+        return consumedDismissOnDown
+    }
+
+    private fun handleShortcutKeyDown(repeatCount: Int): Boolean {
+        if (repeatCount == 0) {
+            consumedShortcutOnDown = true
+            FlowDebuggerController.toggle()
+            return true
+        }
+        return consumedShortcutOnDown
+    }
+
+    private fun handleKeyUp(isDismissKey: Boolean, isShortcutKey: Boolean): Boolean {
+        if (consumedDismissOnDown && isDismissKey) {
+            consumedDismissOnDown = false
+            return true
+        }
+        if (consumedShortcutOnDown && isShortcutKey) {
+            consumedShortcutOnDown = false
+            return true
+        }
+        return false
+    }
+
+    private fun resetConsumedFlags() {
+        consumedDismissOnDown = false
+        consumedShortcutOnDown = false
     }
 
     override fun dispatchKeyShortcutEvent(event: KeyEvent?): Boolean = wrapped.dispatchKeyShortcutEvent(event)
@@ -82,7 +115,12 @@ internal class WindowCallbackWrapper(
     override fun onMenuItemSelected(featureId: Int, item: MenuItem): Boolean = wrapped.onMenuItemSelected(featureId, item)
     override fun onWindowAttributesChanged(attrs: WindowManager.LayoutParams?) = wrapped.onWindowAttributesChanged(attrs)
     override fun onContentChanged() = wrapped.onContentChanged()
-    override fun onWindowFocusChanged(hasFocus: Boolean) = wrapped.onWindowFocusChanged(hasFocus)
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        if (!hasFocus) {
+            resetConsumedFlags()
+        }
+        wrapped.onWindowFocusChanged(hasFocus)
+    }
     override fun onAttachedToWindow() = wrapped.onAttachedToWindow()
     override fun onDetachedFromWindow() = wrapped.onDetachedFromWindow()
     override fun onPanelClosed(featureId: Int, menu: Menu) = wrapped.onPanelClosed(featureId, menu)
@@ -106,3 +144,11 @@ private val KeyEvent.safeRepeatCount: Int
     } catch (_: Throwable) {
         0
     }
+
+private val KeyEvent.safeIsCanceled: Boolean
+    get() = try {
+        isCanceled
+    } catch (_: Throwable) {
+        false
+    }
+
