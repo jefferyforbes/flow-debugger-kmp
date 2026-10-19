@@ -77,15 +77,15 @@ flow-debugger-kmp/
 ├── flow-debugger/                 # Core Multiplatform Library Module
 │   ├── src/commonMain/            # Flow Models, Playback State Machine, Compose Multiplatform 3-Tab Drawer
 │   ├── src/androidMain/           # DecorView Auditor, Compose Semantics, Overlays, Shortcuts, ADB Receiver, Predictive Back
-│   ├── src/iosMain/               # UIKit UIView Auditor (44pt HIG), URL Scheme Dispatcher
-│   ├── src/desktopMain/           # Compose Desktop Semantics Auditor, Window Navigation
+│   ├── src/iosMain/               # Phase 2 stub: IosPlatformDispatcher (UIKit 44pt HIG & URL scheme roadmap)
+│   ├── src/desktopMain/           # Phase 2 stub: DesktopPlatformDispatcher (Compose Desktop semantics roadmap)
 │   └── src/androidHostTest/       # Robolectric-free fast JVM host tests (MockK & AssertJ)
 ├── cli/                           # Kotlin/Native CLI Executable Module
 │   ├── src/nativeMain/            # Standalone Native CLI entry point, ADB bridge, JSON parser
 │   └── src/nativeTest/            # Native CLI unit tests
-└── tools/                         # Pre-compiled host binaries
+└── tools/                         # Pre-compiled host binaries (built via ./gradlew :cli:assemble)
     ├── audit_layout               # Standalone native CLI binary
-    └── flow_debugger              # CLI alias symlink/binary
+    └── flow_debugger              # CLI alias binary
 ```
 
 | Capability | Android (`androidMain`) | iOS (`iosMain`) | Desktop (`desktopMain`) |
@@ -152,10 +152,12 @@ Place a `flows.json` manifest in your app's `src/main/assets/` directory:
       "description": "Standard retail self-checkout journey",
       "steps": [
         {
-          "name": "Scan Clubcard",
+          "name": "Scan Loyalty Card",
           "type": "broadcast",
           "target": "com.example.app.ACTION_BARCODE",
-          "extras": { "barcode": "634004027902318646" },
+          "extras": { "barcode": "978020137962" },
+          "scenario_id": "vip_member",
+          "state_toggles": { "mock_network": "true", "promo_active": "true" },
           "delay_sec": 2
         },
         {
@@ -178,8 +180,8 @@ Place a `flows.json` manifest in your app's `src/main/assets/` directory:
 Supported step types (`type`):
 * `"activity"`: Starts target Activity class name with optional extras.
 * `"route"`: Emits navigation route string via broadcast or registered step listener.
-* `"deeplink"`: Launches URI intent (`ACTION_VIEW`).
-* `"broadcast"`: Sends custom broadcast Intent with optional extras.
+* `"deeplink"` / `"deep_link"`: Launches URI intent (`ACTION_VIEW`).
+* `"broadcast"` / `"action"` / `"scenario"` / `"state_toggle"`: Sends custom broadcast Intent with optional `extras`, `scenario_id` (`scenarioId`), and `state_toggles` (`stateToggles`), which are also surfaced as interactive badges in the Player tab.
 
 ---
 
@@ -261,6 +263,18 @@ The repository includes high-performance compiled Kotlin/Native CLI binaries (`t
 * `-s, --device <serial>`: Target specific ADB device or emulator.
 * `-p, --package <pkg>`: Target application package (auto-detected from top resumed activity if omitted).
 * `-v, --version`: Print CLI version and exit.
+
+### GitHub Actions CI Accessibility Gate
+
+Add a zero-dependency touch target assertion gate to your CI workflow:
+
+```yaml
+- name: Build Native Flow Debugger CLI
+  run: ./gradlew :cli:assemble --no-daemon
+
+- name: Run 48dp Touch Target Accessibility Gate
+  run: ./tools/flow_debugger -p com.example.app audit --assert-touch --output build/reports/layout_audit.json
+```
 
 ---
 

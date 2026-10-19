@@ -4,6 +4,10 @@ import kotlin.experimental.ExperimentalNativeApi
 import kotlin.native.OsFamily
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 @OptIn(ExperimentalNativeApi::class)
 class CliTest {
@@ -19,7 +23,6 @@ class CliTest {
     @Test
     fun testComputeExitCodePosix() {
         assertEquals(0, CliPlatformUtils.computeExitCode(0, OsFamily.MACOSX))
-        // POSIX status shifted by 8: status 256 is exit code 1
         assertEquals(1, CliPlatformUtils.computeExitCode(256, OsFamily.MACOSX))
         assertEquals(2, CliPlatformUtils.computeExitCode(512, OsFamily.LINUX))
         assertEquals(255, CliPlatformUtils.computeExitCode(65280, OsFamily.LINUX))
@@ -44,15 +47,29 @@ class CliTest {
     }
 
     @Test
-    fun testExtractLastJsonPayloadSingleObject() {
-        val input = "Header text\n{\"activity\": \"Main\"}\nFooter text"
-        assertEquals("{\"activity\": \"Main\"}", CliPlatformUtils.extractLastJsonPayload(input))
+    fun testIsValidPackageName() {
+        assertTrue(CliPlatformUtils.isValidPackageName("com.example.app"))
+        assertTrue(CliPlatformUtils.isValidPackageName("com.jefferyforbes.flowdebugger.debug"))
+        assertFalse(CliPlatformUtils.isValidPackageName(""))
+        assertFalse(CliPlatformUtils.isValidPackageName("singleword"))
+        assertFalse(CliPlatformUtils.isValidPackageName("com.example.app; rm -rf /"))
+        assertFalse(CliPlatformUtils.isValidPackageName("123.invalid.start"))
     }
 
     @Test
-    fun testExtractLastJsonPayloadMultipleObjectsExtractsLast() {
+    fun testExtractBalancedJsonObjectsAndLastPayload() {
         val input = "Log 1: {\"activity\": \"First\"}\nLog 2: {\"activity\": \"Second\", \"count\": 2}"
+        val objects = CliPlatformUtils.extractBalancedJsonObjects(input)
+        assertEquals(2, objects.size)
+        assertEquals("{\"activity\": \"First\"}", objects[0])
+        assertEquals("{\"activity\": \"Second\", \"count\": 2}", objects[1])
         assertEquals("{\"activity\": \"Second\", \"count\": 2}", CliPlatformUtils.extractLastJsonPayload(input))
+    }
+
+    @Test
+    fun testExtractLastJsonPayloadSingleObject() {
+        val input = "Header text\n{\"activity\": \"Main\"}\nFooter text"
+        assertEquals("{\"activity\": \"Main\"}", CliPlatformUtils.extractLastJsonPayload(input))
     }
 
     @Test
@@ -191,5 +208,28 @@ class CliTest {
     @Test
     fun testSelectPreferredDeviceReturnsNullOnEmpty() {
         assertEquals(null, CliPlatformUtils.selectPreferredDevice(emptyList()))
+    }
+
+    @Test
+    fun testFormatStepProgressLabelWhenNoStepsLoaded() {
+        assertEquals("No steps loaded", CliPlatformUtils.formatStepProgressLabel(0, 0))
+        assertEquals("Step 1 of 3", CliPlatformUtils.formatStepProgressLabel(0, 3))
+        assertEquals("Step 3 of 3", CliPlatformUtils.formatStepProgressLabel(2, 3))
+    }
+
+    @Test
+    fun testParseGlobalCliArgsValidAndMissingFlagValues() {
+        val valid = CliPlatformUtils.parseGlobalCliArgs(listOf("-s", "emulator-5554", "-p", "com.example.app", "audit", "--json"))
+        assertNull(valid.error)
+        assertEquals("emulator-5554", valid.device)
+        assertEquals("com.example.app", valid.targetPackage)
+        assertEquals("audit", valid.command)
+        assertEquals(listOf("--json"), valid.commandArgs)
+
+        val missingDevice = CliPlatformUtils.parseGlobalCliArgs(listOf("-s"))
+        assertNotNull(missingDevice.error)
+
+        val missingPackage = CliPlatformUtils.parseGlobalCliArgs(listOf("audit", "-p"))
+        assertNotNull(missingPackage.error)
     }
 }

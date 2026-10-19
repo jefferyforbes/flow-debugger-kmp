@@ -30,10 +30,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Set up JDK 21 (Zulu)
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@v4
         with:
           distribution: 'zulu'
           java-version: '21'
@@ -41,8 +41,5 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Run Root Verification Check (:flow-debugger:check & :cli:check)
-        run: ./gradlew check --no-daemon
-
-      - name: Run All Tests
-        run: ./gradlew test --no-daemon
+      - name: Run Verification Check & All Tests
+        run: ./gradlew check test --no-daemon
