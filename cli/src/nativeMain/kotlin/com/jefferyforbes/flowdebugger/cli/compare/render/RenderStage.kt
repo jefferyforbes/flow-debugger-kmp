@@ -1,0 +1,38 @@
+package com.jefferyforbes.flowdebugger.cli.compare.render
+
+import com.jefferyforbes.flowdebugger.cli.compare.CompareSpec
+import com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver
+import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.compare.evidence.LayoutEvidence
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+
+/** Render stage: base canvas + per-step overlays (ffmpeg drawbox/drawtext port of render_overlays.py). */
+internal object RenderStage {
+    fun run(spec: CompareSpec) {
+        CompareFiles.mkdirs(spec.outputDir)
+        fun s(k: String, d: String) = spec.raw[k]?.jsonPrimitive?.contentOrNull ?: d
+        val ok = BaseCanvasRenderer.render(
+            outputDir = spec.outputDir,
+            title = s("title", "UI Verification & Side-by-Side Comparison"),
+            subtitle = s("subtitle", "Automated Visual Inspection Pipeline"),
+            badgeText = s("badge_text", "EMULATOR-5554 \u2022 VERIFIED"),
+            brandAccent = FfmpegColor.parseToFfmpegColor(s("brand_accent", "#003ADC")),
+            beforeLabel = s("before_label", "BEFORE (LEGACY BASELINE)"),
+            afterLabel = s("after_label", "AFTER (REFRESHED)"),
+        )
+        check(ok) { "base canvas render failed (is ffmpeg with drawtext available?)" }
+        println("Saved base canvas to ${spec.outputDir}/base_canvas.png")
+
+        val steps = spec.raw["steps"]?.jsonArray?.map { it.jsonObject }.orEmpty()
+        for ((i, step) in steps.withIndex()) {
+            val screen = step["screen_name"]?.jsonPrimitive?.contentOrNull
+            val evidence = LayoutEvidence.summarize(spec.outputDir, i).toCalloutText()
+            val atlas = screen?.let { AtlasResolver.resolveFile(it) }
+            check(StepOverlayRenderer.render(spec.outputDir, i, step, evidence, atlas)) { "overlay $i failed" }
+            println("Saved step $i overlay to ${spec.outputDir}/overlay_step$i.png")
+        }
+    }
+}

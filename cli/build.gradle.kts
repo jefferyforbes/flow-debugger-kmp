@@ -9,9 +9,7 @@ version = "1.0.2"
 kotlin {
     val isAarch64 = System.getProperty("os.arch") in listOf("aarch64", "arm64")
     val hostTarget = when {
-        org.gradle.internal.os.OperatingSystem.current().isMacOsX -> {
-            if (isAarch64) macosArm64("host") else macosX64("host")
-        }
+        org.gradle.internal.os.OperatingSystem.current().isMacOsX -> macosArm64("host")
         org.gradle.internal.os.OperatingSystem.current().isLinux -> {
             if (isAarch64) linuxArm64("host") else linuxX64("host")
         }
@@ -37,26 +35,7 @@ kotlin {
     }
 }
 
-val installAuditLayoutBinary by tasks.registering(Copy::class) {
-    val hostTarget = kotlin.targets.getByName("host") as org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
-    val binary = hostTarget.binaries.getExecutable("RELEASE")
-    dependsOn(binary.linkTaskProvider)
-    from(binary.outputDirectory)
-    into(rootProject.file("tools"))
-    val isWindows = org.gradle.internal.os.OperatingSystem.current().isWindows
-    include("audit_layout.kexe", "audit_layout.exe")
-    rename { if (isWindows) "audit_layout.exe" else "audit_layout" }
-    doLast {
-        if (org.gradle.internal.os.OperatingSystem.current().isMacOsX) {
-            val binaryFile = rootProject.file("tools/audit_layout")
-            if (binaryFile.exists()) {
-                ProcessBuilder("codesign", "-f", "-s", "-", binaryFile.absolutePath).inheritIO().start().waitFor()
-            }
-        }
-    }
-}
-
-val installFlowDebuggerBinary by tasks.registering(Copy::class) {
+val installFlowDebuggerBinary = tasks.register<Copy>("installFlowDebuggerBinary") {
     val hostTarget = kotlin.targets.getByName("host") as org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
     val binary = hostTarget.binaries.getExecutable("RELEASE")
     dependsOn(binary.linkTaskProvider)
@@ -66,15 +45,33 @@ val installFlowDebuggerBinary by tasks.registering(Copy::class) {
     include("audit_layout.kexe", "audit_layout.exe")
     rename { if (isWindows) "flow_debugger.exe" else "flow_debugger" }
     doLast {
+        val toolsDir = rootProject.file("tools")
         if (org.gradle.internal.os.OperatingSystem.current().isMacOsX) {
-            val binaryFile = rootProject.file("tools/flow_debugger")
+            val binaryFile = toolsDir.resolve("flow_debugger")
             if (binaryFile.exists()) {
                 ProcessBuilder("codesign", "-f", "-s", "-", binaryFile.absolutePath).inheritIO().start().waitFor()
             }
         }
+        if (isWindows) {
+            val src = toolsDir.resolve("flow_debugger.exe")
+            val dst = toolsDir.resolve("audit_layout.exe")
+            if (src.exists()) {
+                src.copyTo(dst, overwrite = true)
+            }
+        } else {
+            ProcessBuilder("ln", "-sf", "flow_debugger", "audit_layout")
+                .directory(toolsDir)
+                .inheritIO()
+                .start()
+                .waitFor()
+        }
     }
 }
 
+val installAuditLayoutBinary = tasks.register("installAuditLayoutBinary") {
+    dependsOn(installFlowDebuggerBinary)
+}
+
 tasks.named("assemble") {
-    dependsOn(installAuditLayoutBinary, installFlowDebuggerBinary)
+    dependsOn(installFlowDebuggerBinary, installAuditLayoutBinary)
 }
