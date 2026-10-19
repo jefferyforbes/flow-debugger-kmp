@@ -28,13 +28,14 @@ internal object RenderStage {
         check(ok) { "base canvas render failed (is ffmpeg with drawtext available?)" }
         println("Saved base canvas to ${spec.outputDir}/base_canvas.png")
 
+        val project = spec.raw["project"]?.jsonPrimitive?.contentOrNull
         val steps = spec.raw["steps"]?.jsonArray?.map { it.jsonObject }.orEmpty()
         val totalSteps = maxOf(spec.stepsCount, steps.size)
         for (i in 0 until totalSteps) {
             val step = steps.getOrNull(i) ?: buildDefaultStep(i)
             val screen = step["screen_name"]?.jsonPrimitive?.contentOrNull
             val evidence = LayoutEvidence.summarize(spec.outputDir, i).toCalloutText()
-            val atlas = screen?.let { AtlasResolver.resolveFile(it) }
+            val atlas = screen?.let { AtlasResolver.resolveFile(it, project) }
             check(StepOverlayRenderer.render(spec.outputDir, i, step, evidence, atlas)) { "overlay $i failed" }
             println("Saved step $i overlay to ${spec.outputDir}/overlay_step$i.png")
         }

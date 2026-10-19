@@ -338,8 +338,13 @@ class LayoutBoundsOverlayView(
         canvas.drawLine(midX, bottom1, midX, top2, spacingLinePaint)
         val gapDp = (verticalGap / density).roundToInt()
         if (gapDp >= 2) {
-            val badgeY = bottom1 + (verticalGap / 2f) - (textPaint.textSize / 2f)
-            drawBadge(canvas, "${gapDp}dp", midX + 4f, badgeY, spacingBadgePaint, density)
+            val text = "${gapDp}dp"
+            val textWidth = textPaint.measureText(text)
+            val padding = 3f * density
+            val badgeWidth = textWidth + (padding * 2f)
+            val badgeX = midX - (badgeWidth / 2f)
+            val badgeY = bottom1 + (verticalGap / 2f) - ((textPaint.textSize + padding) / 2f)
+            drawBadge(canvas, text, badgeX, badgeY, spacingBadgePaint, density)
         }
     }
 
@@ -359,9 +364,15 @@ class LayoutBoundsOverlayView(
         canvas.drawLine(right1, midY, left2, midY, spacingLinePaint)
         val gapDp = (horizontalGap / density).roundToInt()
         if (gapDp >= 2) {
-            val badgeX = right1 + (horizontalGap / 2f) - 10f
-            val badgeY = midY - textPaint.textSize - 2f
-            drawBadge(canvas, "${gapDp}dp", badgeX, badgeY, spacingBadgePaint, density)
+            val text = "${gapDp}dp"
+            val textWidth = textPaint.measureText(text)
+            val padding = 3f * density
+            val badgeWidth = textWidth + (padding * 2f)
+            val badgeHeight = textPaint.textSize + padding
+            val midX = right1 + (horizontalGap / 2f)
+            val badgeX = midX - (badgeWidth / 2f)
+            val badgeY = midY - badgeHeight - (2f * density)
+            drawBadge(canvas, text, badgeX, badgeY, spacingBadgePaint, density)
         }
     }
 

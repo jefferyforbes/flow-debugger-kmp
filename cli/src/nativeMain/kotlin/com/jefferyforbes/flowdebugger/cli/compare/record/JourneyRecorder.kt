@@ -28,15 +28,21 @@ internal object JourneyRecorder {
             check(StableCapture.capture(adb, png)) { "screencap failed for step $step" }
             println("Captured $png")
             frames += png
-            val violations = LayoutEvidence.capture(spec.outputDir, if (mode == "baseline") "before" else "after", step, spec.packageName, spec.serial)
+            val violations = LayoutEvidence.capture(spec.outputDir, mode, step, spec.packageName, spec.serial)
             if (assertTouch && violations != null && violations > 0) error("$violations touch-target violations at $mode step $step")
         }
         if (spec.captureMode == "screenrecord") {
             driver.goTo(0)
-            ScreenRecorder.record(adb, mode, (spec.stepsCount * spec.stepDuration).toInt(), spec.outputDir) {
+            val chunks = ScreenRecorder.record(adb, mode, (spec.stepsCount * spec.stepDuration).toInt(), spec.outputDir) {
                 spec.startBroadcast?.let { adb.run("shell", "am", "broadcast", "-a", it) }
             }
+            if (chunks.isNotEmpty()) {
+                JourneyEncoder.concatVideos(chunks, out)
+            } else {
+                JourneyEncoder.encode(frames, spec.stepDuration, out)
+            }
+        } else {
+            JourneyEncoder.encode(frames, spec.stepDuration, out)
         }
-        JourneyEncoder.encode(frames, spec.stepDuration, out)
     }
 }

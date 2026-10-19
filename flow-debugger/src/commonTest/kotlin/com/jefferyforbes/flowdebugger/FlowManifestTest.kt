@@ -267,4 +267,40 @@ class FlowManifestTest {
         assertEquals(0, FlowDebuggerController.currentStepIndex.value)
         assertEquals(0, FlowDebuggerController.remainingCountdown.value)
     }
+
+    @Test
+    fun testStepTypeAlternativeJsonNames() {
+        val jsonPayload = """
+            {
+                "version": 1,
+                "app_id": "com.test.app",
+                "flows": [
+                    {
+                        "id": "alt_types_flow",
+                        "name": "Alt Types",
+                        "steps": [
+                            { "name": "S1", "type": "deep_link", "target": "app://link" },
+                            { "name": "S2", "type": "action", "target": "do_action" },
+                            { "name": "S3", "type": "scenario", "target": "run_scenario" },
+                            { "name": "S4", "type": "state_toggle", "target": "toggle_state" },
+                            { "name": "S5", "type": "deep-link", "target": "app://link2" },
+                            { "name": "S6", "type": "state-toggle", "target": "toggle2" },
+                            { "name": "S7", "type": "ACTION", "target": "do_action2" },
+                            { "name": "S8", "type": "DEEPLINK", "target": "app://link3" }
+                        ]
+                    }
+                ]
+            }
+        """.trimIndent()
+        val manifest = json.decodeFromString<FlowManifest>(jsonPayload)
+        val steps = manifest.flows.first().steps
+        assertEquals(StepType.DEEPLINK, steps[0].type)
+        assertEquals(StepType.BROADCAST, steps[1].type)
+        assertEquals(StepType.BROADCAST, steps[2].type)
+        assertEquals(StepType.BROADCAST, steps[3].type)
+        assertEquals(StepType.DEEPLINK, steps[4].type)
+        assertEquals(StepType.BROADCAST, steps[5].type)
+        assertEquals(StepType.BROADCAST, steps[6].type)
+        assertEquals(StepType.DEEPLINK, steps[7].type)
+    }
 }

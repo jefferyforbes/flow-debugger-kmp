@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.pm.ApplicationInfo
 import android.os.Looper
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.ui.lifecycle.FlowDebuggerLifecycleCallbacks
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -68,11 +69,7 @@ object FlowDebugger {
     private fun createDefaultLifecycleBridge(): FlowDebuggerLifecycleBridge =
         FlowDebuggerLifecycleBridge { application ->
             try {
-                val clazz = Class.forName("com.jefferyforbes.flowdebugger.ui.lifecycle.FlowDebuggerLifecycleCallbacks")
-                val constructor = clazz.getDeclaredConstructor()
-                constructor.isAccessible = true
-                val callbacks = constructor.newInstance() as Application.ActivityLifecycleCallbacks
-                application.registerActivityLifecycleCallbacks(callbacks)
+                application.registerActivityLifecycleCallbacks(FlowDebuggerLifecycleCallbacks())
             } catch (_: Exception) {
                 // Best effort registration
             }
@@ -88,15 +85,7 @@ object FlowDebugger {
         mainDispatcher = defaultMainDispatcher()
         lifecycleBridge = createDefaultLifecycleBridge()
         FlowDebuggerController.setTargetAppId(null)
-        try {
-            val clazz = Class.forName("com.jefferyforbes.flowdebugger.ui.lifecycle.FlowDebuggerLifecycleCallbacks")
-            clazz.getDeclaredMethod("resetCompanionStateForTesting").apply {
-                isAccessible = true
-                invoke(null)
-            }
-        } catch (_: Exception) {
-            // Best effort reset
-        }
+        FlowDebuggerLifecycleCallbacks.resetCompanionStateForTesting()
     }
 
     @JvmStatic

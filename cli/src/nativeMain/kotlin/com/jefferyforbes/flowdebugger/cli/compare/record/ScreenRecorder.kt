@@ -1,10 +1,13 @@
 package com.jefferyforbes.flowdebugger.cli.compare.record
 
+import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
+
 /** Chunked screenrecord archive (<=170s per chunk; Android caps at 180s). */
 internal object ScreenRecorder {
     private const val MAX_CHUNK = 170
 
-    fun record(adb: Adb, mode: String, totalSeconds: Int, outDir: String, onStart: () -> Unit) {
+    fun record(adb: Adb, mode: String, totalSeconds: Int, outDir: String, onStart: () -> Unit): List<String> {
+        val chunkFiles = mutableListOf<String>()
         var remaining = totalSeconds.coerceAtLeast(1)
         var n = 0
         var started = false
@@ -16,11 +19,17 @@ internal object ScreenRecorder {
             if (!started) { Proc.sleepMs(2000); onStart(); started = true }
             Proc.await(pid)
             val local = "$outDir/${mode}_raw_$n.mp4"
-            adb.run("pull", remote, local)
+            val pullOk = adb.run("pull", remote, local) == 0 && CompareFiles.fileExists(local)
             adb.run("shell", "rm", "-f", remote)
-            println("Saved raw recording chunk $local")
+            if (pullOk) {
+                println("Saved raw recording chunk $local")
+                chunkFiles += local
+            } else {
+                println("[-] Warning: Failed to pull recording chunk $remote to $local")
+            }
             remaining -= chunk
             n++
         }
+        return chunkFiles
     }
 }
