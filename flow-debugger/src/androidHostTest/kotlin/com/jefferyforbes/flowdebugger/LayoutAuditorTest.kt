@@ -1054,4 +1054,57 @@ class LayoutAuditorTest {
 
         verify(exactly = 1) { composeHost.getSemanticsOwner() }
     }
+
+    @Test
+    fun `extractComposeNodes guards against cyclic SemanticsNode graphs via visitedIds`() {
+        val nodeA = mockk<SemanticsNodeContract>()
+        val nodeB = mockk<SemanticsNodeContract>()
+        val rect = mockk<BoundsRectContract>()
+        every { rect.getLeft() } returns 0f
+        every { rect.getTop() } returns 0f
+        every { rect.getRight() } returns 100f
+        every { rect.getBottom() } returns 100f
+
+        val tagKey = mockk<SemanticsKeyContract>()
+        every { tagKey.getName() } returns "TestTag"
+        val tagEntry = mockk<SemanticsEntryContract>()
+        every { tagEntry.getKey() } returns tagKey
+        every { tagEntry.getValue() } returns "cyclic_node"
+
+        every { nodeA.getId() } returns 10
+        every { nodeA.getBoundsInRoot() } returns rect
+        every { nodeA.getTouchBoundsInRoot() } returns rect
+        every { nodeA.getConfig() } returns listOf(tagEntry)
+        every { nodeA.getReplacedChildren() } returns listOf(nodeB)
+
+        every { nodeB.getId() } returns 20
+        every { nodeB.getBoundsInRoot() } returns rect
+        every { nodeB.getTouchBoundsInRoot() } returns rect
+        every { nodeB.getConfig() } returns listOf(tagEntry)
+        // Cycle: nodeB points back to nodeA
+        every { nodeB.getReplacedChildren() } returns listOf(nodeA)
+
+        val owner = mockk<SemanticsOwnerContract>()
+        every { owner.getUnmergedRootSemanticsNode() } returns nodeA
+
+        val composeHost = mockk<ComposeHostViewContract>(relaxed = true)
+        every { composeHost.getSemanticsOwner() } returns owner
+
+        val result = LayoutAuditor.extractComposeNodes(composeHost, IntArray(2))
+        assertThat(result).hasSize(1)
+    }
+
+    @Test
+    fun `writeAtomicallySafely writes content via temporary file and removes temp file`() {
+        val tempDir = Files.createTempDirectory("atomic_audit_test").toFile()
+        try {
+            val targetFile = java.io.File(tempDir, "layout_audit.json")
+            LayoutAuditor.writeAtomicallySafely(targetFile, """{"ok":true}""")
+            assertThat(targetFile.exists()).isTrue()
+            assertThat(targetFile.readText()).isEqualTo("""{"ok":true}""")
+            assertThat(java.io.File(tempDir, "layout_audit.json.tmp").exists()).isFalse()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }
