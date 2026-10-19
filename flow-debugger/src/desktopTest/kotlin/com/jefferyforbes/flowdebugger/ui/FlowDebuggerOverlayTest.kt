@@ -196,7 +196,53 @@ class FlowDebuggerOverlayTest {
 
         onNodeWithTag(TAG_AUDIT_SUMMARY_CARD).assertIsDisplayed()
         onNodeWithText("Audit Summary: CheckoutActivity").assertIsDisplayed()
-        onNodeWithText("1 Violations").assertIsDisplayed()
+        onNodeWithText("1 Violation").assertIsDisplayed()
         onNodeWithText("btn_icon_close (AppCompatImageButton)").assertIsDisplayed()
+    }
+
+    @Test
+    fun playerTabDisplaysScenarioAndStateToggleBadgesAndPresetsTabHandlesDuplicateIds() = runComposeUiTest {
+        FlowDebuggerController.loadManifestJson(
+            """
+            {
+              "flows": [
+                {
+                  "id": "dup_id",
+                  "name": "First Preset",
+                  "steps": [
+                    {
+                      "name": "Checkout Step",
+                      "type": "route",
+                      "target": "checkout/pay",
+                      "scenario_id": "offline_fallback",
+                      "state_toggles": {"loyalty_enabled": true, "promo_banner": false}
+                    }
+                  ]
+                },
+                {
+                  "id": "dup_id",
+                  "name": "Second Preset With Same ID",
+                  "steps": []
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        FlowDebuggerController.open()
+
+        setContent {
+            FlowDebuggerOverlay(modifier = Modifier.size(width = 800.dp, height = 600.dp))
+        }
+        waitForIdle()
+
+        onNodeWithText("scenario: offline_fallback").assertIsDisplayed()
+        onNodeWithText("loyalty_enabled=true").assertIsDisplayed()
+        onNodeWithText("promo_banner=false").assertIsDisplayed()
+
+        onNodeWithText("Presets").performClick()
+        waitForIdle()
+
+        onNodeWithText("First Preset").assertIsDisplayed()
+        onNodeWithText("Second Preset With Same ID").assertIsDisplayed()
     }
 }

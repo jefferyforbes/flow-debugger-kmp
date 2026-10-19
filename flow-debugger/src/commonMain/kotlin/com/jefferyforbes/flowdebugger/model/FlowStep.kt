@@ -3,6 +3,9 @@ package com.jefferyforbes.flowdebugger.model
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
+/**
+ * Individual navigation or state-mutation step within a `FlowDefinition` preset.
+ */
 @Serializable
 data class FlowStep(
     @SerialName("name") val name: String,

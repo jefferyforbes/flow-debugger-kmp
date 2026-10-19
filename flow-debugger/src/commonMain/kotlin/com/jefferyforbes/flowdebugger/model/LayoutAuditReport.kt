@@ -3,6 +3,9 @@ package com.jefferyforbes.flowdebugger.model
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
+/**
+ * Structured layout and accessibility audit report for an inspected screen hierarchy.
+ */
 @Serializable
 data class LayoutAuditReport(
     @SerialName("activity") val activityName: String,
