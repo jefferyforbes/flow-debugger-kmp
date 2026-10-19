@@ -182,4 +182,28 @@ class CompareTest {
         assertTrue(built.contains("drawbox=x=10:y=20:w=100:h=200:color=0x123456@1.0:t=fill:replace=1"))
         assertTrue(built.contains("drawbox=x=5:y=5:w=50:h=50:color=0x654321@1.0:t=2:replace=1"))
     }
+
+    @Test
+    fun testAtlasResolverHandlesBlankAndSpecialCharacters() {
+        assertNull(com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver.resolveFile(""))
+        assertNull(com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver.resolveFile("   "))
+        assertNull(com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver.resolveFile("!@#$%^&*()"))
+        
+        // If atlas is installed on PATH, test resolution with project slug
+        if (ToolLocator.find("atlas") != null) {
+            val resolved = com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver.resolveFile(
+                "FlowDebugger.kt",
+                "flow-debugger-kmp"
+            )
+            assertNotNull(resolved)
+            assertTrue(resolved.contains("FlowDebugger.kt"))
+        }
+    }
+
+    @Test
+    fun testJourneyEncoderConcatVideosEmptyListDoesNotThrow() {
+        // Must return gracefully with warning, not crash or execute invalid ffmpeg commands
+        com.jefferyforbes.flowdebugger.cli.compare.record.JourneyEncoder.concatVideos(emptyList(), "/tmp/empty_test.mp4")
+        assertFalse(CompareFiles.fileExists("/tmp/empty_test.mp4"))
+    }
 }

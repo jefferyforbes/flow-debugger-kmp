@@ -4,12 +4,20 @@ package com.jefferyforbes.flowdebugger.cli.compare.evidence
 object AtlasResolver {
     private val pathRegex = Regex("""[\w./-]+\.(?:kt|java|xml|swift)""")
 
-    fun resolveFile(screenName: String): String? {
+    fun resolveFile(screenName: String, project: String? = null): String? {
         val exe = ToolLocator.find("atlas") ?: return null
-        val symbol = screenName.filter { it.isLetterOrDigit() }
+        val trimmed = screenName.trim()
+        val stripped = trimmed.removeSuffix(".kt").removeSuffix(".java").removeSuffix(".xml").removeSuffix(".swift")
+        val symbol = stripped.filter { it.isLetterOrDigit() || it == '_' }
         if (symbol.isEmpty()) return null
-        val res = ArgvProcess.run(listOf(exe, "query", "--action", "search", symbol))
+        val cmd = mutableListOf(exe, "query")
+        if (!project.isNullOrBlank()) {
+            cmd += listOf("--project", project)
+        }
+        cmd += listOf("--action", "symbol", "--target", symbol)
+        val res = ArgvProcess.run(cmd)
         if (!res.ok) return null
+        if (!res.output.contains("\"node\"") && res.output.contains("\"candidates\":[]")) return null
         return pathRegex.find(res.output)?.value
     }
 }

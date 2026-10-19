@@ -20,7 +20,7 @@ kotlin {
         binaries {
             executable {
                 entryPoint = "com.jefferyforbes.flowdebugger.cli.main"
-                baseName = "audit_layout"
+                baseName = "flow_debugger"
             }
         }
     }
@@ -42,7 +42,7 @@ val installFlowDebuggerBinary = tasks.register<Copy>("installFlowDebuggerBinary"
     from(binary.outputDirectory)
     into(rootProject.file("tools"))
     val isWindows = org.gradle.internal.os.OperatingSystem.current().isWindows
-    include("audit_layout.kexe", "audit_layout.exe")
+    include("flow_debugger.kexe", "flow_debugger.exe")
     rename { if (isWindows) "flow_debugger.exe" else "flow_debugger" }
     doLast {
         val toolsDir = rootProject.file("tools")
