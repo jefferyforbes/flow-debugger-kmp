@@ -3,6 +3,9 @@ package com.jefferyforbes.flowdebugger.model
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
+/**
+ * Screen-relative bounding box dimensions and coordinates in density-independent pixels (dp).
+ */
 @Serializable
 data class ComponentBounds(
     @SerialName("left") val left: Int,

@@ -3,6 +3,9 @@ package com.jefferyforbes.flowdebugger.model
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
+/**
+ * Audit record for an interactive UI element evaluated against the $48\times 48\text{dp}$ touch target standard.
+ */
 @Serializable
 data class TouchTargetViolation(
     @SerialName("id") val id: String,

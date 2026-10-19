@@ -3,6 +3,9 @@ package com.jefferyforbes.flowdebugger.model
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
+/**
+ * Directional padding or margin insets in density-independent pixels (dp).
+ */
 @Serializable
 data class SpacingInsets(
     @SerialName("left") val left: Int = 0,

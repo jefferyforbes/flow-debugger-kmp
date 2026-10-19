@@ -3,6 +3,9 @@ package com.jefferyforbes.flowdebugger.model
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
+/**
+ * Inspected layout geometry (bounds, padding, and optional margin) for a single UI view or semantics node.
+ */
 @Serializable
 data class ViewInspection(
     @SerialName("id") val id: String,
