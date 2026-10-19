@@ -1,0 +1,42 @@
+package com.jefferyforbes.flowdebugger.cli.compare.record
+
+import com.jefferyforbes.flowdebugger.cli.compare.CompareSpec
+import com.jefferyforbes.flowdebugger.cli.compare.evidence.LayoutEvidence
+import platform.posix.mkdir
+
+internal object JourneyRecorder {
+    fun run(spec: CompareSpec, modes: List<String>, assertTouch: Boolean = false) {
+        val adb = Adb(spec.serial)
+        mkdir(spec.outputDir, 493u)
+        try {
+            if (spec.setupDevice) DeviceSetup.apply(adb, spec.screenSize, spec.screenDensity)
+            for (mode in modes) recordMode(spec, adb, mode, assertTouch)
+        } finally {
+            if (spec.setupDevice) DeviceSetup.reset(adb)
+        }
+    }
+
+    private fun recordMode(spec: CompareSpec, adb: Adb, mode: String, assertTouch: Boolean) {
+        println("Recording mode: $mode")
+        val driver = StepDriver(spec, adb, mode)
+        val frames = mutableListOf<String>()
+        val out = "${spec.outputDir}/journey_$mode.mp4"
+        driver.prepare()
+        for (step in 0 until spec.stepsCount) {
+            driver.goTo(step)
+            val png = "${spec.outputDir}/step_${mode}_$step.png"
+            check(StableCapture.capture(adb, png)) { "screencap failed for step $step" }
+            println("Captured $png")
+            frames += png
+            val violations = LayoutEvidence.capture(spec.outputDir, if (mode == "baseline") "before" else "after", step, spec.packageName, spec.serial)
+            if (assertTouch && violations != null && violations > 0) error("$violations touch-target violations at $mode step $step")
+        }
+        if (spec.captureMode == "screenrecord") {
+            driver.goTo(0)
+            ScreenRecorder.record(adb, mode, (spec.stepsCount * spec.stepDuration).toInt(), spec.outputDir) {
+                spec.startBroadcast?.let { adb.run("shell", "am", "broadcast", "-a", it) }
+            }
+        }
+        JourneyEncoder.encode(frames, spec.stepDuration, out)
+    }
+}

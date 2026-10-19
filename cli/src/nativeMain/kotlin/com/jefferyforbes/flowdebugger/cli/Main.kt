@@ -8,10 +8,12 @@ package com.jefferyforbes.flowdebugger.cli
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.allocArray
+import com.jefferyforbes.flowdebugger.cli.compare.CompareCommand
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.toKString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
@@ -22,14 +24,22 @@ import platform.posix.fflush
 import platform.posix.fgets
 import platform.posix.fopen
 import platform.posix.fputs
+import platform.posix.getenv
 import platform.posix.pclose
 import platform.posix.popen
 import platform.posix.stderr
-import platform.posix.system
 import platform.posix.usleep
 import kotlin.experimental.ExperimentalNativeApi
-import kotlin.native.OsFamily
 import kotlin.system.exitProcess
+
+private const val ACTION_PREFIX = "com.jefferyforbes.flowdebugger."
+private const val DEFAULT_DEVICE_HOT_RELOAD_PATH = "/data/local/tmp/flows.json"
+private val COMPONENT_PACKAGE_REGEX = Regex("""([a-zA-Z0-9_\.]+)[\/\.][a-zA-Z0-9_\.]+""")
+private val jsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
+private val prettyParser = Json { prettyPrint = true; isLenient = true; ignoreUnknownKeys = true }
+
+private var resolvedDeviceSerialCache: String? = null
+private var hasResolvedDeviceSerial: Boolean = false
 
 private fun printError(message: String) {
     fputs("$message\n", stderr)
@@ -53,16 +63,24 @@ private fun executeShellCommand(cmd: String): Pair<Int, String> {
 
 private fun resolveTargetDevice(explicitDevice: String?): String? {
     if (!explicitDevice.isNullOrBlank()) return explicitDevice
+    if (hasResolvedDeviceSerial) return resolvedDeviceSerialCache
 
-    val envSerial = platform.posix.getenv("ANDROID_SERIAL")?.toKString()
-    if (!envSerial.isNullOrBlank()) return envSerial
+    val envSerial = getenv("ANDROID_SERIAL")?.toKString()
+    if (!envSerial.isNullOrBlank()) {
+        resolvedDeviceSerialCache = envSerial
+        hasResolvedDeviceSerial = true
+        return envSerial
+    }
 
     val (code, out) = executeShellCommand("adb devices")
-    if (code == 0 && out.isNotBlank()) {
-        val serials = CliPlatformUtils.parseDeviceSerials(out)
-        return CliPlatformUtils.selectPreferredDevice(serials)
+    val detected = if (code == 0 && out.isNotBlank()) {
+        CliPlatformUtils.selectPreferredDevice(CliPlatformUtils.parseDeviceSerials(out))
+    } else {
+        null
     }
-    return null
+    resolvedDeviceSerialCache = detected
+    hasResolvedDeviceSerial = true
+    return detected
 }
 
 private fun runAdb(args: List<String>, device: String? = null): Pair<Int, String> {
@@ -108,76 +126,107 @@ private fun readTextFile(path: String): String? {
 }
 
 private fun getActivePackage(device: String? = null): String? {
-    // 1. Check focused window/app
-    val (code, out) = runAdb(listOf("shell", "dumpsys", "window"), device)
-    if (code == 0 && out.isNotBlank()) {
-        val lines = out.lines().filter { it.contains("mCurrentFocus") || it.contains("mFocusedApp") }
-        val regex = Regex("""([a-zA-Z0-9_\.]+)[\/\.][a-zA-Z0-9_\.]+""")
-        for (line in lines) {
-            val match = regex.find(line)
-            if (match != null) {
-                val pkg = match.groupValues[1]
-                if (!pkg.startsWith("com.android.") && !pkg.startsWith("com.google.android.")) {
-                    return pkg
-                }
-            }
-        }
+    val focusedPkg = extractPackageFromWindowDump(device)
+    if (focusedPkg != null && CliPlatformUtils.isValidPackageName(focusedPkg)) {
+        return focusedPkg
     }
-
-    // 2. Fallback to top resumed activity
-    val (code2, out2) = runAdb(listOf("shell", "dumpsys", "activity", "activities"), device)
-    if (code2 == 0 && out2.isNotBlank()) {
-        val lines = out2.lines().filter { it.contains("ResumedActivity") }
-        val regex = Regex("""([a-zA-Z0-9_\.]+)[\/\.][a-zA-Z0-9_\.]+""")
-        for (line in lines) {
-            val match = regex.find(line)
-            if (match != null) {
-                return match.groupValues[1]
-            }
-        }
+    val resumedPkg = extractPackageFromActivityDump(device)
+    if (resumedPkg != null && CliPlatformUtils.isValidPackageName(resumedPkg)) {
+        return resumedPkg
     }
-
     return null
 }
 
-private fun triggerAudit(pkg: String, device: String? = null): Boolean {
-    val (code, out) = runAdb(
-        listOf("shell", "am", "broadcast", "-a", "com.jefferyforbes.flowdebugger.AUDIT_LAYOUT", "-p", pkg),
-        device
-    )
-    if (code != 0 || !out.contains("Broadcast completed")) {
-        runAdb(
-            listOf("shell", "am", "broadcast", "-a", "com.tesco.says.flowdebugger.AUDIT_LAYOUT", "-p", pkg),
-            device
-        )
-    }
-
-    sleepMs(500)
-    return true
-}
-
-private fun pullAuditJson(pkg: String, device: String? = null): String? {
-    // Strategy 1: internal app storage via run-as
-    val (code1, out1) = runAdb(listOf("shell", "run-as", pkg, "cat", "files/layout_audit.json"), device)
-    if (code1 == 0 && out1.startsWith("{")) return out1
-
-    // Strategy 2: external storage
-    val (code2, out2) = runAdb(listOf("shell", "cat", "/sdcard/Android/data/$pkg/files/layout_audit.json"), device)
-    if (code2 == 0 && out2.startsWith("{")) return out2
-
-    // Strategy 3: /data/local/tmp
-    val (code3, out3) = runAdb(listOf("shell", "cat", "/data/local/tmp/layout_audit.json"), device)
-    if (code3 == 0 && out3.startsWith("{")) return out3
-
-    // Strategy 4: logcat FLOW_DEBUGGER_AUDIT
-    val (code4, out4) = runAdb(listOf("logcat", "-d", "-s", "FLOW_DEBUGGER_AUDIT:I"), device)
-    if (code4 == 0 && out4.isNotBlank()) {
-        val extracted = CliPlatformUtils.parseLogcatAuditOutput(out4)
-        if (extracted != null) {
-            return extracted
+private fun extractPackageFromWindowDump(device: String?): String? {
+    val (code, out) = runAdb(listOf("shell", "dumpsys", "window"), device)
+    if (code != 0 || out.isBlank()) return null
+    for (line in out.lines()) {
+        if (!line.contains("mCurrentFocus") && !line.contains("mFocusedApp")) continue
+        val pkg = COMPONENT_PACKAGE_REGEX.find(line)?.groupValues?.get(1) ?: continue
+        if (!pkg.startsWith("com.android.") && !pkg.startsWith("com.google.android.")) {
+            return pkg
         }
     }
+    return null
+}
 
+private fun extractPackageFromActivityDump(device: String?): String? {
+    val (code, out) = runAdb(listOf("shell", "dumpsys", "activity", "activities"), device)
+    if (code != 0 || out.isBlank()) return null
+    for (line in out.lines()) {
+        if (!line.contains("ResumedActivity")) continue
+        val pkg = COMPONENT_PACKAGE_REGEX.find(line)?.groupValues?.get(1)
+        if (pkg != null) return pkg
+    }
+    return null
+}
+
+private fun resolveValidatedPackage(explicitPackage: String?, device: String?): String? {
+    if (!explicitPackage.isNullOrBlank()) {
+        if (!CliPlatformUtils.isValidPackageName(explicitPackage)) {
+            printError("[-] Error: Invalid Android package name '$explicitPackage'.")
+            return null
+        }
+        return explicitPackage
+    }
+    val detected = getActivePackage(device)
+    if (detected.isNullOrBlank()) {
+        printError("[-] Error: Unable to detect active application package. Please specify --package.")
+        return null
+    }
+    return detected
+}
+
+private fun clearStaleAuditArtifacts(pkg: String, device: String?) {
+    runAdb(listOf("logcat", "-c"), device)
+    runAdb(listOf("shell", "run-as", pkg, "rm", "-f", "files/layout_audit.json"), device)
+    runAdb(listOf("shell", "rm", "-f", "/sdcard/Android/data/$pkg/files/layout_audit.json", "/data/local/tmp/layout_audit.json"), device)
+}
+
+private fun triggerAudit(pkg: String, device: String? = null) {
+    clearStaleAuditArtifacts(pkg, device)
+    runAdb(
+        listOf("shell", "am", "broadcast", "-a", "${ACTION_PREFIX}AUDIT_LAYOUT", "-p", pkg),
+        device
+    )
+}
+
+private fun pullAuditJsonOnce(pkg: String, device: String? = null): String? {
+    return readValidJsonFromAdb(listOf("shell", "run-as", pkg, "cat", "files/layout_audit.json"), device)
+        ?: readValidJsonFromAdb(listOf("shell", "cat", "/sdcard/Android/data/$pkg/files/layout_audit.json"), device)
+        ?: readValidJsonFromAdb(listOf("shell", "cat", "/data/local/tmp/layout_audit.json"), device)
+        ?: readAuditJsonFromLogcat(device)
+}
+
+private fun readValidJsonFromAdb(adbArgs: List<String>, device: String?): String? {
+    val (code, out) = runAdb(adbArgs, device)
+    return if (code == 0 && isCompleteJsonObject(out)) out else null
+}
+
+private fun readAuditJsonFromLogcat(device: String?): String? {
+    val (code, out) = runAdb(listOf("logcat", "-d", "-s", "FLOW_DEBUGGER_AUDIT:I"), device)
+    if (code != 0 || out.isBlank()) return null
+    val extracted = CliPlatformUtils.parseLogcatAuditOutput(out) ?: return null
+    return if (isCompleteJsonObject(extracted)) extracted else null
+}
+
+private fun isCompleteJsonObject(candidate: String): Boolean {
+    val trimmed = candidate.trim()
+    if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false
+    return try {
+        jsonParser.parseToJsonElement(trimmed)
+        true
+    } catch (_: Exception) {
+        false
+    }
+}
+
+private fun pollAuditJson(pkg: String, device: String?, maxAttempts: Int = 20, intervalMs: Long = 50): String? {
+    repeat(maxAttempts) {
+        sleepMs(intervalMs)
+        val json = pullAuditJsonOnce(pkg, device)
+        if (json != null) return json
+    }
     return null
 }
 
@@ -188,22 +237,14 @@ private fun cmdAudit(
     outputPath: String?,
     assertTouch: Boolean
 ): Int {
-    val pkg = explicitPackage ?: getActivePackage(device)
-    if (pkg.isNullOrBlank()) {
-        printError("[-] Error: Unable to detect active application package. Please specify --package.")
-        return 1
-    }
+    val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
 
     triggerAudit(pkg, device)
-    val rawJson = pullAuditJson(pkg, device)
-
+    val rawJson = pollAuditJson(pkg, device)
     if (rawJson.isNullOrBlank()) {
         printError("[-] Error: Failed to retrieve layout audit JSON from device.")
         return 1
     }
-
-    val jsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
-    val prettyParser = Json { prettyPrint = true; isLenient = true; ignoreUnknownKeys = true }
 
     val rootElement: JsonElement = try {
         jsonParser.parseToJsonElement(rawJson)
@@ -218,70 +259,90 @@ private fun cmdAudit(
     if (asJson) {
         println(formattedJson)
     } else {
-        val activity = obj["activity"]?.jsonPrimitive?.content ?: "Unknown Activity"
-        val density = obj["density"]?.jsonPrimitive?.doubleOrNull ?: 1.0
-        val screenWidth = obj["screen_width_dp"]?.jsonPrimitive?.intOrNull ?: 0
-        val screenHeight = obj["screen_height_dp"]?.jsonPrimitive?.intOrNull ?: 0
-        val totalViews = obj["total_views_inspected"]?.jsonPrimitive?.intOrNull ?: 0
-        val totalInteractive = obj["total_interactive_elements"]?.jsonPrimitive?.intOrNull ?: 0
-        val violations = obj["touch_target_violations_count"]?.jsonPrimitive?.intOrNull ?: 0
-
-        println("================================================================================")
-        println(" SCREEN LAYOUT AUDIT: $activity")
-        println("================================================================================")
-        println("Density: ${density}x | Screen: ${screenWidth}x${screenHeight} dp")
-        println("Total Views Inspected:       $totalViews")
-        println("Interactive Elements Found:  $totalInteractive")
-        val statusColor = if (violations == 0) "\u001B[92m" else "\u001B[91m"
-        println("Touch Target (<48dp) Issues: $statusColor$violations\u001B[0m")
-        println("--------------------------------------------------------------------------------")
-
-        if (violations > 0) {
-            println("VIOLATING TOUCH TARGETS (<48dp):")
-            val elements = obj["interactive_elements"]?.jsonArray
-            elements?.forEach { item ->
-                val elem = item.jsonObject
-                val passes = elem["passes_48dp"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: true
-                if (!passes) {
-                    val id = elem["id"]?.jsonPrimitive?.content ?: "unknown"
-                    val className = elem["class"]?.jsonPrimitive?.content ?: "unknown"
-                    val w = elem["width_dp"]?.jsonPrimitive?.intOrNull ?: 0
-                    val h = elem["height_dp"]?.jsonPrimitive?.intOrNull ?: 0
-                    val deficit = elem["deficit_dp"]?.jsonObject
-                    val wDef = deficit?.get("width_deficit")?.jsonPrimitive?.intOrNull ?: 0
-                    val hDef = deficit?.get("height_deficit")?.jsonPrimitive?.intOrNull ?: 0
-                    println(" [FAIL] ID: $id ($className)")
-                    println("        Dimensions: ${w}x${h} dp  |  Deficit: W=${wDef}dp, H=${hDef}dp")
-                    val remediation = elem["suggested_remediation"]?.jsonPrimitive?.content
-                    if (!remediation.isNullOrBlank()) {
-                        println("        Remediation: $remediation")
-                    }
-                }
-            }
-            println("--------------------------------------------------------------------------------")
-        } else {
-            println("All interactive components satisfy the 48x48dp minimum touch target boundary!")
-            println("--------------------------------------------------------------------------------")
-        }
+        printHumanAuditReport(obj)
     }
 
-    if (!outputPath.isNullOrBlank()) {
-        if (writeTextFile(outputPath, formattedJson)) {
-            if (!asJson) {
-                println("[+] Audit JSON saved to: $outputPath")
-            }
-        } else {
-            printError("[-] Error: Failed to write audit JSON to: $outputPath")
-            return 1
-        }
-    }
-
-    val violationCount = obj["touch_target_violations_count"]?.jsonPrimitive?.intOrNull ?: 0
-    if (assertTouch && violationCount > 0) {
+    if (!saveAuditOutputIfRequested(outputPath, formattedJson, asJson)) {
         return 1
     }
 
-    return 0
+    val violationCount = obj.intField("touch_target_violations_count", 0)
+    return if (assertTouch && violationCount > 0) 1 else 0
+}
+
+private fun JsonObject.strField(key: String, default: String): String {
+    return this[key]?.jsonPrimitive?.content ?: default
+}
+
+private fun JsonObject.intField(key: String, default: Int): Int {
+    return this[key]?.jsonPrimitive?.intOrNull ?: default
+}
+
+private fun printHumanAuditReport(obj: JsonObject) {
+    val activity = obj.strField("activity", "Unknown Activity")
+    val density = obj["density"]?.jsonPrimitive?.doubleOrNull ?: 1.0
+    val screenWidth = obj.intField("screen_width_dp", 0)
+    val screenHeight = obj.intField("screen_height_dp", 0)
+    val totalViews = obj.intField("total_views_inspected", 0)
+    val totalInteractive = obj.intField("total_interactive_elements", 0)
+    val violations = obj.intField("touch_target_violations_count", 0)
+
+    println("================================================================================")
+    println(" SCREEN LAYOUT AUDIT: $activity")
+    println("================================================================================")
+    println("Density: ${density}x | Screen: ${screenWidth}x${screenHeight} dp")
+    println("Total Views Inspected:       $totalViews")
+    println("Interactive Elements Found:  $totalInteractive")
+    val statusColor = if (violations == 0) "\u001B[92m" else "\u001B[91m"
+    println("Touch Target (<48dp) Issues: $statusColor$violations\u001B[0m")
+    println("--------------------------------------------------------------------------------")
+
+    if (violations > 0) {
+        printAuditViolationsList(obj)
+    } else {
+        println("All interactive components satisfy the 48x48dp minimum touch target boundary!")
+        println("--------------------------------------------------------------------------------")
+    }
+}
+
+private fun printAuditViolationsList(obj: JsonObject) {
+    println("VIOLATING TOUCH TARGETS (<48dp):")
+    val elements = obj["interactive_elements"]?.jsonArray
+    elements?.forEach { item ->
+        printSingleViolationElement(item.jsonObject)
+    }
+    println("--------------------------------------------------------------------------------")
+}
+
+private fun printSingleViolationElement(elem: JsonObject) {
+    val passes = elem["passes_48dp"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: true
+    if (passes) return
+    val id = elem.strField("id", "unknown")
+    val className = elem.strField("class", "unknown")
+    val w = elem.intField("width_dp", 0)
+    val h = elem.intField("height_dp", 0)
+    val deficit = elem["deficit_dp"]?.jsonObject
+    val wDef = deficit?.intField("width_deficit", 0) ?: 0
+    val hDef = deficit?.intField("height_deficit", 0) ?: 0
+    println(" [FAIL] ID: $id ($className)")
+    println("        Dimensions: ${w}x${h} dp  |  Deficit: W=${wDef}dp, H=${hDef}dp")
+    val remediation = elem["suggested_remediation"]?.jsonPrimitive?.content
+    if (!remediation.isNullOrBlank()) {
+        println("        Remediation: $remediation")
+    }
+}
+
+private fun saveAuditOutputIfRequested(outputPath: String?, formattedJson: String, asJson: Boolean): Boolean {
+    if (outputPath.isNullOrBlank()) return true
+    return if (writeTextFile(outputPath, formattedJson)) {
+        if (!asJson) {
+            println("[+] Audit JSON saved to: $outputPath")
+        }
+        true
+    } else {
+        printError("[-] Error: Failed to write audit JSON to: $outputPath")
+        false
+    }
 }
 
 private fun cmdOverlay(
@@ -290,10 +351,7 @@ private fun cmdOverlay(
     state: String,
     type: String
 ): Int {
-    val pkg = explicitPackage ?: getActivePackage(device) ?: run {
-        printError("[-] Error: Unable to detect active application package.")
-        return 1
-    }
+    val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
 
     val normalizedState = state.lowercase()
     val normalizedType = type.lowercase()
@@ -318,28 +376,33 @@ private fun cmdBroadcast(
     extraArgs: List<String> = emptyList(),
     successMessage: String? = null
 ): Int {
-    val pkg = explicitPackage ?: getActivePackage(device) ?: run {
-        printError("[-] Error: Unable to detect active application package.")
-        return 1
-    }
-
-    val primaryAction = "com.jefferyforbes.flowdebugger.$actionName"
-    val fallbackAction = "com.tesco.says.flowdebugger.$actionName"
-
+    val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
+    val primaryAction = "$ACTION_PREFIX$actionName"
     val baseArgs = mutableListOf("shell", "am", "broadcast", "-a", primaryAction, "-p", pkg)
     baseArgs.addAll(extraArgs)
-    val (code, out) = runAdb(baseArgs, device)
-
-    if (code != 0 || !out.contains("Broadcast completed")) {
-        val fallbackArgs = mutableListOf("shell", "am", "broadcast", "-a", fallbackAction, "-p", pkg)
-        fallbackArgs.addAll(extraArgs)
-        runAdb(fallbackArgs, device)
-    }
+    runAdb(baseArgs, device)
 
     if (successMessage != null) {
         println(successMessage)
     }
     return 0
+}
+
+private fun queryOverlayStates(pkg: String, device: String?): Pair<Boolean, Boolean>? {
+    val statusObj = fetchStatusObject(pkg, device) ?: return null
+    val layoutOn = statusObj.strField("layoutBoundsOverlay", "false").toBooleanStrictOrNull() ?: false
+    val touchOn = statusObj.strField("touchBoundsOverlay", "false").toBooleanStrictOrNull() ?: false
+    return Pair(layoutOn, touchOn)
+}
+
+private fun restoreOverlayStates(pkg: String, device: String?, priorStates: Pair<Boolean, Boolean>?) {
+    val (priorLayoutOn, priorTouchOn) = priorStates ?: Pair(false, false)
+    if (!priorLayoutOn) {
+        cmdBroadcast("LAYOUT_BOUNDS_OFF", device, pkg)
+    }
+    if (!priorTouchOn) {
+        cmdBroadcast("TOUCH_BOUNDS_OFF", device, pkg)
+    }
 }
 
 private fun cmdCapture(
@@ -348,40 +411,36 @@ private fun cmdCapture(
     outputPath: String,
     keepOverlays: Boolean
 ): Int {
-    val pkg = explicitPackage ?: getActivePackage(device) ?: run {
-        printError("[-] Error: Unable to detect active application package.")
-        return 1
-    }
+    val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
+    val priorStates = if (!keepOverlays) queryOverlayStates(pkg, device) else null
 
     cmdBroadcast("LAYOUT_BOUNDS_ON", device, pkg)
     cmdBroadcast("TOUCH_BOUNDS_ON", device, pkg)
-    sleepMs(500)
+    sleepMs(350)
 
     val tempDevicePath = "/sdcard/flow_debugger_capture.png"
-    val (capCode, capOut) = runAdb(listOf("shell", "screencap", "-p", tempDevicePath), device)
-    val pullResult = if (capCode == 0) {
-        runAdb(listOf("pull", tempDevicePath, outputPath), device)
-    } else {
-        Pair(capCode, capOut)
+    val status = try {
+        val (capCode, capOut) = runAdb(listOf("shell", "screencap", "-p", tempDevicePath), device)
+        val pullResult = if (capCode == 0) {
+            runAdb(listOf("pull", tempDevicePath, outputPath), device)
+        } else {
+            Pair(capCode, capOut)
+        }
+        runAdb(listOf("shell", "rm", "-f", tempDevicePath), device)
+        if (pullResult.first == 0) {
+            println("[+] Annotated layout screenshot captured: $outputPath")
+            0
+        } else {
+            printError("[-] Error capturing screenshot (status: ${pullResult.first})")
+            1
+        }
+    } finally {
+        if (!keepOverlays) {
+            restoreOverlayStates(pkg, device, priorStates)
+        }
     }
-    runAdb(listOf("shell", "rm", "-f", tempDevicePath), device)
-
-    val status = if (pullResult.first == 0) 0 else 1
-    if (status == 0) {
-        println("[+] Annotated layout screenshot captured: $outputPath")
-    } else {
-        printError("[-] Error capturing screenshot (status: ${pullResult.first})")
-    }
-
-    if (!keepOverlays) {
-        cmdBroadcast("LAYOUT_BOUNDS_OFF", device, pkg)
-        cmdBroadcast("TOUCH_BOUNDS_OFF", device, pkg)
-    }
-
     return status
 }
-
-private const val DEFAULT_DEVICE_HOT_RELOAD_PATH = "/data/local/tmp/flows.json"
 
 private fun cmdPush(
     device: String?,
@@ -389,7 +448,7 @@ private fun cmdPush(
     filePath: String?
 ): Int {
     if (filePath.isNullOrBlank()) {
-        printError("[-] Error: Missing manifest file path. Usage: audit_layout push <manifest-path>")
+        printError("[-] Error: Missing manifest file path. Usage: flow_debugger push <manifest-path>")
         return 1
     }
 
@@ -399,10 +458,7 @@ private fun cmdPush(
         return 1
     }
 
-    val pkg = explicitPackage ?: getActivePackage(device) ?: run {
-        printError("[-] Error: Unable to detect active application package. Please specify --package.")
-        return 1
-    }
+    val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
 
     val packageSpecificPath = "/data/local/tmp/flows_${pkg}.json"
     val (pushCode, pushOut) = runAdb(listOf("push", filePath, packageSpecificPath), device)
@@ -410,7 +466,6 @@ private fun cmdPush(
         printError("[-] Error: Failed to push manifest '$filePath' to device: $pushOut")
         return 1
     }
-    // Also push to default path for backwards compatibility
     runAdb(listOf("push", filePath, DEFAULT_DEVICE_HOT_RELOAD_PATH), device)
 
     return cmdBroadcast(
@@ -422,94 +477,109 @@ private fun cmdPush(
     )
 }
 
+private fun fetchStatusJson(pkg: String, device: String?): String? {
+    runAdb(listOf("logcat", "-c"), device)
+    runAdb(listOf("shell", "am", "broadcast", "-a", "${ACTION_PREFIX}STATUS", "-p", pkg), device)
+
+    repeat(10) {
+        sleepMs(50)
+        val (logCode, logOut) = runAdb(listOf("logcat", "-d", "-s", "FLOW_DEBUGGER_STATUS:I"), device)
+        if (logCode == 0 && logOut.isNotBlank()) {
+            val raw = logOut.lines()
+                .filter { it.contains("FLOW_DEBUGGER_STATUS:") }
+                .joinToString("\n") { it.substringAfter("FLOW_DEBUGGER_STATUS:") }
+                .trim()
+            val payload = CliPlatformUtils.extractLastJsonPayload(raw)
+            if (payload != null && isCompleteJsonObject(payload)) {
+                return payload
+            }
+        }
+    }
+    return null
+}
+
+private fun fetchStatusObject(pkg: String, device: String?): JsonObject? {
+    val json = fetchStatusJson(pkg, device) ?: return null
+    return try {
+        jsonParser.parseToJsonElement(json).jsonObject
+    } catch (_: Exception) {
+        null
+    }
+}
+
 private fun cmdStatus(
     device: String?,
     explicitPackage: String?,
     asJson: Boolean
 ): Int {
-    val pkg = explicitPackage ?: getActivePackage(device)
-    if (pkg.isNullOrBlank()) {
-        printError("[-] Error: Unable to detect active application package. Please specify --package.")
-        return 1
+    val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
+    val statusJson = fetchStatusJson(pkg, device)
+
+    if (statusJson == null) {
+        printFallbackStatus(pkg, asJson)
+        return 0
     }
 
-    val primaryAction = "com.jefferyforbes.flowdebugger.STATUS"
-    val fallbackAction = "com.tesco.says.flowdebugger.STATUS"
-    val (code, out) = runAdb(listOf("shell", "am", "broadcast", "-a", primaryAction, "-p", pkg), device)
-    if (code != 0 || !out.contains("Broadcast completed")) {
-        runAdb(listOf("shell", "am", "broadcast", "-a", fallbackAction, "-p", pkg), device)
+    if (asJson) {
+        println(statusJson)
+        return 0
     }
 
-    sleepMs(300)
+    printHumanStatusReport(pkg, statusJson)
+    return 0
+}
 
-    val (logCode, logOut) = runAdb(listOf("logcat", "-d", "-s", "FLOW_DEBUGGER_STATUS:I"), device)
-    val statusJson = if (logCode == 0 && logOut.isNotBlank()) {
-        val lines = logOut.lines().filter { it.contains("FLOW_DEBUGGER_STATUS:") }
-            .map { it.substringAfter("FLOW_DEBUGGER_STATUS:") }
-        val raw = lines.joinToString("\n").trim()
-        CliPlatformUtils.extractLastJsonPayload(raw)
+private fun printFallbackStatus(pkg: String, asJson: Boolean) {
+    if (asJson) {
+        println("""{"package": "$pkg", "status": "running"}""")
     } else {
+        println("Package $pkg is active on device, but did not report flow debugger state.")
+    }
+}
+
+private fun printHumanStatusReport(pkg: String, statusJson: String) {
+    val root = try {
+        jsonParser.parseToJsonElement(statusJson).jsonObject
+    } catch (_: Exception) {
         null
     }
 
-    if (statusJson != null) {
-        if (asJson) {
-            println(statusJson)
-        } else {
-            val jsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
-            val root = try {
-                jsonParser.parseToJsonElement(statusJson).jsonObject
-            } catch (_: Exception) {
-                null
-            }
-
-            println("================================================================================")
-            println(" FLOW DEBUGGER STATUS: $pkg")
-            println("================================================================================")
-            if (root != null) {
-                val isOpen = root["isOpen"]?.jsonPrimitive?.content ?: "unknown"
-                val playbackState = root["playbackState"]?.jsonPrimitive?.content ?: "unknown"
-                val activeScreen = root["activeScreen"]?.jsonPrimitive?.content ?: "unknown"
-                val delaySeconds = root["delaySeconds"]?.jsonPrimitive?.intOrNull ?: 3
-                val touchBounds = root["touchBoundsOverlay"]?.jsonPrimitive?.content ?: "false"
-                val layoutBounds = root["layoutBoundsOverlay"]?.jsonPrimitive?.content ?: "false"
-                val violations = root["lastAuditViolations"]?.jsonPrimitive?.intOrNull ?: -1
-
-                val presetObj = root["activePreset"]?.jsonObject
-                val presetName = presetObj?.get("name")?.jsonPrimitive?.content ?: "Unknown"
-                val presetId = presetObj?.get("id")?.jsonPrimitive?.content ?: "Unknown"
-                val currentStep = (presetObj?.get("currentStep")?.jsonPrimitive?.intOrNull ?: 0) + 1
-                val totalSteps = presetObj?.get("totalSteps")?.jsonPrimitive?.intOrNull ?: 0
-
-                println("Active Screen:          $activeScreen")
-                println("Drawer Open:            $isOpen")
-                println("Playback State:         $playbackState")
-                println("Active Preset:          $presetName ($presetId)")
-                println("Current Step:           Step $currentStep of $totalSteps")
-                println("Delay Interval:         ${delaySeconds}s")
-                println("Touch Bounds Overlay:   $touchBounds")
-                println("Layout Bounds Overlay:  $layoutBounds")
-                if (violations >= 0) {
-                    println("Last Audit Violations:  $violations")
-                }
-            } else {
-                println(statusJson)
-            }
-            println("================================================================================")
-        }
+    println("================================================================================")
+    println(" FLOW DEBUGGER STATUS: $pkg")
+    println("================================================================================")
+    if (root != null) {
+        printParsedStatusFields(root)
     } else {
-        if (asJson) {
-            println("""{"package": "$pkg", "status": "running"}""")
-        } else {
-            println("Package $pkg is active on device, but did not report flow debugger state.")
-        }
+        println(statusJson)
     }
-    return 0
+    println("================================================================================")
+}
+
+private fun printParsedStatusFields(root: JsonObject) {
+    val presetObj = root["activePreset"]?.jsonObject
+    val presetName = presetObj?.strField("name", "Unknown") ?: "Unknown"
+    val presetId = presetObj?.strField("id", "Unknown") ?: "Unknown"
+    val currentStepZeroBased = presetObj?.intField("currentStep", 0) ?: 0
+    val totalSteps = presetObj?.intField("totalSteps", 0) ?: 0
+    val stepLabel = CliPlatformUtils.formatStepProgressLabel(currentStepZeroBased, totalSteps)
+
+    println("Active Screen:          ${root.strField("activeScreen", "unknown")}")
+    println("Drawer Open:            ${root.strField("isOpen", "unknown")}")
+    println("Playback State:         ${root.strField("playbackState", "unknown")}")
+    println("Active Preset:          $presetName ($presetId)")
+    println("Current Step:           $stepLabel")
+    println("Delay Interval:         ${root.intField("delaySeconds", 3)}s")
+    println("Touch Bounds Overlay:   ${root.strField("touchBoundsOverlay", "false")}")
+    println("Layout Bounds Overlay:  ${root.strField("layoutBoundsOverlay", "false")}")
+    val violations = root.intField("lastAuditViolations", -1)
+    if (violations >= 0) {
+        println("Last Audit Violations:  $violations")
+    }
 }
 
 private fun printUsage() {
     println("""
-        Usage: audit_layout [options] <command> [command-options]
+        Usage: flow_debugger [options] <command> [command-options]
 
         Inspection Commands:
           audit                  Run layout & touch target audit on current screen
@@ -548,6 +618,161 @@ private fun printUsage() {
     """.trimIndent())
 }
 
+private fun dispatchAuditCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
+    val outputRes = extractOptionFlagValue(commandArgs, "-o", "--output", "Missing output file path")
+    if (outputRes.second != null) {
+        printError("[-] Error: ${outputRes.second}")
+        return 1
+    }
+    val asJson = commandArgs.contains("--json")
+    val assertTouch = commandArgs.contains("--assert-touch")
+    return cmdAudit(device, targetPackage, asJson, outputRes.first, assertTouch)
+}
+
+private fun dispatchOverlayCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
+    val typeRes = extractOptionFlagValue(commandArgs, "-t", "--type", "Missing overlay type. Expected 'bounds', 'touch', or 'all'")
+    if (typeRes.second != null) {
+        printError("[-] Error: ${typeRes.second}")
+        return 1
+    }
+    val type = (typeRes.first ?: "all").lowercase()
+    val state = extractFirstPositionalArg(commandArgs, setOf("-t", "--type"))?.lowercase() ?: "on"
+
+    if (state !in listOf("on", "off")) {
+        printError("[-] Error: Invalid overlay state '$state'. Expected 'on' or 'off'.")
+        return 1
+    }
+    if (type !in listOf("bounds", "touch", "all")) {
+        printError("[-] Error: Invalid overlay type '$type'. Expected 'bounds', 'touch', or 'all'.")
+        return 1
+    }
+    return cmdOverlay(device, targetPackage, state, type)
+}
+
+private fun dispatchCaptureCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
+    val outputRes = extractOptionFlagValue(commandArgs, "-o", "--output", "Missing output file path")
+    if (outputRes.second != null) {
+        printError("[-] Error: ${outputRes.second}")
+        return 1
+    }
+    val outputPath = outputRes.first ?: "screen_layout_audit.png"
+    val keepOverlays = commandArgs.contains("--keep-overlays")
+    return cmdCapture(device, targetPackage, outputPath, keepOverlays)
+}
+
+private fun extractOptionFlagValue(
+    args: List<String>,
+    shortFlag: String,
+    longFlag: String,
+    errorPrefix: String
+): Pair<String?, String?> {
+    var idx = 0
+    var result: String? = null
+    while (idx < args.size) {
+        val arg = args[idx]
+        if (arg == shortFlag || arg == longFlag) {
+            val valStr = CliPlatformUtils.readNextFlagValue(args, idx)
+                ?: return Pair(null, "$errorPrefix after '$arg'.")
+            result = valStr
+            idx += 2
+        } else {
+            idx++
+        }
+    }
+    return Pair(result, null)
+}
+
+private fun extractFirstPositionalArg(args: List<String>, flagsWithValue: Set<String>): String? {
+    var idx = 0
+    while (idx < args.size) {
+        val arg = args[idx]
+        if (arg in flagsWithValue) {
+            idx += 2
+        } else if (!arg.startsWith("-")) {
+            return arg
+        } else {
+            idx++
+        }
+    }
+    return null
+}
+
+private fun dispatchDelayCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
+    val rawDelay = commandArgs.firstOrNull { !it.startsWith("-") }
+    val sec = rawDelay?.toIntOrNull()
+    if (sec == null || sec <= 0) {
+        printError("[-] Error: Invalid or missing delay value. Usage: flow_debugger delay <positive-seconds>")
+        return 1
+    }
+    return cmdBroadcast(
+        actionName = "SET_DELAY",
+        device = device,
+        explicitPackage = targetPackage,
+        extraArgs = listOf("--ei", "delay", sec.toString()),
+        successMessage = "[+] Playback delay set to ${sec}s for ${targetPackage ?: "active app"}."
+    )
+}
+
+private fun dispatchPresetCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
+    val presetId = commandArgs.firstOrNull { !it.startsWith("-") }
+    if (presetId.isNullOrBlank()) {
+        printError("[-] Error: Missing preset ID. Usage: flow_debugger preset <preset_id> [--play]")
+        return 1
+    }
+    val autoPlay = commandArgs.contains("--play")
+    val actionVal = if (autoPlay) "play" else "load"
+    val extraArgs = listOf("--es", "preset", presetId, "--es", "action", actionVal)
+    return cmdBroadcast(
+        actionName = "ACTION",
+        device = device,
+        explicitPackage = targetPackage,
+        extraArgs = extraArgs,
+        successMessage = "[+] Loaded preset '$presetId'${if (autoPlay) " and started playback" else ""} for ${targetPackage ?: "active app"}."
+    )
+}
+
+private fun dispatchSimplePlaybackCommand(command: String, device: String?, targetPackage: String?): Int? {
+    val label = targetPackage ?: "active app"
+    return when (command) {
+        "play" -> cmdBroadcast("PLAY", device, targetPackage, successMessage = "[+] Playback started for $label.")
+        "pause" -> cmdBroadcast("PAUSE", device, targetPackage, successMessage = "[+] Playback paused for $label.")
+        "stop" -> cmdBroadcast("STOP", device, targetPackage, successMessage = "[+] Playback stopped and reset to step 0 for $label.")
+        "next" -> cmdBroadcast("STEP_NEXT", device, targetPackage, successMessage = "[+] Advanced to next step for $label.")
+        "prev" -> cmdBroadcast("STEP_PREV", device, targetPackage, successMessage = "[+] Returned to previous step for $label.")
+        "toggle" -> cmdBroadcast("TOGGLE", device, targetPackage, successMessage = "[+] Flow debugger drawer toggled for $label.")
+        else -> null
+    }
+}
+
+private fun dispatchCommand(
+    command: String,
+    device: String?,
+    targetPackage: String?,
+    commandArgs: List<String>
+): Int {
+    val normalized = command.lowercase()
+    dispatchSimplePlaybackCommand(normalized, device, targetPackage)?.let { return it }
+
+    return when (normalized) {
+        "audit" -> dispatchAuditCommand(device, targetPackage, commandArgs)
+        "overlay" -> dispatchOverlayCommand(device, targetPackage, commandArgs)
+        "capture" -> dispatchCaptureCommand(device, targetPackage, commandArgs)
+        "delay" -> dispatchDelayCommand(device, targetPackage, commandArgs)
+        "preset" -> dispatchPresetCommand(device, targetPackage, commandArgs)
+        "push" -> cmdPush(device, targetPackage, commandArgs.firstOrNull { !it.startsWith("-") })
+        "status" -> cmdStatus(device, targetPackage, commandArgs.contains("--json"))
+        "compare" -> CompareCommand.run(commandArgs, device)
+        else -> {
+            printError("[-] Error: Unknown command '$command'.")
+            printUsage()
+            1
+        }
+    }
+}
+
+/**
+ * Entry point for the standalone Kotlin/Native Flow Debugger & Layout Auditor CLI.
+ */
 fun main(args: Array<String>) {
     val rawArgs = args.toList()
     if (rawArgs.contains("-v") || rawArgs.contains("--version")) {
@@ -560,177 +785,19 @@ fun main(args: Array<String>) {
         exitProcess(0)
     }
 
-    var device: String? = null
-    var targetPackage: String? = null
-    var command: String? = null
-    val commandArgs = mutableListOf<String>()
-
-    var idx = 0
-    while (idx < rawArgs.size) {
-        val arg = rawArgs[idx]
-        when {
-            (arg == "-s" || arg == "--device") && idx + 1 < rawArgs.size -> {
-                device = rawArgs[++idx]
-            }
-            (arg == "-p" || arg == "--package") && idx + 1 < rawArgs.size -> {
-                targetPackage = rawArgs[++idx]
-            }
-            command == null && !arg.startsWith("-") -> {
-                command = arg
-            }
-            else -> {
-                commandArgs.add(arg)
-            }
-        }
-        idx++
+    val parsed = CliPlatformUtils.parseGlobalCliArgs(rawArgs)
+    if (parsed.error != null) {
+        printError("[-] Error: ${parsed.error}")
+        exitProcess(1)
     }
 
+    val command = parsed.command
     if (command == null) {
         printError("[-] Error: No command specified.")
         printUsage()
         exitProcess(1)
     }
 
-    val exitCode = when (command.lowercase()) {
-        "audit" -> {
-            var asJson = false
-            var outputPath: String? = null
-            var assertTouch = false
-
-            var cIdx = 0
-            while (cIdx < commandArgs.size) {
-                when (commandArgs[cIdx]) {
-                    "--json" -> asJson = true
-                    "--assert-touch" -> assertTouch = true
-                    "-o", "--output" -> {
-                        if (cIdx + 1 < commandArgs.size) {
-                            outputPath = commandArgs[++cIdx]
-                        }
-                    }
-                }
-                cIdx++
-            }
-            cmdAudit(device, targetPackage, asJson, outputPath, assertTouch)
-        }
-        "overlay" -> {
-            val state = commandArgs.firstOrNull { it.lowercase() in listOf("on", "off") } ?: "on"
-            var type = "all"
-            var cIdx = 0
-            while (cIdx < commandArgs.size) {
-                if ((commandArgs[cIdx] == "-t" || commandArgs[cIdx] == "--type") && cIdx + 1 < commandArgs.size) {
-                    type = commandArgs[++cIdx]
-                }
-                cIdx++
-            }
-            cmdOverlay(device, targetPackage, state, type)
-        }
-        "capture" -> {
-            var outputPath = "screen_layout_audit.png"
-            var keepOverlays = false
-            var cIdx = 0
-            while (cIdx < commandArgs.size) {
-                when (commandArgs[cIdx]) {
-                    "--keep-overlays" -> keepOverlays = true
-                    "-o", "--output" -> {
-                        if (cIdx + 1 < commandArgs.size) {
-                            outputPath = commandArgs[++cIdx]
-                        }
-                    }
-                }
-                cIdx++
-            }
-            cmdCapture(device, targetPackage, outputPath, keepOverlays)
-        }
-        "play" -> {
-            cmdBroadcast(
-                actionName = "PLAY",
-                device = device,
-                explicitPackage = targetPackage,
-                successMessage = "[+] Playback started for ${targetPackage ?: "active app"}."
-            )
-        }
-        "pause" -> {
-            cmdBroadcast(
-                actionName = "PAUSE",
-                device = device,
-                explicitPackage = targetPackage,
-                successMessage = "[+] Playback paused for ${targetPackage ?: "active app"}."
-            )
-        }
-        "stop" -> {
-            cmdBroadcast(
-                actionName = "STOP",
-                device = device,
-                explicitPackage = targetPackage,
-                successMessage = "[+] Playback stopped and reset to step 0 for ${targetPackage ?: "active app"}."
-            )
-        }
-        "next" -> {
-            cmdBroadcast(
-                actionName = "STEP_NEXT",
-                device = device,
-                explicitPackage = targetPackage,
-                successMessage = "[+] Advanced to next step for ${targetPackage ?: "active app"}."
-            )
-        }
-        "prev" -> {
-            cmdBroadcast(
-                actionName = "STEP_PREV",
-                device = device,
-                explicitPackage = targetPackage,
-                successMessage = "[+] Returned to previous step for ${targetPackage ?: "active app"}."
-            )
-        }
-        "toggle" -> {
-            cmdBroadcast(
-                actionName = "TOGGLE",
-                device = device,
-                explicitPackage = targetPackage,
-                successMessage = "[+] Flow debugger drawer toggled for ${targetPackage ?: "active app"}."
-            )
-        }
-        "delay" -> {
-            val sec = commandArgs.firstOrNull { it.toIntOrNull() != null }?.toInt() ?: 3
-            cmdBroadcast(
-                actionName = "SET_DELAY",
-                device = device,
-                explicitPackage = targetPackage,
-                extraArgs = listOf("--ei", "delay", sec.toString()),
-                successMessage = "[+] Playback delay set to ${sec}s for ${targetPackage ?: "active app"}."
-            )
-        }
-        "preset" -> {
-            val presetId = commandArgs.firstOrNull { !it.startsWith("-") }
-            if (presetId.isNullOrBlank()) {
-                printError("[-] Error: Missing preset ID. Usage: audit_layout preset <preset_id> [--play]")
-                1
-            } else {
-                val autoPlay = commandArgs.contains("--play")
-                val actionVal = if (autoPlay) "play" else "load"
-                val extraArgs = listOf("--es", "preset", presetId, "--es", "action", actionVal)
-                cmdBroadcast(
-                    actionName = "ACTION",
-                    device = device,
-                    explicitPackage = targetPackage,
-                    extraArgs = extraArgs,
-                    successMessage = "[+] Loaded preset '$presetId'${if (autoPlay) " and started playback" else ""} for ${targetPackage ?: "active app"}."
-                )
-            }
-        }
-        "push" -> {
-            val filePath = commandArgs.firstOrNull { !it.startsWith("-") }
-            cmdPush(device, targetPackage, filePath)
-        }
-        "status" -> {
-            val asJson = commandArgs.contains("--json")
-            cmdStatus(device, targetPackage, asJson)
-        }
-        else -> {
-            printError("[-] Error: Unknown command '$command'.")
-            printUsage()
-            1
-        }
-    }
-
+    val exitCode = dispatchCommand(command, parsed.device, parsed.targetPackage, parsed.commandArgs)
     exitProcess(exitCode)
 }
