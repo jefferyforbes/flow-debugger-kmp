@@ -1,13 +1,13 @@
 package com.jefferyforbes.flowdebugger.cli.compare.record
 
 import com.jefferyforbes.flowdebugger.cli.compare.CompareSpec
+import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.LayoutEvidence
-import platform.posix.mkdir
 
 internal object JourneyRecorder {
     fun run(spec: CompareSpec, modes: List<String>, assertTouch: Boolean = false) {
         val adb = Adb(spec.serial)
-        mkdir(spec.outputDir, 493u)
+        CompareFiles.mkdirs(spec.outputDir)
         try {
             if (spec.setupDevice) DeviceSetup.apply(adb, spec.screenSize, spec.screenDensity)
             for (mode in modes) recordMode(spec, adb, mode, assertTouch)

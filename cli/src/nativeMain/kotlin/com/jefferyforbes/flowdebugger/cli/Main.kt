@@ -586,6 +586,7 @@ private fun printUsage() {
           overlay                Toggle or set visual inspection overlays (on/off)
           capture                Enable overlays, capture annotated screenshot, and revert
           status                 Query flow debugger status and active journey state
+          compare                Side-by-side visual comparison pipeline (record, render, compose)
 
         Journey Playback Commands:
           play                   Start automated journey playback
@@ -602,6 +603,10 @@ private fun printUsage() {
           -s, --device <serial>   Specific adb device serial
           -p, --package <pkg>     Target package name (auto-detected if omitted)
           -v, --version           Print CLI version and exit
+
+        Compare Options:
+          compare <stage> --config <spec.json> [--skip-record] [--serial <serial>] [--assert-touch]
+          Stages: record, render, compose, all
 
         Audit Options:
           --json                  Print raw JSON output
@@ -780,7 +785,8 @@ fun main(args: Array<String>) {
         exitProcess(0)
     }
 
-    if (rawArgs.isEmpty() || rawArgs.contains("-h") || rawArgs.contains("--help")) {
+    val hasHelpFlag = rawArgs.contains("-h") || rawArgs.contains("--help")
+    if (rawArgs.isEmpty() || (hasHelpFlag && !rawArgs.contains("compare"))) {
         printUsage()
         exitProcess(0)
     }

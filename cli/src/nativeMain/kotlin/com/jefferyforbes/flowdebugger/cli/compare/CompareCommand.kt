@@ -9,25 +9,82 @@ internal object CompareCommand {
     private val VALID_SUBCOMMANDS = setOf("record", "render", "compose", "all")
 
     fun run(args: List<String>, deviceFromGlobal: String?): Int {
-        val sub = args.firstOrNull { !it.startsWith("-") }
-        val config = extractFlagValue(args, "--config")
-        val serial = extractFlagValue(args, "--serial") ?: deviceFromGlobal
-        if (sub !in VALID_SUBCOMMANDS || config == null) {
-            println("Usage: flow_debugger compare <record|render|compose|all> --config spec.json [--skip-record] [--serial X]")
+        if (args.isEmpty() || args.contains("-h") || args.contains("--help")) {
+            printUsage()
+            return 0
+        }
+
+        var sub: String? = null
+        var config: String? = null
+        var serial: String? = deviceFromGlobal
+        var skipRecord = false
+        var assertTouch = false
+
+        var i = 0
+        while (i < args.size) {
+            when (val arg = args[i]) {
+                "-c", "--config" -> {
+                    config = args.getOrNull(i + 1)
+                    i += 2
+                }
+                "-s", "--serial" -> {
+                    serial = args.getOrNull(i + 1)
+                    i += 2
+                }
+                "--skip-record" -> {
+                    skipRecord = true
+                    i++
+                }
+                "--assert-touch" -> {
+                    assertTouch = true
+                    i++
+                }
+                else -> {
+                    if (!arg.startsWith("-") && sub == null && arg in VALID_SUBCOMMANDS) {
+                        sub = arg
+                    }
+                    i++
+                }
+            }
+        }
+
+        if (sub == null || config == null) {
+            println("[-] Error: Missing subcommand or --config spec.json")
+            printUsage()
             return 1
         }
-        return executeStages(sub, config, serial, args)
+        return executeStages(sub, config, serial, skipRecord, assertTouch)
     }
 
-    private fun extractFlagValue(args: List<String>, flag: String): String? {
-        val idx = args.indexOf(flag)
-        return if (idx >= 0) args.getOrNull(idx + 1) else null
+    fun printUsage() {
+        println("""
+            Usage: flow_debugger compare <record|render|compose|all> --config <spec.json> [options]
+
+            Stages:
+              record                 Capture device screenshots/recordings per step
+              render                 Render base canvas and per-step transparent overlays
+              compose                Synthesize side-by-side MP4 comparison video via FFmpeg
+              all                    Run full end-to-end comparison pipeline
+
+            Options:
+              -c, --config <file>    Path to comparison spec JSON (required)
+              -s, --serial <serial>  Target ADB device serial (overrides global / spec serial)
+              --skip-record          Skip ADB recording in 'all' stage (use existing frames)
+              --assert-touch         Fail immediately if touch target violations occur
+              -h, --help             Display this help message
+        """.trimIndent())
     }
 
-    private fun executeStages(sub: String?, config: String, serial: String?, args: List<String>): Int {
+    private fun executeStages(
+        sub: String,
+        config: String,
+        serial: String?,
+        skipRecord: Boolean,
+        assertTouch: Boolean
+    ): Int {
         return try {
             val spec = CompareSpec.load(config, serial)
-            runSelectedStages(sub, spec, args)
+            runSelectedStages(sub, spec, skipRecord, assertTouch)
             println("[SUCCESS] Pipeline step complete.")
             0
         } catch (e: Exception) {
@@ -36,9 +93,14 @@ internal object CompareCommand {
         }
     }
 
-    private fun runSelectedStages(sub: String?, spec: CompareSpec, args: List<String>) {
-        if (shouldRecord(sub, args)) {
-            JourneyRecorder.run(spec, listOf("baseline", "refreshed"), args.contains("--assert-touch"))
+    private fun runSelectedStages(
+        sub: String,
+        spec: CompareSpec,
+        skipRecord: Boolean,
+        assertTouch: Boolean
+    ) {
+        if (sub == "record" || (sub == "all" && !skipRecord)) {
+            JourneyRecorder.run(spec, listOf("baseline", "refreshed"), assertTouch)
         }
         if (sub == "render" || sub == "all") {
             RenderStage.run(spec)
@@ -46,9 +108,5 @@ internal object CompareCommand {
         if (sub == "compose" || sub == "all") {
             ComposeStage.run(spec)
         }
-    }
-
-    private fun shouldRecord(sub: String?, args: List<String>): Boolean {
-        return sub == "record" || (sub == "all" && !args.contains("--skip-record"))
     }
 }

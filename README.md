@@ -223,6 +223,7 @@ The repository includes high-performance compiled Kotlin/Native CLI binaries (`t
 | **Toggle Drawer** | `toggle` | Toggle in-app Compose debugger drawer open / closed |
 | **Load Preset** | `preset <flow_id> [--play]` | Load specific flow preset by ID (optionally begin playback immediately) |
 | **Set Delay** | `delay <seconds>` | Set playback interval countdown in seconds |
+| **Visual Comparison** | `compare <stage> --config <spec.json>` | Side-by-side UI video comparison pipeline (`record`, `render`, `compose`, `all`) |
 
 ### CLI Usage Examples
 
@@ -256,6 +257,12 @@ The repository includes high-performance compiled Kotlin/Native CLI binaries (`t
 ./tools/flow_debugger toggle                 # Toggle in-app drawer
 ./tools/flow_debugger preset checkout --play # Load preset and start playback
 ./tools/flow_debugger delay 2                # Update playback delay to 2 seconds
+
+# 7. Side-by-side UI Verification & Comparison Video Pipeline
+./tools/flow_debugger compare all --config spec.json          # Run full record, render, compose pipeline
+./tools/flow_debugger compare render --config spec.json       # Re-render canvas and overlays only
+./tools/flow_debugger compare compose --config spec.json      # Compose side-by-side MP4 video only
+./tools/flow_debugger compare all --config spec.json --skip-record  # Re-compose without re-recording
 ```
 
 ### CLI Global Options

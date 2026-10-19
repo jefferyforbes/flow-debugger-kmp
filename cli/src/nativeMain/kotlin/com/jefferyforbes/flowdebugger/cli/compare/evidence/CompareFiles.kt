@@ -21,8 +21,8 @@ object CompareFiles {
 
     fun mkdirs(path: String) {
         var acc = if (path.startsWith("/")) "" else "."
-        for (part in path.split("/").filter { it.isNotEmpty() }) {
-            acc = "$acc/$part"
+        for (part in path.split("/").filter { it.isNotEmpty() && it != "." }) {
+            acc = if (acc.isEmpty()) "/$part" else "$acc/$part"
             mkdir(acc, 0b111_101_101u)
         }
     }

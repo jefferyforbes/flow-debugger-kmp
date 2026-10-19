@@ -15,8 +15,10 @@ internal class StepDriver(private val spec: CompareSpec, private val adb: Adb, p
         val flow = spec.flow ?: return
         val pkg = spec.packageName ?: return
         launchActivity(pkg, 0)
-        if (adb.run("push", flow.flowsJson, remoteFlows) != 0) error("Failed to push ${flow.flowsJson}")
-        adb.run("shell", "am", "broadcast", "-a", action + "HOT_RELOAD", "-p", pkg, "--es", "file", remoteFlows)
+        val packageSpecificFlows = "/data/local/tmp/flows_${pkg}.json"
+        if (adb.run("push", flow.flowsJson, packageSpecificFlows) != 0) error("Failed to push ${flow.flowsJson}")
+        adb.run("push", flow.flowsJson, remoteFlows)
+        adb.run("shell", "am", "broadcast", "-a", action + "HOT_RELOAD", "-p", pkg, "--es", "file", packageSpecificFlows)
         Proc.sleepMs(500)
         adb.run("shell", "am", "broadcast", "-a", action + "ACTION", "-p", pkg, "--es", "preset", flow.id, "--es", "action", "load")
         waitForStep(pkg, 0)

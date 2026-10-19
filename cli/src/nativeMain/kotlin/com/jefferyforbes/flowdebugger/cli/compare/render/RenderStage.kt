@@ -4,6 +4,8 @@ import com.jefferyforbes.flowdebugger.cli.compare.CompareSpec
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.LayoutEvidence
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -27,12 +29,23 @@ internal object RenderStage {
         println("Saved base canvas to ${spec.outputDir}/base_canvas.png")
 
         val steps = spec.raw["steps"]?.jsonArray?.map { it.jsonObject }.orEmpty()
-        for ((i, step) in steps.withIndex()) {
+        val totalSteps = maxOf(spec.stepsCount, steps.size)
+        for (i in 0 until totalSteps) {
+            val step = steps.getOrNull(i) ?: buildDefaultStep(i)
             val screen = step["screen_name"]?.jsonPrimitive?.contentOrNull
             val evidence = LayoutEvidence.summarize(spec.outputDir, i).toCalloutText()
             val atlas = screen?.let { AtlasResolver.resolveFile(it) }
             check(StepOverlayRenderer.render(spec.outputDir, i, step, evidence, atlas)) { "overlay $i failed" }
             println("Saved step $i overlay to ${spec.outputDir}/overlay_step$i.png")
         }
+    }
+
+    private fun buildDefaultStep(index: Int): JsonObject {
+        return JsonObject(
+            mapOf(
+                "step_tag" to kotlinx.serialization.json.JsonPrimitive("STEP ${index + 1}"),
+                "screen_name" to kotlinx.serialization.json.JsonPrimitive("Journey Step ${index + 1}")
+            )
+        )
     }
 }
