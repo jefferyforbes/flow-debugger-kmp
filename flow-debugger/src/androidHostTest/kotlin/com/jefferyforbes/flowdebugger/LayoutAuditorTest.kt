@@ -1117,8 +1117,14 @@ class LayoutAuditorTest {
         override fun toString(): String = "SemanticsPropertyKey: $nameString"
     }
 
-    class FieldOnlySemanticsKey(val name: String) {
+    class FieldOnlySemanticsKey(@JvmField val name: String) {
         override fun toString(): String = "SemanticsPropertyKey: $name"
+    }
+
+    open class BaseKeyWithField(@JvmField val name: String)
+    class NullMethodFieldSemanticsKey(name: String) : BaseKeyWithField(name) {
+        fun getName(): String? = null
+        override fun toString(): String = "SemanticsPropertyKey: FallbackFromToString"
     }
 
     class RawSemanticsEntry(
@@ -1363,4 +1369,51 @@ class LayoutAuditorTest {
         assertThat(snapshots[1].id).isEqualTo("Sign in with Google")
         assertThat(snapshots[1].isInteractive).isTrue()
     }
+
+    @Test
+    fun `stripSemanticsKeyPrefix handles leading whitespace, casing, missing space, and empty names`() {
+        assertThat(LayoutAuditor.stripSemanticsKeyPrefix("  SemanticsPropertyKey: TestTag  ")).isEqualTo("TestTag")
+        assertThat(LayoutAuditor.stripSemanticsKeyPrefix("SemanticsPropertyKey:OnClick")).isEqualTo("OnClick")
+        assertThat(LayoutAuditor.stripSemanticsKeyPrefix("SemanticsPropertyKey:   ContentDescription")).isEqualTo("ContentDescription")
+        assertThat(LayoutAuditor.stripSemanticsKeyPrefix("semanticsPropertyKey: Text")).isEqualTo("Text")
+        assertThat(LayoutAuditor.stripSemanticsKeyPrefix("SemanticsPropertyKey: ")).isEqualTo("")
+        assertThat(LayoutAuditor.stripSemanticsKeyPrefix("CustomKey")).isEqualTo("CustomKey")
+    }
+
+    @Test
+    fun `resolveSemanticsKeyName handles throwing toString and blank fallback names gracefully`() {
+        val throwingKey = object {
+            override fun toString(): String = throw RuntimeException("corrupt toString")
+        }
+        assertThat(LayoutAuditor.resolveSemanticsKeyName(throwingKey)).isEqualTo("")
+
+        val nullMethodWithField = NullMethodFieldSemanticsKey("ResolvedFromField")
+        assertThat(LayoutAuditor.resolveSemanticsKeyName(nullMethodWithField)).isEqualTo("ResolvedFromField")
+
+        val blankFieldKey = object {
+            val name: String = "   "
+            override fun toString(): String = "SemanticsPropertyKey: ResolvedFromToString"
+        }
+        assertThat(LayoutAuditor.resolveSemanticsKeyName(blankFieldKey)).isEqualTo("ResolvedFromToString")
+    }
+
+    @Test
+    fun `extractSemanticsProperties supports standard Map Entry objects and all interactive keys`() {
+        val allInteractiveKeys = listOf(
+            "OnClick", "OnLongClick", "SetText", "OnImeAction",
+            "RequestFocus", "ToggleableState", "Selected", "ScrollBy"
+        )
+
+        val mapEntries = allInteractiveKeys.map { keyName ->
+            java.util.AbstractMap.SimpleEntry(FallbackSemanticsKey(keyName), "handler_$keyName")
+        }
+
+        val extracted = LayoutAuditor.extractSemanticsProperties(mapEntries)
+        assertThat(extracted).hasSize(8)
+        allInteractiveKeys.forEach { keyName ->
+            assertThat(extracted).containsKey(keyName)
+            assertThat(extracted[keyName]).isEqualTo("handler_$keyName")
+        }
+    }
 }
+

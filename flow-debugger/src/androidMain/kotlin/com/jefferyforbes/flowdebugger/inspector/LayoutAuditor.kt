@@ -519,9 +519,10 @@ object LayoutAuditor {
         val result = mutableMapOf<String, Any?>()
         for (entry in iterable) {
             if (entry == null) continue
-            val keyObj = invokeNoArg(entry, "getKey") ?: continue
+            val keyObj = (entry as? Map.Entry<*, *>)?.key ?: invokeNoArg(entry, "getKey") ?: continue
             val keyName = resolveSemanticsKeyName(keyObj)
-            result[keyName] = invokeNoArg(entry, "getValue")
+            val value = (entry as? Map.Entry<*, *>)?.value ?: invokeNoArg(entry, "getValue")
+            result[keyName] = value
         }
         return result
     }
@@ -537,12 +538,21 @@ object LayoutAuditor {
         } catch (_: Throwable) {
             null
         }
-        val raw = nameFromField ?: keyObj.toString()
+        val raw = nameFromField ?: try {
+            keyObj.toString()
+        } catch (_: Throwable) {
+            ""
+        }
         return stripSemanticsKeyPrefix(raw)
     }
 
-    private fun stripSemanticsKeyPrefix(rawName: String): String {
-        return rawName.removePrefix("SemanticsPropertyKey: ").removePrefix("SemanticsPropertyKey:").trim()
+    internal fun stripSemanticsKeyPrefix(rawName: String): String {
+        val trimmed = rawName.trim()
+        return if (trimmed.startsWith("SemanticsPropertyKey:", ignoreCase = true)) {
+            trimmed.substring("SemanticsPropertyKey:".length).trim()
+        } else {
+            trimmed
+        }
     }
 
     private val NO_METHOD_SENTINEL = Any()
