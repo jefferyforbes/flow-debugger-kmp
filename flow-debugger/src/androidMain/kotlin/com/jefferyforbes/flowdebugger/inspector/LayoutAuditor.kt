@@ -514,16 +514,35 @@ object LayoutAuditor {
         return value.toString().trim().takeIf { it.isNotBlank() }
     }
 
-    private fun extractSemanticsProperties(config: Any?): Map<String, Any?> {
+    internal fun extractSemanticsProperties(config: Any?): Map<String, Any?> {
         val iterable = config as? Iterable<*> ?: return emptyMap()
         val result = mutableMapOf<String, Any?>()
         for (entry in iterable) {
             if (entry == null) continue
             val keyObj = invokeNoArg(entry, "getKey") ?: continue
-            val keyName = invokeNoArg(keyObj, "getName")?.toString() ?: keyObj.toString()
+            val keyName = resolveSemanticsKeyName(keyObj)
             result[keyName] = invokeNoArg(entry, "getValue")
         }
         return result
+    }
+
+    internal fun resolveSemanticsKeyName(keyObj: Any): String {
+        val nameFromMethod = invokeNoArg(keyObj, "getName")?.toString()?.takeIf { it.isNotBlank() }
+        if (nameFromMethod != null) {
+            return stripSemanticsKeyPrefix(nameFromMethod)
+        }
+        val nameFromField = try {
+            val field = findFieldInHierarchy(keyObj.javaClass, "name")
+            (field?.get(keyObj) as? String)?.takeIf { it.isNotBlank() }
+        } catch (_: Throwable) {
+            null
+        }
+        val raw = nameFromField ?: keyObj.toString()
+        return stripSemanticsKeyPrefix(raw)
+    }
+
+    private fun stripSemanticsKeyPrefix(rawName: String): String {
+        return rawName.removePrefix("SemanticsPropertyKey: ").removePrefix("SemanticsPropertyKey:").trim()
     }
 
     private val NO_METHOD_SENTINEL = Any()
