@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.os.Looper
 import android.util.Log
 import com.jefferyforbes.flowdebugger.FlowDebugger
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
@@ -11,14 +12,74 @@ import java.io.File
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 
+/**
+ * BroadcastReceiver that processes ADB and in-app intents for controlling Flow Debugger playback,
+ * overlays, layout audits, and dynamic manifest hot-reloading.
+ */
 class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val mainDispatcher: CoroutineDispatcher = defaultMainDispatcher()
 ) : BroadcastReceiver() {
 
     companion object {
+        private const val ACTION_PREFIX = "com.jefferyforbes.flowdebugger."
         private const val DEFAULT_ALLOWED_TMP_DIR = "/data/local/tmp"
+
+        private val simpleActionCommands: Map<String, () -> Unit> = mapOf(
+            "TOGGLE" to { FlowDebuggerController.toggle() },
+            "PLAY" to { FlowDebuggerController.play() },
+            "PAUSE" to { FlowDebuggerController.pause() },
+            "STOP" to { FlowDebuggerController.stop() },
+            "TOGGLE_TOUCH_BOUNDS" to { FlowDebuggerController.toggleTouchTargetOverlay() },
+            "TOUCH_BOUNDS_ON" to { FlowDebuggerController.setTouchTargetOverlayEnabled(true) },
+            "TOUCH_BOUNDS_OFF" to { FlowDebuggerController.setTouchTargetOverlayEnabled(false) },
+            "TOGGLE_LAYOUT_BOUNDS" to { FlowDebuggerController.toggleLayoutBounds() },
+            "LAYOUT_BOUNDS_ON" to { FlowDebuggerController.setLayoutBoundsEnabled(true) },
+            "LAYOUT_BOUNDS_OFF" to { FlowDebuggerController.setLayoutBoundsEnabled(false) },
+            "STEP_NEXT" to { FlowDebuggerController.stepNext() },
+            "STEP_PREV" to { FlowDebuggerController.stepPrevious() },
+            "AUDIT_LAYOUT" to { FlowDebuggerController.auditLayout() }
+        )
+
+        private val compositeSubActionCommands: Map<String, () -> Unit> = mapOf(
+            "open" to { FlowDebuggerController.open() },
+            "open_drawer" to { FlowDebuggerController.open() },
+            "close" to { FlowDebuggerController.close() },
+            "close_drawer" to { FlowDebuggerController.close() },
+            "toggle" to { FlowDebuggerController.toggle() },
+            "play" to { FlowDebuggerController.play() },
+            "pause" to { FlowDebuggerController.pause() },
+            "stop" to { FlowDebuggerController.stop() },
+            "next" to { FlowDebuggerController.stepNext() },
+            "step_next" to { FlowDebuggerController.stepNext() },
+            "prev" to { FlowDebuggerController.stepPrevious() },
+            "step_prev" to { FlowDebuggerController.stepPrevious() },
+            "touch_bounds_on" to { FlowDebuggerController.setTouchTargetOverlayEnabled(true) },
+            "touch_bounds_off" to { FlowDebuggerController.setTouchTargetOverlayEnabled(false) },
+            "toggle_touch_bounds" to { FlowDebuggerController.toggleTouchTargetOverlay() },
+            "layout_bounds_on" to { FlowDebuggerController.setLayoutBoundsEnabled(true) },
+            "layout_bounds_off" to { FlowDebuggerController.setLayoutBoundsEnabled(false) },
+            "toggle_layout_bounds" to { FlowDebuggerController.toggleLayoutBounds() },
+            "audit_layout" to { FlowDebuggerController.auditLayout() }
+        )
+
+        private fun defaultMainDispatcher(): CoroutineDispatcher {
+            return try {
+                if (Looper.getMainLooper() != null) {
+                    Dispatchers.Main.immediate
+                } else {
+                    Dispatchers.Unconfined
+                }
+            } catch (_: Throwable) {
+                Dispatchers.Unconfined
+            }
+        }
 
         internal fun isPathWithinAllowedDirectory(
             candidateFile: File,
@@ -35,33 +96,50 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
             }
         }
 
+        private val statusJsonEncoder = Json { encodeDefaults = true }
+        private val hotReloadIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        @Serializable
+        internal data class ActivePresetStatusPayload(
+            val id: String,
+            val name: String,
+            val currentStep: Int,
+            val totalSteps: Int
+        )
+
+        @Serializable
+        internal data class StatusPayload(
+            val isOpen: Boolean,
+            val playbackState: String,
+            val activePreset: ActivePresetStatusPayload,
+            val delaySeconds: Int,
+            val activeScreen: String,
+            val touchBoundsOverlay: Boolean,
+            val layoutBoundsOverlay: Boolean,
+            val lastAuditViolations: Int,
+            val lastError: String?
+        )
+
         internal fun buildStatusJson(): String {
             val preset = FlowDebuggerController.activePreset.value
-            val isOpen = FlowDebuggerController.isOpen.value
-            val playbackState = FlowDebuggerController.playbackState.value.name
-            val currentStep = FlowDebuggerController.currentStepIndex.value
-            val totalSteps = preset.steps.size
-            val delaySeconds = FlowDebuggerController.delaySeconds.value
-            val activeScreen = FlowDebuggerController.activeScreenName.value
-            val touchBounds = FlowDebuggerController.isTouchTargetOverlayEnabled.value
-            val layoutBounds = FlowDebuggerController.isLayoutBoundsEnabled.value
             val violations = FlowDebuggerController.lastAuditReport.value?.touchTargetViolationsCount ?: -1
-            val lastError = FlowDebuggerController.lastError.value
-
-            val escapedPresetId = escapeJsonString(preset.id)
-            val escapedPresetName = escapeJsonString(preset.name)
-            val escapedScreen = escapeJsonString(activeScreen)
-            val errorJson = if (lastError != null) "\"${escapeJsonString(lastError)}\"" else "null"
-
-            return """{"isOpen":$isOpen,"playbackState":"$playbackState","activePreset":{"id":"$escapedPresetId","name":"$escapedPresetName","currentStep":$currentStep,"totalSteps":$totalSteps},"delaySeconds":$delaySeconds,"activeScreen":"$escapedScreen","touchBoundsOverlay":$touchBounds,"layoutBoundsOverlay":$layoutBounds,"lastAuditViolations":$violations,"lastError":$errorJson}"""
-        }
-
-        private fun escapeJsonString(value: String): String {
-            return value.replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("\n", "\\n")
-                .replace("\r", "\\r")
-                .replace("\t", "\\t")
+            val payload = StatusPayload(
+                isOpen = FlowDebuggerController.isOpen.value,
+                playbackState = FlowDebuggerController.playbackState.value.name,
+                activePreset = ActivePresetStatusPayload(
+                    id = preset.id,
+                    name = preset.name,
+                    currentStep = FlowDebuggerController.currentStepIndex.value,
+                    totalSteps = preset.steps.size
+                ),
+                delaySeconds = FlowDebuggerController.delaySeconds.value,
+                activeScreen = FlowDebuggerController.activeScreenName.value,
+                touchBoundsOverlay = FlowDebuggerController.isTouchTargetOverlayEnabled.value,
+                layoutBoundsOverlay = FlowDebuggerController.isLayoutBoundsEnabled.value,
+                lastAuditViolations = violations,
+                lastError = FlowDebuggerController.lastError.value
+            )
+            return statusJsonEncoder.encodeToString(StatusPayload.serializer(), payload)
         }
     }
 
@@ -74,177 +152,134 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent == null || !FlowDebugger.isInitialized) return
+        val rawAction = intent?.action ?: return
+        if (!rawAction.startsWith(ACTION_PREFIX) || !isAllowedToProcess(context)) return
 
-        // Drop broadcast if application is not running in debuggable mode and not explicitly enabled in release
-        val appInfo = context.applicationInfo ?: return
+        val command = rawAction.removePrefix(ACTION_PREFIX)
+        when (command) {
+            "SET_DELAY" -> applyPositiveDelay(intent)
+            "STATUS" -> logStatusJson()
+            "HOT_RELOAD" -> handleHotReload(context, intent)
+            "ACTION" -> handleCompositeAction(intent)
+            else -> simpleActionCommands[command]?.invoke()
+        }
+    }
+
+    private fun isAllowedToProcess(context: Context): Boolean {
+        if (!FlowDebugger.isInitialized) return false
+        val appInfo = context.applicationInfo ?: return false
         val isDebuggable = (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-        if (!isDebuggable && !FlowDebugger.isEnabledInRelease) return
+        return isDebuggable || FlowDebugger.isEnabledInRelease
+    }
 
-        when (intent.action) {
-            "com.jefferyforbes.flowdebugger.TOGGLE",
-            "com.tesco.says.flowdebugger.TOGGLE",
-            "com.tesco.says.action.TOGGLE_FLOW_DEBUGGER" -> {
-                FlowDebuggerController.toggle()
+    private fun applyPositiveDelay(intent: Intent) {
+        val delaySec = intent.getIntExtra("delay", -1)
+        if (delaySec > 0) {
+            FlowDebuggerController.setDelaySeconds(delaySec)
+        }
+    }
+
+    private fun logStatusJson() {
+        val statusJson = buildStatusJson()
+        try {
+            Log.i("FLOW_DEBUGGER_STATUS", statusJson)
+        } catch (_: Throwable) {
+            println(statusJson)
+        }
+    }
+
+    private fun handleHotReload(context: Context, intent: Intent) {
+        val directManifest = intent.optString("manifest") ?: intent.optString("json")
+        if (!directManifest.isNullOrBlank()) {
+            val accepted = FlowDebuggerController.loadManifestJson(directManifest, validateAppId = true)
+            if (accepted) {
+                FlowDebuggerController.recordInlineHotReload()
             }
-            "com.jefferyforbes.flowdebugger.PLAY",
-            "com.tesco.says.flowdebugger.PLAY",
-            "com.tesco.says.action.PLAY" -> {
-                FlowDebuggerController.play()
-            }
-            "com.jefferyforbes.flowdebugger.PAUSE",
-            "com.tesco.says.flowdebugger.PAUSE",
-            "com.tesco.says.action.PAUSE" -> {
-                FlowDebuggerController.pause()
-            }
-            "com.jefferyforbes.flowdebugger.STOP",
-            "com.tesco.says.flowdebugger.STOP",
-            "com.tesco.says.action.STOP" -> {
-                FlowDebuggerController.stop()
-            }
-            "com.jefferyforbes.flowdebugger.TOGGLE_TOUCH_BOUNDS",
-            "com.tesco.says.flowdebugger.TOGGLE_TOUCH_BOUNDS",
-            "com.tesco.says.action.TOGGLE_TOUCH_TARGETS" -> {
-                FlowDebuggerController.toggleTouchTargetOverlay()
-            }
-            "com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_ON",
-            "com.tesco.says.flowdebugger.TOUCH_BOUNDS_ON" -> {
-                FlowDebuggerController.setTouchTargetOverlayEnabled(true)
-            }
-            "com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_OFF",
-            "com.tesco.says.flowdebugger.TOUCH_BOUNDS_OFF" -> {
-                FlowDebuggerController.setTouchTargetOverlayEnabled(false)
-            }
-            "com.jefferyforbes.flowdebugger.TOGGLE_LAYOUT_BOUNDS",
-            "com.tesco.says.flowdebugger.TOGGLE_LAYOUT_BOUNDS",
-            "com.tesco.says.action.TOGGLE_LAYOUT_BOUNDS" -> {
-                FlowDebuggerController.toggleLayoutBounds()
-            }
-            "com.jefferyforbes.flowdebugger.LAYOUT_BOUNDS_ON",
-            "com.tesco.says.flowdebugger.LAYOUT_BOUNDS_ON" -> {
-                FlowDebuggerController.setLayoutBoundsEnabled(true)
-            }
-            "com.jefferyforbes.flowdebugger.LAYOUT_BOUNDS_OFF",
-            "com.tesco.says.flowdebugger.LAYOUT_BOUNDS_OFF" -> {
-                FlowDebuggerController.setLayoutBoundsEnabled(false)
-            }
-            "com.jefferyforbes.flowdebugger.STEP_NEXT",
-            "com.tesco.says.flowdebugger.STEP_NEXT" -> {
-                FlowDebuggerController.stepNext()
-            }
-            "com.jefferyforbes.flowdebugger.STEP_PREV",
-            "com.tesco.says.flowdebugger.STEP_PREV" -> {
-                FlowDebuggerController.stepPrevious()
-            }
-            "com.jefferyforbes.flowdebugger.SET_DELAY",
-            "com.tesco.says.flowdebugger.SET_DELAY" -> {
-                val delaySec = intent.getIntExtra("delay", -1)
-                if (delaySec > 0) {
-                    FlowDebuggerController.setDelaySeconds(delaySec)
-                }
-            }
-            "com.jefferyforbes.flowdebugger.AUDIT_LAYOUT",
-            "com.tesco.says.flowdebugger.AUDIT_LAYOUT",
-            "com.tesco.says.action.AUDIT_LAYOUT" -> {
-                FlowDebuggerController.auditLayout()
-            }
-            "com.jefferyforbes.flowdebugger.STATUS",
-            "com.tesco.says.flowdebugger.STATUS" -> {
-                val statusJson = buildStatusJson()
+            return
+        }
+        val explicitFileExtra = intent.optString("file")
+        val pkgName = try { context.packageName } catch (_: Throwable) { null }
+        val pendingResult = try { goAsync() } catch (_: Throwable) { null }
+        hotReloadIoScope.launch(ioDispatcher) {
+            try {
+                val rawPath = explicitFileExtra ?: resolveDefaultHotReloadPath(pkgName)
+                readAndApplyHotReloadFile(rawPath)
+            } catch (_: Exception) {
+                // Best effort
+            } finally {
                 try {
-                    Log.i("FLOW_DEBUGGER_STATUS", statusJson)
+                    pendingResult?.finish()
                 } catch (_: Throwable) {
-                    println(statusJson)
-                }
-            }
-            "com.jefferyforbes.flowdebugger.HOT_RELOAD",
-            "com.tesco.says.flowdebugger.HOT_RELOAD" -> {
-                val directManifest = intent.optString("manifest") ?: intent.optString("json")
-                if (!directManifest.isNullOrBlank()) {
-                    FlowDebuggerController.loadManifestJson(directManifest, validateAppId = true)
-                    return
-                }
-                val pkgName = try { context.packageName } catch (_: Throwable) { null }
-                val pkgFile = if (!pkgName.isNullOrBlank()) File("/data/local/tmp/flows_${pkgName}.json") else null
-                val defaultPath = if (pkgFile != null && pkgFile.exists() && pkgFile.isFile) pkgFile.path else FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH
-                val rawPath = intent.optString("file") ?: defaultPath
-                val pendingResult = try { goAsync() } catch (_: Throwable) { null }
-                CoroutineScope(ioDispatcher).launch {
-                    try {
-                        val file = File(rawPath).canonicalFile
-                        val allowedBase = File(DEFAULT_ALLOWED_TMP_DIR).canonicalFile
-                        if (isPathWithinAllowedDirectory(file, allowedBase) && file.exists() && file.isFile) {
-                            val content = file.readText()
-                            val accepted = FlowDebuggerController.loadManifestJson(content, validateAppId = true)
-                            if (accepted && file.path == File(FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH).canonicalPath) {
-                                FlowDebuggerController.lastHotReloadModifiedMs = file.lastModified()
-                            }
-                        }
-                    } catch (_: Exception) {
-                        // Best effort
-                    } finally {
-                        try {
-                            pendingResult?.finish()
-                        } catch (_: Throwable) {
-                            // Best effort
-                        }
-                    }
-                }
-            }
-            "com.jefferyforbes.flowdebugger.ACTION",
-            "com.tesco.says.action.FLOW_DEBUGGER" -> {
-                val directManifest = intent.optString("manifest") ?: intent.optString("json")
-                if (!directManifest.isNullOrBlank()) {
-                    FlowDebuggerController.loadManifestJson(directManifest, validateAppId = true)
-                }
-
-                val action = (intent.optString("action") ?: "toggle").trim()
-                val isPlayAction = action.equals("play", ignoreCase = true)
-                val presetId = intent.optString("preset")
-                if (!presetId.isNullOrBlank()) {
-                    val preset = FlowDebuggerController.allPresets.value.firstOrNull {
-                        it.id.equals(presetId, ignoreCase = true)
-                    }
-                    if (preset != null) {
-                        FlowDebuggerController.loadPreset(preset, autoExecuteFirstStep = !isPlayAction)
-                    }
-                }
-
-                if (intent.hasExtra("touch_bounds")) {
-                    FlowDebuggerController.setTouchTargetOverlayEnabled(intent.getBooleanExtra("touch_bounds", false))
-                }
-                if (intent.hasExtra("layout_bounds")) {
-                    FlowDebuggerController.setLayoutBoundsEnabled(intent.getBooleanExtra("layout_bounds", false))
-                }
-
-                val delaySec = intent.getIntExtra("delay", -1)
-                if (delaySec > 0) {
-                    FlowDebuggerController.setDelaySeconds(delaySec)
-                }
-
-                when (action.lowercase()) {
-                    "open", "open_drawer" -> FlowDebuggerController.open()
-                    "close", "close_drawer" -> FlowDebuggerController.close()
-                    "toggle" -> FlowDebuggerController.toggle()
-                    "play" -> FlowDebuggerController.play()
-                    "pause" -> FlowDebuggerController.pause()
-                    "stop" -> FlowDebuggerController.stop()
-                    "next", "step_next" -> FlowDebuggerController.stepNext()
-                    "prev", "step_prev" -> FlowDebuggerController.stepPrevious()
-                    "set_delay" -> {
-                        if (delaySec > 0) {
-                            FlowDebuggerController.setDelaySeconds(delaySec)
-                        }
-                    }
-                    "touch_bounds_on" -> FlowDebuggerController.setTouchTargetOverlayEnabled(true)
-                    "touch_bounds_off" -> FlowDebuggerController.setTouchTargetOverlayEnabled(false)
-                    "toggle_touch_bounds" -> FlowDebuggerController.toggleTouchTargetOverlay()
-                    "layout_bounds_on" -> FlowDebuggerController.setLayoutBoundsEnabled(true)
-                    "layout_bounds_off" -> FlowDebuggerController.setLayoutBoundsEnabled(false)
-                    "toggle_layout_bounds" -> FlowDebuggerController.toggleLayoutBounds()
-                    "audit_layout" -> FlowDebuggerController.auditLayout()
+                    // Best effort
                 }
             }
         }
     }
+
+    private fun resolveDefaultHotReloadPath(pkgName: String?): String {
+        val pkgFile = if (!pkgName.isNullOrBlank()) File("/data/local/tmp/flows_${pkgName}.json") else null
+        return if (pkgFile != null && pkgFile.exists() && pkgFile.isFile) {
+            pkgFile.path
+        } else {
+            FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH
+        }
+    }
+
+    private suspend fun readAndApplyHotReloadFile(rawPath: String) {
+        val file = File(rawPath).canonicalFile
+        val allowedBase = File(DEFAULT_ALLOWED_TMP_DIR).canonicalFile
+        if (!isPathWithinAllowedDirectory(file, allowedBase) || !file.exists() || !file.isFile) return
+        val modified = file.lastModified()
+        val content = file.readText()
+        withContext(mainDispatcher) {
+            val accepted = FlowDebuggerController.loadManifestJson(content, validateAppId = true)
+            if (accepted) {
+                FlowDebuggerController.recordHotReloadFile(file.path, modified)
+            }
+        }
+    }
+
+    private fun handleCompositeAction(intent: Intent) {
+        val directManifest = intent.optString("manifest") ?: intent.optString("json")
+        if (!directManifest.isNullOrBlank()) {
+            val accepted = FlowDebuggerController.loadManifestJson(directManifest, validateAppId = true)
+            if (accepted) {
+                FlowDebuggerController.recordInlineHotReload()
+            }
+        }
+
+        val action = (intent.optString("action") ?: "toggle").trim().lowercase()
+        if (!resolveAndLoadPreset(intent, isPlayAction = action == "play")) {
+            return
+        }
+
+        applyOverlayAndDelayExtras(intent)
+        if (action == "load" || action == "set_delay") return
+        compositeSubActionCommands[action]?.invoke()
+    }
+
+    private fun resolveAndLoadPreset(intent: Intent, isPlayAction: Boolean): Boolean {
+        val presetId = intent.optString("preset")
+        if (presetId.isNullOrBlank()) return true
+        val preset = FlowDebuggerController.allPresets.value.firstOrNull {
+            it.id.equals(presetId, ignoreCase = true)
+        }
+        if (preset == null) {
+            FlowDebuggerController.reportError("Preset '$presetId' not found")
+            return false
+        }
+        FlowDebuggerController.loadPreset(preset, autoExecuteFirstStep = !isPlayAction)
+        return true
+    }
+
+    private fun applyOverlayAndDelayExtras(intent: Intent) {
+        if (intent.hasExtra("touch_bounds")) {
+            FlowDebuggerController.setTouchTargetOverlayEnabled(intent.getBooleanExtra("touch_bounds", false))
+        }
+        if (intent.hasExtra("layout_bounds")) {
+            FlowDebuggerController.setLayoutBoundsEnabled(intent.getBooleanExtra("layout_bounds", false))
+        }
+        applyPositiveDelay(intent)
+    }
 }
+

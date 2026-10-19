@@ -205,5 +205,37 @@ class WindowCallbackWrapperTest {
         assertThat(handledUp).isTrue()
         verify(exactly = 0) { wrapped.dispatchKeyEvent(any()) }
     }
+
+    @Test
+    fun `onWindowFocusChanged false and canceled ACTION_UP reset consumed key flags`() {
+        val menuDown = mockk<KeyEvent>()
+        every { menuDown.action } returns KeyEvent.ACTION_DOWN
+        every { menuDown.keyCode } returns KeyEvent.KEYCODE_MENU
+        every { menuDown.repeatCount } returns 0
+
+        assertThat(wrapper.dispatchKeyEvent(menuDown)).isTrue()
+
+        // Losing focus resets the consumed flag so a subsequent orphan ACTION_UP delegates to wrapped
+        wrapper.onWindowFocusChanged(false)
+
+        val menuUp = mockk<KeyEvent>()
+        every { menuUp.action } returns KeyEvent.ACTION_UP
+        every { menuUp.keyCode } returns KeyEvent.KEYCODE_MENU
+        every { menuUp.isCanceled } returns false
+
+        wrapper.dispatchKeyEvent(menuUp)
+        verify(exactly = 1) { wrapped.dispatchKeyEvent(menuUp) }
+
+        // Canceled ACTION_UP also resets the consumed flag
+        assertThat(wrapper.dispatchKeyEvent(menuDown)).isTrue()
+        val menuCancel = mockk<KeyEvent>()
+        every { menuCancel.action } returns KeyEvent.ACTION_UP
+        every { menuCancel.keyCode } returns KeyEvent.KEYCODE_MENU
+        every { menuCancel.isCanceled } returns true
+        wrapper.dispatchKeyEvent(menuCancel)
+
+        wrapper.dispatchKeyEvent(menuUp)
+        verify(exactly = 2) { wrapped.dispatchKeyEvent(menuUp) }
+    }
 }
 

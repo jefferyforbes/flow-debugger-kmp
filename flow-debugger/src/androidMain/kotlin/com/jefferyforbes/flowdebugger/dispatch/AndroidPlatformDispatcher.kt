@@ -10,6 +10,10 @@ import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.StepType
 import java.lang.ref.WeakReference
 
+/**
+ * Android implementation of [PlatformDispatcher] handling Activity intents, deep links,
+ * broadcasts, route dispatches, and live window layout audits.
+ */
 actual object PlatformDispatcher {
 
     private const val TAG = "FlowDebugger"
@@ -31,8 +35,11 @@ actual object PlatformDispatcher {
     }
 
     actual fun dispatchStep(step: FlowStep) {
-        val activity = currentActivityRef?.get() ?: return
-        if (activity.isFinishing || activity.isDestroyed) return
+        val activity = currentActivityRef?.get()
+        if (activity == null || activity.isFinishing || activity.isDestroyed) {
+            FlowDebuggerController.reportError("Cannot dispatch step '${step.name}': no active Activity")
+            return
+        }
         when (step.type) {
             StepType.ACTIVITY -> {
                 try {
@@ -91,10 +98,6 @@ actual object PlatformDispatcher {
         }
     }
 
-    actual fun setTouchTargetOverlay(enabled: Boolean) = Unit
-
-    actual fun setLayoutBoundsOverlay(enabled: Boolean) = Unit
-
     private fun Intent.putStepExtras(step: FlowStep) {
         if (!step.scenarioId.isNullOrBlank()) {
             putExtra("scenario_id", step.scenarioId)
@@ -104,8 +107,10 @@ actual object PlatformDispatcher {
     }
 
     private fun logDispatchFailure(step: FlowStep, error: Exception) {
+        val msg = "Failed to dispatch step '${step.name}' (${step.type}: ${step.target}): ${error.message ?: error.javaClass.simpleName}"
+        FlowDebuggerController.reportError(msg)
         try {
-            Log.w(TAG, "Failed to dispatch step '${step.name}' (${step.type}: ${step.target})", error)
+            Log.w(TAG, msg, error)
         } catch (_: Throwable) {
             // Ignored in JVM host unit tests without Android Log stub
         }

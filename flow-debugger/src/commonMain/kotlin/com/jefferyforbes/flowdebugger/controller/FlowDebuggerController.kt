@@ -24,6 +24,10 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlin.concurrent.Volatile
 
+/**
+ * Central state machine and reactive controller for Flow Debugger playback, presets,
+ * visual inspection overlays, and layout audit results across platforms.
+ */
 object FlowDebuggerController {
 
     private val json = Json {
@@ -103,6 +107,33 @@ object FlowDebuggerController {
     @Volatile
     internal var lastHotReloadModifiedMs: Long = -1L
 
+    private val lastHotReloadModifiedByPath = MutableStateFlow<Map<String, Long>>(emptyMap())
+
+    @Volatile
+    internal var hasExplicitHotReload: Boolean = false
+
+    internal fun recordHotReloadFile(canonicalPath: String, modifiedMs: Long) {
+        lastHotReloadModifiedByPath.value = lastHotReloadModifiedByPath.value + (canonicalPath to modifiedMs)
+        lastHotReloadModifiedMs = modifiedMs
+        hasExplicitHotReload = true
+    }
+
+    internal fun recordInlineHotReload() {
+        hasExplicitHotReload = true
+    }
+
+    internal fun shouldAutoReloadFile(canonicalPath: String, modifiedMs: Long, rejectedModifiedMs: Long): Boolean {
+        if (modifiedMs <= 0L || modifiedMs == rejectedModifiedMs) return false
+        val previousForPath = lastHotReloadModifiedByPath.value[canonicalPath]
+        if (previousForPath != null) {
+            return modifiedMs > previousForPath
+        }
+        if (hasExplicitHotReload) {
+            return modifiedMs > lastHotReloadModifiedMs && lastHotReloadModifiedMs > 0L
+        }
+        return modifiedMs != lastHotReloadModifiedMs
+    }
+
     fun open() { _isOpen.value = true }
     fun close() { _isOpen.value = false }
     fun toggle() { _isOpen.value = !_isOpen.value }
@@ -129,6 +160,10 @@ object FlowDebuggerController {
 
     fun clearError() {
         _lastError.value = null
+    }
+
+    internal fun reportError(message: String) {
+        _lastError.value = message
     }
 
     fun updateActiveScreen(name: String) {
@@ -158,12 +193,13 @@ object FlowDebuggerController {
         _lastError.value = null
         _targetAppId.value = null
         lastHotReloadModifiedMs = -1L
+        lastHotReloadModifiedByPath.value = emptyMap()
+        hasExplicitHotReload = false
         stepDispatchedOnLoad = false
     }
 
     fun setTouchTargetOverlayEnabled(enabled: Boolean) {
         _isTouchTargetOverlayEnabled.value = enabled
-        PlatformDispatcher.setTouchTargetOverlay(enabled)
     }
 
     fun toggleTouchTargetOverlay() {
@@ -172,7 +208,6 @@ object FlowDebuggerController {
 
     fun setLayoutBoundsEnabled(enabled: Boolean) {
         _isLayoutBoundsEnabled.value = enabled
-        PlatformDispatcher.setLayoutBoundsOverlay(enabled)
     }
 
     fun toggleLayoutBounds() {
@@ -185,35 +220,44 @@ object FlowDebuggerController {
             val parsed = json.decodeFromString<LayoutAuditReport>(resultJson)
             if (parsed.activityName.isNotBlank()) {
                 _lastAuditReport.value = parsed
+                return resultJson
             }
         } catch (_: Exception) {
-            // Keep existing report if platform returned stub/error JSON
+            // Check for stubbed or error JSON payload below
+        }
+        if (resultJson.contains("\"status\"") && resultJson.contains("\"stubbed\"")) {
+            _lastError.value = "Layout auditing is not yet supported on this platform"
+        } else if (resultJson.contains("\"error\"")) {
+            _lastError.value = resultJson
         }
         return resultJson
     }
 
-    fun loadManifestJson(manifestJson: String, validateAppId: Boolean = true): Boolean {
+    internal fun parseAndValidateManifest(manifestJson: String, validateAppId: Boolean = true): FlowManifest? {
         return try {
             val manifest = json.decodeFromString<FlowManifest>(manifestJson)
             val expected = _targetAppId.value
             if (validateAppId && !expected.isNullOrBlank() && manifest.appId.isNotBlank() && manifest.appId != expected) {
-                // Reject manifest intended for a different app to prevent cross-app contamination
-                return false
+                return null
             }
-            if (manifest.flows.isNotEmpty()) {
-                pause()
-                _allPresets.value = manifest.flows
-                _activePreset.value = manifest.flows[0]
-                _currentStepIndex.value = 0
-                _playbackState.value = PlaybackState.IDLE
-                true
-            } else {
-                false
-            }
+            if (manifest.flows.isNotEmpty()) manifest else null
         } catch (_: Exception) {
-            // Keep current presets on parse failure
-            false
+            null
         }
+    }
+
+    internal fun applyManifest(manifest: FlowManifest) {
+        pause()
+        _allPresets.value = manifest.flows
+        _activePreset.value = manifest.flows[0]
+        _currentStepIndex.value = 0
+        _playbackState.value = PlaybackState.IDLE
+    }
+
+    fun loadManifestJson(manifestJson: String, validateAppId: Boolean = true): Boolean {
+        val manifest = parseAndValidateManifest(manifestJson, validateAppId) ?: return false
+        applyManifest(manifest)
+        return true
     }
 
     fun loadPreset(preset: FlowDefinition, autoExecuteFirstStep: Boolean = true) {
@@ -303,39 +347,47 @@ object FlowDebuggerController {
                 _playbackState.value = PlaybackState.IDLE
                 return@launch
             }
-
-            if (stepDispatchedOnLoad) {
-                stepDispatchedOnLoad = false
-            } else if (_currentStepIndex.value >= initialSteps.size - 1 && !wasIdleOrCompleted) {
-                _currentStepIndex.value = 0
-                initialSteps.getOrNull(0)?.let { executeStep(it) }
-            } else if (wasIdleOrCompleted) {
-                if (_currentStepIndex.value >= initialSteps.size - 1) {
-                    _currentStepIndex.value = 0
-                }
-                initialSteps.getOrNull(_currentStepIndex.value)?.let { executeStep(it) }
-            }
-
+            prepareInitialPlaybackStep(wasIdleOrCompleted, initialSteps)
             while (_currentStepIndex.value < _activePreset.value.steps.size) {
-                var elapsedSeconds = 0
-                while (elapsedSeconds < resolveCurrentStepInterval()) {
-                    val remaining = (resolveCurrentStepInterval() - elapsedSeconds).coerceAtLeast(1)
-                    _remainingCountdown.value = remaining
-                    delay(1000L)
-                    elapsedSeconds++
-                }
-                _remainingCountdown.value = 0
-
-                val steps = _activePreset.value.steps
-                val nextIndex = _currentStepIndex.value + 1
-                if (nextIndex < steps.size) {
-                    _currentStepIndex.value = nextIndex
-                    executeStep(steps[nextIndex])
-                } else {
-                    _playbackState.value = PlaybackState.COMPLETED
-                    break
-                }
+                runStepCountdown()
+                if (!advanceOrCompletePlayback()) break
             }
+        }
+    }
+
+    private fun prepareInitialPlaybackStep(wasIdleOrCompleted: Boolean, initialSteps: List<FlowStep>) {
+        if (stepDispatchedOnLoad) {
+            stepDispatchedOnLoad = false
+            return
+        }
+        if (!wasIdleOrCompleted) return
+        if (_currentStepIndex.value >= initialSteps.size - 1) {
+            _currentStepIndex.value = 0
+        }
+        initialSteps.getOrNull(_currentStepIndex.value)?.let { executeStep(it) }
+    }
+
+    private suspend fun runStepCountdown() {
+        var elapsedSeconds = 0
+        while (elapsedSeconds < resolveCurrentStepInterval()) {
+            val remaining = (resolveCurrentStepInterval() - elapsedSeconds).coerceAtLeast(1)
+            _remainingCountdown.value = remaining
+            delay(1000L)
+            elapsedSeconds++
+        }
+        _remainingCountdown.value = 0
+    }
+
+    private fun advanceOrCompletePlayback(): Boolean {
+        val steps = _activePreset.value.steps
+        val nextIndex = _currentStepIndex.value + 1
+        return if (nextIndex < steps.size) {
+            _currentStepIndex.value = nextIndex
+            executeStep(steps[nextIndex])
+            true
+        } else {
+            _playbackState.value = PlaybackState.COMPLETED
+            false
         }
     }
 

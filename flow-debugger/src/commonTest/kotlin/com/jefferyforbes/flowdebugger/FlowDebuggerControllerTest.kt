@@ -185,4 +185,40 @@ class FlowDebuggerControllerTest {
         assertTrue(accepted)
         assertEquals("forced_flow", FlowDebuggerController.activePreset.value.id)
     }
+
+    @Test
+    fun testPlayResumingFromPausedAtFinalStepCompletesWithoutResettingToZero() = runTest(testDispatcher) {
+        val dispatchedSteps = mutableListOf<String>()
+        FlowDebuggerController.setOnStepDispatchedListener { dispatchedSteps.add(it.name) }
+
+        val step0 = FlowStep(name = "Step 0", type = StepType.ROUTE, target = "s0", delaySec = 1)
+        val step1 = FlowStep(name = "Step 1", type = StepType.ROUTE, target = "s1", delaySec = 1)
+        val preset = FlowDefinition(id = "two_steps", name = "Two Steps", steps = listOf(step0, step1))
+
+        FlowDebuggerController.loadPreset(preset, autoExecuteFirstStep = false)
+        FlowDebuggerController.jumpToStep(1)
+        assertEquals(1, FlowDebuggerController.currentStepIndex.value)
+        assertEquals(com.jefferyforbes.flowdebugger.model.PlaybackState.PAUSED, FlowDebuggerController.playbackState.value)
+        dispatchedSteps.clear()
+
+        FlowDebuggerController.play()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(1, FlowDebuggerController.currentStepIndex.value)
+        assertEquals(com.jefferyforbes.flowdebugger.model.PlaybackState.COMPLETED, FlowDebuggerController.playbackState.value)
+        assertTrue(dispatchedSteps.isEmpty())
+    }
+
+    @Test
+    fun testShouldAutoReloadFileRespectsExplicitHotReloadAndPerPathModifiedTimestamps() {
+        val customPath = "/data/local/tmp/custom_flows.json"
+        val defaultPath = FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH
+
+        assertTrue(FlowDebuggerController.shouldAutoReloadFile(defaultPath, 1000L, -1L))
+
+        FlowDebuggerController.recordHotReloadFile(customPath, 2000L)
+        assertFalse(FlowDebuggerController.shouldAutoReloadFile(customPath, 2000L, -1L))
+        assertFalse(FlowDebuggerController.shouldAutoReloadFile(defaultPath, 1500L, -1L))
+        assertTrue(FlowDebuggerController.shouldAutoReloadFile(defaultPath, 2500L, -1L))
+    }
 }

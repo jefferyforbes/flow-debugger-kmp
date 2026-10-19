@@ -15,14 +15,19 @@ import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.inspector.LayoutBoundsOverlayView
 import com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView
 import com.jefferyforbes.flowdebugger.ui.FlowDebuggerOverlay
+import java.io.File
+import java.lang.ref.WeakReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 
+/**
+ * Activity lifecycle observer that attaches Flow Debugger overlays, predictive back callbacks,
+ * keyboard shortcut interceptors, and device manifest hot-reload checks.
+ */
 internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCallbacks {
 
     companion object {
@@ -38,6 +43,13 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
 
         @Volatile
         internal var lastRejectedModifiedMs: Long = -1L
+
+        @JvmStatic
+        internal fun resetCompanionStateForTesting() {
+            lastResumedActivityClass = null
+            sdkIntOverride = null
+            lastRejectedModifiedMs = -1L
+        }
     }
 
     private val effectiveSdkInt: Int
@@ -47,12 +59,20 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
     private var ioScope = CoroutineScope(supervisorJob + Dispatchers.IO)
     private var observerJob: Job? = null
     private var backJob: Job? = null
-    private var activeActivityClass: String? = null
+    private var activeActivityRef: WeakReference<Activity>? = null
     private var backCallbackHelper: Api33BackCallbackHelper? = null
 
     override fun onActivityResumed(activity: Activity) {
         PlatformDispatcher.attachActivity(activity)
+        updateScreenNameForResumedActivity(activity)
+        activeActivityRef = WeakReference(activity)
+        scheduleAutoHotReload(activity)
+        wrapWindowCallbackIfNeeded(activity)
+        setupPredictiveBackNavigation(activity)
+        attachOverlays(activity)
+    }
 
+    private fun updateScreenNameForResumedActivity(activity: Activity) {
         val currentActivityClass = resolveCanonicalActivityClass(activity)
         if (FlowDebuggerController.activeScreenName.value == "Unknown" ||
             currentActivityClass != lastResumedActivityClass
@@ -61,41 +81,52 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
             FlowDebuggerController.updateActiveScreen(simpleName)
         }
         lastResumedActivityClass = currentActivityClass
-        activeActivityClass = currentActivityClass
+    }
 
-        // Hot-reload dynamic flows on IO dispatcher if package-specific or shared manifest exists on device
+    private fun scheduleAutoHotReload(activity: Activity) {
+        val pkgName = try { activity.packageName } catch (_: Throwable) { null }
         ioScope.launch {
             try {
-                val pkgName = activity.packageName
-                val packageSpecificFile = File("/data/local/tmp/flows_${pkgName}.json")
-                val defaultFile = File(FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH)
-                val targetFile = when {
-                    packageSpecificFile.exists() && packageSpecificFile.isFile -> packageSpecificFile
-                    defaultFile.exists() && defaultFile.isFile -> defaultFile
-                    else -> null
-                }
-                if (targetFile != null) {
-                    val modified = targetFile.lastModified()
-                    if (modified != FlowDebuggerController.lastHotReloadModifiedMs &&
-                        modified != lastRejectedModifiedMs
-                    ) {
-                        val content = targetFile.readText()
-                        withContext(Dispatchers.Main) {
-                            val accepted = FlowDebuggerController.loadManifestJson(content, validateAppId = true)
-                            if (accepted) {
-                                FlowDebuggerController.lastHotReloadModifiedMs = modified
-                            } else {
-                                lastRejectedModifiedMs = modified
-                            }
-                        }
-                    }
-                }
+                checkAndApplyDeviceManifest(pkgName)
             } catch (_: Exception) {
                 // Best effort
             }
         }
+    }
 
-        // Wrap Window.Callback to intercept shortcuts (Cmd+M, F12, F2, Ctrl+D)
+    private suspend fun checkAndApplyDeviceManifest(pkgName: String?) {
+        val targetFile = resolveAutoReloadCandidateFile(pkgName) ?: return
+        val canonicalPath = targetFile.canonicalPath
+        val modified = targetFile.lastModified()
+        if (!FlowDebuggerController.shouldAutoReloadFile(canonicalPath, modified, lastRejectedModifiedMs)) {
+            return
+        }
+        val content = targetFile.readText()
+        withContext(Dispatchers.Main) {
+            val accepted = FlowDebuggerController.loadManifestJson(content, validateAppId = true)
+            if (accepted) {
+                FlowDebuggerController.recordHotReloadFile(canonicalPath, modified)
+            } else {
+                lastRejectedModifiedMs = modified
+            }
+        }
+    }
+
+    private fun resolveAutoReloadCandidateFile(pkgName: String?): File? {
+        val packageSpecificFile = if (!pkgName.isNullOrBlank()) {
+            File("/data/local/tmp/flows_${pkgName}.json")
+        } else {
+            null
+        }
+        val defaultFile = File(FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH)
+        return when {
+            packageSpecificFile != null && packageSpecificFile.exists() && packageSpecificFile.isFile -> packageSpecificFile
+            defaultFile.exists() && defaultFile.isFile -> defaultFile
+            else -> null
+        }
+    }
+
+    private fun wrapWindowCallbackIfNeeded(activity: Activity) {
         try {
             val currentCallback = activity.window.callback
             if (currentCallback != null && currentCallback !is WindowCallbackWrapper) {
@@ -104,9 +135,6 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
         } catch (_: Throwable) {
             // Ignored if window callback is unavailable in mocks
         }
-
-        setupPredictiveBackNavigation(activity)
-        attachOverlays(activity)
     }
 
     private fun setupPredictiveBackNavigation(activity: Activity) {
@@ -134,112 +162,129 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
     }
 
     private fun attachOverlays(activity: Activity) {
-        val decorView = try {
+        val decorView = findDecorViewGroup(activity) ?: return
+        val touchTargetOverlay = getOrCreateTouchTargetOverlay(decorView, activity)
+        val layoutBoundsOverlay = getOrCreateLayoutBoundsOverlay(decorView, activity)
+        ensureComposeOverlayAttached(decorView, activity)
+        observeOverlayVisibility(touchTargetOverlay, layoutBoundsOverlay)
+    }
+
+    private fun findDecorViewGroup(activity: Activity): ViewGroup? {
+        return try {
             activity.window.decorView as? ViewGroup
         } catch (_: Throwable) {
             null
-        } ?: return
+        }
+    }
 
-        var touchTargetOverlay: TouchTargetOverlayView? = try {
+    private fun getOrCreateTouchTargetOverlay(decorView: ViewGroup, activity: Activity): TouchTargetOverlayView? {
+        val existing = try {
             decorView.findViewWithTag(TAG_TOUCH_TARGET_OVERLAY) as? TouchTargetOverlayView
         } catch (_: Throwable) {
             null
         }
-        if (touchTargetOverlay == null) {
-            try {
-                touchTargetOverlay = TouchTargetOverlayView(activity, activity).apply {
-                    tag = TAG_TOUCH_TARGET_OVERLAY
-                    elevation = 999f
-                    translationZ = 999f
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                    visibility =
-                        if (FlowDebuggerController.isTouchTargetOverlayEnabled.value) View.VISIBLE else View.GONE
-                }
-                decorView.addView(touchTargetOverlay)
-            } catch (_: Throwable) {
-                // Best effort on mock/headless environments
-            }
+        if (existing != null) return existing
+        return try {
+            TouchTargetOverlayView(activity, activity).apply {
+                tag = TAG_TOUCH_TARGET_OVERLAY
+                elevation = 999f
+                translationZ = 999f
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                visibility = if (FlowDebuggerController.isTouchTargetOverlayEnabled.value) View.VISIBLE else View.GONE
+            }.also { decorView.addView(it) }
+        } catch (_: Throwable) {
+            null
         }
+    }
 
-        var layoutBoundsOverlay: LayoutBoundsOverlayView? = try {
+    private fun getOrCreateLayoutBoundsOverlay(decorView: ViewGroup, activity: Activity): LayoutBoundsOverlayView? {
+        val existing = try {
             decorView.findViewWithTag(TAG_LAYOUT_BOUNDS_OVERLAY) as? LayoutBoundsOverlayView
         } catch (_: Throwable) {
             null
         }
-        if (layoutBoundsOverlay == null) {
-            try {
-                layoutBoundsOverlay = LayoutBoundsOverlayView(activity, activity).apply {
-                    tag = TAG_LAYOUT_BOUNDS_OVERLAY
-                    elevation = 999f
-                    translationZ = 999f
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                    visibility =
-                        if (FlowDebuggerController.isLayoutBoundsEnabled.value) View.VISIBLE else View.GONE
-                }
-                decorView.addView(layoutBoundsOverlay)
-            } catch (_: Throwable) {
-                // Best effort on mock/headless environments
-            }
+        if (existing != null) return existing
+        return try {
+            LayoutBoundsOverlayView(activity, activity).apply {
+                tag = TAG_LAYOUT_BOUNDS_OVERLAY
+                elevation = 999f
+                translationZ = 999f
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                visibility = if (FlowDebuggerController.isLayoutBoundsEnabled.value) View.VISIBLE else View.GONE
+            }.also { decorView.addView(it) }
+        } catch (_: Throwable) {
+            null
         }
+    }
 
-        val existingComposeOverlay = decorView.findViewWithTag<View>(TAG_FLOW_OVERLAY)
-        if (existingComposeOverlay == null) {
-            try {
-                val composeOverlay = ComposeView(activity).apply {
-                    tag = TAG_FLOW_OVERLAY
-                    elevation = 1000f
-                    translationZ = 1000f
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                    setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool)
-                    setContent {
-                        FlowDebuggerOverlay()
-                    }
-                }
-                decorView.addView(composeOverlay)
-            } catch (_: Throwable) {
-                // Best effort on mock/headless environments
-            }
+    private fun ensureComposeOverlayAttached(decorView: ViewGroup, activity: Activity) {
+        val existing = try {
+            decorView.findViewWithTag<View>(TAG_FLOW_OVERLAY)
+        } catch (_: Throwable) {
+            null
         }
+        if (existing != null) return
+        try {
+            val composeOverlay = ComposeView(activity).apply {
+                tag = TAG_FLOW_OVERLAY
+                elevation = 1000f
+                translationZ = 1000f
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool)
+                setContent {
+                    FlowDebuggerOverlay()
+                }
+            }
+            decorView.addView(composeOverlay)
+        } catch (_: Throwable) {
+            // Best effort on mock/headless environments
+        }
+    }
 
-        val targetOverlay = touchTargetOverlay
-        val boundsOverlay = layoutBoundsOverlay
+    private fun observeOverlayVisibility(
+        targetOverlay: TouchTargetOverlayView?,
+        boundsOverlay: LayoutBoundsOverlayView?
+    ) {
         observerJob?.cancel()
         observerJob = CoroutineScope(supervisorJob + Dispatchers.Main.immediate).launch {
             launch {
                 FlowDebuggerController.isTouchTargetOverlayEnabled.collect { isEnabled ->
-                    try {
-                        targetOverlay?.visibility = if (isEnabled) View.VISIBLE else View.GONE
-                        targetOverlay?.invalidate()
-                    } catch (_: Throwable) {
-                        // Best effort
-                    }
+                    updateViewVisibilitySafely(targetOverlay, isEnabled)
                 }
             }
             launch {
                 FlowDebuggerController.isLayoutBoundsEnabled.collect { isEnabled ->
-                    try {
-                        boundsOverlay?.visibility = if (isEnabled) View.VISIBLE else View.GONE
-                        boundsOverlay?.invalidate()
-                    } catch (_: Throwable) {
-                        // Best effort
-                    }
+                    updateViewVisibilitySafely(boundsOverlay, isEnabled)
                 }
             }
         }
     }
 
+    private fun updateViewVisibilitySafely(view: View?, isEnabled: Boolean) {
+        try {
+            view?.visibility = if (isEnabled) View.VISIBLE else View.GONE
+            view?.invalidate()
+        } catch (_: Throwable) {
+            // Best effort
+        }
+    }
+
     override fun onActivityPaused(activity: Activity) {
-        if (activeActivityClass == resolveCanonicalActivityClass(activity)) {
-            activeActivityClass = null
+        clearActiveActivityIfMatches(activity)
+    }
+
+    private fun clearActiveActivityIfMatches(activity: Activity) {
+        if (activeActivityRef?.get() === activity) {
+            activeActivityRef = null
             backJob?.cancel()
             backJob = null
             backCallbackHelper?.unregister()
@@ -261,15 +306,31 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
 
     override fun onActivityDestroyed(activity: Activity) {
-        if (activeActivityClass == resolveCanonicalActivityClass(activity)) {
-            activeActivityClass = null
-            backJob?.cancel()
-            backJob = null
-            backCallbackHelper?.unregister()
-            backCallbackHelper = null
-            observerJob?.cancel()
-            observerJob = null
+        clearActiveActivityIfMatches(activity)
+        detachOverlays(activity)
+        unwrapWindowCallback(activity)
+        PlatformDispatcher.detachActivity(activity)
+    }
+
+    private fun detachOverlays(activity: Activity) {
+        val decorView = findDecorViewGroup(activity) ?: return
+        removeTaggedViewSafely(decorView, TAG_TOUCH_TARGET_OVERLAY)
+        removeTaggedViewSafely(decorView, TAG_LAYOUT_BOUNDS_OVERLAY)
+        removeTaggedViewSafely(decorView, TAG_FLOW_OVERLAY)
+    }
+
+    private fun removeTaggedViewSafely(decorView: ViewGroup, tag: String) {
+        try {
+            val view = decorView.findViewWithTag<View>(tag)
+            if (view != null) {
+                decorView.removeView(view)
+            }
+        } catch (_: Throwable) {
+            // Best effort
         }
+    }
+
+    private fun unwrapWindowCallback(activity: Activity) {
         try {
             val currentCallback = activity.window.callback
             if (currentCallback is WindowCallbackWrapper) {
@@ -278,7 +339,6 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
         } catch (_: Throwable) {
             // Best effort
         }
-        PlatformDispatcher.detachActivity(activity)
     }
 
     internal fun cancelScopeForTesting() {
@@ -324,3 +384,4 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
         }
     }
 }
+
