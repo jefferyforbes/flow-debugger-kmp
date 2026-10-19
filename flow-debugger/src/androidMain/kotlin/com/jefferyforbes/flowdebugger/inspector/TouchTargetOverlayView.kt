@@ -8,18 +8,16 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.view.View
 import android.view.ViewGroup
-import android.view.ViewTreeObserver
 import kotlin.math.roundToInt
 
+/**
+ * Custom overlay View that highlights interactive elements across Android Views and Jetpack Compose
+ * hierarchies, coloring compliant touch targets ($\ge 48\times 48\text{dp}$) green and violations red.
+ */
 class TouchTargetOverlayView(
     context: Context,
-    private val activity: Activity
-) : View(context),
-    ViewTreeObserver.OnScrollChangedListener,
-    ViewTreeObserver.OnGlobalLayoutListener {
-
-    private val densityFactor: Float
-        get() = resources?.displayMetrics?.density?.takeIf { it > 0f } ?: 1f
+    activity: Activity
+) : BaseDebuggerOverlayView(context, activity) {
 
     private val greenPaint = Paint().apply {
         color = Color.parseColor("#00A859")
@@ -62,145 +60,58 @@ class TouchTargetOverlayView(
         style = Paint.Style.FILL
     }
 
-    private val rootLocation = IntArray(2)
-    private val viewLocation = IntArray(2)
     private val tempRect = RectF()
-    private val visibleViewsBuffer = mutableListOf<View>()
-
-    private var isTreeObserverAttached = false
-
-    init {
-        isClickable = false
-        isFocusable = false
-    }
-
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        if (visibility == VISIBLE) {
-            attachTreeObserver()
-            updateComposeNodeCache()
-        }
-    }
-
-    override fun onDetachedFromWindow() {
-        detachTreeObserver()
-        isCacheValid = false
-        super.onDetachedFromWindow()
-    }
-
-    public override fun onVisibilityChanged(changedView: View, visibility: Int) {
-        super.onVisibilityChanged(changedView, visibility)
-        if (changedView === this) {
-            if (visibility == VISIBLE) {
-                attachTreeObserver()
-                updateComposeNodeCache()
-                postInvalidate()
-            } else {
-                detachTreeObserver()
-                isCacheValid = false
-            }
-        }
-    }
-
-    private fun attachTreeObserver() {
-        if (!isTreeObserverAttached) {
-            val vto = viewTreeObserver
-            if (vto.isAlive) {
-                vto.addOnScrollChangedListener(this)
-                vto.addOnGlobalLayoutListener(this)
-                isTreeObserverAttached = true
-            }
-        }
-    }
-
-    private fun detachTreeObserver() {
-        if (isTreeObserverAttached) {
-            val vto = viewTreeObserver
-            if (vto.isAlive) {
-                vto.removeOnScrollChangedListener(this)
-                vto.removeOnGlobalLayoutListener(this)
-            }
-            isTreeObserverAttached = false
-        }
-    }
-
-    private val cachedComposeNodes = mutableListOf<LayoutAuditor.ComposeNodeSnapshot>()
-    private val composeViewsBuffer = mutableListOf<View>()
-    private var isCacheValid = false
-    private var lastScrollUpdateMs = 0L
-
-    internal fun updateComposeNodeCache() {
-        val decorView = activity.window.decorView as? ViewGroup ?: return
-        getLocationInWindow(rootLocation)
-        composeViewsBuffer.clear()
-        collectVisibleViews(decorView, composeViewsBuffer)
-        cachedComposeNodes.clear()
-        for (v in composeViewsBuffer) {
-            if (v == this || v == decorView || v.id == android.R.id.content) continue
-            cachedComposeNodes.addAll(LayoutAuditor.extractComposeNodes(v, rootLocation))
-        }
-        isCacheValid = true
-    }
-
-    override fun onScrollChanged() {
-        if (visibility == VISIBLE) {
-            val now = System.currentTimeMillis()
-            if (now - lastScrollUpdateMs > 100L) {
-                lastScrollUpdateMs = now
-                updateComposeNodeCache()
-            }
-            postInvalidate()
-        }
-    }
-
-    override fun onGlobalLayout() {
-        if (visibility == VISIBLE) {
-            updateComposeNodeCache()
-            postInvalidate()
-        }
-    }
 
     public override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (visibility != VISIBLE) return
+        val decorView = hostActivity?.window?.decorView as? ViewGroup ?: return
 
-        val density = activity.resources?.displayMetrics?.density?.takeIf { it > 0f } ?: densityFactor
-        val decorView = activity.window.decorView as? ViewGroup ?: return
+        val density = resolveActiveDensity()
+        updatePaintScaling(density)
         getLocationInWindow(rootLocation)
 
         visibleViewsBuffer.clear()
         collectVisibleViews(decorView, visibleViewsBuffer)
+        drawInteractiveAndroidViews(canvas, decorView, density)
+        drawInteractiveComposeNodes(canvas, density)
+    }
 
+    private fun updatePaintScaling(density: Float) {
+        greenPaint.strokeWidth = 2.5f * density
+        redPaint.strokeWidth = 3f * density
+        textPaint.textSize = 9.5f * density
+    }
+
+    private fun drawInteractiveAndroidViews(canvas: Canvas, decorView: ViewGroup, density: Float) {
         for (v in visibleViewsBuffer) {
             if (v == this || v == decorView || v.id == android.R.id.content) continue
+            if (!LayoutAuditor.isInteractiveView(v)) continue
 
-            if (LayoutAuditor.isInteractiveView(v)) {
-                v.getLocationInWindow(viewLocation)
-                val left = (viewLocation[0] - rootLocation[0]).toFloat()
-                val top = (viewLocation[1] - rootLocation[1]).toFloat()
-                val right = left + v.width
-                val bottom = top + v.height
-
-                drawTouchTargetBox(
-                    canvas = canvas,
-                    left = left,
-                    top = top,
-                    right = right,
-                    bottom = bottom,
-                    widthPx = v.width.toFloat(),
-                    heightPx = v.height.toFloat(),
-                    density = density
-                )
-            }
+            v.getLocationInWindow(viewLocation)
+            val left = (viewLocation[0] - rootLocation[0]).toFloat()
+            val top = (viewLocation[1] - rootLocation[1]).toFloat()
+            drawTouchTargetBox(
+                canvas = canvas,
+                left = left,
+                top = top,
+                right = left + v.width,
+                bottom = top + v.height,
+                widthPx = v.width.toFloat(),
+                heightPx = v.height.toFloat(),
+                density = density
+            )
         }
+    }
 
+    private fun drawInteractiveComposeNodes(canvas: Canvas, density: Float) {
         if (!isCacheValid) {
             updateComposeNodeCache()
         }
-
         for (composeNode in cachedComposeNodes) {
-            if (!composeNode.isInteractive) continue
-            if (composeNode.touchWidthPx <= 0f || composeNode.touchHeightPx <= 0f) continue
+            if (!composeNode.isInteractive || composeNode.touchWidthPx <= 0f || composeNode.touchHeightPx <= 0f) {
+                continue
+            }
             drawTouchTargetBox(
                 canvas = canvas,
                 left = composeNode.touchLeftPx,
@@ -255,19 +166,5 @@ class TouchTargetOverlayView(
         canvas.drawRoundRect(tempRect, 4f, 4f, badgePaint)
         canvas.drawText(label, badgeX + badgePadding, badgeY + textHeight, textPaint)
     }
-
-    private fun collectVisibleViews(view: View?, result: MutableList<View>) {
-        if (view == null || !view.isShown) return
-        if (LayoutAuditor.isDebuggerOverlayView(view)) return
-
-        result.add(view)
-
-        if (view is ViewGroup) {
-            for (i in 0 until view.childCount) {
-                view.getChildAt(i)?.let { child ->
-                    collectVisibleViews(child, result)
-                }
-            }
-        }
-    }
 }
+
