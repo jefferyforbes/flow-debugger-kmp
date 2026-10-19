@@ -514,16 +514,45 @@ object LayoutAuditor {
         return value.toString().trim().takeIf { it.isNotBlank() }
     }
 
-    private fun extractSemanticsProperties(config: Any?): Map<String, Any?> {
+    internal fun extractSemanticsProperties(config: Any?): Map<String, Any?> {
         val iterable = config as? Iterable<*> ?: return emptyMap()
         val result = mutableMapOf<String, Any?>()
         for (entry in iterable) {
             if (entry == null) continue
-            val keyObj = invokeNoArg(entry, "getKey") ?: continue
-            val keyName = invokeNoArg(keyObj, "getName")?.toString() ?: keyObj.toString()
-            result[keyName] = invokeNoArg(entry, "getValue")
+            val keyObj = (entry as? Map.Entry<*, *>)?.key ?: invokeNoArg(entry, "getKey") ?: continue
+            val keyName = resolveSemanticsKeyName(keyObj)
+            val value = (entry as? Map.Entry<*, *>)?.value ?: invokeNoArg(entry, "getValue")
+            result[keyName] = value
         }
         return result
+    }
+
+    internal fun resolveSemanticsKeyName(keyObj: Any): String {
+        val nameFromMethod = invokeNoArg(keyObj, "getName")?.toString()?.takeIf { it.isNotBlank() }
+        if (nameFromMethod != null) {
+            return stripSemanticsKeyPrefix(nameFromMethod)
+        }
+        val nameFromField = try {
+            val field = findFieldInHierarchy(keyObj.javaClass, "name")
+            (field?.get(keyObj) as? String)?.takeIf { it.isNotBlank() }
+        } catch (_: Throwable) {
+            null
+        }
+        val raw = nameFromField ?: try {
+            keyObj.toString()
+        } catch (_: Throwable) {
+            ""
+        }
+        return stripSemanticsKeyPrefix(raw)
+    }
+
+    internal fun stripSemanticsKeyPrefix(rawName: String): String {
+        val trimmed = rawName.trim()
+        return if (trimmed.startsWith("SemanticsPropertyKey:", ignoreCase = true)) {
+            trimmed.substring("SemanticsPropertyKey:".length).trim()
+        } else {
+            trimmed
+        }
     }
 
     private val NO_METHOD_SENTINEL = Any()

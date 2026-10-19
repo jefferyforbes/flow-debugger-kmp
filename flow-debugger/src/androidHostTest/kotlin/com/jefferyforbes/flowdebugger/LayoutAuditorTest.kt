@@ -1107,4 +1107,313 @@ class LayoutAuditorTest {
             tempDir.deleteRecursively()
         }
     }
+
+    class FallbackSemanticsKey(private val nameString: String) {
+        override fun toString(): String = "SemanticsPropertyKey: $nameString"
+    }
+
+    class NullGetNameSemanticsKey(private val nameString: String) {
+        fun getName(): String? = null
+        override fun toString(): String = "SemanticsPropertyKey: $nameString"
+    }
+
+    class FieldOnlySemanticsKey(@JvmField val name: String) {
+        override fun toString(): String = "SemanticsPropertyKey: $name"
+    }
+
+    open class BaseKeyWithField(@JvmField val name: String)
+    class NullMethodFieldSemanticsKey(name: String) : BaseKeyWithField(name) {
+        fun getName(): String? = null
+        override fun toString(): String = "SemanticsPropertyKey: FallbackFromToString"
+    }
+
+    class RawSemanticsEntry(
+        private val key: Any,
+        private val value: Any?
+    ) {
+        fun getKey(): Any = key
+        fun getValue(): Any? = value
+    }
+
+    private fun mockSemanticsNodeWithRawEntries(
+        id: Int,
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+        touchLeft: Float = left,
+        touchTop: Float = top,
+        touchRight: Float = right,
+        touchBottom: Float = bottom,
+        entries: List<Any>,
+        children: List<SemanticsNodeContract> = emptyList()
+    ): SemanticsNodeContract {
+        val rect = mockk<BoundsRectContract>()
+        every { rect.getLeft() } returns left
+        every { rect.getTop() } returns top
+        every { rect.getRight() } returns right
+        every { rect.getBottom() } returns bottom
+
+        val touchRect = mockk<BoundsRectContract>()
+        every { touchRect.getLeft() } returns touchLeft
+        every { touchRect.getTop() } returns touchTop
+        every { touchRect.getRight() } returns touchRight
+        every { touchRect.getBottom() } returns touchBottom
+
+        val node = mockk<SemanticsNodeContract>()
+        every { node.getId() } returns id
+        every { node.getBoundsInRoot() } returns rect
+        every { node.getTouchBoundsInRoot() } returns touchRect
+        @Suppress("UNCHECKED_CAST")
+        every { node.getConfig() } returns (entries as Iterable<SemanticsEntryContract>)
+        every { node.getReplacedChildren() } returns children
+        return node
+    }
+
+    @Test
+    fun `resolveSemanticsKeyName strips SemanticsPropertyKey prefix when getName is missing or returns null`() {
+        val noMethodKey = FallbackSemanticsKey("OnClick")
+        val nullMethodKey = NullGetNameSemanticsKey("TestTag")
+        val fieldOnlyKey = FieldOnlySemanticsKey("ContentDescription")
+        val normalMethodKey = object {
+            fun getName(): String = "Text"
+            override fun toString(): String = "SemanticsPropertyKey: Text"
+        }
+        val anonymousKey = object {
+            override fun toString(): String = "SemanticsPropertyKey: ScrollBy"
+        }
+
+        assertThat(LayoutAuditor.resolveSemanticsKeyName(noMethodKey)).isEqualTo("OnClick")
+        assertThat(LayoutAuditor.resolveSemanticsKeyName(nullMethodKey)).isEqualTo("TestTag")
+        assertThat(LayoutAuditor.resolveSemanticsKeyName(fieldOnlyKey)).isEqualTo("ContentDescription")
+        assertThat(LayoutAuditor.resolveSemanticsKeyName(normalMethodKey)).isEqualTo("Text")
+        assertThat(LayoutAuditor.resolveSemanticsKeyName(anonymousKey)).isEqualTo("ScrollBy")
+    }
+
+    @Test
+    fun `extractSemanticsProperties strips SemanticsPropertyKey prefix preserving TestTag, ContentDescription, Text, and interactive keys`() {
+        val entries = listOf(
+            RawSemanticsEntry(FallbackSemanticsKey("TestTag"), "action_button"),
+            RawSemanticsEntry(NullGetNameSemanticsKey("OnClick"), "click_action"),
+            RawSemanticsEntry(FallbackSemanticsKey("ContentDescription"), listOf("Submit form")),
+            RawSemanticsEntry(NullGetNameSemanticsKey("Text"), listOf("Submit")),
+            RawSemanticsEntry(FallbackSemanticsKey("Role"), "Button")
+        )
+
+        val props = LayoutAuditor.extractSemanticsProperties(entries)
+
+        assertThat(props).containsKeys("TestTag", "OnClick", "ContentDescription", "Text", "Role")
+        assertThat(props["TestTag"]).isEqualTo("action_button")
+        assertThat(props["OnClick"]).isEqualTo("click_action")
+        assertThat(props["ContentDescription"]).isEqualTo(listOf("Submit form"))
+        assertThat(props["Text"]).isEqualTo(listOf("Submit"))
+        assertThat(props["Role"]).isEqualTo("Button")
+    }
+
+    @Test
+    fun `audit and extractComposeNodes detect interactive elements and 48dp violations when semantics keys fallback to prefixed toString`() {
+        val activity = mockk<Activity>()
+        val window = mockk<Window>()
+        val decorView = mockk<ViewGroup>()
+        val resources = mockk<Resources>()
+        val displayMetrics = DisplayMetrics().apply {
+            density = 2f
+            widthPixels = 720
+            heightPixels = 1280
+        }
+
+        every { activity.window } returns window
+        every { window.decorView } returns decorView
+        every { activity.resources } returns resources
+        every { activity.filesDir } returns null
+        every { activity.getExternalFilesDir(null) } returns null
+        every { resources.displayMetrics } returns displayMetrics
+
+        every { decorView.isShown } returns true
+        every { decorView.tag } returns null
+        every { decorView.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+        every { decorView.width } returns 720
+        every { decorView.height } returns 1280
+        every { decorView.id } returns 0
+        every { decorView.isClickable } returns false
+        every { decorView.isLongClickable } returns false
+        every { decorView.isFocusable } returns false
+        every { decorView.hasOnClickListeners() } returns false
+        every { decorView.paddingLeft } returns 0
+        every { decorView.paddingTop } returns 0
+        every { decorView.paddingRight } returns 0
+        every { decorView.paddingBottom } returns 0
+        every { decorView.layoutParams } returns null
+
+        val buttonEntries = listOf(
+            RawSemanticsEntry(FallbackSemanticsKey("TestTag"), "fallback_interactive_btn"),
+            RawSemanticsEntry(FallbackSemanticsKey("OnClick"), "click_handler")
+        )
+        val buttonNode = mockSemanticsNodeWithRawEntries(
+            id = 42,
+            left = 20f,
+            top = 20f,
+            right = 84f, // 64px = 32dp (< 48dp violation)
+            bottom = 84f, // 64px = 32dp (< 48dp violation)
+            entries = buttonEntries
+        )
+        val rootNode = mockSemanticsNodeWithRawEntries(
+            id = 1,
+            left = 0f,
+            top = 0f,
+            right = 720f,
+            bottom = 1280f,
+            entries = emptyList(),
+            children = listOf(buttonNode)
+        )
+        val semanticsOwner = mockk<SemanticsOwnerContract>()
+        every { semanticsOwner.getUnmergedRootSemanticsNode() } returns rootNode
+
+        val composeHostView = mockk<ComposeHostViewContract>(relaxed = true)
+        every { composeHostView.isShown } returns true
+        every { composeHostView.tag } returns null
+        every { composeHostView.id } returns -1
+        every { composeHostView.width } returns 720
+        every { composeHostView.height } returns 600
+        every { composeHostView.isClickable } returns false
+        every { composeHostView.isLongClickable } returns false
+        every { composeHostView.isFocusable } returns false
+        every { composeHostView.hasOnClickListeners() } returns false
+        every { composeHostView.getSemanticsOwner() } returns semanticsOwner
+        every { composeHostView.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+
+        val snapshots = LayoutAuditor.extractComposeNodes(composeHostView, IntArray(2))
+        assertThat(snapshots).hasSize(1)
+        val snapshot = snapshots.first()
+        assertThat(snapshot.id).isEqualTo("fallback_interactive_btn")
+        assertThat(snapshot.isInteractive).isTrue()
+
+        every { decorView.childCount } returns 1
+        every { decorView.getChildAt(0) } returns composeHostView
+
+        val jsonResult = LayoutAuditor.audit(activity)
+        val json = JSONObject(jsonResult)
+
+        assertThat(json.getInt("total_interactive_elements")).isEqualTo(1)
+        assertThat(json.getInt("touch_target_violations_count")).isEqualTo(1)
+
+        val interactive = json.getJSONArray("interactive_elements")
+        val item = interactive.getJSONObject(0)
+        assertThat(item.getString("id")).isEqualTo("fallback_interactive_btn")
+        assertThat(item.getInt("width_dp")).isEqualTo(32)
+        assertThat(item.getInt("height_dp")).isEqualTo(32)
+        assertThat(item.getBoolean("passes_48dp")).isFalse()
+        assertThat(item.getString("suggested_remediation")).isEqualTo("Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)")
+    }
+
+    @Test
+    fun `extractComposeNodes resolves ContentDescription and Text node IDs when semantics keys fallback to prefixed toString`() {
+        val cdEntries = listOf(
+            RawSemanticsEntry(NullGetNameSemanticsKey("ContentDescription"), listOf("Add to favorites")),
+            RawSemanticsEntry(NullGetNameSemanticsKey("OnClick"), "click")
+        )
+        val cdNode = mockSemanticsNodeWithRawEntries(
+            id = 50,
+            left = 0f,
+            top = 0f,
+            right = 100f,
+            bottom = 100f,
+            entries = cdEntries
+        )
+
+        val textEntries = listOf(
+            RawSemanticsEntry(FallbackSemanticsKey("Text"), listOf("Sign in with Google")),
+            RawSemanticsEntry(FallbackSemanticsKey("OnClick"), "click")
+        )
+        val textNode = mockSemanticsNodeWithRawEntries(
+            id = 51,
+            left = 0f,
+            top = 100f,
+            right = 100f,
+            bottom = 200f,
+            entries = textEntries
+        )
+
+        val rootNode = mockSemanticsNodeWithRawEntries(
+            id = 1,
+            left = 0f,
+            top = 0f,
+            right = 500f,
+            bottom = 500f,
+            entries = emptyList(),
+            children = listOf(cdNode, textNode)
+        )
+        val semanticsOwner = mockk<SemanticsOwnerContract>()
+        every { semanticsOwner.getUnmergedRootSemanticsNode() } returns rootNode
+
+        val composeHostView = mockk<ComposeHostViewContract>(relaxed = true)
+        every { composeHostView.getSemanticsOwner() } returns semanticsOwner
+        every { composeHostView.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+
+        val snapshots = LayoutAuditor.extractComposeNodes(composeHostView, IntArray(2))
+        assertThat(snapshots).hasSize(2)
+        assertThat(snapshots[0].id).isEqualTo("Add to favorites")
+        assertThat(snapshots[0].isInteractive).isTrue()
+        assertThat(snapshots[1].id).isEqualTo("Sign in with Google")
+        assertThat(snapshots[1].isInteractive).isTrue()
+    }
+
+    @Test
+    fun `stripSemanticsKeyPrefix handles leading whitespace, casing, missing space, and empty names`() {
+        assertThat(LayoutAuditor.stripSemanticsKeyPrefix("  SemanticsPropertyKey: TestTag  ")).isEqualTo("TestTag")
+        assertThat(LayoutAuditor.stripSemanticsKeyPrefix("SemanticsPropertyKey:OnClick")).isEqualTo("OnClick")
+        assertThat(LayoutAuditor.stripSemanticsKeyPrefix("SemanticsPropertyKey:   ContentDescription")).isEqualTo("ContentDescription")
+        assertThat(LayoutAuditor.stripSemanticsKeyPrefix("semanticsPropertyKey: Text")).isEqualTo("Text")
+        assertThat(LayoutAuditor.stripSemanticsKeyPrefix("SemanticsPropertyKey: ")).isEqualTo("")
+        assertThat(LayoutAuditor.stripSemanticsKeyPrefix("CustomKey")).isEqualTo("CustomKey")
+    }
+
+    @Test
+    fun `resolveSemanticsKeyName handles throwing toString and blank fallback names gracefully`() {
+        val throwingKey = object {
+            override fun toString(): String = throw RuntimeException("corrupt toString")
+        }
+        assertThat(LayoutAuditor.resolveSemanticsKeyName(throwingKey)).isEqualTo("")
+
+        val nullMethodWithField = NullMethodFieldSemanticsKey("ResolvedFromField")
+        assertThat(LayoutAuditor.resolveSemanticsKeyName(nullMethodWithField)).isEqualTo("ResolvedFromField")
+
+        val blankFieldKey = object {
+            val name: String = "   "
+            override fun toString(): String = "SemanticsPropertyKey: ResolvedFromToString"
+        }
+        assertThat(LayoutAuditor.resolveSemanticsKeyName(blankFieldKey)).isEqualTo("ResolvedFromToString")
+    }
+
+    @Test
+    fun `extractSemanticsProperties supports standard Map Entry objects and all interactive keys`() {
+        val allInteractiveKeys = listOf(
+            "OnClick", "OnLongClick", "SetText", "OnImeAction",
+            "RequestFocus", "ToggleableState", "Selected", "ScrollBy"
+        )
+
+        val mapEntries = allInteractiveKeys.map { keyName ->
+            java.util.AbstractMap.SimpleEntry(FallbackSemanticsKey(keyName), "handler_$keyName")
+        }
+
+        val extracted = LayoutAuditor.extractSemanticsProperties(mapEntries)
+        assertThat(extracted).hasSize(8)
+        allInteractiveKeys.forEach { keyName ->
+            assertThat(extracted).containsKey(keyName)
+            assertThat(extracted[keyName]).isEqualTo("handler_$keyName")
+        }
+    }
 }
+

@@ -36,6 +36,15 @@
     *** getBoundsInWindow(...);
     *** getConfig(...);
     *** getUnmergedConfig(...);
+    *** getName(...);
+    *** name;
+}
+
+-keepclassmembers class androidx.compose.ui.semantics.SemanticsPropertyKey {
+    *** getName(...);
+    *** name;
+    public <fields>;
+    public <methods>;
 }
 
 -keepclassmembers class androidx.compose.ui.platform.** {
