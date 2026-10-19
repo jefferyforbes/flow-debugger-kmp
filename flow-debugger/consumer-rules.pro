@@ -23,3 +23,27 @@
 -keep class com.jefferyforbes.flowdebugger.model.**$serializer {
     *;
 }
+
+# Retain Compose semantics reflection targets for FlowDebugger LayoutAuditor under R8 full mode
+-keepclassmembers class androidx.compose.ui.semantics.** {
+    *** getUnmergedRootSemanticsNode(...);
+    *** getRootSemanticsNode(...);
+    *** getId(...);
+    *** getReplacedChildren(...);
+    *** getChildren(...);
+    *** getTouchBoundsInRoot(...);
+    *** getBoundsInRoot(...);
+    *** getBoundsInWindow(...);
+    *** getConfig(...);
+    *** getUnmergedConfig(...);
+}
+
+-keepclassmembers class androidx.compose.ui.platform.** {
+    *** getSemanticsOwner(...);
+    *** semanticsOwner;
+}
+
+-keepclassmembers class androidx.compose.ui.geometry.Rect {
+    public <fields>;
+    public <methods>;
+}

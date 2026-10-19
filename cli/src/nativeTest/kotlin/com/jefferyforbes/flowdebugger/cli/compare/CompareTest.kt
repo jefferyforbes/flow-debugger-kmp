@@ -206,4 +206,37 @@ class CompareTest {
         com.jefferyforbes.flowdebugger.cli.compare.record.JourneyEncoder.concatVideos(emptyList(), "/tmp/empty_test.mp4")
         assertFalse(CompareFiles.fileExists("/tmp/empty_test.mp4"))
     }
+
+    @Test
+    fun testJourneyEncoderConcatHandlesDroppedFramesAndResolutionVariance() {
+        val ffmpeg = com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator.ffmpeg() ?: return
+        val ffprobe = com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator.ffprobe() ?: return
+        val rand = kotlin.random.Random.nextInt(100000)
+        val v1 = "/tmp/drop_test_v1_$rand.mp4"
+        val v2 = "/tmp/drop_test_v2_$rand.mp4"
+        val out = "/tmp/drop_test_out_$rand.mp4"
+
+        try {
+            // Generate chunk 1: 15 fps (simulating severe dropped frames) at 320x240
+            com.jefferyforbes.flowdebugger.cli.compare.record.Proc.run(listOf(
+                ffmpeg, "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=15",
+                "-fps_mode", "cfr", v1
+            ))
+            // Generate chunk 2: 30 fps at slightly different dimension (320x220)
+            com.jefferyforbes.flowdebugger.cli.compare.record.Proc.run(listOf(
+                ffmpeg, "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=320x220:rate=30",
+                "-fps_mode", "cfr", v2
+            ))
+
+            assertTrue(CompareFiles.fileExists(v1))
+            assertTrue(CompareFiles.fileExists(v2))
+
+            com.jefferyforbes.flowdebugger.cli.compare.record.JourneyEncoder.concatVideos(listOf(v1, v2), out)
+            assertTrue(CompareFiles.fileExists(out))
+        } finally {
+            platform.posix.remove(v1)
+            platform.posix.remove(v2)
+            platform.posix.remove(out)
+        }
+    }
 }
