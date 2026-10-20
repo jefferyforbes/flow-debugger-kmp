@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Looper
 import android.util.Log
+import android.view.Window
 import android.view.WindowManager
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
@@ -60,58 +61,50 @@ actual object PlatformDispatcher {
         val key = System.identityHashCode(activity)
 
         runOnActivityUiThread(activity) {
-            val window = try { activity.window } catch (_: Throwable) { null } ?: return@runOnActivityUiThread
+            val window = runCatching { activity.window }.getOrNull() ?: return@runOnActivityUiThread
             if (enabled) {
-                if (!hostKeepScreenOnFlags.containsKey(key)) {
-                    val currentFlags = try { window.attributes?.flags ?: 0 } catch (_: Throwable) { 0 }
-                    val hostAlreadyHadFlag = (currentFlags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
-                    hostKeepScreenOnFlags[key] = hostAlreadyHadFlag
-                }
-                try {
-                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                } catch (_: Throwable) {}
-                try {
-                    window.decorView.keepScreenOn = true
-                } catch (_: Throwable) {}
+                enableKeepScreenOn(window, key)
             } else {
-                try {
-                    window.decorView.keepScreenOn = false
-                } catch (_: Throwable) {}
-                val hostHadFlag = hostKeepScreenOnFlags[key] ?: false
-                if (!hostHadFlag) {
-                    try {
-                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    } catch (_: Throwable) {}
-                }
+                disableKeepScreenOn(window, key)
             }
         }
     }
 
-    private fun runOnActivityUiThread(activity: Activity, action: () -> Unit) {
-        val isHeadlessOrMain = try {
-            val mainLooper = Looper.getMainLooper()
-            mainLooper == null || Looper.myLooper() == mainLooper
-        } catch (_: Throwable) {
-            true
+    private fun enableKeepScreenOn(window: Window, key: Int) {
+        if (!hostKeepScreenOnFlags.containsKey(key)) {
+            val currentFlags = runCatching { window.attributes?.flags ?: 0 }.getOrDefault(0)
+            val hostAlreadyHadFlag = (currentFlags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
+            hostKeepScreenOnFlags[key] = hostAlreadyHadFlag
         }
+        runCatching { window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        runCatching { window.decorView.keepScreenOn = true }
+    }
 
-        if (isHeadlessOrMain) {
-            try {
-                action()
-            } catch (_: Throwable) {
-                // Safe for mock/headless unit test environments
-            }
+    private fun disableKeepScreenOn(window: Window, key: Int) {
+        runCatching { window.decorView.keepScreenOn = false }
+        val hostHadFlag = hostKeepScreenOnFlags[key] ?: false
+        if (!hostHadFlag) {
+            runCatching { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        }
+    }
+
+    private fun runOnActivityUiThread(activity: Activity, action: () -> Unit) {
+        if (isHeadlessOrMainThread()) {
+            runCatching(action)
         } else {
             try {
                 activity.runOnUiThread(action)
             } catch (_: Throwable) {
-                try {
-                    action()
-                } catch (_: Throwable) {
-                    // Safe for mock/headless unit test environments
-                }
+                runCatching(action)
             }
         }
+    }
+
+    private fun isHeadlessOrMainThread(): Boolean = try {
+        val mainLooper = Looper.getMainLooper()
+        mainLooper == null || Looper.myLooper() == mainLooper
+    } catch (_: Throwable) {
+        true
     }
 
     actual fun dispatchStep(step: FlowStep) {
