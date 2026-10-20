@@ -19,6 +19,14 @@ class TouchTargetOverlayView(
     activity: Activity
 ) : BaseDebuggerOverlayView(context, activity) {
 
+    var minTouchTargetDp: Int = 48
+        set(value) {
+            if (field != value && value > 0) {
+                field = value
+                invalidate()
+            }
+        }
+
     private val greenPaint = Paint().apply {
         color = Color.parseColor("#00A859")
         style = Paint.Style.STROKE
@@ -137,7 +145,7 @@ class TouchTargetOverlayView(
     ) {
         val widthDp = (widthPx / density).roundToInt()
         val heightDp = (heightPx / density).roundToInt()
-        val passes = widthDp >= 48 && heightDp >= 48
+        val passes = widthDp >= minTouchTargetDp && heightDp >= minTouchTargetDp
 
         val stroke = if (passes) greenPaint else redPaint
         val fill = if (passes) greenFillPaint else redFillPaint

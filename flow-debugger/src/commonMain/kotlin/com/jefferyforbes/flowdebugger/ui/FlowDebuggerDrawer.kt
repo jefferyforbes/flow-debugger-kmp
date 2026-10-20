@@ -1075,7 +1075,7 @@ private fun AuditSummaryReportCard(report: LayoutAuditReport) {
             }
 
             Text(
-                text = "Views: ${report.totalViewsInspected} | Interactive: ${report.totalInteractiveElements} | Screen: ${report.screenWidthDp}x${report.screenHeightDp}dp",
+                text = "Views: ${report.totalViewsInspected} | Interactive: ${report.totalInteractiveElements} | Target: ${report.targetThresholdDp}dp | Screen: ${report.screenWidthDp}x${report.screenHeightDp}dp",
                 fontSize = 11.sp,
                 color = SubtitleText
             )

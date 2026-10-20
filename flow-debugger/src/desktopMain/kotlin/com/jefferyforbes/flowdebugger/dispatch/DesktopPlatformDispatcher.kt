@@ -14,8 +14,10 @@ actual object PlatformDispatcher {
 
     actual fun dispatchStep(step: FlowStep) = Unit
 
-    actual fun auditLayout(): String {
-        return """{"platform": "desktop", "status": "stubbed"}"""
+    actual fun auditLayout(): String = auditLayout(24)
+
+    actual fun auditLayout(minTouchTargetDp: Int): String {
+        return """{"platform": "desktop", "status": "stubbed", "target_threshold_dp": $minTouchTargetDp}"""
     }
 
     actual fun setKeepScreenOn(enabled: Boolean) {

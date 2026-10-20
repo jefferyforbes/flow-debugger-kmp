@@ -527,4 +527,74 @@ class FlowDebuggerBroadcastReceiverTest {
         val engagedStatusJson = FlowDebuggerBroadcastReceiver.buildStatusJson()
         assertThat(engagedStatusJson).contains("\"isKeepScreenOn\":true")
     }
+
+    @Test
+    fun `AUDIT_LAYOUT broadcast triggers auditLayout with custom min_touch_target extra`() {
+        every { FlowDebuggerController.auditLayout(any()) } returns "{}"
+        val context = mockk<Context>()
+        val appInfo = ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+        every { context.applicationInfo } returns appInfo
+
+        val intent = mockk<Intent>()
+        every { intent.action } returns "com.jefferyforbes.flowdebugger.AUDIT_LAYOUT"
+        every { intent.getIntExtra("min_touch_target", -1) } returns 44
+        every { intent.getIntExtra("target_dp", -1) } returns -1
+        every { intent.getStringExtra("platform") } returns null
+        every { intent.getStringExtra("target_platform") } returns null
+
+        receiver.onReceive(context, intent)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        verify(exactly = 1) { FlowDebuggerController.auditLayout(44) }
+    }
+
+    @Test
+    fun `AUDIT_LAYOUT broadcast resolves platform extra to platform touch threshold`() {
+        every { FlowDebuggerController.auditLayout(any()) } returns "{}"
+        val context = mockk<Context>()
+        val appInfo = ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+        every { context.applicationInfo } returns appInfo
+
+        val intent = mockk<Intent>()
+        every { intent.action } returns "com.jefferyforbes.flowdebugger.AUDIT_LAYOUT"
+        every { intent.getIntExtra("min_touch_target", -1) } returns -1
+        every { intent.getIntExtra("target_dp", -1) } returns -1
+        every { intent.getStringExtra("platform") } returns "ios"
+        every { intent.getStringExtra("target_platform") } returns null
+
+        receiver.onReceive(context, intent)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        verify(exactly = 1) { FlowDebuggerController.auditLayout(44) }
+    }
+
+    @Test
+    fun `ACTION audit_layout triggers auditLayout with platform desktop threshold`() {
+        every { FlowDebuggerController.auditLayout(any()) } returns "{}"
+        val context = mockk<Context>()
+        val appInfo = ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+        every { context.applicationInfo } returns appInfo
+
+        val intent = mockk<Intent>()
+        every { intent.action } returns "com.jefferyforbes.flowdebugger.ACTION"
+        every { intent.getStringExtra("action") } returns "audit_layout"
+        every { intent.getStringExtra("platform") } returns "desktop"
+        every { intent.getStringExtra("target_platform") } returns null
+        every { intent.getStringExtra("preset") } returns null
+        every { intent.getStringExtra("manifest") } returns null
+        every { intent.getStringExtra("json") } returns null
+        every { intent.getIntExtra("min_touch_target", -1) } returns -1
+        every { intent.getIntExtra("target_dp", -1) } returns -1
+        every { intent.hasExtra("touch_bounds") } returns false
+        every { intent.hasExtra("layout_bounds") } returns false
+        every { intent.hasExtra("min_touch_target") } returns false
+        every { intent.hasExtra("target_dp") } returns false
+        every { intent.hasExtra("platform") } returns true
+        every { intent.getIntExtra("delay", -1) } returns -1
+
+        receiver.onReceive(context, intent)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        verify(exactly = 1) { FlowDebuggerController.auditLayout(24) }
+    }
 }

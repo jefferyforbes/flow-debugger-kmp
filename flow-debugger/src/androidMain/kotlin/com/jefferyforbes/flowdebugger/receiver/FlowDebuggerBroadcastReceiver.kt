@@ -153,6 +153,22 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
         }
     }
 
+    private fun Intent.optInt(name: String, default: Int = -1): Int {
+        return try {
+            getIntExtra(name, default)
+        } catch (_: Throwable) {
+            default
+        }
+    }
+
+    private fun Intent.optHasExtra(name: String): Boolean {
+        return try {
+            hasExtra(name)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     override fun onReceive(context: Context, intent: Intent?) {
         val rawAction = intent?.action ?: return
         if (!rawAction.startsWith(ACTION_PREFIX) || !isAllowedToProcess(context)) return
@@ -163,6 +179,7 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
             "STATUS" -> logStatusJson()
             "HOT_RELOAD" -> handleHotReload(context, intent)
             "ACTION" -> handleCompositeAction(intent)
+            "AUDIT_LAYOUT" -> FlowDebuggerController.auditLayout(resolveMinTouchTarget(intent))
             else -> simpleActionCommands[command]?.invoke()
         }
     }
@@ -257,6 +274,10 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
 
         applyOverlayAndDelayExtras(intent)
         if (action == "load" || action == "set_delay") return
+        if (action == "audit_layout") {
+            FlowDebuggerController.auditLayout(resolveMinTouchTarget(intent))
+            return
+        }
         compositeSubActionCommands[action]?.invoke()
     }
 
@@ -275,13 +296,36 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
     }
 
     private fun applyOverlayAndDelayExtras(intent: Intent) {
-        if (intent.hasExtra("touch_bounds")) {
-            FlowDebuggerController.setTouchTargetOverlayEnabled(intent.getBooleanExtra("touch_bounds", false))
+        val hasMinExtra = intent.optHasExtra("min_touch_target") || intent.optHasExtra("target_dp") || intent.optHasExtra("platform")
+        val minTarget = if (hasMinExtra) resolveMinTouchTarget(intent) else 48
+        if (hasMinExtra) {
+            FlowDebuggerController.setMinTouchTargetDp(minTarget)
         }
-        if (intent.hasExtra("layout_bounds")) {
-            FlowDebuggerController.setLayoutBoundsEnabled(intent.getBooleanExtra("layout_bounds", false))
+        if (intent.optHasExtra("touch_bounds")) {
+            val touchBoundsEnabled = try { intent.getBooleanExtra("touch_bounds", false) } catch (_: Throwable) { false }
+            FlowDebuggerController.setTouchTargetOverlayEnabled(touchBoundsEnabled, minTarget)
+        }
+        if (intent.optHasExtra("layout_bounds")) {
+            val layoutBoundsEnabled = try { intent.getBooleanExtra("layout_bounds", false) } catch (_: Throwable) { false }
+            FlowDebuggerController.setLayoutBoundsEnabled(layoutBoundsEnabled)
         }
         applyPositiveDelay(intent)
+    }
+
+    internal fun resolveMinTouchTarget(intent: Intent): Int {
+        val minTargetExtra = intent.optInt("min_touch_target", -1)
+        if (minTargetExtra > 0) return minTargetExtra
+
+        val targetDpExtra = intent.optInt("target_dp", -1)
+        if (targetDpExtra > 0) return targetDpExtra
+
+        val platform = (intent.optString("platform") ?: intent.optString("target_platform"))?.trim()?.lowercase()
+        return when (platform) {
+            "ios" -> 44
+            "desktop", "macos", "web" -> 24
+            "android" -> 48
+            else -> 48
+        }
     }
 }
 

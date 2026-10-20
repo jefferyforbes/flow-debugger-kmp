@@ -17,6 +17,7 @@ import com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView
 import com.jefferyforbes.flowdebugger.ui.FlowDebuggerOverlay
 import java.io.File
 import java.lang.ref.WeakReference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -189,6 +190,7 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
                 tag = TAG_TOUCH_TARGET_OVERLAY
                 elevation = 999f
                 translationZ = 999f
+                minTouchTargetDp = FlowDebuggerController.minTouchTargetDp.value
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -259,6 +261,16 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
             launch {
                 FlowDebuggerController.isTouchTargetOverlayEnabled.collect { isEnabled ->
                     updateViewVisibilitySafely(targetOverlay, isEnabled)
+                }
+            }
+            launch {
+                FlowDebuggerController.minTouchTargetDp.collect { threshold ->
+                    try {
+                        targetOverlay?.minTouchTargetDp = threshold
+                    } catch (e: Throwable) {
+                        if (e is CancellationException) throw e
+                        // Best effort on mock/headless environments
+                    }
                 }
             }
             launch {

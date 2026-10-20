@@ -162,10 +162,12 @@ actual object PlatformDispatcher {
         }
     }
 
-    actual fun auditLayout(): String {
+    actual fun auditLayout(): String = auditLayout(48)
+
+    actual fun auditLayout(minTouchTargetDp: Int): String {
         val activity = currentActivityRef?.get()
         return if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
-            LayoutAuditor.audit(activity)
+            LayoutAuditor.audit(activity, minTouchTargetDp)
         } else {
             """{"error": "No active activity"}"""
         }

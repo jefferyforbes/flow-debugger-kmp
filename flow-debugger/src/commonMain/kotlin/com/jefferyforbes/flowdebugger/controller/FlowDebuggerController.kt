@@ -95,6 +95,9 @@ object FlowDebuggerController {
     private val _isTouchTargetOverlayEnabled = MutableStateFlow(false)
     val isTouchTargetOverlayEnabled: StateFlow<Boolean> = _isTouchTargetOverlayEnabled.asStateFlow()
 
+    private val _minTouchTargetDp = MutableStateFlow(48)
+    val minTouchTargetDp: StateFlow<Int> = _minTouchTargetDp.asStateFlow()
+
     private val _isLayoutBoundsEnabled = MutableStateFlow(false)
     val isLayoutBoundsEnabled: StateFlow<Boolean> = _isLayoutBoundsEnabled.asStateFlow()
 
@@ -210,6 +213,7 @@ object FlowDebuggerController {
         _remainingCountdown.value = 0
         _isTouchTargetOverlayEnabled.value = false
         _isLayoutBoundsEnabled.value = false
+        _minTouchTargetDp.value = 48
         _activeScreenName.value = "Unknown"
         _lastAuditReport.value = null
         _lastError.value = null
@@ -220,7 +224,16 @@ object FlowDebuggerController {
         stepDispatchedOnLoad = false
     }
 
-    fun setTouchTargetOverlayEnabled(enabled: Boolean) {
+    fun setMinTouchTargetDp(dp: Int) {
+        if (dp > 0) {
+            _minTouchTargetDp.value = dp
+        }
+    }
+
+    fun setTouchTargetOverlayEnabled(enabled: Boolean, minTouchTargetDp: Int? = null) {
+        if (minTouchTargetDp != null && minTouchTargetDp > 0) {
+            _minTouchTargetDp.value = minTouchTargetDp
+        }
         _isTouchTargetOverlayEnabled.value = enabled
     }
 
@@ -236,8 +249,11 @@ object FlowDebuggerController {
         setLayoutBoundsEnabled(!_isLayoutBoundsEnabled.value)
     }
 
-    fun auditLayout(): String {
-        val resultJson = PlatformDispatcher.auditLayout()
+    fun auditLayout(minTouchTargetDp: Int = _minTouchTargetDp.value): String {
+        if (minTouchTargetDp > 0) {
+            _minTouchTargetDp.value = minTouchTargetDp
+        }
+        val resultJson = PlatformDispatcher.auditLayout(minTouchTargetDp)
         try {
             val parsed = json.decodeFromString<LayoutAuditReport>(resultJson)
             if (parsed.activityName.isNotBlank()) {

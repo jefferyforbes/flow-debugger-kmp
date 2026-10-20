@@ -73,7 +73,7 @@ object LayoutAuditor {
             tagStr.startsWith("TAG_LAYOUT_BOUNDS")
     }
 
-    fun audit(activity: Activity): String {
+    fun audit(activity: Activity, minTouchTargetDp: Int = 48): String {
         val decorView = activity.window.decorView as? ViewGroup
             ?: return """{"error": "DecorView is not a ViewGroup"}"""
 
@@ -89,13 +89,22 @@ object LayoutAuditor {
 
         val interactiveList = mutableListOf<TouchTargetViolation>()
         val viewList = mutableListOf<ViewInspection>()
-        val violationCount = inspectAllViews(allViews, decorView, rootLocation, density, viewList, interactiveList)
+        val violationCount = inspectAllViews(
+            allViews = allViews,
+            decorView = decorView,
+            rootLocation = rootLocation,
+            density = density,
+            viewList = viewList,
+            interactiveList = interactiveList,
+            minTouchTargetDp = minTouchTargetDp
+        )
 
         val report = LayoutAuditReport(
             activityName = resolveCleanActivityName(activity),
             density = density,
             screenWidthDp = screenWidthDp,
             screenHeightDp = screenHeightDp,
+            targetThresholdDp = minTouchTargetDp,
             touchTargetViolationsCount = violationCount,
             totalInteractiveElements = interactiveList.size,
             totalViewsInspected = viewList.size,
@@ -125,13 +134,14 @@ object LayoutAuditor {
         rootLocation: IntArray,
         density: Float,
         viewList: MutableList<ViewInspection>,
-        interactiveList: MutableList<TouchTargetViolation>
+        interactiveList: MutableList<TouchTargetViolation>,
+        minTouchTargetDp: Int = 48
     ): Int {
         var violationCount = 0
         val location = IntArray(2)
         for (v in allViews) {
-            violationCount += inspectSingleView(v, decorView, rootLocation, location, density, viewList, interactiveList)
-            violationCount += inspectViewComposeNodes(v, rootLocation, density, viewList, interactiveList)
+            violationCount += inspectSingleView(v, decorView, rootLocation, location, density, viewList, interactiveList, minTouchTargetDp)
+            violationCount += inspectViewComposeNodes(v, rootLocation, density, viewList, interactiveList, minTouchTargetDp)
         }
         return violationCount
     }
@@ -143,7 +153,8 @@ object LayoutAuditor {
         location: IntArray,
         density: Float,
         viewList: MutableList<ViewInspection>,
-        interactiveList: MutableList<TouchTargetViolation>
+        interactiveList: MutableList<TouchTargetViolation>,
+        minTouchTargetDp: Int = 48
     ): Int {
         if (view.width <= 0 || view.height <= 0) return 0
         view.getLocationInWindow(location)
@@ -182,7 +193,7 @@ object LayoutAuditor {
         if (!isInteractiveView(view) || view == decorView || view.id == android.R.id.content) {
             return 0
         }
-        val isViolation = recordInteractiveElement(entryName, className, widthDp, heightDp, interactiveList)
+        val isViolation = recordInteractiveElement(entryName, className, widthDp, heightDp, interactiveList, minTouchTargetDp)
         return if (isViolation) 1 else 0
     }
 
@@ -201,11 +212,12 @@ object LayoutAuditor {
         rootLocation: IntArray,
         density: Float,
         viewList: MutableList<ViewInspection>,
-        interactiveList: MutableList<TouchTargetViolation>
+        interactiveList: MutableList<TouchTargetViolation>,
+        minTouchTargetDp: Int = 48
     ): Int {
         var violations = 0
         for (composeNode in extractComposeNodes(view, rootLocation)) {
-            if (recordSingleComposeNode(composeNode, density, viewList, interactiveList)) {
+            if (recordSingleComposeNode(composeNode, density, viewList, interactiveList, minTouchTargetDp)) {
                 violations++
             }
         }
@@ -216,7 +228,8 @@ object LayoutAuditor {
         composeNode: ComposeNodeSnapshot,
         density: Float,
         viewList: MutableList<ViewInspection>,
-        interactiveList: MutableList<TouchTargetViolation>
+        interactiveList: MutableList<TouchTargetViolation>,
+        minTouchTargetDp: Int = 48
     ): Boolean {
         val cLeftDp = (composeNode.leftPx / density).roundToInt()
         val cTopDp = (composeNode.topPx / density).roundToInt()
@@ -249,7 +262,8 @@ object LayoutAuditor {
             className = composeNode.className,
             widthDp = touchWidthDp,
             heightDp = touchHeightDp,
-            interactiveList = interactiveList
+            interactiveList = interactiveList,
+            minTargetDp = minTouchTargetDp
         )
     }
 
@@ -321,18 +335,19 @@ object LayoutAuditor {
         className: String,
         widthDp: Int,
         heightDp: Int,
-        interactiveList: MutableList<TouchTargetViolation>
+        interactiveList: MutableList<TouchTargetViolation>,
+        minTargetDp: Int = 48
     ): Boolean {
-        val passes = widthDp >= 48 && heightDp >= 48
+        val passes = widthDp >= minTargetDp && heightDp >= minTargetDp
         val deficit = if (passes) {
             null
         } else {
             DeficitDp(
-                widthDeficit = (48 - widthDp).coerceAtLeast(0),
-                heightDeficit = (48 - heightDp).coerceAtLeast(0)
+                widthDeficit = (minTargetDp - widthDp).coerceAtLeast(0),
+                heightDeficit = (minTargetDp - heightDp).coerceAtLeast(0)
             )
         }
-        val remediation = if (passes) null else resolveSuggestedRemediation(className)
+        val remediation = if (passes) null else resolveSuggestedRemediation(className, minTargetDp)
 
         interactiveList.add(
             TouchTargetViolation(
@@ -341,6 +356,7 @@ object LayoutAuditor {
                 widthDp = widthDp,
                 heightDp = heightDp,
                 passes48dp = passes,
+                targetThresholdDp = minTargetDp,
                 deficitDp = deficit,
                 suggestedRemediation = remediation
             )
@@ -348,12 +364,12 @@ object LayoutAuditor {
         return !passes
     }
 
-    private fun resolveSuggestedRemediation(className: String): String {
+    private fun resolveSuggestedRemediation(className: String, minTargetDp: Int = 48): String {
         val isCompose = className.startsWith("ComposeSemanticsNode") || className.contains("Compose")
         return if (isCompose) {
-            "Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)"
+            "Modifier.defaultMinSize(minWidth = ${minTargetDp}.dp, minHeight = ${minTargetDp}.dp)"
         } else {
-            "android:minWidth=\"48dp\" android:minHeight=\"48dp\""
+            "android:minWidth=\"${minTargetDp}dp\" android:minHeight=\"${minTargetDp}dp\""
         }
     }
 
