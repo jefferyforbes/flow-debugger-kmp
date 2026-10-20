@@ -12,6 +12,7 @@ data class LayoutAuditReport(
     @SerialName("density") val density: Float,
     @SerialName("screen_width_dp") val screenWidthDp: Int,
     @SerialName("screen_height_dp") val screenHeightDp: Int,
+    @SerialName("target_threshold_dp") val targetThresholdDp: Int = 48,
     @SerialName("touch_target_violations_count") val touchTargetViolationsCount: Int,
     @SerialName("total_interactive_elements") val totalInteractiveElements: Int,
     @SerialName("total_views_inspected") val totalViewsInspected: Int,

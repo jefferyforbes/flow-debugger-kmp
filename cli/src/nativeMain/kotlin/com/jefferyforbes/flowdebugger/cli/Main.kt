@@ -187,12 +187,13 @@ private fun clearStaleAuditArtifacts(pkg: String, device: String?) {
     runAdb(listOf("shell", "rm", "-f", "/sdcard/Android/data/$pkg/files/layout_audit.json", "/data/local/tmp/layout_audit.json"), device)
 }
 
-private fun triggerAudit(pkg: String, device: String? = null) {
+private fun triggerAudit(pkg: String, device: String? = null, minTouchTargetDp: Int = 48) {
     clearStaleAuditArtifacts(pkg, device)
-    runAdb(
-        listOf("shell", "am", "broadcast", "-a", "${ACTION_PREFIX}AUDIT_LAYOUT", "-p", pkg),
-        device
-    )
+    val args = mutableListOf("shell", "am", "broadcast", "-a", "${ACTION_PREFIX}AUDIT_LAYOUT", "-p", pkg)
+    if (minTouchTargetDp != 48) {
+        args.addAll(listOf("--ei", "min_touch_target", minTouchTargetDp.toString()))
+    }
+    runAdb(args, device)
 }
 
 private fun pullAuditJsonOnce(pkg: String, device: String? = null): String? {
@@ -239,11 +240,12 @@ private fun cmdAudit(
     explicitPackage: String?,
     asJson: Boolean,
     outputPath: String?,
-    assertTouch: Boolean
+    assertTouch: Boolean,
+    minTouchTargetDp: Int = 48
 ): Int {
     val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
 
-    triggerAudit(pkg, device)
+    triggerAudit(pkg, device, minTouchTargetDp)
     val rawJson = pollAuditJson(pkg, device)
     if (rawJson.isNullOrBlank()) {
         printError("[-] Error: Failed to retrieve layout audit JSON from device.")
@@ -289,28 +291,29 @@ private fun printHumanAuditReport(obj: JsonObject) {
     val screenHeight = obj.intField("screen_height_dp", 0)
     val totalViews = obj.intField("total_views_inspected", 0)
     val totalInteractive = obj.intField("total_interactive_elements", 0)
+    val targetThreshold = obj.intField("target_threshold_dp", 48)
     val violations = obj.intField("touch_target_violations_count", 0)
 
     println("================================================================================")
     println(" SCREEN LAYOUT AUDIT: $activity")
     println("================================================================================")
-    println("Density: ${density}x | Screen: ${screenWidth}x${screenHeight} dp")
+    println("Density: ${density}x | Screen: ${screenWidth}x${screenHeight} dp | Target: ${targetThreshold}x${targetThreshold} dp")
     println("Total Views Inspected:       $totalViews")
     println("Interactive Elements Found:  $totalInteractive")
     val statusColor = if (violations == 0) "\u001B[92m" else "\u001B[91m"
-    println("Touch Target (<48dp) Issues: $statusColor$violations\u001B[0m")
+    println("Touch Target (<${targetThreshold}dp) Issues: $statusColor$violations\u001B[0m")
     println("--------------------------------------------------------------------------------")
 
     if (violations > 0) {
-        printAuditViolationsList(obj)
+        printAuditViolationsList(obj, targetThreshold)
     } else {
-        println("All interactive components satisfy the 48x48dp minimum touch target boundary!")
+        println("All interactive components satisfy the ${targetThreshold}x${targetThreshold}dp minimum touch target boundary!")
         println("--------------------------------------------------------------------------------")
     }
 }
 
-private fun printAuditViolationsList(obj: JsonObject) {
-    println("VIOLATING TOUCH TARGETS (<48dp):")
+private fun printAuditViolationsList(obj: JsonObject, targetThreshold: Int = 48) {
+    println("VIOLATING TOUCH TARGETS (<${targetThreshold}dp):")
     val elements = obj["interactive_elements"]?.jsonArray
     elements?.forEach { item ->
         printSingleViolationElement(item.jsonObject)
@@ -353,7 +356,8 @@ private fun cmdOverlay(
     device: String?,
     explicitPackage: String?,
     state: String,
-    type: String
+    type: String,
+    minTouchTargetDp: Int = 48
 ): Int {
     val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
 
@@ -366,7 +370,12 @@ private fun cmdOverlay(
     }
 
     if (normalizedType in listOf("touch", "all")) {
-        cmdBroadcast("TOUCH_BOUNDS_$stateUpper", device, pkg)
+        val extraArgs = if (minTouchTargetDp != 48) {
+            listOf("--ei", "min_touch_target", minTouchTargetDp.toString())
+        } else {
+            emptyList()
+        }
+        cmdBroadcast("TOUCH_BOUNDS_$stateUpper", device, pkg, extraArgs)
     }
 
     println("[+] Overlay '$normalizedType' set to '$normalizedState' for $pkg.")
@@ -656,11 +665,15 @@ private fun printUsage() {
         Audit Options:
           --json                  Print raw JSON output
           -o, --output <path>     Save JSON report to file
-          --assert-touch          Exit with code 1 if <48dp violations exist
+          --assert-touch          Exit with code 1 if touch target violations exist
+          --min-touch-target <dp> Minimum touch target threshold in dp (default: 48)
+          -P, --platform <name>   Platform preset: 'android' (48dp), 'ios' (44dp), 'desktop'/'web' (24dp)
 
         Overlay Options:
           state                   'on' or 'off'
           -t, --type <type>       'bounds', 'touch', or 'all' (default: all)
+          --min-touch-target <dp> Minimum touch target threshold in dp for touch overlay
+          -P, --platform <name>   Platform preset for touch overlay (android, ios, desktop)
 
         Capture Options:
           -o, --output <path>     Output PNG path (default: screen_layout_audit.png)
@@ -681,9 +694,43 @@ private fun dispatchAuditCommand(device: String?, targetPackage: String?, comman
         printError("[-] Error: ${outputRes.second}")
         return 1
     }
+
+    val minTouchTargetRes = extractOptionFlagValue(commandArgs, "--target-dp", "--min-touch-target", "Missing minimum touch target dp value")
+    if (minTouchTargetRes.second != null) {
+        printError("[-] Error: ${minTouchTargetRes.second}")
+        return 1
+    }
+
+    val platformRes = extractOptionFlagValue(commandArgs, "-P", "--platform", "Missing platform name")
+    if (platformRes.second != null) {
+        printError("[-] Error: ${platformRes.second}")
+        return 1
+    }
+
+    var minTouchTarget = 48
+    if (minTouchTargetRes.first != null) {
+        val parsed = minTouchTargetRes.first?.toIntOrNull()
+        if (parsed == null || parsed <= 0) {
+            printError("[-] Error: Invalid minimum touch target dp '${minTouchTargetRes.first}'. Must be a positive integer.")
+            return 1
+        }
+        minTouchTarget = parsed
+    } else if (platformRes.first != null) {
+        val p = platformRes.first!!.trim().lowercase()
+        minTouchTarget = when (p) {
+            "ios" -> 44
+            "desktop", "macos", "web" -> 24
+            "android" -> 48
+            else -> {
+                printError("[-] Error: Unknown platform '$p'. Valid platforms are: android (48dp), ios (44dp), desktop/web (24dp).")
+                return 1
+            }
+        }
+    }
+
     val asJson = commandArgs.contains("--json")
     val assertTouch = commandArgs.contains("--assert-touch")
-    return cmdAudit(device, targetPackage, asJson, outputRes.first, assertTouch)
+    return cmdAudit(device, targetPackage, asJson, outputRes.first, assertTouch, minTouchTarget)
 }
 
 private fun dispatchOverlayCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
@@ -693,7 +740,7 @@ private fun dispatchOverlayCommand(device: String?, targetPackage: String?, comm
         return 1
     }
     val type = (typeRes.first ?: "all").lowercase()
-    val state = extractFirstPositionalArg(commandArgs, setOf("-t", "--type"))?.lowercase() ?: "on"
+    val state = extractFirstPositionalArg(commandArgs, setOf("-t", "--type", "--min-touch-target", "--target-dp", "-P", "--platform"))?.lowercase() ?: "on"
 
     if (state !in listOf("on", "off")) {
         printError("[-] Error: Invalid overlay state '$state'. Expected 'on' or 'off'.")
@@ -703,7 +750,31 @@ private fun dispatchOverlayCommand(device: String?, targetPackage: String?, comm
         printError("[-] Error: Invalid overlay type '$type'. Expected 'bounds', 'touch', or 'all'.")
         return 1
     }
-    return cmdOverlay(device, targetPackage, state, type)
+
+    val minTouchTargetRes = extractOptionFlagValue(commandArgs, "--target-dp", "--min-touch-target", "Missing minimum touch target dp value")
+    if (minTouchTargetRes.second != null) {
+        printError("[-] Error: ${minTouchTargetRes.second}")
+        return 1
+    }
+    val platformRes = extractOptionFlagValue(commandArgs, "-P", "--platform", "Missing platform name")
+    if (platformRes.second != null) {
+        printError("[-] Error: ${platformRes.second}")
+        return 1
+    }
+
+    var minTouchTarget = 48
+    if (minTouchTargetRes.first != null) {
+        val parsed = minTouchTargetRes.first?.toIntOrNull()
+        if (parsed != null && parsed > 0) minTouchTarget = parsed
+    } else if (platformRes.first != null) {
+        minTouchTarget = when (platformRes.first!!.trim().lowercase()) {
+            "ios" -> 44
+            "desktop", "macos", "web" -> 24
+            else -> 48
+        }
+    }
+
+    return cmdOverlay(device, targetPackage, state, type, minTouchTarget)
 }
 
 private fun dispatchCaptureCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {

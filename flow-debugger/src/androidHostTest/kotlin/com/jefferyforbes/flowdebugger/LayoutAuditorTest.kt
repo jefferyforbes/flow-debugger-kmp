@@ -1415,5 +1415,127 @@ class LayoutAuditorTest {
             assertThat(extracted[keyName]).isEqualTo("handler_$keyName")
         }
     }
+
+    @Test
+    fun `audit with custom minTouchTargetDp evaluates elements against specified threshold`() {
+        val tempDir = Files.createTempDirectory("layout_audit_threshold_test").toFile()
+        try {
+            val activity = mockk<Activity>()
+            val window = mockk<Window>()
+            val decorView = mockk<ViewGroup>()
+            val resources = mockk<Resources>()
+            val displayMetrics = DisplayMetrics().apply {
+                density = 2f
+                widthPixels = 720
+                heightPixels = 1280
+            }
+
+            every { activity.window } returns window
+            every { window.decorView } returns decorView
+            every { activity.resources } returns resources
+            every { activity.filesDir } returns tempDir
+            every { activity.getExternalFilesDir(null) } returns null
+            every { resources.displayMetrics } returns displayMetrics
+            every { decorView.isShown } returns true
+            every { decorView.tag } returns null
+            every { decorView.getLocationInWindow(any()) } answers {
+                val arr = firstArg<IntArray>()
+                arr[0] = 0
+                arr[1] = 0
+            }
+
+            // Subview 1: 44dp x 44dp control (88px x 88px)
+            val iosButton = mockk<View>()
+            every { iosButton.isShown } returns true
+            every { iosButton.tag } returns null
+            every { iosButton.id } returns 101
+            every { iosButton.isClickable } returns true
+            every { iosButton.isLongClickable } returns false
+            every { iosButton.isFocusable } returns false
+            every { iosButton.hasOnClickListeners() } returns false
+            every { iosButton.width } returns 88
+            every { iosButton.height } returns 88
+            every { iosButton.paddingLeft } returns 0
+            every { iosButton.paddingTop } returns 0
+            every { iosButton.paddingRight } returns 0
+            every { iosButton.paddingBottom } returns 0
+            every { iosButton.layoutParams } returns null
+            every { iosButton.resources } returns resources
+            every { resources.getResourceEntryName(101) } returns "btn_ios_compact"
+            every { iosButton.getLocationInWindow(any()) } answers {
+                val arr = firstArg<IntArray>()
+                arr[0] = 20
+                arr[1] = 40
+            }
+
+            every { decorView.childCount } returns 1
+            every { decorView.getChildAt(0) } returns iosButton
+            every { decorView.id } returns -1
+            every { decorView.width } returns 720
+            every { decorView.height } returns 1280
+            every { decorView.isClickable } returns false
+            every { decorView.isLongClickable } returns false
+            every { decorView.isFocusable } returns false
+            every { decorView.hasOnClickListeners() } returns false
+            every { decorView.paddingLeft } returns 0
+            every { decorView.paddingTop } returns 0
+            every { decorView.paddingRight } returns 0
+            every { decorView.paddingBottom } returns 0
+            every { decorView.layoutParams } returns null
+
+            // 1. Audit under default 48dp threshold -> fails (44dp < 48dp)
+            val jsonDefault = JSONObject(LayoutAuditor.audit(activity, minTouchTargetDp = 48))
+            assertThat(jsonDefault.getInt("target_threshold_dp")).isEqualTo(48)
+            assertThat(jsonDefault.getInt("touch_target_violations_count")).isEqualTo(1)
+            val defaultItem = jsonDefault.getJSONArray("interactive_elements").getJSONObject(0)
+            assertThat(defaultItem.getBoolean("passes_48dp")).isFalse()
+            assertThat(defaultItem.getInt("target_threshold_dp")).isEqualTo(48)
+            assertThat(defaultItem.getJSONObject("deficit_dp").getInt("width_deficit")).isEqualTo(4)
+
+            // 2. Audit under iOS 44dp threshold -> passes! (44dp >= 44dp)
+            val jsonIos = JSONObject(LayoutAuditor.audit(activity, minTouchTargetDp = 44))
+            assertThat(jsonIos.getInt("target_threshold_dp")).isEqualTo(44)
+            assertThat(jsonIos.getInt("touch_target_violations_count")).isEqualTo(0)
+            val iosItem = jsonIos.getJSONArray("interactive_elements").getJSONObject(0)
+            assertThat(iosItem.getBoolean("passes_48dp")).isTrue()
+            assertThat(iosItem.getInt("target_threshold_dp")).isEqualTo(44)
+            assertThat(iosItem.isNull("deficit_dp")).isTrue()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `TouchTargetOverlayView minTouchTargetDp property dynamically controls violation boundary`() {
+        val context = mockk<Context>(relaxed = true)
+        val activity = mockk<Activity>(relaxed = true)
+        val window = mockk<Window>(relaxed = true)
+        val decorView = mockk<ViewGroup>(relaxed = true)
+        val resources = mockk<Resources>(relaxed = true)
+        val displayMetrics = DisplayMetrics().apply {
+            density = 1f
+            widthPixels = 720
+            heightPixels = 1280
+        }
+
+        every { context.resources } returns resources
+        every { activity.resources } returns resources
+        every { resources.displayMetrics } returns displayMetrics
+        every { activity.window } returns window
+        every { window.decorView } returns decorView
+
+        val overlay = TouchTargetOverlayView(context, activity)
+        assertThat(overlay.minTouchTargetDp).isEqualTo(48)
+
+        overlay.minTouchTargetDp = 44
+        assertThat(overlay.minTouchTargetDp).isEqualTo(44)
+
+        overlay.minTouchTargetDp = 24
+        assertThat(overlay.minTouchTargetDp).isEqualTo(24)
+
+        // Negative or zero values ignored
+        overlay.minTouchTargetDp = -5
+        assertThat(overlay.minTouchTargetDp).isEqualTo(24)
+    }
 }
 

@@ -13,6 +13,7 @@ data class TouchTargetViolation(
     @SerialName("width_dp") val widthDp: Int,
     @SerialName("height_dp") val heightDp: Int,
     @SerialName("passes_48dp") val passes48dp: Boolean,
+    @SerialName("target_threshold_dp") val targetThresholdDp: Int = 48,
     @SerialName("deficit_dp") val deficitDp: DeficitDp? = null,
     @SerialName("suggested_remediation") val suggestedRemediation: String? = null
 )

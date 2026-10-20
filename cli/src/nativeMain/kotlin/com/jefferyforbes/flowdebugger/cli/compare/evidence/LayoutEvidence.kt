@@ -23,7 +23,14 @@ object LayoutEvidence {
      * Returns the touch-target violation count, or null when the audit could not run.
      * With [assertTouch], a non-zero count is reported as a failure by the caller.
      */
-    fun capture(outputDir: String, mode: String, index: Int, packageName: String?, device: String?): Int? {
+    fun capture(
+        outputDir: String,
+        mode: String,
+        index: Int,
+        packageName: String?,
+        device: String?,
+        minTouchTargetDp: Int = 48
+    ): Int? {
         val adb = Adb(device)
         val pkg = packageName?.takeIf { it.isNotBlank() } ?: resolveActivePackage(adb) ?: return null
 
@@ -31,7 +38,11 @@ object LayoutEvidence {
         adb.run("shell", "run-as", pkg, "rm", "-f", "files/layout_audit.json")
         adb.run("shell", "rm", "-f", "/sdcard/Android/data/$pkg/files/layout_audit.json", "/data/local/tmp/layout_audit.json")
 
-        adb.run("shell", "am", "broadcast", "-a", AUDIT_ACTION, "-p", pkg)
+        val broadcastArgs = mutableListOf("shell", "am", "broadcast", "-a", AUDIT_ACTION, "-p", pkg)
+        if (minTouchTargetDp != 48) {
+            broadcastArgs.addAll(listOf("--ei", "min_touch_target", minTouchTargetDp.toString()))
+        }
+        adb.run(*broadcastArgs.toTypedArray())
 
         var payload: String? = null
         repeat(20) {

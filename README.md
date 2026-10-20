@@ -66,7 +66,7 @@ Modern mobile teams and autonomous AI agents face two pervasive workflow bottlen
 * **Standalone Native Host CLI (`tools/flow_debugger`)**: High-performance Kotlin/Native binary compiled ahead-of-time for macOS (ARM64/x64), Linux (ARM64/x64), and Windows, providing sub-15ms startup and zero-dependency execution.
 * **Headless CI Assertion Gate**: Run `./tools/flow_debugger audit --assert-touch` in CI pipelines to automatically fail builds with exit code 1 if $<48\times 48\text{dp}$ touch target violations exist on the active screen.
 * **Automated Screen Capture**: `./tools/flow_debugger capture -o screen.png` automatically turns on overlays, captures an annotated screenshot, and cleanly reverts the overlay state.
-* **Companion Agent Skill**: Pre-integrated with the Antigravity Agent Skill `android-layout-auditor` for autonomous agent visual regression testing and mobile UI navigation.
+* **Companion Agent Skill**: Pre-integrated with the Antigravity Agent Skill `flow-debugger` for autonomous agent visual regression testing, $48\times 48\text{dp}$ touch target gating, and mobile UI journey playback.
 
 ---
 
@@ -210,7 +210,7 @@ The repository includes high-performance compiled Kotlin/Native CLI binaries (`t
 
 | Command | Syntax | Description |
 |---|---|---|
-| **Audit Layout** | `audit [--json] [-o <path>] [--assert-touch]` | Run full layout & $48\times 48\text{dp}$ touch target audit on the active screen |
+| **Audit Layout** | `audit [--json] [-o <path>] [--assert-touch] [--min-touch-target <dp>] [-P, --platform <name>]` | Run full layout & touch target audit on the active screen (Android 48dp, iOS 44dp, Desktop 24dp) |
 | **Set Overlays** | `overlay <on\|off> [-t <bounds\|touch\|all>]` | Programmatically toggle visual bounding box and touch target overlays |
 | **Capture Screen** | `capture [-o <path>] [--keep-overlays]` | Auto-enable overlays, capture annotated PNG screenshot, and revert overlays |
 | **Flow Status** | `status [--json]` | Query flow debugger status and active journey state |
@@ -231,15 +231,19 @@ The repository includes high-performance compiled Kotlin/Native CLI binaries (`t
 # 1. Run full screen layout & 48dp touch audit (formatted human summary)
 ./tools/flow_debugger audit
 
-# 2. Programmatic assertion in agent loops (exits with code 1 if <48dp violations exist)
+# 2. Programmatic assertion in agent loops (exits with code 1 if violations exist)
 ./tools/flow_debugger audit --assert-touch
 
-# 3. Export structured JSON audit report
+# 3. Platform-specific threshold assertions (e.g. Apple HIG 44pt or Desktop 24dp)
+./tools/flow_debugger audit --platform ios --assert-touch
+./tools/flow_debugger audit --min-touch-target 44 --assert-touch
+
+# 4. Export structured JSON audit report
 ./tools/flow_debugger audit --json -o /tmp/layout_report.json
 
-# 4. Toggle visual overlay states directly from the command line
+# 5. Toggle visual overlay states directly from the command line (with optional custom threshold)
 ./tools/flow_debugger overlay on -t bounds
-./tools/flow_debugger overlay on -t touch
+./tools/flow_debugger overlay on -t touch --min-touch-target 44
 ./tools/flow_debugger overlay off
 
 # 5. Capture annotated layout bounding box screenshot (auto-enables overlays, captures, reverts)

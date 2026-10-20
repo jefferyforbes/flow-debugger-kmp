@@ -19,6 +19,7 @@ internal object CompareCommand {
         var serial: String? = deviceFromGlobal
         var skipRecord = false
         var assertTouch = false
+        var minTouchTarget = 48
 
         var i = 0
         while (i < args.size) {
@@ -39,6 +40,20 @@ internal object CompareCommand {
                     assertTouch = true
                     i++
                 }
+                "--min-touch-target", "--target-dp" -> {
+                    val parsed = args.getOrNull(i + 1)?.toIntOrNull()
+                    if (parsed != null && parsed > 0) minTouchTarget = parsed
+                    i += 2
+                }
+                "-P", "--platform" -> {
+                    val p = args.getOrNull(i + 1)?.trim()?.lowercase()
+                    minTouchTarget = when (p) {
+                        "ios" -> 44
+                        "desktop", "macos", "web" -> 24
+                        else -> 48
+                    }
+                    i += 2
+                }
                 else -> {
                     if (!arg.startsWith("-") && sub == null && arg in VALID_SUBCOMMANDS) {
                         sub = arg
@@ -53,7 +68,7 @@ internal object CompareCommand {
             printUsage()
             return 1
         }
-        return executeStages(sub, config, serial, skipRecord, assertTouch)
+        return executeStages(sub, config, serial, skipRecord, assertTouch, minTouchTarget)
     }
 
     fun printUsage() {
@@ -71,6 +86,8 @@ internal object CompareCommand {
               -s, --serial <serial>  Target ADB device serial (overrides global / spec serial)
               --skip-record          Skip ADB recording in 'all' stage (use existing frames)
               --assert-touch         Fail immediately if touch target violations occur
+              --min-touch-target <dp> Minimum touch target threshold in dp (default: 48)
+              -P, --platform <name>  Platform preset: 'android' (48dp), 'ios' (44dp), 'desktop'/'web' (24dp)
               -h, --help             Display this help message
         """.trimIndent())
     }
@@ -80,11 +97,12 @@ internal object CompareCommand {
         config: String,
         serial: String?,
         skipRecord: Boolean,
-        assertTouch: Boolean
+        assertTouch: Boolean,
+        minTouchTargetDp: Int = 48
     ): Int {
         return try {
             val spec = CompareSpec.load(config, serial)
-            runSelectedStages(sub, spec, skipRecord, assertTouch)
+            runSelectedStages(sub, spec, skipRecord, assertTouch, minTouchTargetDp)
             println("[SUCCESS] Pipeline step complete.")
             0
         } catch (e: Exception) {
@@ -97,10 +115,11 @@ internal object CompareCommand {
         sub: String,
         spec: CompareSpec,
         skipRecord: Boolean,
-        assertTouch: Boolean
+        assertTouch: Boolean,
+        minTouchTargetDp: Int = 48
     ) {
         if (sub == "record" || (sub == "all" && !skipRecord)) {
-            JourneyRecorder.run(spec, listOf("baseline", "refreshed"), assertTouch)
+            JourneyRecorder.run(spec, listOf("baseline", "refreshed"), assertTouch, minTouchTargetDp)
         }
         if (sub == "render" || sub == "all") {
             RenderStage.run(spec)
