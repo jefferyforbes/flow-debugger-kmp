@@ -9,12 +9,14 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.Window
+import android.view.WindowManager
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.inspector.LayoutBoundsOverlayView
 import com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView
+import com.jefferyforbes.flowdebugger.model.FlowDefinition
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.StepType
 import com.jefferyforbes.flowdebugger.ui.lifecycle.FlowDebuggerLifecycleCallbacks
@@ -87,6 +89,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         every { activity.isFinishing } returns isFinishing
         every { activity.isDestroyed } returns isDestroyed
         every { activity.packageName } returns "com.example.host"
+        every { activity.runOnUiThread(any()) } answers { (firstArg() as Runnable).run() }
         return activity
     }
 
@@ -391,5 +394,89 @@ class FlowDebuggerLifecycleCallbacksTest {
         callbacks.onActivityPaused(instance1)
         testDispatcher.scheduler.advanceUntilIdle()
         verify(exactly = 0) { dispatcher2.unregisterOnBackInvokedCallback(any()) }
+    }
+
+    @Test
+    fun `resuming activity while FlowDebugger is engaged adds keep screen on flags and sets decorView keepScreenOn`() {
+        val activity = createMockActivity()
+        val window = activity.window
+        val decorView = window.decorView
+
+        FlowDebuggerController.open()
+        assertThat(FlowDebuggerController.isEngaged.value).isTrue()
+
+        val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
+        callbacks.onActivityResumed(activity)
+
+        verify { window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        verify { decorView.keepScreenOn = true }
+        assertThat(PlatformDispatcher.isKeepScreenOn).isTrue()
+    }
+
+    @Test
+    fun `disengaging FlowDebugger clears keep screen on flags if host did not have them originally`() {
+        val activity = createMockActivity()
+        val window = activity.window
+        val decorView = window.decorView
+
+        val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
+        callbacks.onActivityResumed(activity)
+
+        FlowDebuggerController.open()
+        verify { window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        verify { decorView.keepScreenOn = true }
+        assertThat(PlatformDispatcher.isKeepScreenOn).isTrue()
+
+        FlowDebuggerController.close()
+        verify { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        verify { decorView.keepScreenOn = false }
+        assertThat(PlatformDispatcher.isKeepScreenOn).isFalse()
+    }
+
+    @Test
+    fun `disengaging FlowDebugger preserves FLAG_KEEP_SCREEN_ON if host activity already had it`() {
+        val activity = createMockActivity()
+        val window = activity.window
+        val decorView = window.decorView
+        val layoutParams = WindowManager.LayoutParams().apply {
+            flags = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        }
+        every { window.attributes } returns layoutParams
+
+        val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
+        callbacks.onActivityResumed(activity)
+
+        FlowDebuggerController.open()
+        verify { window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+
+        FlowDebuggerController.close()
+        // clearFlags must NOT be called because host already owned the flag
+        verify(exactly = 0) { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        verify { decorView.keepScreenOn = false }
+        assertThat(PlatformDispatcher.isKeepScreenOn).isFalse()
+    }
+
+    @Test
+    fun `new activity resumed during engaged playback automatically inherits keepScreenOn`() {
+        val instance1 = createTypedMockActivity<TestActivityA>()
+        val instance2 = createTypedMockActivity<TestActivityB>()
+        val window1 = instance1.window
+        val window2 = instance2.window
+        val decorView2 = window2.decorView
+        val step = FlowStep(name = "Step", type = StepType.ROUTE, target = "screen")
+        val preset = FlowDefinition(id = "preset", name = "Preset", steps = listOf(step))
+        FlowDebuggerController.loadPreset(preset, autoExecuteFirstStep = false)
+
+        val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
+        callbacks.onActivityResumed(instance1)
+
+        FlowDebuggerController.play()
+        assertThat(FlowDebuggerController.isEngaged.value).isTrue()
+        verify { window1.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+
+        // Journey step transitions to Activity B
+        callbacks.onActivityResumed(instance2)
+        verify { window2.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        verify { decorView2.keepScreenOn = true }
     }
 }

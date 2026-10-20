@@ -566,6 +566,7 @@ private fun printParsedStatusFields(root: JsonObject) {
     println("Active Screen:          ${root.strField("activeScreen", "unknown")}")
     println("Drawer Open:            ${root.strField("isOpen", "unknown")}")
     println("Playback State:         ${root.strField("playbackState", "unknown")}")
+    println("Keep Screen Awake:      ${root.strField("isKeepScreenOn", "false")}")
     println("Active Preset:          $presetName ($presetId)")
     println("Current Step:           $stepLabel")
     println("Delay Interval:         ${root.intField("delaySeconds", 3)}s")

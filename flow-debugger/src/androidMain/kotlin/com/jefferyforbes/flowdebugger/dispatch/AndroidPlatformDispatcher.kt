@@ -3,7 +3,10 @@ package com.jefferyforbes.flowdebugger.dispatch
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.os.Looper
 import android.util.Log
+import android.view.Window
+import android.view.WindowManager
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
 import com.jefferyforbes.flowdebugger.model.FlowStep
@@ -25,23 +28,83 @@ actual object PlatformDispatcher {
     var isKeepScreenOn: Boolean = false
         internal set
 
+    private val hostKeepScreenOnFlags = mutableMapOf<Int, Boolean>()
+
     fun attachActivity(activity: Activity) {
         currentActivityRef = WeakReference(activity)
+        if (FlowDebuggerController.isEngaged.value) {
+            applyKeepScreenOnToActivity(activity, true)
+        }
     }
 
     fun detachActivity(activity: Activity) {
         if (currentActivityRef?.get() === activity) {
             currentActivityRef = null
         }
+        hostKeepScreenOnFlags.remove(System.identityHashCode(activity))
     }
 
     internal fun clearActivityForTesting() {
         currentActivityRef = null
         isKeepScreenOn = false
+        hostKeepScreenOnFlags.clear()
     }
 
     actual fun setKeepScreenOn(enabled: Boolean) {
         isKeepScreenOn = enabled
+        val activity = currentActivityRef?.get() ?: return
+        applyKeepScreenOnToActivity(activity, enabled)
+    }
+
+    private fun applyKeepScreenOnToActivity(activity: Activity, enabled: Boolean) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val key = System.identityHashCode(activity)
+
+        runOnActivityUiThread(activity) {
+            val window = runCatching { activity.window }.getOrNull() ?: return@runOnActivityUiThread
+            if (enabled) {
+                enableKeepScreenOn(window, key)
+            } else {
+                disableKeepScreenOn(window, key)
+            }
+        }
+    }
+
+    private fun enableKeepScreenOn(window: Window, key: Int) {
+        if (!hostKeepScreenOnFlags.containsKey(key)) {
+            val currentFlags = runCatching { window.attributes?.flags ?: 0 }.getOrDefault(0)
+            val hostAlreadyHadFlag = (currentFlags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
+            hostKeepScreenOnFlags[key] = hostAlreadyHadFlag
+        }
+        runCatching { window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        runCatching { window.decorView.keepScreenOn = true }
+    }
+
+    private fun disableKeepScreenOn(window: Window, key: Int) {
+        runCatching { window.decorView.keepScreenOn = false }
+        val hostHadFlag = hostKeepScreenOnFlags[key] ?: false
+        if (!hostHadFlag) {
+            runCatching { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        }
+    }
+
+    private fun runOnActivityUiThread(activity: Activity, action: () -> Unit) {
+        if (isHeadlessOrMainThread()) {
+            runCatching(action)
+        } else {
+            try {
+                activity.runOnUiThread(action)
+            } catch (_: Throwable) {
+                runCatching(action)
+            }
+        }
+    }
+
+    private fun isHeadlessOrMainThread(): Boolean = try {
+        val mainLooper = Looper.getMainLooper()
+        mainLooper == null || Looper.myLooper() == mainLooper
+    } catch (_: Throwable) {
+        true
     }
 
     actual fun dispatchStep(step: FlowStep) {
