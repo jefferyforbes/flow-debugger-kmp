@@ -521,5 +521,10 @@ class FlowDebuggerBroadcastReceiverTest {
         assertThat(statusJson).contains("\"playbackState\":")
         assertThat(statusJson).contains("\"activePreset\":")
         assertThat(statusJson).contains("\"delaySeconds\":")
+        assertThat(statusJson).contains("\"isKeepScreenOn\":false")
+
+        FlowDebuggerController.open()
+        val engagedStatusJson = FlowDebuggerBroadcastReceiver.buildStatusJson()
+        assertThat(engagedStatusJson).contains("\"isKeepScreenOn\":true")
     }
 }

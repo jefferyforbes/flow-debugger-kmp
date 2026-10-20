@@ -117,7 +117,8 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
             val touchBoundsOverlay: Boolean,
             val layoutBoundsOverlay: Boolean,
             val lastAuditViolations: Int,
-            val lastError: String?
+            val lastError: String?,
+            val isKeepScreenOn: Boolean = false
         )
 
         internal fun buildStatusJson(): String {
@@ -137,7 +138,8 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
                 touchBoundsOverlay = FlowDebuggerController.isTouchTargetOverlayEnabled.value,
                 layoutBoundsOverlay = FlowDebuggerController.isLayoutBoundsEnabled.value,
                 lastAuditViolations = violations,
-                lastError = FlowDebuggerController.lastError.value
+                lastError = FlowDebuggerController.lastError.value,
+                isKeepScreenOn = FlowDebuggerController.isEngaged.value
             )
             return statusJsonEncoder.encodeToString(StatusPayload.serializer(), payload)
         }
