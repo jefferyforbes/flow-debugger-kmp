@@ -8,6 +8,10 @@ package com.jefferyforbes.flowdebugger.cli
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.allocArray
+import com.jefferyforbes.flowdebugger.cli.capture.CaptureAnnotationRenderer
+import com.jefferyforbes.flowdebugger.cli.capture.CaptureAnnotationResolver
+import com.jefferyforbes.flowdebugger.cli.capture.CaptureAnnotationSpec
+import com.jefferyforbes.flowdebugger.cli.capture.CaptureCommandOptions
 import com.jefferyforbes.flowdebugger.cli.compare.CompareCommand
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.toKString
@@ -408,38 +412,78 @@ private fun restoreOverlayStates(pkg: String, device: String?, priorStates: Pair
 private fun cmdCapture(
     device: String?,
     explicitPackage: String?,
-    outputPath: String,
-    keepOverlays: Boolean
+    options: CaptureCommandOptions
 ): Int {
     val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
-    val priorStates = if (!keepOverlays) queryOverlayStates(pkg, device) else null
+    val priorStates = if (!options.keepOverlays) queryOverlayStates(pkg, device) else null
 
-    cmdBroadcast("LAYOUT_BOUNDS_ON", device, pkg)
-    cmdBroadcast("TOUCH_BOUNDS_ON", device, pkg)
-    sleepMs(350)
+    applyRequestedCaptureOverlays(pkg, device, options)
 
     val tempDevicePath = "/sdcard/flow_debugger_capture.png"
     val status = try {
         val (capCode, capOut) = runAdb(listOf("shell", "screencap", "-p", tempDevicePath), device)
         val pullResult = if (capCode == 0) {
-            runAdb(listOf("pull", tempDevicePath, outputPath), device)
+            runAdb(listOf("pull", tempDevicePath, options.outputPath), device)
         } else {
             Pair(capCode, capOut)
         }
         runAdb(listOf("shell", "rm", "-f", tempDevicePath), device)
         if (pullResult.first == 0) {
-            println("[+] Annotated layout screenshot captured: $outputPath")
-            0
+            finalizeCapturedScreenshot(pkg, device, options)
         } else {
             printError("[-] Error capturing screenshot (status: ${pullResult.first})")
             1
         }
     } finally {
-        if (!keepOverlays) {
+        if (!options.keepOverlays) {
             restoreOverlayStates(pkg, device, priorStates)
         }
     }
     return status
+}
+
+private fun applyRequestedCaptureOverlays(
+    pkg: String,
+    device: String?,
+    options: CaptureCommandOptions
+) {
+    cmdBroadcast(if (options.enableBoundsOverlay) "LAYOUT_BOUNDS_ON" else "LAYOUT_BOUNDS_OFF", device, pkg)
+    cmdBroadcast(if (options.enableTouchOverlay) "TOUCH_BOUNDS_ON" else "TOUCH_BOUNDS_OFF", device, pkg)
+    sleepMs(350)
+}
+
+private fun finalizeCapturedScreenshot(
+    pkg: String,
+    device: String?,
+    options: CaptureCommandOptions
+): Int {
+    if (options.annotationSpec.hasAnnotations()) {
+        val resolvedSpec = resolveAnnotationSpecAgainstDevice(pkg, device, options.annotationSpec)
+        if (!CaptureAnnotationRenderer.renderOntoImage(options.outputPath, resolvedSpec)) {
+            printError("[-] Error rendering custom annotations onto ${options.outputPath}")
+            return 1
+        }
+    }
+    println("[+] Annotated layout screenshot captured: ${options.outputPath}")
+    return 0
+}
+
+private fun resolveAnnotationSpecAgainstDevice(
+    pkg: String,
+    device: String?,
+    spec: CaptureAnnotationSpec
+): CaptureAnnotationSpec {
+    val needsTargetLookup = spec.highlights.any { it.box == null && !it.target.isNullOrBlank() }
+    val auditObj = if (needsTargetLookup) {
+        triggerAudit(pkg, device)
+        pollAuditJson(pkg, device)?.let { raw ->
+            runCatching { jsonParser.parseToJsonElement(raw).jsonObject }.getOrNull()
+        }
+    } else {
+        null
+    }
+    val resolvedHighlights = CaptureAnnotationResolver.resolveHighlights(spec.highlights, auditObj)
+    return spec.copy(highlights = resolvedHighlights)
 }
 
 private fun cmdPush(
@@ -621,6 +665,13 @@ private fun printUsage() {
         Capture Options:
           -o, --output <path>     Output PNG path (default: screen_layout_audit.png)
           --keep-overlays         Keep overlays visible after capture
+          --no-bounds             Disable layout bounds overlay during capture
+          --no-touch              Disable 48dp touch target overlay during capture
+          --no-overlays, --clean  Disable both automatic overlays during capture
+          -b, --banner <spec>     Render header/footer banner ("Title|Subtitle" or "Tag|Title|Subtitle|Badge")
+          --highlight <spec>      Add highlight box ("x1,y1,x2,y2:Label:#Color:top|bottom" or "view_id:Label:#Color")
+          --callout <spec>        Add callout card ("Title|Badge|#Color|Description")
+          -a, --annotations <f>   Load banner, highlights, and callouts from JSON file
     """.trimIndent())
 }
 
@@ -656,14 +707,12 @@ private fun dispatchOverlayCommand(device: String?, targetPackage: String?, comm
 }
 
 private fun dispatchCaptureCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
-    val outputRes = extractOptionFlagValue(commandArgs, "-o", "--output", "Missing output file path")
-    if (outputRes.second != null) {
-        printError("[-] Error: ${outputRes.second}")
+    val (options, error) = CaptureCommandOptions.fromCliArgs(commandArgs)
+    if (error != null || options == null) {
+        printError("[-] Error: ${error ?: "Invalid capture options."}")
         return 1
     }
-    val outputPath = outputRes.first ?: "screen_layout_audit.png"
-    val keepOverlays = commandArgs.contains("--keep-overlays")
-    return cmdCapture(device, targetPackage, outputPath, keepOverlays)
+    return cmdCapture(device, targetPackage, options)
 }
 
 private fun extractOptionFlagValue(
