@@ -17,6 +17,7 @@ import com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView
 import com.jefferyforbes.flowdebugger.ui.FlowDebuggerOverlay
 import java.io.File
 import java.lang.ref.WeakReference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -266,8 +267,9 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
                 FlowDebuggerController.minTouchTargetDp.collect { threshold ->
                     try {
                         targetOverlay?.minTouchTargetDp = threshold
-                    } catch (_: Throwable) {
-                        // Best effort
+                    } catch (e: Throwable) {
+                        if (e is CancellationException) throw e
+                        // Best effort on mock/headless environments
                     }
                 }
             }
