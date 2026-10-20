@@ -61,6 +61,17 @@ object FlowDebuggerController {
     private val _isOpen = MutableStateFlow(false)
     val isOpen: StateFlow<Boolean> = _isOpen.asStateFlow()
 
+    private val _isEngaged = MutableStateFlow(false)
+    val isEngaged: StateFlow<Boolean> = _isEngaged.asStateFlow()
+
+    private fun updateEngagedState() {
+        val engaged = _isOpen.value || _playbackState.value == PlaybackState.PLAYING
+        if (_isEngaged.value != engaged) {
+            _isEngaged.value = engaged
+            PlatformDispatcher.setKeepScreenOn(engaged)
+        }
+    }
+
     private val _activePreset = MutableStateFlow(defaultPreset)
     val activePreset: StateFlow<FlowDefinition> = _activePreset.asStateFlow()
 
@@ -134,9 +145,18 @@ object FlowDebuggerController {
         return modifiedMs != lastHotReloadModifiedMs
     }
 
-    fun open() { _isOpen.value = true }
-    fun close() { _isOpen.value = false }
-    fun toggle() { _isOpen.value = !_isOpen.value }
+    fun open() {
+        _isOpen.value = true
+        updateEngagedState()
+    }
+    fun close() {
+        _isOpen.value = false
+        updateEngagedState()
+    }
+    fun toggle() {
+        _isOpen.value = !_isOpen.value
+        updateEngagedState()
+    }
 
     fun setOnStepDispatchedListener(listener: ((FlowStep) -> Unit)?) {
         onStepDispatchedListener = listener
@@ -183,6 +203,8 @@ object FlowDebuggerController {
         _activePreset.value = defaultPreset
         _currentStepIndex.value = 0
         _playbackState.value = PlaybackState.IDLE
+        _isEngaged.value = false
+        PlatformDispatcher.setKeepScreenOn(false)
         _isUserDelayOverride.value = false
         _delaySeconds.value = 3
         _remainingCountdown.value = 0
@@ -252,6 +274,7 @@ object FlowDebuggerController {
         _activePreset.value = manifest.flows[0]
         _currentStepIndex.value = 0
         _playbackState.value = PlaybackState.IDLE
+        updateEngagedState()
     }
 
     fun loadManifestJson(manifestJson: String, validateAppId: Boolean = true): Boolean {
@@ -271,6 +294,7 @@ object FlowDebuggerController {
             _playbackState.value = PlaybackState.IDLE
             stepDispatchedOnLoad = false
         }
+        updateEngagedState()
     }
 
     fun play() {
@@ -280,6 +304,7 @@ object FlowDebuggerController {
         val wasIdleOrCompleted = _playbackState.value == PlaybackState.IDLE ||
             _playbackState.value == PlaybackState.COMPLETED
         _playbackState.value = PlaybackState.PLAYING
+        updateEngagedState()
         startPlaybackLoop(wasIdleOrCompleted)
     }
 
@@ -288,6 +313,7 @@ object FlowDebuggerController {
         playbackJob = null
         _playbackState.value = PlaybackState.PAUSED
         _remainingCountdown.value = 0
+        updateEngagedState()
     }
 
     fun stop() {
@@ -297,6 +323,7 @@ object FlowDebuggerController {
         _currentStepIndex.value = 0
         _remainingCountdown.value = 0
         stepDispatchedOnLoad = false
+        updateEngagedState()
     }
 
     fun stepNext() {
@@ -315,6 +342,7 @@ object FlowDebuggerController {
             executeStep(steps[nextIndex])
         } else {
             _playbackState.value = PlaybackState.COMPLETED
+            updateEngagedState()
         }
     }
 
@@ -345,6 +373,7 @@ object FlowDebuggerController {
             val initialSteps = _activePreset.value.steps
             if (initialSteps.isEmpty()) {
                 _playbackState.value = PlaybackState.IDLE
+                updateEngagedState()
                 return@launch
             }
             prepareInitialPlaybackStep(wasIdleOrCompleted, initialSteps)
@@ -387,6 +416,7 @@ object FlowDebuggerController {
             true
         } else {
             _playbackState.value = PlaybackState.COMPLETED
+            updateEngagedState()
             false
         }
     }

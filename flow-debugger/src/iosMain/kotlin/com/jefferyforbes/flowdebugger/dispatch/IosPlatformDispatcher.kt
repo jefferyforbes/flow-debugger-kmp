@@ -11,4 +11,6 @@ actual object PlatformDispatcher {
     actual fun auditLayout(): String {
         return """{"platform": "iOS", "status": "stubbed"}"""
     }
+
+    actual fun setKeepScreenOn(enabled: Boolean) = Unit
 }

@@ -9,6 +9,7 @@ import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.StepType
 import java.lang.ref.WeakReference
+import kotlin.concurrent.Volatile
 
 /**
  * Android implementation of [PlatformDispatcher] handling Activity intents, deep links,
@@ -19,6 +20,10 @@ actual object PlatformDispatcher {
     private const val TAG = "FlowDebugger"
 
     private var currentActivityRef: WeakReference<Activity>? = null
+
+    @Volatile
+    var isKeepScreenOn: Boolean = false
+        internal set
 
     fun attachActivity(activity: Activity) {
         currentActivityRef = WeakReference(activity)
@@ -32,6 +37,11 @@ actual object PlatformDispatcher {
 
     internal fun clearActivityForTesting() {
         currentActivityRef = null
+        isKeepScreenOn = false
+    }
+
+    actual fun setKeepScreenOn(enabled: Boolean) {
+        isKeepScreenOn = enabled
     }
 
     actual fun dispatchStep(step: FlowStep) {

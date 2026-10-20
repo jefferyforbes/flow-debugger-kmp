@@ -221,4 +221,83 @@ class FlowDebuggerControllerTest {
         assertFalse(FlowDebuggerController.shouldAutoReloadFile(defaultPath, 1500L, -1L))
         assertTrue(FlowDebuggerController.shouldAutoReloadFile(defaultPath, 2500L, -1L))
     }
+
+    @Test
+    fun testIsEngagedFollowsDrawerOpenAndClose() {
+        assertFalse(FlowDebuggerController.isEngaged.value)
+
+        FlowDebuggerController.open()
+        assertTrue(FlowDebuggerController.isEngaged.value)
+
+        FlowDebuggerController.close()
+        assertFalse(FlowDebuggerController.isEngaged.value)
+
+        FlowDebuggerController.toggle()
+        assertTrue(FlowDebuggerController.isEngaged.value)
+
+        FlowDebuggerController.toggle()
+        assertFalse(FlowDebuggerController.isEngaged.value)
+    }
+
+    @Test
+    fun testIsEngagedFollowsPlaybackStateWhenDrawerIsClosed() = runTest(testDispatcher) {
+        val step1 = FlowStep(name = "Step 1", type = StepType.ROUTE, target = "s1", delaySec = 1)
+        val step2 = FlowStep(name = "Step 2", type = StepType.ROUTE, target = "s2", delaySec = 1)
+        val preset = FlowDefinition(id = "flow_test", name = "Flow Test", steps = listOf(step1, step2))
+
+        FlowDebuggerController.loadPreset(preset, autoExecuteFirstStep = false)
+        assertFalse(FlowDebuggerController.isOpen.value)
+        assertFalse(FlowDebuggerController.isEngaged.value)
+
+        FlowDebuggerController.play()
+        assertTrue(FlowDebuggerController.isEngaged.value)
+
+        FlowDebuggerController.pause()
+        assertFalse(FlowDebuggerController.isEngaged.value)
+
+        FlowDebuggerController.play()
+        assertTrue(FlowDebuggerController.isEngaged.value)
+
+        FlowDebuggerController.stop()
+        assertFalse(FlowDebuggerController.isEngaged.value)
+    }
+
+    @Test
+    fun testIsEngagedRemainsTrueWhenDrawerIsOpenEvenIfPlaybackStops() {
+        val step1 = FlowStep(name = "Step 1", type = StepType.ROUTE, target = "s1", delaySec = 1)
+        val preset = FlowDefinition(id = "flow_test", name = "Flow Test", steps = listOf(step1))
+
+        FlowDebuggerController.loadPreset(preset, autoExecuteFirstStep = false)
+        FlowDebuggerController.open()
+        assertTrue(FlowDebuggerController.isEngaged.value)
+
+        FlowDebuggerController.play()
+        assertTrue(FlowDebuggerController.isEngaged.value)
+
+        FlowDebuggerController.pause()
+        assertTrue(FlowDebuggerController.isEngaged.value)
+
+        FlowDebuggerController.stop()
+        assertTrue(FlowDebuggerController.isEngaged.value)
+
+        FlowDebuggerController.close()
+        assertFalse(FlowDebuggerController.isEngaged.value)
+    }
+
+    @Test
+    fun testIsEngagedTransitionsToFalseWhenPlaybackCompletesWithDrawerClosed() = runTest(testDispatcher) {
+        val step1 = FlowStep(name = "Step 1", type = StepType.ROUTE, target = "s1", delaySec = 1)
+        val preset = FlowDefinition(id = "flow_test", name = "Flow Test", steps = listOf(step1))
+
+        FlowDebuggerController.loadPreset(preset, autoExecuteFirstStep = false)
+        assertFalse(FlowDebuggerController.isOpen.value)
+
+        FlowDebuggerController.play()
+        assertTrue(FlowDebuggerController.isEngaged.value)
+
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(com.jefferyforbes.flowdebugger.model.PlaybackState.COMPLETED, FlowDebuggerController.playbackState.value)
+        assertFalse(FlowDebuggerController.isEngaged.value)
+    }
 }

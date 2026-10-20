@@ -9,4 +9,5 @@ import com.jefferyforbes.flowdebugger.model.FlowStep
 expect object PlatformDispatcher {
     fun dispatchStep(step: FlowStep)
     fun auditLayout(): String
+    fun setKeepScreenOn(enabled: Boolean)
 }
