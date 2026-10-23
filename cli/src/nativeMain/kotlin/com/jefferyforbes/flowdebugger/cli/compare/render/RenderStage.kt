@@ -44,8 +44,8 @@ internal object RenderStage {
     private fun buildDefaultStep(index: Int): JsonObject {
         return JsonObject(
             mapOf(
-                "step_tag" to kotlinx.serialization.json.JsonPrimitive("STEP ${index + 1}"),
-                "screen_name" to kotlinx.serialization.json.JsonPrimitive("Journey Step ${index + 1}")
+                "step_tag" to JsonPrimitive("STEP ${index + 1}"),
+                "screen_name" to JsonPrimitive("Journey Step ${index + 1}")
             )
         )
     }
