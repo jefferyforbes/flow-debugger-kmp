@@ -4,7 +4,6 @@ import android.app.Application
 import android.content.pm.ApplicationInfo
 import android.os.Looper
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
-import com.jefferyforbes.flowdebugger.ui.lifecycle.FlowDebuggerLifecycleCallbacks
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -67,13 +66,7 @@ object FlowDebugger {
     }
 
     private fun createDefaultLifecycleBridge(): FlowDebuggerLifecycleBridge =
-        FlowDebuggerLifecycleBridge { application ->
-            try {
-                application.registerActivityLifecycleCallbacks(FlowDebuggerLifecycleCallbacks())
-            } catch (_: Exception) {
-                // Best effort registration
-            }
-        }
+        FlowDebuggerLifecycleBridge.provider()
 
     fun resetForTesting() {
         initJob?.cancel()
@@ -83,9 +76,9 @@ object FlowDebugger {
         hasRegisteredCallbacks = false
         ioDispatcher = defaultIoDispatcher()
         mainDispatcher = defaultMainDispatcher()
+        lifecycleBridge.resetForTesting()
         lifecycleBridge = createDefaultLifecycleBridge()
         FlowDebuggerController.setTargetAppId(null)
-        FlowDebuggerLifecycleCallbacks.resetCompanionStateForTesting()
     }
 
     @JvmStatic

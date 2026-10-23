@@ -9,6 +9,5 @@ internal class Adb(private val serial: String?) : AdbRunner {
     fun run(vararg args: String): Int = Proc.run(base() + args)
     fun capture(vararg args: String): Pair<Int, String> = Proc.capture(base() + args)
     fun spawn(vararg args: String): Int = Proc.spawn(base() + args)
-    fun spawnTo(file: String, vararg args: String): Int = Proc.spawn(base() + args, file)
     fun runTo(file: String, vararg args: String): Int = Proc.run(base() + args, file)
 }

@@ -15,6 +15,7 @@ import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.inspector.LayoutBoundsOverlayView
 import com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView
 import com.jefferyforbes.flowdebugger.ui.FlowDebuggerOverlay
+import com.jefferyforbes.flowdebugger.ui.window.ActivityWindowKeepScreenOnHelper
 import java.io.File
 import java.lang.ref.WeakReference
 import kotlinx.coroutines.CancellationException
@@ -55,6 +56,20 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
 
     private val effectiveSdkInt: Int
         get() = sdkIntOverride ?: Build.VERSION.SDK_INT
+
+    init {
+        PlatformDispatcher.screenOnDelegate = object : PlatformDispatcher.ScreenOnDelegate {
+            override fun setKeepScreenOn(activity: Activity, enabled: Boolean) {
+                ActivityWindowKeepScreenOnHelper.apply(activity, enabled)
+            }
+            override fun removeActivity(activity: Activity) {
+                ActivityWindowKeepScreenOnHelper.removeActivity(activity)
+            }
+            override fun clear() {
+                ActivityWindowKeepScreenOnHelper.clear()
+            }
+        }
+    }
 
     private var supervisorJob = SupervisorJob()
     private var ioScope = CoroutineScope(supervisorJob + Dispatchers.IO)

@@ -62,27 +62,32 @@ object LayoutEvidence {
 
     private val componentPackageRegex = Regex("""([a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+)/[a-zA-Z0-9_.]+""")
 
-    private fun resolveActivePackage(adb: Adb): String? {
-        val (windowCode, windowOut) = adb.capture("shell", "dumpsys", "window")
-        if (windowCode == 0 && windowOut.isNotBlank()) {
-            for (line in windowOut.lines()) {
-                if (!line.contains("mCurrentFocus") && !line.contains("mFocusedApp")) continue
-                val pkg = componentPackageRegex.find(line)?.groupValues?.get(1) ?: continue
-                if (!pkg.startsWith("com.android.") && !pkg.startsWith("com.google.android.")) {
-                    return pkg
-                }
-            }
-        }
-        val (actCode, focusOut) = adb.capture("shell", "dumpsys", "activity", "activities")
-        if (actCode == 0 && focusOut.isNotBlank()) {
-            for (line in focusOut.lines()) {
-                if (!line.contains("ResumedActivity")) continue
-                val pkg = componentPackageRegex.find(line)?.groupValues?.get(1)
-                if (pkg != null) return pkg
+    private fun findWindowFocusPackage(adb: Adb): String? {
+        val (code, output) = adb.capture("shell", "dumpsys", "window")
+        if (code != 0 || output.isBlank()) return null
+        for (line in output.lines()) {
+            if (!line.contains("mCurrentFocus") && !line.contains("mFocusedApp")) continue
+            val pkg = componentPackageRegex.find(line)?.groupValues?.get(1) ?: continue
+            if (!pkg.startsWith("com.android.") && !pkg.startsWith("com.google.android.")) {
+                return pkg
             }
         }
         return null
     }
+
+    private fun findResumedActivityPackage(adb: Adb): String? {
+        val (code, output) = adb.capture("shell", "dumpsys", "activity", "activities")
+        if (code != 0 || output.isBlank()) return null
+        for (line in output.lines()) {
+            if (!line.contains("ResumedActivity")) continue
+            val pkg = componentPackageRegex.find(line)?.groupValues?.get(1)
+            if (pkg != null) return pkg
+        }
+        return null
+    }
+
+    private fun resolveActivePackage(adb: Adb): String? =
+        findWindowFocusPackage(adb) ?: findResumedActivityPackage(adb)
 
     private fun pullAuditJson(adb: Adb, pkg: String): String? {
         val runAs = adb.capture("shell", "run-as", pkg, "cat", "files/layout_audit.json")

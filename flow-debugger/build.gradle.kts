@@ -29,12 +29,19 @@ kotlin {
         }
     }
 
+    val enableReleaseFrameworks = project.findProperty("flowdebugger.releaseFrameworks") == "true" || System.getenv("CI") != null
+    val frameworkBuildTypes = if (enableReleaseFrameworks) {
+        listOf(org.jetbrains.kotlin.gradle.plugin.mpp.NativeBuildType.DEBUG, org.jetbrains.kotlin.gradle.plugin.mpp.NativeBuildType.RELEASE)
+    } else {
+        listOf(org.jetbrains.kotlin.gradle.plugin.mpp.NativeBuildType.DEBUG)
+    }
+
     listOf(
         iosX64(),
         iosArm64(),
         iosSimulatorArm64()
     ).forEach { iosTarget ->
-        iosTarget.binaries.framework {
+        iosTarget.binaries.framework(frameworkBuildTypes) {
             baseName = "FlowDebugger"
             isStatic = true
         }

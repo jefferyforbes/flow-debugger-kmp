@@ -8,12 +8,22 @@ import com.jefferyforbes.flowdebugger.cli.compare.render.RenderStage
 internal object CompareCommand {
     private val VALID_SUBCOMMANDS = setOf("record", "render", "compose", "all")
 
-    fun run(args: List<String>, deviceFromGlobal: String?): Int {
-        if (args.isEmpty() || args.contains("-h") || args.contains("--help")) {
-            printUsage()
-            return 0
-        }
+    private data class CompareCliOptions(
+        val sub: String? = null,
+        val config: String? = null,
+        val serial: String? = null,
+        val skipRecord: Boolean = false,
+        val assertTouch: Boolean = false,
+        val minTouchTarget: Int = 48
+    )
 
+    private fun parsePlatformMinTouchTarget(platform: String?): Int = when (platform?.trim()?.lowercase()) {
+        "ios" -> 44
+        "desktop", "macos", "web" -> 24
+        else -> 48
+    }
+
+    private fun parseOptions(args: List<String>, deviceFromGlobal: String?): CompareCliOptions {
         var sub: String? = null
         var config: String? = null
         var serial: String? = deviceFromGlobal
@@ -46,12 +56,7 @@ internal object CompareCommand {
                     i += 2
                 }
                 "-P", "--platform" -> {
-                    val p = args.getOrNull(i + 1)?.trim()?.lowercase()
-                    minTouchTarget = when (p) {
-                        "ios" -> 44
-                        "desktop", "macos", "web" -> 24
-                        else -> 48
-                    }
+                    minTouchTarget = parsePlatformMinTouchTarget(args.getOrNull(i + 1))
                     i += 2
                 }
                 else -> {
@@ -62,13 +67,29 @@ internal object CompareCommand {
                 }
             }
         }
+        return CompareCliOptions(sub, config, serial, skipRecord, assertTouch, minTouchTarget)
+    }
 
-        if (sub == null || config == null) {
+    fun run(args: List<String>, deviceFromGlobal: String?): Int {
+        if (args.isEmpty() || args.contains("-h") || args.contains("--help")) {
+            printUsage()
+            return 0
+        }
+
+        val options = parseOptions(args, deviceFromGlobal)
+        if (options.sub == null || options.config == null) {
             println("[-] Error: Missing subcommand or --config spec.json")
             printUsage()
             return 1
         }
-        return executeStages(sub, config, serial, skipRecord, assertTouch, minTouchTarget)
+        return executeStages(
+            options.sub,
+            options.config,
+            options.serial,
+            options.skipRecord,
+            options.assertTouch,
+            options.minTouchTarget
+        )
     }
 
     fun printUsage() {
