@@ -47,6 +47,7 @@ import androidx.compose.material.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material.Text
 import androidx.compose.material.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -176,19 +177,20 @@ fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
             exit = slideOutHorizontally(targetOffsetX = { it }),
             modifier = Modifier.align(Alignment.CenterEnd)
         ) {
-            FlowDebuggerDrawer(
-                activeScreen = activeScreen,
-                lastError = lastError,
-                activePreset = activePreset,
+            val playerState = DrawerPlayerState(
+                preset = activePreset,
                 currentIndex = currentIndex,
                 playbackState = playbackState,
                 delaySeconds = delaySeconds,
                 remainingCountdown = remainingCountdown,
-                isUserDelayOverride = isUserDelayOverride,
-                allPresets = allPresets,
+                isUserOverride = isUserDelayOverride
+            )
+            val inspectorState = DrawerInspectorState(
                 isTouchEnabled = isTouchEnabled,
                 isLayoutBoundsEnabled = isLayoutBoundsEnabled,
-                lastAuditReport = lastAuditReport,
+                lastAuditReport = lastAuditReport
+            )
+            val actions = DrawerActions(
                 onClose = { FlowDebuggerController.close() },
                 onClearError = { FlowDebuggerController.clearError() },
                 onStepPrevious = { FlowDebuggerController.stepPrevious() },
@@ -204,9 +206,52 @@ fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
                 onToggleLayoutBounds = { FlowDebuggerController.toggleLayoutBounds() },
                 onAuditLayout = { FlowDebuggerController.auditLayout() }
             )
+            FlowDebuggerDrawer(
+                activeScreen = activeScreen,
+                lastError = lastError,
+                playerState = playerState,
+                inspectorState = inspectorState,
+                allPresets = allPresets,
+                actions = actions
+            )
         }
     }
 }
+
+@Immutable
+private data class DrawerPlayerState(
+    val preset: FlowDefinition,
+    val currentIndex: Int,
+    val playbackState: PlaybackState,
+    val delaySeconds: Int,
+    val remainingCountdown: Int,
+    val isUserOverride: Boolean
+)
+
+@Immutable
+private data class DrawerInspectorState(
+    val isTouchEnabled: Boolean,
+    val isLayoutBoundsEnabled: Boolean,
+    val lastAuditReport: LayoutAuditReport?
+)
+
+@Immutable
+private data class DrawerActions(
+    val onClose: () -> Unit,
+    val onClearError: () -> Unit,
+    val onStepPrevious: () -> Unit,
+    val onPlay: () -> Unit,
+    val onPause: () -> Unit,
+    val onStop: () -> Unit,
+    val onStepNext: () -> Unit,
+    val onSetDelaySeconds: (Int) -> Unit,
+    val onResetDelay: () -> Unit,
+    val onJumpToStep: (Int) -> Unit,
+    val onSelectPreset: (FlowDefinition) -> Unit,
+    val onToggleTouchTarget: () -> Unit,
+    val onToggleLayoutBounds: () -> Unit,
+    val onAuditLayout: () -> Unit
+)
 
 @Composable
 private fun DebuggerPullTab(
@@ -238,30 +283,10 @@ private fun DebuggerPullTab(
 private fun FlowDebuggerDrawer(
     activeScreen: String,
     lastError: String?,
-    activePreset: FlowDefinition,
-    currentIndex: Int,
-    playbackState: PlaybackState,
-    delaySeconds: Int,
-    remainingCountdown: Int,
-    isUserDelayOverride: Boolean,
+    playerState: DrawerPlayerState,
+    inspectorState: DrawerInspectorState,
     allPresets: List<FlowDefinition>,
-    isTouchEnabled: Boolean,
-    isLayoutBoundsEnabled: Boolean,
-    lastAuditReport: LayoutAuditReport?,
-    onClose: () -> Unit,
-    onClearError: () -> Unit,
-    onStepPrevious: () -> Unit,
-    onPlay: () -> Unit,
-    onPause: () -> Unit,
-    onStop: () -> Unit,
-    onStepNext: () -> Unit,
-    onSetDelaySeconds: (Int) -> Unit,
-    onResetDelay: () -> Unit,
-    onJumpToStep: (Int) -> Unit,
-    onSelectPreset: (FlowDefinition) -> Unit,
-    onToggleTouchTarget: () -> Unit,
-    onToggleLayoutBounds: () -> Unit,
-    onAuditLayout: () -> Unit,
+    actions: DrawerActions,
     modifier: Modifier = Modifier
 ) {
     var activeTab by rememberSaveable { mutableStateOf(DebuggerTab.PLAYER) }
@@ -279,7 +304,7 @@ private fun FlowDebuggerDrawer(
             }
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            DrawerHeader(activeScreen = activeScreen, onClose = onClose)
+            DrawerHeader(activeScreen = activeScreen, onClose = actions.onClose)
             DrawerTabBar(activeTab = activeTab, onSelectTab = { activeTab = it })
             Divider(color = BorderColor)
 
@@ -291,39 +316,23 @@ private fun FlowDebuggerDrawer(
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
                     if (!lastError.isNullOrBlank()) {
-                        ErrorBannerCard(errorMessage = lastError, onDismiss = onClearError)
+                        ErrorBannerCard(errorMessage = lastError, onDismiss = actions.onClearError)
                     }
 
                     Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
                         when (activeTab) {
                             DebuggerTab.PLAYER -> PlayerTabContent(
-                                preset = activePreset,
-                                currentIndex = currentIndex,
-                                playbackState = playbackState,
-                                delaySeconds = delaySeconds,
-                                remainingCountdown = remainingCountdown,
-                                isUserOverride = isUserDelayOverride,
-                                onStepPrevious = onStepPrevious,
-                                onPlay = onPlay,
-                                onPause = onPause,
-                                onStop = onStop,
-                                onStepNext = onStepNext,
-                                onSetDelaySeconds = onSetDelaySeconds,
-                                onResetDelay = onResetDelay,
-                                onJumpToStep = onJumpToStep
+                                state = playerState,
+                                actions = actions
                             )
                             DebuggerTab.PRESETS -> PresetsTabContent(
                                 allPresets = allPresets,
-                                activePreset = activePreset,
-                                onSelectPreset = onSelectPreset
+                                activePreset = playerState.preset,
+                                onSelectPreset = actions.onSelectPreset
                             )
                             DebuggerTab.INSPECTOR -> InspectorTabContent(
-                                isTouchEnabled = isTouchEnabled,
-                                isLayoutBoundsEnabled = isLayoutBoundsEnabled,
-                                lastAuditReport = lastAuditReport,
-                                onToggleTouchTarget = onToggleTouchTarget,
-                                onToggleLayoutBounds = onToggleLayoutBounds,
-                                onAuditLayout = onAuditLayout
+                                state = inspectorState,
+                                actions = actions
                             )
                         }
                     }
@@ -481,49 +490,39 @@ private fun ErrorBannerCard(
 
 @Composable
 private fun PlayerTabContent(
-    preset: FlowDefinition,
-    currentIndex: Int,
-    playbackState: PlaybackState,
-    delaySeconds: Int,
-    remainingCountdown: Int,
-    isUserOverride: Boolean,
-    onStepPrevious: () -> Unit,
-    onPlay: () -> Unit,
-    onPause: () -> Unit,
-    onStop: () -> Unit,
-    onStepNext: () -> Unit,
-    onSetDelaySeconds: (Int) -> Unit,
-    onResetDelay: () -> Unit,
-    onJumpToStep: (Int) -> Unit
+    state: DrawerPlayerState,
+    actions: DrawerActions,
+    modifier: Modifier = Modifier
 ) {
+    val preset = state.preset
     LazyColumn(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxSize()
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            PresetProgressCard(presetName = preset.name, currentIndex = currentIndex, totalSteps = preset.steps.size)
+            PresetProgressCard(presetName = preset.name, currentIndex = state.currentIndex, totalSteps = preset.steps.size)
         }
 
         item {
             TransportControlsRow(
-                playbackState = playbackState,
-                remainingCountdown = remainingCountdown,
-                onStepPrevious = onStepPrevious,
-                onPlay = onPlay,
-                onPause = onPause,
-                onStop = onStop,
-                onStepNext = onStepNext
+                playbackState = state.playbackState,
+                remainingCountdown = state.remainingCountdown,
+                onStepPrevious = actions.onStepPrevious,
+                onPlay = actions.onPlay,
+                onPause = actions.onPause,
+                onStop = actions.onStop,
+                onStepNext = actions.onStepNext
             )
         }
 
         item {
             DelaySelectorRow(
-                delaySeconds = delaySeconds,
-                isUserOverride = isUserOverride,
-                onSetDelaySeconds = onSetDelaySeconds,
-                onResetDelay = onResetDelay
+                delaySeconds = state.delaySeconds,
+                isUserOverride = state.isUserOverride,
+                onSetDelaySeconds = actions.onSetDelaySeconds,
+                onResetDelay = actions.onResetDelay
             )
         }
 
@@ -533,8 +532,8 @@ private fun PlayerTabContent(
         ) { index, step ->
             PlayerStepRow(
                 step = step,
-                isCurrent = index == currentIndex,
-                onClick = { onJumpToStep(index) }
+                isCurrent = index == state.currentIndex,
+                onClick = { actions.onJumpToStep(index) }
             )
         }
     }
@@ -926,15 +925,12 @@ private fun PresetItemCard(
 
 @Composable
 private fun InspectorTabContent(
-    isTouchEnabled: Boolean,
-    isLayoutBoundsEnabled: Boolean,
-    lastAuditReport: LayoutAuditReport?,
-    onToggleTouchTarget: () -> Unit,
-    onToggleLayoutBounds: () -> Unit,
-    onAuditLayout: () -> Unit
+    state: DrawerInspectorState,
+    actions: DrawerActions,
+    modifier: Modifier = Modifier
 ) {
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(14.dp),
@@ -950,17 +946,17 @@ private fun InspectorTabContent(
         InspectorToggleCard(
             title = TEXT_TOUCH_TARGETS,
             subtitle = TEXT_TOUCH_TARGETS_SUBTITLE,
-            buttonLabel = if (isTouchEnabled) TEXT_DISABLE else TEXT_ENABLE,
-            buttonColor = if (isTouchEnabled) BrandRed else BrandBlue,
-            onClick = onToggleTouchTarget
+            buttonLabel = if (state.isTouchEnabled) TEXT_DISABLE else TEXT_ENABLE,
+            buttonColor = if (state.isTouchEnabled) BrandRed else BrandBlue,
+            onClick = actions.onToggleTouchTarget
         )
 
         InspectorToggleCard(
             title = TEXT_LAYOUT_BOUNDS,
             subtitle = TEXT_LAYOUT_BOUNDS_SUBTITLE,
-            buttonLabel = if (isLayoutBoundsEnabled) TEXT_DISABLE else TEXT_ENABLE,
-            buttonColor = if (isLayoutBoundsEnabled) BrandRed else BrandBlue,
-            onClick = onToggleLayoutBounds
+            buttonLabel = if (state.isLayoutBoundsEnabled) TEXT_DISABLE else TEXT_ENABLE,
+            buttonColor = if (state.isLayoutBoundsEnabled) BrandRed else BrandBlue,
+            onClick = actions.onToggleLayoutBounds
         )
 
         InspectorToggleCard(
@@ -968,11 +964,11 @@ private fun InspectorTabContent(
             subtitle = TEXT_AUDIT_SUBTITLE,
             buttonLabel = TEXT_RUN_AUDIT,
             buttonColor = BrandBlue,
-            onClick = onAuditLayout
+            onClick = actions.onAuditLayout
         )
 
-        if (lastAuditReport != null) {
-            AuditSummaryReportCard(report = lastAuditReport)
+        if (state.lastAuditReport != null) {
+            AuditSummaryReportCard(report = state.lastAuditReport)
         }
     }
 }

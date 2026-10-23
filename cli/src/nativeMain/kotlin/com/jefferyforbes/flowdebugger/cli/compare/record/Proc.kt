@@ -111,14 +111,4 @@ internal object Proc {
             fclose(fp)
         }
     }
-
-    fun resolveBinary(name: String): String {
-        val path = getenv("PATH")?.toKString().orEmpty()
-        for (dir in path.split(":")) {
-            if (dir.isEmpty()) continue
-            val cand = "$dir/$name"
-            if (access(cand, X_OK) == 0) return cand
-        }
-        return "/opt/homebrew/bin/$name"
-    }
 }
