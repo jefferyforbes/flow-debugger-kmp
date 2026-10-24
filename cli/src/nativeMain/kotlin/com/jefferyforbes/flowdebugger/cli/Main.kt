@@ -688,6 +688,35 @@ private fun printUsage() {
     """.trimIndent())
 }
 
+private fun resolveMinTouchTarget(commandArgs: List<String>): Pair<Int?, String?> {
+    val minTouchTargetRes = extractOptionFlagValue(commandArgs, "--target-dp", "--min-touch-target", "Missing minimum touch target dp value")
+    if (minTouchTargetRes.second != null) return null to minTouchTargetRes.second
+
+    val platformRes = extractOptionFlagValue(commandArgs, "-P", "--platform", "Missing platform name")
+    if (platformRes.second != null) return null to platformRes.second
+
+    if (minTouchTargetRes.first != null) {
+        val parsed = minTouchTargetRes.first?.toIntOrNull()
+        if (parsed == null || parsed <= 0) {
+            return null to "Invalid minimum touch target dp '${minTouchTargetRes.first}'. Must be a positive integer."
+        }
+        return parsed to null
+    }
+
+    if (platformRes.first != null) {
+        val p = platformRes.first!!.trim().lowercase()
+        val target = when (p) {
+            "ios" -> 44
+            "desktop", "macos", "web" -> 24
+            "android" -> 48
+            else -> return null to "Unknown platform '$p'. Valid platforms are: android (48dp), ios (44dp), desktop/web (24dp)."
+        }
+        return target to null
+    }
+
+    return 48 to null
+}
+
 private fun dispatchAuditCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
     val outputRes = extractOptionFlagValue(commandArgs, "-o", "--output", "Missing output file path")
     if (outputRes.second != null) {
@@ -695,42 +724,15 @@ private fun dispatchAuditCommand(device: String?, targetPackage: String?, comman
         return 1
     }
 
-    val minTouchTargetRes = extractOptionFlagValue(commandArgs, "--target-dp", "--min-touch-target", "Missing minimum touch target dp value")
-    if (minTouchTargetRes.second != null) {
-        printError("[-] Error: ${minTouchTargetRes.second}")
+    val (minTouchTarget, touchErr) = resolveMinTouchTarget(commandArgs)
+    if (touchErr != null) {
+        printError("[-] Error: $touchErr")
         return 1
-    }
-
-    val platformRes = extractOptionFlagValue(commandArgs, "-P", "--platform", "Missing platform name")
-    if (platformRes.second != null) {
-        printError("[-] Error: ${platformRes.second}")
-        return 1
-    }
-
-    var minTouchTarget = 48
-    if (minTouchTargetRes.first != null) {
-        val parsed = minTouchTargetRes.first?.toIntOrNull()
-        if (parsed == null || parsed <= 0) {
-            printError("[-] Error: Invalid minimum touch target dp '${minTouchTargetRes.first}'. Must be a positive integer.")
-            return 1
-        }
-        minTouchTarget = parsed
-    } else if (platformRes.first != null) {
-        val p = platformRes.first!!.trim().lowercase()
-        minTouchTarget = when (p) {
-            "ios" -> 44
-            "desktop", "macos", "web" -> 24
-            "android" -> 48
-            else -> {
-                printError("[-] Error: Unknown platform '$p'. Valid platforms are: android (48dp), ios (44dp), desktop/web (24dp).")
-                return 1
-            }
-        }
     }
 
     val asJson = commandArgs.contains("--json")
     val assertTouch = commandArgs.contains("--assert-touch")
-    return cmdAudit(device, targetPackage, asJson, outputRes.first, assertTouch, minTouchTarget)
+    return cmdAudit(device, targetPackage, asJson, outputRes.first, assertTouch, minTouchTarget ?: 48)
 }
 
 private fun dispatchOverlayCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
@@ -751,30 +753,13 @@ private fun dispatchOverlayCommand(device: String?, targetPackage: String?, comm
         return 1
     }
 
-    val minTouchTargetRes = extractOptionFlagValue(commandArgs, "--target-dp", "--min-touch-target", "Missing minimum touch target dp value")
-    if (minTouchTargetRes.second != null) {
-        printError("[-] Error: ${minTouchTargetRes.second}")
-        return 1
-    }
-    val platformRes = extractOptionFlagValue(commandArgs, "-P", "--platform", "Missing platform name")
-    if (platformRes.second != null) {
-        printError("[-] Error: ${platformRes.second}")
+    val (minTouchTarget, touchErr) = resolveMinTouchTarget(commandArgs)
+    if (touchErr != null) {
+        printError("[-] Error: $touchErr")
         return 1
     }
 
-    var minTouchTarget = 48
-    if (minTouchTargetRes.first != null) {
-        val parsed = minTouchTargetRes.first?.toIntOrNull()
-        if (parsed != null && parsed > 0) minTouchTarget = parsed
-    } else if (platformRes.first != null) {
-        minTouchTarget = when (platformRes.first!!.trim().lowercase()) {
-            "ios" -> 44
-            "desktop", "macos", "web" -> 24
-            else -> 48
-        }
-    }
-
-    return cmdOverlay(device, targetPackage, state, type, minTouchTarget)
+    return cmdOverlay(device, targetPackage, state, type, minTouchTarget ?: 48)
 }
 
 private fun dispatchCaptureCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
