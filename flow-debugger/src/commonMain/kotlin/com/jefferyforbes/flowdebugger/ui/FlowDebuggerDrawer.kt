@@ -236,6 +236,50 @@ private data class DrawerInspectorState(
 )
 
 @Immutable
+private data class AuditSummaryUiState(
+    val activityName: String,
+    val violationsCount: Int,
+    val totalViewsInspected: Int,
+    val totalInteractiveElements: Int,
+    val targetThresholdDp: Int,
+    val screenWidthDp: Int,
+    val screenHeightDp: Int,
+    val failingElements: List<FailingElementUiState>
+)
+
+@Immutable
+private data class FailingElementUiState(
+    val elementId: String,
+    val className: String,
+    val widthDp: Int,
+    val heightDp: Int,
+    val widthDeficit: Int,
+    val heightDeficit: Int
+)
+
+private fun LayoutAuditReport.toUiState(): AuditSummaryUiState {
+    return AuditSummaryUiState(
+        activityName = activityName,
+        violationsCount = touchTargetViolationsCount,
+        totalViewsInspected = totalViewsInspected,
+        totalInteractiveElements = totalInteractiveElements,
+        targetThresholdDp = targetThresholdDp,
+        screenWidthDp = screenWidthDp,
+        screenHeightDp = screenHeightDp,
+        failingElements = interactiveElements.filter { !it.passes48dp }.map { item ->
+            FailingElementUiState(
+                elementId = item.id,
+                className = item.className,
+                widthDp = item.widthDp,
+                heightDp = item.heightDp,
+                widthDeficit = item.deficitDp?.widthDeficit ?: 0,
+                heightDeficit = item.deficitDp?.heightDeficit ?: 0
+            )
+        }
+    )
+}
+
+@Immutable
 private data class DrawerActions(
     val onClose: () -> Unit,
     val onClearError: () -> Unit,
@@ -327,7 +371,7 @@ private fun FlowDebuggerDrawer(
                             )
                             DebuggerTab.PRESETS -> PresetsTabContent(
                                 allPresets = allPresets,
-                                activePreset = playerState.preset,
+                                activePresetId = playerState.preset.id,
                                 onSelectPreset = actions.onSelectPreset
                             )
                             DebuggerTab.INSPECTOR -> InspectorTabContent(
@@ -531,7 +575,10 @@ private fun PlayerTabContent(
             key = { index, step -> "${preset.id}_${index}_${step.name}" }
         ) { index, step ->
             PlayerStepRow(
-                step = step,
+                name = step.name,
+                stepDetail = "${step.type} • ${step.target.substringAfterLast('.')}",
+                scenarioId = step.scenarioId,
+                stateToggles = step.stateToggles,
                 isCurrent = index == state.currentIndex,
                 onClick = { actions.onJumpToStep(index) }
             )
@@ -715,7 +762,10 @@ private fun DelayPresetChip(
 
 @Composable
 private fun PlayerStepRow(
-    step: FlowStep,
+    name: String,
+    stepDetail: String,
+    scenarioId: String?,
+    stateToggles: Map<String, Boolean>,
     isCurrent: Boolean,
     onClick: () -> Unit
 ) {
@@ -742,26 +792,28 @@ private fun PlayerStepRow(
         Spacer(modifier = Modifier.width(8.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = step.name,
+                text = name,
                 fontSize = 13.sp,
                 fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
                 color = if (isCurrent) BrandBlue else DarkText
             )
             Text(
-                text = "${step.type} • ${step.target.substringAfterLast('.')}",
+                text = stepDetail,
                 fontSize = 10.sp,
                 color = SubtitleText
             )
-            StepMetadataBadges(step = step)
+            StepMetadataBadges(scenarioId = scenarioId, stateToggles = stateToggles)
         }
     }
 }
 
 @Composable
-private fun StepMetadataBadges(step: FlowStep) {
-    val scenario = step.scenarioId?.takeIf { it.isNotBlank() }
-    val toggles = step.stateToggles
-    if (scenario == null && toggles.isEmpty()) return
+private fun StepMetadataBadges(
+    scenarioId: String?,
+    stateToggles: Map<String, Boolean>
+) {
+    val scenario = scenarioId?.takeIf { it.isNotBlank() }
+    if (scenario == null && stateToggles.isEmpty()) return
 
     Spacer(modifier = Modifier.height(4.dp))
     Row(
@@ -771,7 +823,7 @@ private fun StepMetadataBadges(step: FlowStep) {
         if (scenario != null) {
             MetadataBadgePill(text = "scenario: $scenario", tintColor = BrandBlue)
         }
-        toggles.forEach { (key, enabled) ->
+        stateToggles.forEach { (key, enabled) ->
             val tint = if (enabled) BrandGreen else SubtitleText
             MetadataBadgePill(text = "$key=$enabled", tintColor = tint)
         }
@@ -801,7 +853,7 @@ private fun MetadataBadgePill(
 @Composable
 private fun PresetsTabContent(
     allPresets: List<FlowDefinition>,
-    activePreset: FlowDefinition,
+    activePresetId: String,
     onSelectPreset: (FlowDefinition) -> Unit
 ) {
     var searchQuery by rememberSaveable { mutableStateOf("") }
@@ -836,8 +888,9 @@ private fun PresetsTabContent(
             key = { index, preset -> "${index}_${preset.id}" }
         ) { _, preset ->
             PresetItemCard(
-                preset = preset,
-                isSelected = preset.id == activePreset.id,
+                name = preset.name,
+                description = preset.description,
+                isSelected = preset.id == activePresetId,
                 onClick = { onSelectPreset(preset) }
             )
         }
@@ -887,7 +940,8 @@ private fun PresetSearchField(
 
 @Composable
 private fun PresetItemCard(
-    preset: FlowDefinition,
+    name: String,
+    description: String,
     isSelected: Boolean,
     onClick: () -> Unit
 ) {
@@ -906,15 +960,15 @@ private fun PresetItemCard(
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             Text(
-                text = preset.name,
+                text = name,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
                 color = if (isSelected) BrandBlue else DarkText
             )
-            if (preset.description.isNotEmpty()) {
+            if (description.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = preset.description,
+                    text = description,
                     fontSize = 11.sp,
                     color = SubtitleText
                 )
@@ -1080,7 +1134,14 @@ private fun AuditSummaryReportCard(report: LayoutAuditReport) {
             if (failingElements.isNotEmpty()) {
                 Divider(color = BorderColor)
                 failingElements.forEach { item ->
-                    FailingElementRow(item = item)
+                    FailingElementRow(
+                        elementId = item.id,
+                        className = item.className,
+                        widthDp = item.widthDp,
+                        heightDp = item.heightDp,
+                        widthDeficit = item.deficitDp?.widthDeficit ?: 0,
+                        heightDeficit = item.deficitDp?.heightDeficit ?: 0
+                    )
                 }
             }
         }
@@ -1088,18 +1149,23 @@ private fun AuditSummaryReportCard(report: LayoutAuditReport) {
 }
 
 @Composable
-private fun FailingElementRow(item: TouchTargetViolation) {
-    val wDef = item.deficitDp?.widthDeficit ?: 0
-    val hDef = item.deficitDp?.heightDeficit ?: 0
+private fun FailingElementRow(
+    elementId: String,
+    className: String,
+    widthDp: Int,
+    heightDp: Int,
+    widthDeficit: Int,
+    heightDeficit: Int
+) {
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
-            text = "${item.id} (${item.className})",
+            text = "$elementId ($className)",
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
             color = BrandRed
         )
         Text(
-            text = "${item.widthDp}x${item.heightDp}dp (deficit: W=${wDef}dp, H=${hDef}dp)",
+            text = "${widthDp}x${heightDp}dp (deficit: W=${widthDeficit}dp, H=${heightDeficit}dp)",
             fontSize = 10.sp,
             color = DarkText
         )
