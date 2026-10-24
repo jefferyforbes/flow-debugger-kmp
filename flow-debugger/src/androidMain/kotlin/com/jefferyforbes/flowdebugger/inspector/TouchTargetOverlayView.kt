@@ -101,12 +101,14 @@ class TouchTargetOverlayView(
             val top = (viewLocation[1] - rootLocation[1]).toFloat()
             drawTouchTargetBox(
                 canvas = canvas,
-                left = left,
-                top = top,
-                right = left + v.width,
-                bottom = top + v.height,
-                widthPx = v.width.toFloat(),
-                heightPx = v.height.toFloat(),
+                bounds = TouchTargetBox(
+                    left = left,
+                    top = top,
+                    right = left + v.width,
+                    bottom = top + v.height,
+                    widthPx = v.width.toFloat(),
+                    heightPx = v.height.toFloat()
+                ),
                 density = density
             )
         }
@@ -122,48 +124,54 @@ class TouchTargetOverlayView(
             }
             drawTouchTargetBox(
                 canvas = canvas,
-                left = composeNode.touchLeftPx,
-                top = composeNode.touchTopPx,
-                right = composeNode.touchLeftPx + composeNode.touchWidthPx,
-                bottom = composeNode.touchTopPx + composeNode.touchHeightPx,
-                widthPx = composeNode.touchWidthPx,
-                heightPx = composeNode.touchHeightPx,
+                bounds = TouchTargetBox(
+                    left = composeNode.touchLeftPx,
+                    top = composeNode.touchTopPx,
+                    right = composeNode.touchLeftPx + composeNode.touchWidthPx,
+                    bottom = composeNode.touchTopPx + composeNode.touchHeightPx,
+                    widthPx = composeNode.touchWidthPx,
+                    heightPx = composeNode.touchHeightPx
+                ),
                 density = density
             )
         }
     }
 
+    private data class TouchTargetBox(
+        val left: Float,
+        val top: Float,
+        val right: Float,
+        val bottom: Float,
+        val widthPx: Float,
+        val heightPx: Float
+    )
+
     private fun drawTouchTargetBox(
         canvas: Canvas,
-        left: Float,
-        top: Float,
-        right: Float,
-        bottom: Float,
-        widthPx: Float,
-        heightPx: Float,
+        bounds: TouchTargetBox,
         density: Float
     ) {
-        val widthDp = (widthPx / density).roundToInt()
-        val heightDp = (heightPx / density).roundToInt()
+        val widthDp = (bounds.widthPx / density).roundToInt()
+        val heightDp = (bounds.heightPx / density).roundToInt()
         val passes = widthDp >= minTouchTargetDp && heightDp >= minTouchTargetDp
 
         val stroke = if (passes) greenPaint else redPaint
         val fill = if (passes) greenFillPaint else redFillPaint
         val badgePaint = if (passes) greenBadgePaint else redBadgePaint
 
-        canvas.drawRect(left, top, right, bottom, fill)
-        canvas.drawRect(left, top, right, bottom, stroke)
+        canvas.drawRect(bounds.left, bounds.top, bounds.right, bounds.bottom, fill)
+        canvas.drawRect(bounds.left, bounds.top, bounds.right, bounds.bottom, stroke)
 
         val label = "${widthDp}x${heightDp}dp"
         val textWidth = textPaint.measureText(label)
         val textHeight = textPaint.textSize
         val badgePadding = 3f * density
 
-        var badgeX = left + 2f
+        var badgeX = bounds.left + 2f
         if (width > 0 && badgeX + textWidth + (badgePadding * 2f) > width) {
-            badgeX = maxOf(0f, right - textWidth - (badgePadding * 2f) - 2f)
+            badgeX = maxOf(0f, bounds.right - textWidth - (badgePadding * 2f) - 2f)
         }
-        val badgeY = maxOf(0f, top + 2f)
+        val badgeY = maxOf(0f, bounds.top + 2f)
 
         tempRect.set(
             badgeX,
