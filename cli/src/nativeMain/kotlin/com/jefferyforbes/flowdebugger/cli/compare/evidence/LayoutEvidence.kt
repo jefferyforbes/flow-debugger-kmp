@@ -89,15 +89,21 @@ object LayoutEvidence {
     private fun resolveActivePackage(adb: Adb): String? =
         findWindowFocusPackage(adb) ?: findResumedActivityPackage(adb)
 
+    private fun pullFirstMatchingFile(adb: Adb, commandSets: List<List<String>>): String? {
+        for (cmd in commandSets) {
+            val res = adb.capture(*cmd.toTypedArray())
+            if (res.first == 0 && isCompleteJson(res.second)) return res.second
+        }
+        return null
+    }
+
     private fun pullAuditJson(adb: Adb, pkg: String): String? {
-        val runAs = adb.capture("shell", "run-as", pkg, "cat", "files/layout_audit.json")
-        if (runAs.first == 0 && isCompleteJson(runAs.second)) return runAs.second
-
-        val sdcard = adb.capture("shell", "cat", "/sdcard/Android/data/$pkg/files/layout_audit.json")
-        if (sdcard.first == 0 && isCompleteJson(sdcard.second)) return sdcard.second
-
-        val tmp = adb.capture("shell", "cat", "/data/local/tmp/layout_audit.json")
-        if (tmp.first == 0 && isCompleteJson(tmp.second)) return tmp.second
+        val fileCommands = listOf(
+            listOf("shell", "run-as", pkg, "cat", "files/layout_audit.json"),
+            listOf("shell", "cat", "/sdcard/Android/data/$pkg/files/layout_audit.json"),
+            listOf("shell", "cat", "/data/local/tmp/layout_audit.json")
+        )
+        pullFirstMatchingFile(adb, fileCommands)?.let { return it }
 
         val logcat = adb.capture("logcat", "-d", "-s", "FLOW_DEBUGGER_AUDIT:I")
         if (logcat.first == 0 && logcat.second.isNotBlank()) {
