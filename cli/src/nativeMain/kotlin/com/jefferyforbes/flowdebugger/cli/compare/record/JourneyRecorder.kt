@@ -14,6 +14,7 @@ internal object JourneyRecorder {
         val adb = Adb(spec.serial)
         CompareFiles.mkdirs(spec.outputDir)
         try {
+            DeviceReadiness.ensureReady(adb)
             if (spec.setupDevice) DeviceSetup.apply(adb, spec.screenSize, spec.screenDensity)
             for (mode in modes) recordMode(spec, adb, mode, assertTouch, minTouchTargetDp)
         } finally {
@@ -38,6 +39,7 @@ internal object JourneyRecorder {
             val png = "${spec.outputDir}/step_${mode}_$step.png"
             check(StableCapture.capture(adb, png)) { "screencap failed for step $step" }
             println("Captured $png")
+            CaptureSanity.check(png)
             frames += png
             val violations = LayoutEvidence.capture(spec.outputDir, mode, step, spec.packageName, spec.serial, minTouchTargetDp)
             if (assertTouch && violations != null && violations > 0) error("$violations touch-target violations at $mode step $step")
