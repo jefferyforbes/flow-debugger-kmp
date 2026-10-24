@@ -10,6 +10,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.fixtures.CustomStoreSubclassView
 import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
 import com.jefferyforbes.flowdebugger.inspector.LayoutBoundsOverlayView
 import com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView
@@ -788,9 +789,6 @@ class LayoutAuditorTest {
         every { node.getReplacedChildren() } returns children
         return node
     }
-
-    open class FakeComposeBaseView : View(mockk(relaxed = true))
-    class CustomStoreSubclassView : FakeComposeBaseView()
 
     @Test
     fun `isComposeView identifies direct compose classes and custom subclasses`() {
