@@ -193,14 +193,8 @@ class LayoutBoundsOverlayView(
 
             drawGapIfOrthogonal(
                 canvas = canvas,
-                left1 = left1,
-                top1 = top1,
-                right1 = left1 + v1.width,
-                bottom1 = top1 + v1.height,
-                left2 = left2,
-                top2 = top2,
-                right2 = left2 + v2.width,
-                bottom2 = top2 + v2.height,
+                first = BoundsRect(left1, top1, left1 + v1.width, top1 + v1.height),
+                second = BoundsRect(left2, top2, left2 + v2.width, top2 + v2.height),
                 density = density
             )
         }
@@ -294,48 +288,39 @@ class LayoutBoundsOverlayView(
     ) {
         drawGapIfOrthogonal(
             canvas = canvas,
-            left1 = n1.leftPx,
-            top1 = n1.topPx,
-            right1 = n1.leftPx + n1.widthPx,
-            bottom1 = n1.topPx + n1.heightPx,
-            left2 = n2.leftPx,
-            top2 = n2.topPx,
-            right2 = n2.leftPx + n2.widthPx,
-            bottom2 = n2.topPx + n2.heightPx,
+            first = BoundsRect(n1.leftPx, n1.topPx, n1.leftPx + n1.widthPx, n1.topPx + n1.heightPx),
+            second = BoundsRect(n2.leftPx, n2.topPx, n2.leftPx + n2.widthPx, n2.topPx + n2.heightPx),
             density = density
         )
     }
 
+    private data class BoundsRect(
+        val left: Float,
+        val top: Float,
+        val right: Float,
+        val bottom: Float
+    )
+
     private fun drawGapIfOrthogonal(
         canvas: Canvas,
-        left1: Float,
-        top1: Float,
-        right1: Float,
-        bottom1: Float,
-        left2: Float,
-        top2: Float,
-        right2: Float,
-        bottom2: Float,
+        first: BoundsRect,
+        second: BoundsRect,
         density: Float
     ) {
-        drawVerticalGapIfOrthogonal(canvas, left1, right1, bottom1, left2, top2, right2, density)
-        drawHorizontalGapIfOrthogonal(canvas, top1, right1, bottom1, left2, top2, bottom2, density)
+        drawVerticalGapIfOrthogonal(canvas, first, second, density)
+        drawHorizontalGapIfOrthogonal(canvas, first, second, density)
     }
 
     private fun drawVerticalGapIfOrthogonal(
         canvas: Canvas,
-        left1: Float,
-        right1: Float,
-        bottom1: Float,
-        left2: Float,
-        top2: Float,
-        right2: Float,
+        first: BoundsRect,
+        second: BoundsRect,
         density: Float
     ) {
-        val verticalGap = top2 - bottom1
-        if (verticalGap !in 2f..(80f * density) || !hasOrthogonalOverlap(left1, right1, left2, right2)) return
-        val midX = (maxOf(left1, left2) + minOf(right1, right2)) / 2f
-        canvas.drawLine(midX, bottom1, midX, top2, spacingLinePaint)
+        val verticalGap = second.top - first.bottom
+        if (verticalGap !in 2f..(80f * density) || !hasOrthogonalOverlap(first.left, first.right, second.left, second.right)) return
+        val midX = (maxOf(first.left, second.left) + minOf(first.right, second.right)) / 2f
+        canvas.drawLine(midX, first.bottom, midX, second.top, spacingLinePaint)
         val gapDp = (verticalGap / density).roundToInt()
         if (gapDp >= 2) {
             val text = "${gapDp}dp"
@@ -343,25 +328,21 @@ class LayoutBoundsOverlayView(
             val padding = 3f * density
             val badgeWidth = textWidth + (padding * 2f)
             val badgeX = midX - (badgeWidth / 2f)
-            val badgeY = bottom1 + (verticalGap / 2f) - ((textPaint.textSize + padding) / 2f)
+            val badgeY = first.bottom + (verticalGap / 2f) - ((textPaint.textSize + padding) / 2f)
             drawBadge(canvas, text, badgeX, badgeY, spacingBadgePaint, density)
         }
     }
 
     private fun drawHorizontalGapIfOrthogonal(
         canvas: Canvas,
-        top1: Float,
-        right1: Float,
-        bottom1: Float,
-        left2: Float,
-        top2: Float,
-        bottom2: Float,
+        first: BoundsRect,
+        second: BoundsRect,
         density: Float
     ) {
-        val horizontalGap = left2 - right1
-        if (horizontalGap !in 2f..(80f * density) || !hasOrthogonalOverlap(top1, bottom1, top2, bottom2)) return
-        val midY = (maxOf(top1, top2) + minOf(bottom1, bottom2)) / 2f
-        canvas.drawLine(right1, midY, left2, midY, spacingLinePaint)
+        val horizontalGap = second.left - first.right
+        if (horizontalGap !in 2f..(80f * density) || !hasOrthogonalOverlap(first.top, first.bottom, second.top, second.bottom)) return
+        val midY = (maxOf(first.top, second.top) + minOf(first.bottom, second.bottom)) / 2f
+        canvas.drawLine(first.right, midY, second.left, midY, spacingLinePaint)
         val gapDp = (horizontalGap / density).roundToInt()
         if (gapDp >= 2) {
             val text = "${gapDp}dp"
@@ -369,7 +350,7 @@ class LayoutBoundsOverlayView(
             val padding = 3f * density
             val badgeWidth = textWidth + (padding * 2f)
             val badgeHeight = textPaint.textSize + padding
-            val midX = right1 + (horizontalGap / 2f)
+            val midX = first.right + (horizontalGap / 2f)
             val badgeX = midX - (badgeWidth / 2f)
             val badgeY = midY - badgeHeight - (2f * density)
             drawBadge(canvas, text, badgeX, badgeY, spacingBadgePaint, density)
