@@ -1,55 +1,18 @@
-@file:OptIn(ExperimentalForeignApi::class)
-
 package com.jefferyforbes.flowdebugger.cli.compare.evidence
 
-import kotlinx.cinterop.ByteVar
-import kotlinx.cinterop.ExperimentalForeignApi
-import kotlinx.cinterop.allocArray
-import kotlinx.cinterop.memScoped
-import kotlinx.cinterop.toKString
-import platform.posix.F_OK
-import platform.posix.access
-import platform.posix.fclose
-import platform.posix.fgets
-import platform.posix.fopen
-import platform.posix.fputs
-import platform.posix.mkdir
+import com.orion.nativeio.fs.PlatformFileSystem
 
-/** Minimal file helpers for the compare pipeline (no shell involved). */
+/** Minimal file helpers for the compare pipeline (backed by com.orion:orion-native-io). */
 object CompareFiles {
-    fun fileExists(path: String): Boolean = access(path, F_OK) == 0
+    fun fileExists(path: String): Boolean = PlatformFileSystem.exists(path)
 
     fun mkdirs(path: String) {
-        var acc = if (path.startsWith("/")) "" else "."
-        for (part in path.split("/").filter { it.isNotEmpty() && it != "." }) {
-            acc = if (acc.isEmpty()) "/$part" else "$acc/$part"
-            mkdir(acc, 0b111_101_101u)
-        }
+        check(PlatformFileSystem.mkdirs(path)) { "Failed to create directory: $path" }
     }
 
-    fun write(path: String, content: String): Boolean {
-        val fp = fopen(path, "w") ?: return false
-        return try {
-            fputs(content, fp) >= 0
-        } finally {
-            fclose(fp)
-        }
-    }
+    fun write(path: String, content: String): Boolean =
+        PlatformFileSystem.writeText(path, content)
 
-    fun read(path: String): String? {
-        val fp = fopen(path, "r") ?: return null
-        val sb = StringBuilder()
-        try {
-            memScoped {
-                val buf = allocArray<ByteVar>(4096)
-                while (true) {
-                    val line = fgets(buf, 4096, fp) ?: break
-                    sb.append(line.toKString())
-                }
-            }
-        } finally {
-            fclose(fp)
-        }
-        return sb.toString()
-    }
+    fun read(path: String): String? =
+        if (PlatformFileSystem.exists(path)) PlatformFileSystem.readText(path) else null
 }
