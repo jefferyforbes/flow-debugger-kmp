@@ -28,9 +28,11 @@ kotlin {
     sourceSets {
         commonMain.dependencies {
             implementation(libs.kotlinx.serialization.json)
+            implementation("com.orion:orion-native-io:0.1.0")
         }
         commonTest.dependencies {
             implementation(kotlin("test"))
+            implementation("com.orion:orion-native-io-test-fixtures:0.1.0")
         }
     }
 }

@@ -92,23 +92,10 @@ internal object Proc {
         return code to text.trim()
     }
 
-    fun readBytes(path: String): ByteArray? {
-        val fp = fopen(path, "rb") ?: return null
-        try {
-            val chunks = ArrayList<ByteArray>()
-            var total = 0
-            val buf = ByteArray(65536)
-            while (true) {
-                val n = buf.usePinned { fread(it.addressOf(0), 1.toULong(), buf.size.toULong(), fp) }.toInt()
-                if (n <= 0) break
-                chunks.add(buf.copyOf(n)); total += n
-            }
-            val all = ByteArray(total)
-            var off = 0
-            for (c in chunks) { c.copyInto(all, off); off += c.size }
-            return all
-        } finally {
-            fclose(fp)
+    fun readBytes(path: String): ByteArray? =
+        if (com.orion.nativeio.fs.PlatformFileSystem.exists(path)) {
+            com.orion.nativeio.fs.PlatformFileSystem.readBytes(path)
+        } else {
+            null
         }
-    }
 }

@@ -16,6 +16,11 @@ pluginManagement {
 
 dependencyResolutionManagement {
     repositories {
+        mavenLocal {
+            mavenContent {
+                includeGroup("com.orion")
+            }
+        }
         google {
             mavenContent {
                 includeGroupAndSubgroups("androidx")
