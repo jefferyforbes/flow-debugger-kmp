@@ -7,7 +7,7 @@ object CompareFiles {
     fun fileExists(path: String): Boolean = PlatformFileSystem.exists(path)
 
     fun mkdirs(path: String) {
-        PlatformFileSystem.mkdirs(path)
+        check(PlatformFileSystem.mkdirs(path)) { "Failed to create directory: $path" }
     }
 
     fun write(path: String, content: String): Boolean =

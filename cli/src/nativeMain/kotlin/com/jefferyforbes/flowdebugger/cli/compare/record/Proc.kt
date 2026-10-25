@@ -1,5 +1,6 @@
 package com.jefferyforbes.flowdebugger.cli.compare.record
 
+import com.orion.nativeio.fs.PlatformFileSystem
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CPointerVar
@@ -93,8 +94,8 @@ internal object Proc {
     }
 
     fun readBytes(path: String): ByteArray? =
-        if (com.orion.nativeio.fs.PlatformFileSystem.exists(path)) {
-            com.orion.nativeio.fs.PlatformFileSystem.readBytes(path)
+        if (PlatformFileSystem.exists(path)) {
+            PlatformFileSystem.readBytes(path)
         } else {
             null
         }
