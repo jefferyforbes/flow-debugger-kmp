@@ -150,10 +150,22 @@ class CaptureAnnotationTest {
         assertEquals("custom_out.png", opts.outputPath)
         assertFalse(opts.enableBoundsOverlay)
         assertFalse(opts.enableTouchOverlay)
+        assertEquals(48, opts.minTouchTargetDp)
         assertTrue(opts.annotationSpec.hasAnnotations())
         assertEquals("Login", opts.annotationSpec.banner?.title)
         assertEquals(1, opts.annotationSpec.highlights.size)
         assertEquals(1, opts.annotationSpec.callouts.size)
+
+        val (iosOpts, iosErr) = CaptureCommandOptions.fromCliArgs(listOf("-P", "ios"))
+        assertNull(iosErr)
+        assertEquals(44, iosOpts?.minTouchTargetDp)
+
+        val (customTargetOpts, customTargetErr) = CaptureCommandOptions.fromCliArgs(listOf("--min-touch-target", "40"))
+        assertNull(customTargetErr)
+        assertEquals(40, customTargetOpts?.minTouchTargetDp)
+
+        val (_, invalidPlatformErr) = CaptureCommandOptions.fromCliArgs(listOf("-P", "watchos"))
+        assertNotNull(invalidPlatformErr)
     }
 
     @Test
