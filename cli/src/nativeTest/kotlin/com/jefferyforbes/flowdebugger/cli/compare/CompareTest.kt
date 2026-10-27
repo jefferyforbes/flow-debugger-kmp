@@ -1,10 +1,14 @@
 package com.jefferyforbes.flowdebugger.cli.compare
 
 import com.jefferyforbes.flowdebugger.cli.compare.compose.ComposeFilter
+import com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.compare.evidence.ProcessResult
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.StepEvidence
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
 import com.jefferyforbes.flowdebugger.cli.compare.record.DeviceSetup
+import com.jefferyforbes.flowdebugger.cli.compare.record.JourneyEncoder
+import com.jefferyforbes.flowdebugger.cli.compare.record.Proc
 import com.jefferyforbes.flowdebugger.cli.compare.render.DrawGraph
 import com.jefferyforbes.flowdebugger.cli.compare.render.FfmpegColor
 import com.jefferyforbes.flowdebugger.cli.compare.render.TextWrap
@@ -185,32 +189,42 @@ class CompareTest {
 
     @Test
     fun testAtlasResolverHandlesBlankAndSpecialCharacters() {
-        assertNull(com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver.resolveFile(""))
-        assertNull(com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver.resolveFile("   "))
-        assertNull(com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver.resolveFile("!@#$%^&*()"))
-        
-        // If atlas is installed on PATH, test resolution with project slug
-        if (ToolLocator.find("atlas") != null) {
-            val resolved = com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver.resolveFile(
-                "FlowDebugger.kt",
-                "flow-debugger-kmp"
-            )
+        try {
+            assertNull(AtlasResolver.resolveFile(""))
+            assertNull(AtlasResolver.resolveFile("   "))
+            assertNull(AtlasResolver.resolveFile("!@#$%^&*()"))
+
+            var capturedCmd: List<String>? = null
+            AtlasResolver.runnerOverride = { cmd ->
+                capturedCmd = cmd
+                ProcessResult(
+                    0,
+                    """{"node":{"fileId":"flow-debugger-kmp:flow-debugger/src/commonMain/kotlin/com/jefferyforbes/flowdebugger/FlowDebugger.kt"}}"""
+                )
+            }
+            val resolved = AtlasResolver.resolveFile("FlowDebugger.kt", "flow-debugger-kmp")
             assertNotNull(resolved)
             assertTrue(resolved.contains("FlowDebugger.kt"))
+            assertEquals(
+                listOf("atlas", "query", "--project", "flow-debugger-kmp", "--action", "symbol", "--target", "FlowDebugger"),
+                capturedCmd
+            )
+        } finally {
+            AtlasResolver.runnerOverride = null
         }
     }
 
     @Test
     fun testJourneyEncoderConcatVideosEmptyListDoesNotThrow() {
         // Must return gracefully with warning, not crash or execute invalid ffmpeg commands
-        com.jefferyforbes.flowdebugger.cli.compare.record.JourneyEncoder.concatVideos(emptyList(), "/tmp/empty_test.mp4")
+        JourneyEncoder.concatVideos(emptyList(), "/tmp/empty_test.mp4")
         assertFalse(CompareFiles.fileExists("/tmp/empty_test.mp4"))
     }
 
     @Test
     fun testJourneyEncoderConcatHandlesDroppedFramesAndResolutionVariance() {
-        val ffmpeg = com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator.ffmpeg() ?: return
-        val ffprobe = com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator.ffprobe() ?: return
+        val ffmpeg = ToolLocator.ffmpeg() ?: return
+        val ffprobe = ToolLocator.ffprobe() ?: return
         val rand = kotlin.random.Random.nextInt(100000)
         val v1 = "/tmp/drop_test_v1_$rand.mp4"
         val v2 = "/tmp/drop_test_v2_$rand.mp4"
@@ -218,12 +232,12 @@ class CompareTest {
 
         try {
             // Generate chunk 1: 15 fps (simulating severe dropped frames) at 320x240
-            com.jefferyforbes.flowdebugger.cli.compare.record.Proc.run(listOf(
+            Proc.run(listOf(
                 ffmpeg, "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=15",
                 "-fps_mode", "cfr", v1
             ))
             // Generate chunk 2: 30 fps at slightly different dimension (320x220)
-            com.jefferyforbes.flowdebugger.cli.compare.record.Proc.run(listOf(
+            Proc.run(listOf(
                 ffmpeg, "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=320x220:rate=30",
                 "-fps_mode", "cfr", v2
             ))
@@ -231,7 +245,7 @@ class CompareTest {
             assertTrue(CompareFiles.fileExists(v1))
             assertTrue(CompareFiles.fileExists(v2))
 
-            com.jefferyforbes.flowdebugger.cli.compare.record.JourneyEncoder.concatVideos(listOf(v1, v2), out)
+            JourneyEncoder.concatVideos(listOf(v1, v2), out)
             assertTrue(CompareFiles.fileExists(out))
         } finally {
             platform.posix.remove(v1)

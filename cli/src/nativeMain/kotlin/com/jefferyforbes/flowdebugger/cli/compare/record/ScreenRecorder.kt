@@ -1,12 +1,20 @@
 package com.jefferyforbes.flowdebugger.cli.compare.record
 
+import com.jefferyforbes.flowdebugger.cli.compare.CompareSpec
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
 
 /** Chunked screenrecord archive (<=170s per chunk; Android caps at 180s). */
 internal object ScreenRecorder {
     private const val MAX_CHUNK = 170
 
-    fun record(adb: Adb, mode: String, totalSeconds: Int, outDir: String, onStart: () -> Unit): List<String> {
+    fun record(
+        adb: Adb,
+        spec: CompareSpec,
+        mode: String,
+        onStart: () -> Unit
+    ): List<String> {
+        val totalSeconds = (spec.stepsCount * spec.stepDuration).toInt()
+        val outDir = spec.outputDir
         val chunkFiles = mutableListOf<String>()
         var remaining = totalSeconds.coerceAtLeast(1)
         var n = 0

@@ -6,6 +6,7 @@ import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
 import com.jefferyforbes.flowdebugger.cli.compare.render.DrawGraph
 import com.jefferyforbes.flowdebugger.cli.compare.render.FfmpegColor
 import com.jefferyforbes.flowdebugger.cli.compare.render.TextWrap
+import com.orion.nativeio.fs.PlatformFileSystem
 
 /**
  * Renders custom banner, highlight boxes, and callout cards directly onto a captured screenshot PNG
@@ -25,7 +26,7 @@ object CaptureAnnotationRenderer {
         val (imgW, imgH) = probeDimensions(imagePath)
         val parentDir = imagePath.substringBeforeLast('/', ".").ifEmpty { "." }
         val textDir = "$parentDir/.flow_debugger_text"
-        val graph = buildGraph(spec, imgW, imgH, textDir)
+        val graph = buildGraph(spec, GraphBuildContext(imgW, imgH, textDir))
         val filterStr = graph.build()
         if (filterStr == "null") return true
 
@@ -41,52 +42,61 @@ object CaptureAnnotationRenderer {
         return replaceImageFile(tempOut, imagePath)
     }
 
+    private data class ImageSize(val width: Int, val height: Int)
+
+    internal data class GraphBuildContext(
+        val width: Int,
+        val height: Int,
+        val textDir: String,
+        val prefix: String = "cap"
+    )
+
+    private data class BoxRect(val x1: Int, val y1: Int, val x2: Int, val y2: Int) {
+        val width: Int get() = x2 - x1
+        val height: Int get() = y2 - y1
+    }
+
     internal fun buildGraph(
         spec: CaptureAnnotationSpec,
-        imageWidth: Int,
-        imageHeight: Int,
-        textDir: String,
-        prefix: String = "cap"
+        context: GraphBuildContext
     ): DrawGraph {
-        val g = DrawGraph(textDir, prefix)
-        spec.banner?.let { drawBanner(g, it, imageWidth, imageHeight) }
-        spec.highlights.forEach { drawHighlight(g, it, imageWidth, imageHeight) }
-        drawCalloutStack(g, spec.callouts, spec.banner, imageWidth, imageHeight)
+        val g = DrawGraph(context.textDir, context.prefix)
+        val size = ImageSize(context.width, context.height)
+        spec.banner?.let { drawBanner(g, it, size) }
+        spec.highlights.forEach { drawHighlight(g, it, size) }
+        drawCalloutStack(g, spec, size)
         return g
     }
 
     private fun drawBanner(
         g: DrawGraph,
         banner: CaptureBanner,
-        imageWidth: Int,
-        imageHeight: Int
+        size: ImageSize
     ) {
         val subtitleText = banner.subtitle?.takeIf { it.isNotBlank() }
         val barHeight = if (subtitleText != null) 108 else 78
-        val topY = if (banner.position == "bottom") (imageHeight - barHeight).coerceAtLeast(0) else 0
+        val topY = if (banner.position == "bottom") (size.height - barHeight).coerceAtLeast(0) else 0
         val accent = FfmpegColor.parseToFfmpegColor(banner.accentColor, "#003ADC")
 
-        drawBannerBackground(g, banner.position, topY, imageWidth, barHeight, accent)
+        drawBannerBackground(g, banner.position, BoxRect(0, topY, size.width, topY + barHeight), accent)
         val textX = drawBannerTagIfPresent(g, banner.tag, topY)
         val titleY = if (subtitleText != null) topY + 18 else topY + 24
         g.text(banner.title, textX, titleY, 26, "0xFFFFFF@1.0", bold = true)
         if (subtitleText != null) {
             g.text(subtitleText, textX, topY + 56, 17, "0x94A3B8@1.0")
         }
-        drawBannerBadgeIfPresent(g, banner.badge, topY, textX, imageWidth, accent)
+        drawBannerBadgeIfPresent(g, banner.badge, BoxRect(textX, topY, size.width, topY + barHeight), accent)
     }
 
     private fun drawBannerBackground(
         g: DrawGraph,
         position: String,
-        topY: Int,
-        imageWidth: Int,
-        barHeight: Int,
+        barBounds: BoxRect,
         accent: String
     ) {
-        g.fill(0, topY, imageWidth, barHeight, "0x0B0F19@0.92")
-        val stripeY = if (position == "bottom") topY else topY + barHeight - 4
-        g.fill(0, stripeY, imageWidth, 4, accent)
+        g.fill(0, barBounds.y1, barBounds.width, barBounds.height, "0x0B0F19@0.92")
+        val stripeY = if (position == "bottom") barBounds.y1 else barBounds.y2 - 4
+        g.fill(0, stripeY, barBounds.width, 4, accent)
     }
 
     private fun drawBannerTagIfPresent(g: DrawGraph, tag: String?, topY: Int): Int {
@@ -101,14 +111,13 @@ object CaptureAnnotationRenderer {
     private fun drawBannerBadgeIfPresent(
         g: DrawGraph,
         badge: String?,
-        topY: Int,
-        textX: Int,
-        imageWidth: Int,
+        textAndBarBounds: BoxRect,
         accent: String
     ) {
         val cleanBadge = badge?.takeIf { it.isNotBlank() } ?: return
         val badgeW = (cleanBadge.length * 10 + 28).coerceAtLeast(100)
-        val badgeX = (imageWidth - badgeW - 28).coerceAtLeast(textX + 120)
+        val badgeX = (textAndBarBounds.x2 - badgeW - 28).coerceAtLeast(textAndBarBounds.x1 + 120)
+        val topY = textAndBarBounds.y1
         g.fill(badgeX, topY + 20, badgeW, 36, accent)
         g.outline(badgeX, topY + 20, badgeW, 36, "0x38BDF8@1.0", 1)
         g.text(cleanBadge, badgeX + 14, topY + 29, 15, "0xFFFFFF@1.0", bold = true)
@@ -117,71 +126,65 @@ object CaptureAnnotationRenderer {
     private fun drawHighlight(
         g: DrawGraph,
         hl: CaptureHighlight,
-        imageWidth: Int,
-        imageHeight: Int
+        size: ImageSize
     ) {
         val coords = hl.box ?: return
         if (coords.size != 4) return
-        val x1 = coords[0].coerceIn(0, imageWidth)
-        val y1 = coords[1].coerceIn(0, imageHeight)
-        val x2 = coords[2].coerceIn(x1 + 1, imageWidth)
-        val y2 = coords[3].coerceIn(y1 + 1, imageHeight)
+        val x1 = coords[0].coerceIn(0, size.width)
+        val y1 = coords[1].coerceIn(0, size.height)
+        val x2 = coords[2].coerceIn(x1 + 1, size.width)
+        val y2 = coords[3].coerceIn(y1 + 1, size.height)
+        val box = BoxRect(x1, y1, x2, y2)
 
         val color = FfmpegColor.parseToFfmpegColor(hl.color, "#38BDF8")
         val fillColor = FfmpegColor.parseToFfmpegColor(
             hl.color.removePrefix("#").take(6).let { "#${it}26" },
             "#38BDF826"
         )
-        g.fill(x1, y1, x2 - x1, y2 - y1, fillColor)
-        g.outline((x1 - 2).coerceAtLeast(0), (y1 - 2).coerceAtLeast(0), x2 - x1 + 4, y2 - y1 + 4, color, 4)
+        g.fill(box.x1, box.y1, box.width, box.height, fillColor)
+        g.outline((box.x1 - 2).coerceAtLeast(0), (box.y1 - 2).coerceAtLeast(0), box.width + 4, box.height + 4, color, 4)
 
         if (hl.label.isEmpty()) return
-        drawHighlightChip(g, hl.label, hl.chipPos, x1, y1, y2, imageWidth, imageHeight, color)
+        drawHighlightChip(g, hl, box, size)
     }
 
     private fun drawHighlightChip(
         g: DrawGraph,
-        label: String,
-        chipPos: String,
-        x1: Int,
-        y1: Int,
-        y2: Int,
-        imageWidth: Int,
-        imageHeight: Int,
-        color: String
+        hl: CaptureHighlight,
+        box: BoxRect,
+        size: ImageSize
     ) {
-        val chipW = (label.length * 10 + 28).coerceAtMost(imageWidth - 16)
+        val color = FfmpegColor.parseToFfmpegColor(hl.color, "#38BDF8")
+        val chipW = (hl.label.length * 10 + 28).coerceAtMost(size.width - 16)
         val chipH = 34
-        val chipX = (x1 + 4).coerceIn(8, (imageWidth - chipW - 8).coerceAtLeast(8))
-        val chipY = if (chipPos == "bottom") {
-            (y2 + 8).coerceAtMost((imageHeight - chipH - 8).coerceAtLeast(8))
+        val chipX = (box.x1 + 4).coerceIn(8, (size.width - chipW - 8).coerceAtLeast(8))
+        val chipY = if (hl.chipPos == "bottom") {
+            (box.y2 + 8).coerceAtMost((size.height - chipH - 8).coerceAtLeast(8))
         } else {
-            (y1 - chipH - 6).coerceAtLeast(8)
+            (box.y1 - chipH - 6).coerceAtLeast(8)
         }
         g.fill(chipX, chipY, chipW, chipH, "0x0F172A@0.94")
         g.outline(chipX, chipY, chipW, chipH, color, 2)
-        g.text(label, chipX + 12, chipY + 8, 16, color, bold = true)
+        g.text(hl.label, chipX + 12, chipY + 8, 16, color, bold = true)
     }
 
     private fun drawCalloutStack(
         g: DrawGraph,
-        callouts: List<CaptureCallout>,
-        banner: CaptureBanner?,
-        imageWidth: Int,
-        imageHeight: Int
+        spec: CaptureAnnotationSpec,
+        size: ImageSize
     ) {
-        if (callouts.isEmpty()) return
+        if (spec.callouts.isEmpty()) return
         val margin = 24
-        val cardWidth = (imageWidth - margin * 2).coerceIn(280, 680)
-        val cardX = (imageWidth - cardWidth - margin).coerceAtLeast(margin)
+        val cardWidth = (size.width - margin * 2).coerceIn(280, 680)
+        val cardX = (size.width - cardWidth - margin).coerceAtLeast(margin)
         val cardHeight = 136
-        val bottomReserved = if (banner?.position == "bottom") 124 else 28
-        var currentBottom = imageHeight - bottomReserved
+        val bottomReserved = if (spec.banner?.position == "bottom") 124 else 28
+        var currentBottom = size.height - bottomReserved
 
-        for (callout in callouts.asReversed()) {
+        for (callout in spec.callouts.asReversed()) {
             val topY = currentBottom - cardHeight
             if (topY < 24) break
-            drawSingleCallout(g, callout, cardX, topY, cardWidth, cardHeight)
+            drawSingleCallout(g, callout, BoxRect(cardX, topY, cardX + cardWidth, topY + cardHeight))
             currentBottom = topY - 16
         }
     }
@@ -189,11 +192,12 @@ object CaptureAnnotationRenderer {
     private fun drawSingleCallout(
         g: DrawGraph,
         callout: CaptureCallout,
-        cardX: Int,
-        topY: Int,
-        cardWidth: Int,
-        cardHeight: Int
+        cardBounds: BoxRect
     ) {
+        val cardX = cardBounds.x1
+        val topY = cardBounds.y1
+        val cardWidth = cardBounds.width
+        val cardHeight = cardBounds.height
         g.fill(cardX, topY, cardWidth, cardHeight, "0x0F172A@0.92")
         g.outline(cardX, topY, cardWidth, cardHeight, "0x334155@1.0", 2)
         g.text(callout.title, cardX + 20, topY + 16, 19, "0xF1F5F9@1.0", bold = true)
@@ -232,7 +236,7 @@ object CaptureAnnotationRenderer {
 
     private fun replaceImageFile(tempPath: String, targetPath: String): Boolean {
         if (!CompareFiles.fileExists(tempPath)) return false
-        platform.posix.remove(targetPath)
+        PlatformFileSystem.delete(targetPath)
         return platform.posix.rename(tempPath, targetPath) == 0
     }
 }

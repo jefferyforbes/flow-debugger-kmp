@@ -1,6 +1,7 @@
 package com.jefferyforbes.flowdebugger.cli.compare.evidence
 
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
+import com.jefferyforbes.flowdebugger.cli.compare.CompareSpec
 import com.jefferyforbes.flowdebugger.cli.compare.record.Adb
 import com.jefferyforbes.flowdebugger.cli.compare.record.Proc
 import kotlinx.serialization.json.Json
@@ -21,18 +22,15 @@ object LayoutEvidence {
     /**
      * Runs the audit broadcast in-process with Adb and writes step_<mode>_<N>.layout.json.
      * Returns the touch-target violation count, or null when the audit could not run.
-     * With [assertTouch], a non-zero count is reported as a failure by the caller.
      */
-    fun capture(
-        outputDir: String,
+    internal fun capture(
+        spec: CompareSpec,
         mode: String,
         index: Int,
-        packageName: String?,
-        device: String?,
         minTouchTargetDp: Int = 48
     ): Int? {
-        val adb = Adb(device)
-        val pkg = packageName?.takeIf { it.isNotBlank() } ?: resolveActivePackage(adb) ?: return null
+        val adb = Adb(spec.serial)
+        val pkg = spec.packageName?.takeIf { it.isNotBlank() } ?: resolveActivePackage(adb) ?: return null
 
         adb.run("logcat", "-c")
         adb.run("shell", "run-as", pkg, "rm", "-f", "files/layout_audit.json")
@@ -56,7 +54,7 @@ object LayoutEvidence {
         val nonNullPayload = payload ?: return null
         val trimmed = nonNullPayload.trim()
         val obj = runCatching { json.parseToJsonElement(trimmed).jsonObject }.getOrNull() ?: return null
-        CompareFiles.write(layoutPath(outputDir, mode, index), trimmed)
+        CompareFiles.write(layoutPath(spec.outputDir, mode, index), trimmed)
         return obj["touch_target_violations_count"]?.jsonPrimitive?.intOrNull ?: 0
     }
 

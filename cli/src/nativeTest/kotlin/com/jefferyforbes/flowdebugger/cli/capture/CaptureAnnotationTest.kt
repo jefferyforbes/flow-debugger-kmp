@@ -164,7 +164,10 @@ class CaptureAnnotationTest {
             highlights = listOf(CaptureHighlight(box = listOf(50, 200, 400, 300), label = "CTA", color = "#00A859")),
             callouts = listOf(CaptureCallout(title = "Card Title", badge = "POLISH", desc = "Card description text"))
         )
-        val graph = CaptureAnnotationRenderer.buildGraph(spec, 1080, 1920, "/tmp/fd_test_text", "unit")
+        val graph = CaptureAnnotationRenderer.buildGraph(
+            spec,
+            CaptureAnnotationRenderer.GraphBuildContext(1080, 1920, "/tmp/fd_test_text", "unit")
+        )
         val built = graph.build()
         assertTrue(built.contains("drawbox="))
         assertTrue(built.contains("drawtext="))

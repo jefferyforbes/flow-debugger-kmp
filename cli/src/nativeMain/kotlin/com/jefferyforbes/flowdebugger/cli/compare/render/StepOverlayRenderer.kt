@@ -11,14 +11,19 @@ import kotlinx.serialization.json.jsonPrimitive
 object StepOverlayRenderer {
     private const val PANEL_X = 1142
 
-    /** [extraCallouts] are evidence cards (layout/atlas) appended after the spec callouts. */
+    data class StepOverlayInput(
+        val index: Int,
+        val step: JsonObject,
+        val evidenceLine: String? = null,
+        val atlasFile: String? = null
+    )
+
     fun render(
         outputDir: String,
-        index: Int,
-        step: JsonObject,
-        evidenceLine: String?,
-        atlasFile: String?,
+        input: StepOverlayInput
     ): Boolean {
+        val index = input.index
+        val step = input.step
         val g = DrawGraph("$outputDir/.text", "overlay$index")
         var y = 126
         val tag = step["step_tag"]?.jsonPrimitive?.contentOrNull ?: "STEP ${index + 1}"
@@ -36,21 +41,22 @@ object StepOverlayRenderer {
         g.fill(PANEL_X + 32, y, 696, 1, "0x334155@1.0")
         y += 24
 
-        val cards = mutableListOf<Triple<String, String, Pair<String, String>>>()
+        val cards = mutableListOf<OverlayCard>()
         step["callouts"]?.jsonArray?.forEach {
             val c = it.jsonObject
-            cards += Triple(
-                c["title"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                c["badge"]?.jsonPrimitive?.contentOrNull ?: "POLISH",
-                (c["badge_color"]?.jsonPrimitive?.contentOrNull ?: "#003ADC") to (c["desc"]?.jsonPrimitive?.contentOrNull.orEmpty()),
+            cards += OverlayCard(
+                title = c["title"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                badge = c["badge"]?.jsonPrimitive?.contentOrNull ?: "POLISH",
+                badgeColor = c["badge_color"]?.jsonPrimitive?.contentOrNull ?: "#003ADC",
+                desc = c["desc"]?.jsonPrimitive?.contentOrNull.orEmpty()
             )
         }
-        val evidenceDesc = listOfNotNull(evidenceLine, atlasFile?.let { "Source: $it" }).joinToString(" ")
-        if (evidenceDesc.isNotEmpty()) cards += Triple("Layout Evidence", "AUDIT", "#0F766E" to evidenceDesc)
+        val evidenceDesc = listOfNotNull(input.evidenceLine, input.atlasFile?.let { "Source: $it" }).joinToString(" ")
+        if (evidenceDesc.isNotEmpty()) cards += OverlayCard("Layout Evidence", "AUDIT", "#0F766E", evidenceDesc)
 
-        for ((title, badge, colorDesc) in cards) {
+        for (card in cards) {
             if (y + 136 > 1052) break
-            drawCard(g, y, title, badge, colorDesc.first, colorDesc.second)
+            drawCard(g, y, card)
             y += 152
         }
 
@@ -58,16 +64,23 @@ object StepOverlayRenderer {
         return FfmpegImage.render(g, "black@0.0", "$outputDir/overlay_step$index.png")
     }
 
-    private fun drawCard(g: DrawGraph, top: Int, title: String, badge: String, badgeColor: String, desc: String) {
+    private data class OverlayCard(
+        val title: String,
+        val badge: String,
+        val badgeColor: String,
+        val desc: String
+    )
+
+    private fun drawCard(g: DrawGraph, top: Int, card: OverlayCard) {
         g.fill(PANEL_X + 32, top, 664, 136, "0x1E293B@0.70")
         g.outline(PANEL_X + 32, top, 664, 136, "0x334155@1.0", 1)
-        g.text(title, PANEL_X + 52, top + 16, 18, "0xF1F5F9@1.0", bold = true)
-        val bw = badge.length * 9 + 20
+        g.text(card.title, PANEL_X + 52, top + 16, 18, "0xF1F5F9@1.0", bold = true)
+        val bw = card.badge.length * 9 + 20
         val bx = 1818 - bw
-        g.fill(bx, top + 14, bw, 24, FfmpegColor.parseToFfmpegColor(badgeColor, "#003ADC"))
-        g.text(badge, bx + 10, top + 18, 12, "0xFFFFFF@1.0", bold = true)
+        g.fill(bx, top + 14, bw, 24, FfmpegColor.parseToFfmpegColor(card.badgeColor, "#003ADC"))
+        g.text(card.badge, bx + 10, top + 18, 12, "0xFFFFFF@1.0", bold = true)
         var ly = top + 48
-        for (line in TextWrap.wrap(desc)) {
+        for (line in TextWrap.wrap(card.desc)) {
             g.text(line, PANEL_X + 52, ly, 15, "0xCBD5E1@1.0")
             ly += 24
         }

@@ -5,6 +5,13 @@ import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.LayoutEvidence
 
 internal object JourneyRecorder {
+    private data class RecordContext(
+        val spec: CompareSpec,
+        val adb: Adb,
+        val assertTouch: Boolean,
+        val minTouchTargetDp: Int = 48
+    )
+
     fun run(
         spec: CompareSpec,
         modes: List<String>,
@@ -12,23 +19,20 @@ internal object JourneyRecorder {
         minTouchTargetDp: Int = 48
     ) {
         val adb = Adb(spec.serial)
+        val context = RecordContext(spec, adb, assertTouch, minTouchTargetDp)
         CompareFiles.mkdirs(spec.outputDir)
         try {
             DeviceReadiness.ensureReady(adb)
             if (spec.setupDevice) DeviceSetup.apply(adb, spec.screenSize, spec.screenDensity)
-            for (mode in modes) recordMode(spec, adb, mode, assertTouch, minTouchTargetDp)
+            for (mode in modes) recordMode(context, mode)
         } finally {
             if (spec.setupDevice) DeviceSetup.reset(adb)
         }
     }
 
-    private fun recordMode(
-        spec: CompareSpec,
-        adb: Adb,
-        mode: String,
-        assertTouch: Boolean,
-        minTouchTargetDp: Int = 48
-    ) {
+    private fun recordMode(context: RecordContext, mode: String) {
+        val spec = context.spec
+        val adb = context.adb
         println("Recording mode: $mode")
         val driver = StepDriver(spec, adb, mode)
         val frames = mutableListOf<String>()
@@ -41,12 +45,14 @@ internal object JourneyRecorder {
             println("Captured $png")
             CaptureSanity.check(png)
             frames += png
-            val violations = LayoutEvidence.capture(spec.outputDir, mode, step, spec.packageName, spec.serial, minTouchTargetDp)
-            if (assertTouch && violations != null && violations > 0) error("$violations touch-target violations at $mode step $step")
+            val violations = LayoutEvidence.capture(spec, mode, step, context.minTouchTargetDp)
+            if (context.assertTouch && violations != null && violations > 0) {
+                error("$violations touch-target violations at $mode step $step")
+            }
         }
         if (spec.captureMode == "screenrecord") {
             driver.goTo(0)
-            val chunks = ScreenRecorder.record(adb, mode, (spec.stepsCount * spec.stepDuration).toInt(), spec.outputDir) {
+            val chunks = ScreenRecorder.record(adb, spec, mode) {
                 spec.startBroadcast?.let { adb.run("shell", "am", "broadcast", "-a", it) }
             }
             if (chunks.isNotEmpty()) {
