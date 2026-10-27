@@ -89,8 +89,7 @@ object LayoutAuditor {
 
         val interactiveList = mutableListOf<TouchTargetViolation>()
         val viewList = mutableListOf<ViewInspection>()
-        val violationCount = inspectAllViews(
-            allViews = allViews,
+        val context = AuditTraversalContext(
             decorView = decorView,
             rootLocation = rootLocation,
             density = density,
@@ -98,6 +97,7 @@ object LayoutAuditor {
             interactiveList = interactiveList,
             minTouchTargetDp = minTouchTargetDp
         )
+        val violationCount = inspectAllViews(allViews, context)
 
         val report = LayoutAuditReport(
             activityName = resolveCleanActivityName(activity),
@@ -128,39 +128,39 @@ object LayoutAuditor {
             .ifEmpty { "Activity" }
     }
 
+    private class AuditTraversalContext(
+        val decorView: ViewGroup,
+        val rootLocation: IntArray,
+        val density: Float,
+        val viewList: MutableList<ViewInspection>,
+        val interactiveList: MutableList<TouchTargetViolation>,
+        val minTouchTargetDp: Int = 48
+    ) {
+        val locationBuffer = IntArray(2)
+    }
+
     private fun inspectAllViews(
         allViews: List<View>,
-        decorView: ViewGroup,
-        rootLocation: IntArray,
-        density: Float,
-        viewList: MutableList<ViewInspection>,
-        interactiveList: MutableList<TouchTargetViolation>,
-        minTouchTargetDp: Int = 48
+        context: AuditTraversalContext
     ): Int {
         var violationCount = 0
-        val location = IntArray(2)
         for (v in allViews) {
-            violationCount += inspectSingleView(v, decorView, rootLocation, location, density, viewList, interactiveList, minTouchTargetDp)
-            violationCount += inspectViewComposeNodes(v, rootLocation, density, viewList, interactiveList, minTouchTargetDp)
+            violationCount += inspectSingleView(v, context)
+            violationCount += inspectViewComposeNodes(v, context)
         }
         return violationCount
     }
 
     private fun inspectSingleView(
         view: View,
-        decorView: ViewGroup,
-        rootLocation: IntArray,
-        location: IntArray,
-        density: Float,
-        viewList: MutableList<ViewInspection>,
-        interactiveList: MutableList<TouchTargetViolation>,
-        minTouchTargetDp: Int = 48
+        context: AuditTraversalContext
     ): Int {
         if (view.width <= 0 || view.height <= 0) return 0
-        view.getLocationInWindow(location)
+        view.getLocationInWindow(context.locationBuffer)
 
-        val leftDp = ((location[0] - rootLocation[0]) / density).roundToInt()
-        val topDp = ((location[1] - rootLocation[1]) / density).roundToInt()
+        val density = context.density
+        val leftDp = ((context.locationBuffer[0] - context.rootLocation[0]) / density).roundToInt()
+        val topDp = ((context.locationBuffer[1] - context.rootLocation[1]) / density).roundToInt()
         val widthDp = (view.width / density).roundToInt()
         val heightDp = (view.height / density).roundToInt()
         if (widthDp <= 0 || heightDp <= 0) return 0
@@ -168,7 +168,7 @@ object LayoutAuditor {
         val entryName = getViewIdName(view)
         val className = view.javaClass.simpleName.ifEmpty { "View" }
 
-        viewList.add(
+        context.viewList.add(
             ViewInspection(
                 id = entryName,
                 className = className,
@@ -190,10 +190,10 @@ object LayoutAuditor {
             )
         )
 
-        if (!isInteractiveView(view) || view == decorView || view.id == android.R.id.content) {
+        if (!isInteractiveView(view) || view == context.decorView || view.id == android.R.id.content) {
             return 0
         }
-        val isViolation = recordInteractiveElement(entryName, className, widthDp, heightDp, interactiveList, minTouchTargetDp)
+        val isViolation = recordInteractiveElement(InteractiveTargetCandidate(entryName, className, widthDp, heightDp), context)
         return if (isViolation) 1 else 0
     }
 
@@ -209,15 +209,11 @@ object LayoutAuditor {
 
     private fun inspectViewComposeNodes(
         view: View,
-        rootLocation: IntArray,
-        density: Float,
-        viewList: MutableList<ViewInspection>,
-        interactiveList: MutableList<TouchTargetViolation>,
-        minTouchTargetDp: Int = 48
+        context: AuditTraversalContext
     ): Int {
         var violations = 0
-        for (composeNode in extractComposeNodes(view, rootLocation)) {
-            if (recordSingleComposeNode(composeNode, density, viewList, interactiveList, minTouchTargetDp)) {
+        for (composeNode in extractComposeNodes(view, context.rootLocation)) {
+            if (recordSingleComposeNode(composeNode, context)) {
                 violations++
             }
         }
@@ -226,18 +222,16 @@ object LayoutAuditor {
 
     private fun recordSingleComposeNode(
         composeNode: ComposeNodeSnapshot,
-        density: Float,
-        viewList: MutableList<ViewInspection>,
-        interactiveList: MutableList<TouchTargetViolation>,
-        minTouchTargetDp: Int = 48
+        context: AuditTraversalContext
     ): Boolean {
+        val density = context.density
         val cLeftDp = (composeNode.leftPx / density).roundToInt()
         val cTopDp = (composeNode.topPx / density).roundToInt()
         val cWidthDp = (composeNode.widthPx / density).roundToInt()
         val cHeightDp = (composeNode.heightPx / density).roundToInt()
         if (cWidthDp <= 0 || cHeightDp <= 0) return false
 
-        viewList.add(
+        context.viewList.add(
             ViewInspection(
                 id = composeNode.id,
                 className = composeNode.className,
@@ -258,12 +252,13 @@ object LayoutAuditor {
         val touchWidthDp = (composeNode.touchWidthPx / density).roundToInt().takeIf { it > 0 } ?: cWidthDp
         val touchHeightDp = (composeNode.touchHeightPx / density).roundToInt().takeIf { it > 0 } ?: cHeightDp
         return recordInteractiveElement(
-            entryName = composeNode.id,
-            className = composeNode.className,
-            widthDp = touchWidthDp,
-            heightDp = touchHeightDp,
-            interactiveList = interactiveList,
-            minTargetDp = minTouchTargetDp
+            candidate = InteractiveTargetCandidate(
+                entryName = composeNode.id,
+                className = composeNode.className,
+                widthDp = touchWidthDp,
+                heightDp = touchHeightDp
+            ),
+            context = context
         )
     }
 
@@ -330,31 +325,35 @@ object LayoutAuditor {
         }
     }
 
+    private data class InteractiveTargetCandidate(
+        val entryName: String,
+        val className: String,
+        val widthDp: Int,
+        val heightDp: Int
+    )
+
     private fun recordInteractiveElement(
-        entryName: String,
-        className: String,
-        widthDp: Int,
-        heightDp: Int,
-        interactiveList: MutableList<TouchTargetViolation>,
-        minTargetDp: Int = 48
+        candidate: InteractiveTargetCandidate,
+        context: AuditTraversalContext
     ): Boolean {
-        val passes = widthDp >= minTargetDp && heightDp >= minTargetDp
+        val minTargetDp = context.minTouchTargetDp
+        val passes = candidate.widthDp >= minTargetDp && candidate.heightDp >= minTargetDp
         val deficit = if (passes) {
             null
         } else {
             DeficitDp(
-                widthDeficit = (minTargetDp - widthDp).coerceAtLeast(0),
-                heightDeficit = (minTargetDp - heightDp).coerceAtLeast(0)
+                widthDeficit = (minTargetDp - candidate.widthDp).coerceAtLeast(0),
+                heightDeficit = (minTargetDp - candidate.heightDp).coerceAtLeast(0)
             )
         }
-        val remediation = if (passes) null else resolveSuggestedRemediation(className, minTargetDp)
+        val remediation = if (passes) null else resolveSuggestedRemediation(candidate.className, minTargetDp)
 
-        interactiveList.add(
+        context.interactiveList.add(
             TouchTargetViolation(
-                id = entryName,
-                className = className,
-                widthDp = widthDp,
-                heightDp = heightDp,
+                id = candidate.entryName,
+                className = candidate.className,
+                widthDp = candidate.widthDp,
+                heightDp = candidate.heightDp,
                 passes48dp = passes,
                 targetThresholdDp = minTargetDp,
                 deficitDp = deficit,
@@ -386,19 +385,25 @@ object LayoutAuditor {
         val offsetY = (hostLocation[1] - rootLocation[1]).toFloat()
 
         val rootNodeId = (invokeNoArg(rootNode, "getId") as? Number)?.toInt() ?: -1
-        val snapshots = mutableListOf<ComposeNodeSnapshot>()
-        val visitedIds = mutableSetOf<Int>()
+        val state = SemanticsTraversalState(
+            offsetX = offsetX,
+            offsetY = offsetY
+        )
         traverseSemanticsNode(
             node = rootNode,
             parentNodeId = rootNodeId,
-            offsetX = offsetX,
-            offsetY = offsetY,
             isRoot = true,
-            visitedIds = visitedIds,
-            out = snapshots
+            state = state
         )
-        return snapshots
+        return state.out
     }
+
+    private class SemanticsTraversalState(
+        val offsetX: Float,
+        val offsetY: Float,
+        val visitedIds: MutableSet<Int> = mutableSetOf(),
+        val out: MutableList<ComposeNodeSnapshot> = mutableListOf()
+    )
 
     private fun resolveSemanticsOwner(view: Any): Any? {
         invokeNoArg(view, "getSemanticsOwner")?.let { return it }
@@ -414,17 +419,14 @@ object LayoutAuditor {
     private fun traverseSemanticsNode(
         node: Any,
         parentNodeId: Int,
-        offsetX: Float,
-        offsetY: Float,
         isRoot: Boolean,
-        visitedIds: MutableSet<Int>,
-        out: MutableList<ComposeNodeSnapshot>
+        state: SemanticsTraversalState
     ) {
         val nodeIdNum = (invokeNoArg(node, "getId") as? Number)?.toInt() ?: 0
-        if (!visitedIds.add(nodeIdNum)) return
+        if (!state.visitedIds.add(nodeIdNum)) return
 
         if (!isRoot) {
-            buildComposeNodeSnapshot(node, nodeIdNum, parentNodeId, offsetX, offsetY)?.let { out.add(it) }
+            buildComposeNodeSnapshot(node, nodeIdNum, parentNodeId, state)?.let { state.out.add(it) }
         }
 
         val children = resolveSemanticsChildren(node)
@@ -433,11 +435,8 @@ object LayoutAuditor {
                 traverseSemanticsNode(
                     node = child,
                     parentNodeId = nodeIdNum,
-                    offsetX = offsetX,
-                    offsetY = offsetY,
                     isRoot = false,
-                    visitedIds = visitedIds,
-                    out = out
+                    state = state
                 )
             }
         }
@@ -453,8 +452,7 @@ object LayoutAuditor {
         node: Any,
         nodeIdNum: Int,
         parentNodeId: Int,
-        offsetX: Float,
-        offsetY: Float
+        state: SemanticsTraversalState
     ): ComposeNodeSnapshot? {
         val visualBounds = resolveSemanticsVisualBounds(node) ?: return null
         val left = readFloatProperty(visualBounds, "getLeft", "left")
@@ -477,12 +475,12 @@ object LayoutAuditor {
             id = resolvedId,
             className = formatComposeRoleClassName(semanticsProps["Role"]),
             parentNodeId = parentNodeId,
-            leftPx = offsetX + left,
-            topPx = offsetY + top,
+            leftPx = state.offsetX + left,
+            topPx = state.offsetY + top,
             widthPx = width,
             heightPx = height,
-            touchLeftPx = offsetX + tLeft,
-            touchTopPx = offsetY + tTop,
+            touchLeftPx = state.offsetX + tLeft,
+            touchTopPx = state.offsetY + tTop,
             touchWidthPx = tWidth,
             touchHeightPx = tHeight,
             isInteractive = isInteractive
