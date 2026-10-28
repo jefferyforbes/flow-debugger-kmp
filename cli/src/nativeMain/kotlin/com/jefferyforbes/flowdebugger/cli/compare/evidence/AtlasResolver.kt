@@ -3,9 +3,10 @@ package com.jefferyforbes.flowdebugger.cli.compare.evidence
 /** Optional Atlas lookup: resolves a screen name to a source file; silent on any failure. */
 object AtlasResolver {
     private val pathRegex = Regex("""[\w./-]+\.(?:kt|java|xml|swift)""")
+    internal var runnerOverride: ((List<String>) -> ProcessResult)? = null
 
     fun resolveFile(screenName: String, project: String? = null): String? {
-        val exe = ToolLocator.find("atlas") ?: return null
+        val exe = if (runnerOverride != null) "atlas" else ToolLocator.find("atlas") ?: return null
         val trimmed = screenName.trim()
         val stripped = trimmed.removeSuffix(".kt").removeSuffix(".java").removeSuffix(".xml").removeSuffix(".swift")
         val symbol = stripped.filter { it.isLetterOrDigit() || it == '_' }
@@ -15,7 +16,7 @@ object AtlasResolver {
             cmd += listOf("--project", project)
         }
         cmd += listOf("--action", "symbol", "--target", symbol)
-        val res = ArgvProcess.run(cmd)
+        val res = runnerOverride?.invoke(cmd) ?: ArgvProcess.run(cmd)
         if (!res.ok) return null
         if (!res.output.contains("\"node\"") && res.output.contains("\"candidates\":[]")) return null
         return pathRegex.find(res.output)?.value

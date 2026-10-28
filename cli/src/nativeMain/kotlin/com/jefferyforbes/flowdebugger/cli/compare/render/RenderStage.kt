@@ -15,15 +15,16 @@ import kotlinx.serialization.json.jsonPrimitive
 internal object RenderStage {
     fun run(spec: CompareSpec) {
         CompareFiles.mkdirs(spec.outputDir)
-        fun s(k: String, d: String) = spec.raw[k]?.jsonPrimitive?.contentOrNull ?: d
         val ok = BaseCanvasRenderer.render(
             outputDir = spec.outputDir,
-            title = s("title", "UI Verification & Side-by-Side Comparison"),
-            subtitle = s("subtitle", "Automated Visual Inspection Pipeline"),
-            badgeText = s("badge_text", "EMULATOR-5554 \u2022 VERIFIED"),
-            brandAccent = FfmpegColor.parseToFfmpegColor(s("brand_accent", "#003ADC")),
-            beforeLabel = s("before_label", "BEFORE (LEGACY BASELINE)"),
-            afterLabel = s("after_label", "AFTER (REFRESHED)"),
+            spec = BaseCanvasRenderer.CanvasHeaderSpec(
+                title = spec.rawString("title", "UI Verification & Side-by-Side Comparison"),
+                subtitle = spec.rawString("subtitle", "Automated Visual Inspection Pipeline"),
+                badgeText = spec.rawString("badge_text", "EMULATOR-5554 \u2022 VERIFIED"),
+                brandAccent = FfmpegColor.parseToFfmpegColor(spec.rawString("brand_accent", "#003ADC")),
+                beforeLabel = spec.rawString("before_label", "BEFORE (LEGACY BASELINE)"),
+                afterLabel = spec.rawString("after_label", "AFTER (REFRESHED)")
+            )
         )
         check(ok) { "base canvas render failed (is ffmpeg with drawtext available?)" }
         println("Saved base canvas to ${spec.outputDir}/base_canvas.png")
@@ -36,10 +37,17 @@ internal object RenderStage {
             val screen = step["screen_name"]?.jsonPrimitive?.contentOrNull
             val evidence = LayoutEvidence.summarize(spec.outputDir, i).toCalloutText()
             val atlas = screen?.let { AtlasResolver.resolveFile(it, project) }
-            check(StepOverlayRenderer.render(spec.outputDir, i, step, evidence, atlas)) { "overlay $i failed" }
+            val overlayOk = StepOverlayRenderer.render(
+                spec.outputDir,
+                StepOverlayRenderer.StepOverlayInput(i, step, evidence, atlas)
+            )
+            check(overlayOk) { "overlay $i failed" }
             println("Saved step $i overlay to ${spec.outputDir}/overlay_step$i.png")
         }
     }
+
+    private fun CompareSpec.rawString(key: String, default: String): String =
+        raw[key]?.jsonPrimitive?.contentOrNull ?: default
 
     private fun buildDefaultStep(index: Int): JsonObject {
         return JsonObject(

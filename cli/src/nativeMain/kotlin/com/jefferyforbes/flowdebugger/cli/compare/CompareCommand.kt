@@ -82,14 +82,7 @@ internal object CompareCommand {
             printUsage()
             return 1
         }
-        return executeStages(
-            options.sub,
-            options.config,
-            options.serial,
-            options.skipRecord,
-            options.assertTouch,
-            options.minTouchTarget
-        )
+        return executeStages(options)
     }
 
     fun printUsage() {
@@ -113,17 +106,10 @@ internal object CompareCommand {
         """.trimIndent())
     }
 
-    private fun executeStages(
-        sub: String,
-        config: String,
-        serial: String?,
-        skipRecord: Boolean,
-        assertTouch: Boolean,
-        minTouchTargetDp: Int = 48
-    ): Int {
+    private fun executeStages(options: CompareCliOptions): Int {
         return try {
-            val spec = CompareSpec.load(config, serial)
-            runSelectedStages(sub, spec, skipRecord, assertTouch, minTouchTargetDp)
+            val spec = CompareSpec.load(options.config!!, options.serial)
+            runSelectedStages(spec, options)
             println("[SUCCESS] Pipeline step complete.")
             0
         } catch (e: Exception) {
@@ -132,15 +118,10 @@ internal object CompareCommand {
         }
     }
 
-    private fun runSelectedStages(
-        sub: String,
-        spec: CompareSpec,
-        skipRecord: Boolean,
-        assertTouch: Boolean,
-        minTouchTargetDp: Int = 48
-    ) {
-        if (sub == "record" || (sub == "all" && !skipRecord)) {
-            JourneyRecorder.run(spec, listOf("baseline", "refreshed"), assertTouch, minTouchTargetDp)
+    private fun runSelectedStages(spec: CompareSpec, options: CompareCliOptions) {
+        val sub = options.sub
+        if (sub == "record" || (sub == "all" && !options.skipRecord)) {
+            JourneyRecorder.run(spec, listOf("baseline", "refreshed"), options.assertTouch, options.minTouchTarget)
         }
         if (sub == "render" || sub == "all") {
             RenderStage.run(spec)
