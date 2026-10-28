@@ -12,6 +12,7 @@ data class CaptureCommandOptions(
     val keepOverlays: Boolean = false,
     val enableBoundsOverlay: Boolean = true,
     val enableTouchOverlay: Boolean = true,
+    val minTouchTargetDp: Int = 48,
     val annotationSpec: CaptureAnnotationSpec = CaptureAnnotationSpec()
 ) {
     companion object {
@@ -47,8 +48,10 @@ data class CaptureCommandOptions(
 
         private fun consumeValueFlag(args: List<String>, idx: Int, arg: String, state: OptionScanState): Int {
             return when (arg) {
-                "-o", "--output" -> assignStringFlag(args, idx, "Missing output file path after '$arg'.", state) { state.outputPath = it }
-                "-a", "--annotations" -> assignStringFlag(args, idx, "Missing annotation JSON path after '$arg'.", state) { state.annotationsFile = it }
+                "-o", "--output" -> assignStringFlag(args, idx, state) { state.outputPath = it }
+                "-a", "--annotations" -> assignStringFlag(args, idx, state) { state.annotationsFile = it }
+                "--min-touch-target", "--target-dp" -> assignMinTouchTargetFlag(args, idx, arg, state)
+                "-P", "--platform" -> assignPlatformFlag(args, idx, arg, state)
                 "-b", "--banner" -> assignBannerFlag(args, idx, arg, state)
                 "--highlight" -> assignHighlightFlag(args, idx, arg, state)
                 "--callout" -> assignCalloutFlag(args, idx, arg, state)
@@ -59,12 +62,45 @@ data class CaptureCommandOptions(
         private fun assignStringFlag(
             args: List<String>,
             idx: Int,
-            missingMsg: String,
             state: OptionScanState,
             assign: (String) -> Unit
         ): Int {
+            val flag = args[idx]
             val v = CliPlatformUtils.readNextFlagValue(args, idx)
-            if (v == null) state.error = missingMsg else assign(v)
+            if (v == null) {
+                val label = if (flag == "-o" || flag == "--output") "output file path" else "annotation JSON path"
+                state.error = "Missing $label after '$flag'."
+            } else {
+                assign(v)
+            }
+            return idx + 2
+        }
+
+        private fun assignMinTouchTargetFlag(args: List<String>, idx: Int, arg: String, state: OptionScanState): Int {
+            val v = CliPlatformUtils.readNextFlagValue(args, idx) ?: run {
+                state.error = "Missing minimum touch target dp value after '$arg'."
+                return idx + 2
+            }
+            val parsed = v.toIntOrNull()
+            if (parsed == null || parsed <= 0) {
+                state.error = "Invalid minimum touch target dp '$v'. Must be a positive integer."
+            } else {
+                state.minTouchTargetDp = parsed
+            }
+            return idx + 2
+        }
+
+        private fun assignPlatformFlag(args: List<String>, idx: Int, arg: String, state: OptionScanState): Int {
+            val v = CliPlatformUtils.readNextFlagValue(args, idx) ?: run {
+                state.error = "Missing platform name after '$arg'."
+                return idx + 2
+            }
+            when (val p = v.trim().lowercase()) {
+                "ios" -> state.minTouchTargetDp = 44
+                "desktop", "macos", "web" -> state.minTouchTargetDp = 24
+                "android" -> state.minTouchTargetDp = 48
+                else -> state.error = "Unknown platform '$p'. Valid platforms are: android (48dp), ios (44dp), desktop/web (24dp)."
+            }
             return idx + 2
         }
 
@@ -112,6 +148,7 @@ data class CaptureCommandOptions(
                 keepOverlays = state.keepOverlays,
                 enableBoundsOverlay = state.enableBounds,
                 enableTouchOverlay = state.enableTouch,
+                minTouchTargetDp = state.minTouchTargetDp,
                 annotationSpec = merged
             ) to null
         }
@@ -130,6 +167,7 @@ data class CaptureCommandOptions(
             var keepOverlays: Boolean = false
             var enableBounds: Boolean = true
             var enableTouch: Boolean = true
+            var minTouchTargetDp: Int = 48
             var annotationsFile: String? = null
             var inlineBanner: CaptureBanner? = null
             val inlineHighlights = mutableListOf<CaptureHighlight>()

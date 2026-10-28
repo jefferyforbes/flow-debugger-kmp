@@ -5,15 +5,14 @@
 
 package com.jefferyforbes.flowdebugger.cli
 
-import kotlinx.cinterop.ByteVar
-import kotlinx.cinterop.ExperimentalForeignApi
-import kotlinx.cinterop.allocArray
 import com.jefferyforbes.flowdebugger.cli.capture.CaptureAnnotationRenderer
 import com.jefferyforbes.flowdebugger.cli.capture.CaptureAnnotationResolver
 import com.jefferyforbes.flowdebugger.cli.capture.CaptureAnnotationSpec
 import com.jefferyforbes.flowdebugger.cli.capture.CaptureCommandOptions
 import com.jefferyforbes.flowdebugger.cli.compare.CompareCommand
-import kotlinx.cinterop.memScoped
+import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.compare.record.Proc
+import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.toKString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -23,16 +22,10 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import platform.posix.fclose
 import platform.posix.fflush
-import platform.posix.fgets
-import platform.posix.fopen
 import platform.posix.fputs
 import platform.posix.getenv
-import platform.posix.pclose
-import platform.posix.popen
 import platform.posix.stderr
-import platform.posix.usleep
 import kotlin.experimental.ExperimentalNativeApi
 import kotlin.system.exitProcess
 
@@ -50,21 +43,6 @@ private fun printError(message: String) {
     fflush(stderr)
 }
 
-private fun executeShellCommand(cmd: String): Pair<Int, String> {
-    val fp = popen("$cmd 2>&1", "r") ?: return Pair(-1, "")
-    val output = StringBuilder()
-    memScoped {
-        val buffer = allocArray<ByteVar>(4096)
-        while (true) {
-            val line = fgets(buffer, 4096, fp) ?: break
-            output.append(line.toKString())
-        }
-    }
-    val status = pclose(fp)
-    val exitCode = CliPlatformUtils.computeExitCode(status)
-    return Pair(exitCode, output.toString().trim())
-}
-
 private fun resolveTargetDevice(explicitDevice: String?): String? {
     if (!explicitDevice.isNullOrBlank()) return explicitDevice
     if (hasResolvedDeviceSerial) return resolvedDeviceSerialCache
@@ -76,7 +54,7 @@ private fun resolveTargetDevice(explicitDevice: String?): String? {
         return envSerial
     }
 
-    val (code, out) = executeShellCommand("adb devices")
+    val (code, out) = Proc.capture(listOf("adb", "devices"), mergeStderr = true)
     val detected = if (code == 0 && out.isNotBlank()) {
         CliPlatformUtils.selectPreferredDevice(CliPlatformUtils.parseDeviceSerials(out))
     } else {
@@ -89,44 +67,27 @@ private fun resolveTargetDevice(explicitDevice: String?): String? {
 
 private fun runAdb(args: List<String>, device: String? = null): Pair<Int, String> {
     val targetDevice = resolveTargetDevice(device)
-    val cmdParts = mutableListOf("adb")
-    if (!targetDevice.isNullOrBlank()) {
-        cmdParts.add("-s")
-        cmdParts.add(targetDevice)
+    val argv = buildList {
+        add("adb")
+        if (!targetDevice.isNullOrBlank()) {
+            add("-s")
+            add(targetDevice)
+        }
+        addAll(args)
     }
-    cmdParts.addAll(args)
-    val cmdLine = cmdParts.joinToString(" ") { CliPlatformUtils.escapeShellArg(it) }
-    return executeShellCommand(cmdLine)
+    return Proc.capture(argv, mergeStderr = true)
 }
 
 private fun sleepMs(ms: Long) {
-    usleep((ms * 1000).toUInt())
+    Proc.sleepMs(ms)
 }
 
 private fun writeTextFile(path: String, content: String): Boolean {
-    val fp = fopen(path, "w") ?: return false
-    return try {
-        fputs(content, fp) >= 0
-    } finally {
-        fclose(fp)
-    }
+    return CompareFiles.write(path, content)
 }
 
 private fun readTextFile(path: String): String? {
-    val fp = fopen(path, "r") ?: return null
-    val sb = StringBuilder()
-    try {
-        memScoped {
-            val buffer = allocArray<ByteVar>(4096)
-            while (true) {
-                val line = fgets(buffer, 4096, fp) ?: break
-                sb.append(line.toKString())
-            }
-        }
-    } finally {
-        fclose(fp)
-    }
-    return sb.toString()
+    return CompareFiles.read(path)
 }
 
 private fun getActivePackage(device: String? = null): String? {
@@ -235,17 +196,21 @@ private fun pollAuditJson(pkg: String, device: String?, maxAttempts: Int = 20, i
     return null
 }
 
+private data class AuditCommandConfig(
+    val asJson: Boolean,
+    val outputPath: String?,
+    val assertTouch: Boolean,
+    val minTouchTargetDp: Int = 48
+)
+
 private fun cmdAudit(
     device: String?,
     explicitPackage: String?,
-    asJson: Boolean,
-    outputPath: String?,
-    assertTouch: Boolean,
-    minTouchTargetDp: Int = 48
+    config: AuditCommandConfig
 ): Int {
     val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
 
-    triggerAudit(pkg, device, minTouchTargetDp)
+    triggerAudit(pkg, device, config.minTouchTargetDp)
     val rawJson = pollAuditJson(pkg, device)
     if (rawJson.isNullOrBlank()) {
         printError("[-] Error: Failed to retrieve layout audit JSON from device.")
@@ -262,18 +227,18 @@ private fun cmdAudit(
     val obj = rootElement.jsonObject
     val formattedJson = prettyParser.encodeToString(JsonElement.serializer(), rootElement)
 
-    if (asJson) {
+    if (config.asJson) {
         println(formattedJson)
     } else {
         printHumanAuditReport(obj)
     }
 
-    if (!saveAuditOutputIfRequested(outputPath, formattedJson, asJson)) {
+    if (!saveAuditOutputIfRequested(config.outputPath, formattedJson, config.asJson)) {
         return 1
     }
 
     val violationCount = obj.intField("touch_target_violations_count", 0)
-    return if (assertTouch && violationCount > 0) 1 else 0
+    return if (config.assertTouch && violationCount > 0) 1 else 0
 }
 
 private fun JsonObject.strField(key: String, default: String): String {
@@ -352,17 +317,21 @@ private fun saveAuditOutputIfRequested(outputPath: String?, formattedJson: Strin
     }
 }
 
+private data class OverlayCommandConfig(
+    val state: String,
+    val type: String,
+    val minTouchTargetDp: Int = 48
+)
+
 private fun cmdOverlay(
     device: String?,
     explicitPackage: String?,
-    state: String,
-    type: String,
-    minTouchTargetDp: Int = 48
+    config: OverlayCommandConfig
 ): Int {
     val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
 
-    val normalizedState = state.lowercase()
-    val normalizedType = type.lowercase()
+    val normalizedState = config.state.lowercase()
+    val normalizedType = config.type.lowercase()
     val stateUpper = normalizedState.uppercase()
 
     if (normalizedType in listOf("bounds", "all")) {
@@ -370,8 +339,8 @@ private fun cmdOverlay(
     }
 
     if (normalizedType in listOf("touch", "all")) {
-        val extraArgs = if (minTouchTargetDp != 48) {
-            listOf("--ei", "min_touch_target", minTouchTargetDp.toString())
+        val extraArgs = if (config.minTouchTargetDp != 48) {
+            listOf("--ei", "min_touch_target", config.minTouchTargetDp.toString())
         } else {
             emptyList()
         }
@@ -386,18 +355,13 @@ private fun cmdBroadcast(
     actionName: String,
     device: String?,
     explicitPackage: String?,
-    extraArgs: List<String> = emptyList(),
-    successMessage: String? = null
+    extraArgs: List<String> = emptyList()
 ): Int {
     val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
     val primaryAction = "$ACTION_PREFIX$actionName"
     val baseArgs = mutableListOf("shell", "am", "broadcast", "-a", primaryAction, "-p", pkg)
     baseArgs.addAll(extraArgs)
     runAdb(baseArgs, device)
-
-    if (successMessage != null) {
-        println(successMessage)
-    }
     return 0
 }
 
@@ -457,7 +421,12 @@ private fun applyRequestedCaptureOverlays(
     options: CaptureCommandOptions
 ) {
     cmdBroadcast(if (options.enableBoundsOverlay) "LAYOUT_BOUNDS_ON" else "LAYOUT_BOUNDS_OFF", device, pkg)
-    cmdBroadcast(if (options.enableTouchOverlay) "TOUCH_BOUNDS_ON" else "TOUCH_BOUNDS_OFF", device, pkg)
+    val touchExtras = if (options.enableTouchOverlay && options.minTouchTargetDp != 48) {
+        listOf("--ei", "min_touch_target", options.minTouchTargetDp.toString())
+    } else {
+        emptyList()
+    }
+    cmdBroadcast(if (options.enableTouchOverlay) "TOUCH_BOUNDS_ON" else "TOUCH_BOUNDS_OFF", device, pkg, touchExtras)
     sleepMs(350)
 }
 
@@ -467,7 +436,7 @@ private fun finalizeCapturedScreenshot(
     options: CaptureCommandOptions
 ): Int {
     if (options.annotationSpec.hasAnnotations()) {
-        val resolvedSpec = resolveAnnotationSpecAgainstDevice(pkg, device, options.annotationSpec)
+        val resolvedSpec = resolveAnnotationSpecAgainstDevice(pkg, device, options.annotationSpec, options.minTouchTargetDp)
         if (!CaptureAnnotationRenderer.renderOntoImage(options.outputPath, resolvedSpec)) {
             printError("[-] Error rendering custom annotations onto ${options.outputPath}")
             return 1
@@ -480,11 +449,12 @@ private fun finalizeCapturedScreenshot(
 private fun resolveAnnotationSpecAgainstDevice(
     pkg: String,
     device: String?,
-    spec: CaptureAnnotationSpec
+    spec: CaptureAnnotationSpec,
+    minTouchTargetDp: Int = 48
 ): CaptureAnnotationSpec {
     val needsTargetLookup = spec.highlights.any { it.box == null && !it.target.isNullOrBlank() }
     val auditObj = if (needsTargetLookup) {
-        triggerAudit(pkg, device)
+        triggerAudit(pkg, device, minTouchTargetDp)
         pollAuditJson(pkg, device)?.let { raw ->
             runCatching { jsonParser.parseToJsonElement(raw).jsonObject }.getOrNull()
         }
@@ -521,13 +491,14 @@ private fun cmdPush(
     }
     runAdb(listOf("push", filePath, DEFAULT_DEVICE_HOT_RELOAD_PATH), device)
 
-    return cmdBroadcast(
+    val code = cmdBroadcast(
         actionName = "HOT_RELOAD",
         device = device,
         explicitPackage = pkg,
-        extraArgs = listOf("--es", "file", packageSpecificPath),
-        successMessage = "[+] Successfully pushed manifest '$filePath' to $pkg."
+        extraArgs = listOf("--es", "file", packageSpecificPath)
     )
+    if (code == 0) println("[+] Successfully pushed manifest '$filePath' to $pkg.")
+    return code
 }
 
 private fun fetchStatusJson(pkg: String, device: String?): String? {
@@ -679,8 +650,10 @@ private fun printUsage() {
           -o, --output <path>     Output PNG path (default: screen_layout_audit.png)
           --keep-overlays         Keep overlays visible after capture
           --no-bounds             Disable layout bounds overlay during capture
-          --no-touch              Disable 48dp touch target overlay during capture
+          --no-touch              Disable touch target overlay during capture
           --no-overlays, --clean  Disable both automatic overlays during capture
+          --min-touch-target <dp> Minimum touch target threshold in dp (default: 48)
+          -P, --platform <name>   Platform preset: 'android' (48dp), 'ios' (44dp), 'desktop'/'web' (24dp)
           -b, --banner <spec>     Render header/footer banner ("Title|Subtitle" or "Tag|Title|Subtitle|Badge")
           --highlight <spec>      Add highlight box ("x1,y1,x2,y2:Label:#Color:top|bottom" or "view_id:Label:#Color")
           --callout <spec>        Add callout card ("Title|Badge|#Color|Description")
@@ -730,9 +703,16 @@ private fun dispatchAuditCommand(device: String?, targetPackage: String?, comman
         return 1
     }
 
-    val asJson = commandArgs.contains("--json")
-    val assertTouch = commandArgs.contains("--assert-touch")
-    return cmdAudit(device, targetPackage, asJson, outputRes.first, assertTouch, minTouchTarget ?: 48)
+    return cmdAudit(
+        device = device,
+        explicitPackage = targetPackage,
+        config = AuditCommandConfig(
+            asJson = commandArgs.contains("--json"),
+            outputPath = outputRes.first,
+            assertTouch = commandArgs.contains("--assert-touch"),
+            minTouchTargetDp = minTouchTarget ?: 48
+        )
+    )
 }
 
 private fun dispatchOverlayCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
@@ -759,7 +739,11 @@ private fun dispatchOverlayCommand(device: String?, targetPackage: String?, comm
         return 1
     }
 
-    return cmdOverlay(device, targetPackage, state, type, minTouchTarget ?: 48)
+    return cmdOverlay(
+        device = device,
+        explicitPackage = targetPackage,
+        config = OverlayCommandConfig(state, type, minTouchTarget ?: 48)
+    )
 }
 
 private fun dispatchCaptureCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
@@ -815,13 +799,14 @@ private fun dispatchDelayCommand(device: String?, targetPackage: String?, comman
         printError("[-] Error: Invalid or missing delay value. Usage: flow_debugger delay <positive-seconds>")
         return 1
     }
-    return cmdBroadcast(
+    val code = cmdBroadcast(
         actionName = "SET_DELAY",
         device = device,
         explicitPackage = targetPackage,
-        extraArgs = listOf("--ei", "delay", sec.toString()),
-        successMessage = "[+] Playback delay set to ${sec}s for ${targetPackage ?: "active app"}."
+        extraArgs = listOf("--ei", "delay", sec.toString())
     )
+    if (code == 0) println("[+] Playback delay set to ${sec}s for ${targetPackage ?: "active app"}.")
+    return code
 }
 
 private fun dispatchPresetCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
@@ -833,26 +818,32 @@ private fun dispatchPresetCommand(device: String?, targetPackage: String?, comma
     val autoPlay = commandArgs.contains("--play")
     val actionVal = if (autoPlay) "play" else "load"
     val extraArgs = listOf("--es", "preset", presetId, "--es", "action", actionVal)
-    return cmdBroadcast(
+    val code = cmdBroadcast(
         actionName = "ACTION",
         device = device,
         explicitPackage = targetPackage,
-        extraArgs = extraArgs,
-        successMessage = "[+] Loaded preset '$presetId'${if (autoPlay) " and started playback" else ""} for ${targetPackage ?: "active app"}."
+        extraArgs = extraArgs
     )
+    if (code == 0) {
+        println("[+] Loaded preset '$presetId'${if (autoPlay) " and started playback" else ""} for ${targetPackage ?: "active app"}.")
+    }
+    return code
 }
 
 private fun dispatchSimplePlaybackCommand(command: String, device: String?, targetPackage: String?): Int? {
     val label = targetPackage ?: "active app"
-    return when (command) {
-        "play" -> cmdBroadcast("PLAY", device, targetPackage, successMessage = "[+] Playback started for $label.")
-        "pause" -> cmdBroadcast("PAUSE", device, targetPackage, successMessage = "[+] Playback paused for $label.")
-        "stop" -> cmdBroadcast("STOP", device, targetPackage, successMessage = "[+] Playback stopped and reset to step 0 for $label.")
-        "next" -> cmdBroadcast("STEP_NEXT", device, targetPackage, successMessage = "[+] Advanced to next step for $label.")
-        "prev" -> cmdBroadcast("STEP_PREV", device, targetPackage, successMessage = "[+] Returned to previous step for $label.")
-        "toggle" -> cmdBroadcast("TOGGLE", device, targetPackage, successMessage = "[+] Flow debugger drawer toggled for $label.")
-        else -> null
+    val (action, message) = when (command) {
+        "play" -> "PLAY" to "[+] Playback started for $label."
+        "pause" -> "PAUSE" to "[+] Playback paused for $label."
+        "stop" -> "STOP" to "[+] Playback stopped and reset to step 0 for $label."
+        "next" -> "STEP_NEXT" to "[+] Advanced to next step for $label."
+        "prev" -> "STEP_PREV" to "[+] Returned to previous step for $label."
+        "toggle" -> "TOGGLE" to "[+] Flow debugger drawer toggled for $label."
+        else -> return null
     }
+    val code = cmdBroadcast(action, device, targetPackage)
+    if (code == 0) println(message)
+    return code
 }
 
 private fun dispatchCommand(
