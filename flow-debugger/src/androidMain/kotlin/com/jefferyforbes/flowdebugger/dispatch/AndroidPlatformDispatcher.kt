@@ -3,7 +3,6 @@ package com.jefferyforbes.flowdebugger.dispatch
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
-import android.os.Looper
 import android.util.Log
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
@@ -59,13 +58,6 @@ actual object PlatformDispatcher {
         isKeepScreenOn = enabled
         val activity = currentActivityRef?.get() ?: return
         screenOnDelegate?.setKeepScreenOn(activity, enabled)
-    }
-
-    private fun isHeadlessOrMainThread(): Boolean = try {
-        val mainLooper = Looper.getMainLooper()
-        mainLooper == null || Looper.myLooper() == mainLooper
-    } catch (_: Throwable) {
-        true
     }
 
     actual fun dispatchStep(step: FlowStep) {

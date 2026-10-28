@@ -100,12 +100,11 @@ class LayoutBoundsOverlayView(
         view.getLocationInWindow(viewLocation)
         val left = (viewLocation[0] - rootLocation[0]).toFloat()
         val top = (viewLocation[1] - rootLocation[1]).toFloat()
-        val right = left + view.width
-        val bottom = top + view.height
+        val bounds = BoundsRect(left, top, left + view.width, top + view.height)
 
-        canvas.drawRect(left, top, right, bottom, boundsPaint)
-        drawViewPaddingInset(canvas, view, left, top, right, bottom)
-        drawViewDimensionBadgeIfEligible(canvas, view, left, top, density)
+        canvas.drawRect(bounds.left, bounds.top, bounds.right, bounds.bottom, boundsPaint)
+        drawViewPaddingInset(canvas, view, bounds)
+        drawViewDimensionBadgeIfEligible(canvas, view, bounds, density)
 
         if (view is ViewGroup && view.childCount > 1) {
             drawSiblingSpacing(canvas, view, rootLocation, density)
@@ -115,17 +114,14 @@ class LayoutBoundsOverlayView(
     private fun drawViewPaddingInset(
         canvas: Canvas,
         view: View,
-        left: Float,
-        top: Float,
-        right: Float,
-        bottom: Float
+        bounds: BoundsRect
     ) {
         val hasPadding = view.paddingLeft > 0 || view.paddingTop > 0 || view.paddingRight > 0 || view.paddingBottom > 0
         if (!hasPadding) return
-        val padLeft = left + view.paddingLeft
-        val padTop = top + view.paddingTop
-        val padRight = right - view.paddingRight
-        val padBottom = bottom - view.paddingBottom
+        val padLeft = bounds.left + view.paddingLeft
+        val padTop = bounds.top + view.paddingTop
+        val padRight = bounds.right - view.paddingRight
+        val padBottom = bounds.bottom - view.paddingBottom
         if (padRight > padLeft && padBottom > padTop) {
             canvas.drawRect(padLeft, padTop, padRight, padBottom, paddingPaint)
         }
@@ -134,27 +130,23 @@ class LayoutBoundsOverlayView(
     private fun drawViewDimensionBadgeIfEligible(
         canvas: Canvas,
         view: View,
-        left: Float,
-        top: Float,
+        bounds: BoundsRect,
         density: Float
     ) {
         val isLeaf = view !is ViewGroup || view.childCount == 0
         if (!isLeaf && !LayoutAuditor.isInteractiveView(view)) return
-        drawDimensionBadgeIfFits(canvas, view.width.toFloat(), view.height.toFloat(), left, top, density)
+        drawDimensionBadgeIfFits(canvas, bounds, density)
     }
 
     private fun drawDimensionBadgeIfFits(
         canvas: Canvas,
-        widthPx: Float,
-        heightPx: Float,
-        left: Float,
-        top: Float,
+        bounds: BoundsRect,
         density: Float
     ) {
-        val widthDp = (widthPx / density).roundToInt()
-        val heightDp = (heightPx / density).roundToInt()
+        val widthDp = ((bounds.right - bounds.left) / density).roundToInt()
+        val heightDp = ((bounds.bottom - bounds.top) / density).roundToInt()
         if (widthDp > 12 && heightDp > 10) {
-            drawBadge(canvas, "${widthDp}x${heightDp}dp", left + 2f, top + 2f, badgeBackgroundPaint, density)
+            drawBadge(canvas, BadgeSpec("${widthDp}x${heightDp}dp", bounds.left + 2f, bounds.top + 2f, badgeBackgroundPaint))
         }
     }
 
@@ -165,8 +157,9 @@ class LayoutBoundsOverlayView(
         for (composeNode in cachedComposeNodes) {
             val cLeft = composeNode.leftPx
             val cTop = composeNode.topPx
-            canvas.drawRect(cLeft, cTop, cLeft + composeNode.widthPx, cTop + composeNode.heightPx, boundsPaint)
-            drawDimensionBadgeIfFits(canvas, composeNode.widthPx, composeNode.heightPx, cLeft, cTop, density)
+            val bounds = BoundsRect(cLeft, cTop, cLeft + composeNode.widthPx, cTop + composeNode.heightPx)
+            canvas.drawRect(bounds.left, bounds.top, bounds.right, bounds.bottom, boundsPaint)
+            drawDimensionBadgeIfFits(canvas, bounds, density)
         }
         if (cachedComposeNodes.size > 1) {
             drawComposeSiblingSpacing(canvas, cachedComposeNodes, density)
@@ -329,7 +322,7 @@ class LayoutBoundsOverlayView(
             val badgeWidth = textWidth + (padding * 2f)
             val badgeX = midX - (badgeWidth / 2f)
             val badgeY = first.bottom + (verticalGap / 2f) - ((textPaint.textSize + padding) / 2f)
-            drawBadge(canvas, text, badgeX, badgeY, spacingBadgePaint, density)
+            drawBadge(canvas, BadgeSpec(text, badgeX, badgeY, spacingBadgePaint))
         }
     }
 
@@ -353,23 +346,30 @@ class LayoutBoundsOverlayView(
             val midX = first.right + (horizontalGap / 2f)
             val badgeX = midX - (badgeWidth / 2f)
             val badgeY = midY - badgeHeight - (2f * density)
-            drawBadge(canvas, text, badgeX, badgeY, spacingBadgePaint, density)
+            drawBadge(canvas, BadgeSpec(text, badgeX, badgeY, spacingBadgePaint))
         }
     }
 
-    private fun drawBadge(canvas: Canvas, text: String, x: Float, y: Float, bgPaint: Paint, density: Float) {
-        val textWidth = textPaint.measureText(text)
+    private data class BadgeSpec(
+        val text: String,
+        val x: Float,
+        val y: Float,
+        val bgPaint: Paint
+    )
+
+    private fun drawBadge(canvas: Canvas, spec: BadgeSpec) {
+        val textWidth = textPaint.measureText(spec.text)
         val textHeight = textPaint.textSize
-        val padding = 3f * density
+        val padding = textHeight / 3f
 
         tempRect.set(
-            x,
-            y,
-            x + textWidth + (padding * 2f),
-            y + textHeight + padding
+            spec.x,
+            spec.y,
+            spec.x + textWidth + (padding * 2f),
+            spec.y + textHeight + padding
         )
-        canvas.drawRoundRect(tempRect, 4f, 4f, bgPaint)
-        canvas.drawText(text, x + padding, y + textHeight, textPaint)
+        canvas.drawRoundRect(tempRect, 4f, 4f, spec.bgPaint)
+        canvas.drawText(spec.text, spec.x + padding, spec.y + textHeight, textPaint)
     }
 }
 
