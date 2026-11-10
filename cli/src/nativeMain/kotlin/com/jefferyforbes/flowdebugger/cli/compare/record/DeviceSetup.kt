@@ -1,7 +1,7 @@
 package com.jefferyforbes.flowdebugger.cli.compare.record
 
 internal object DeviceSetup {
-    fun apply(adb: AdbRunner, size: String?, density: String?) {
+    fun applyDeviceConfig(adb: AdbRunner, size: String?, density: String?) {
         println("Configuring device to ${size ?: "-"} @ ${density ?: "-"}dpi portrait")
         adb.run(listOf("shell", "settings", "put", "system", "accelerometer_rotation", "0"))
         adb.run(listOf("shell", "settings", "put", "system", "user_rotation", "0"))

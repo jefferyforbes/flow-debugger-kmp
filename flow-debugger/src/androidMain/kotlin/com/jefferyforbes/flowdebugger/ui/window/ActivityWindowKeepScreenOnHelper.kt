@@ -12,7 +12,7 @@ import android.view.WindowManager
 internal object ActivityWindowKeepScreenOnHelper {
     private val hostKeepScreenOnFlags = mutableMapOf<Int, Boolean>()
 
-    fun apply(activity: Activity, enabled: Boolean) {
+    fun applyKeepScreenOn(activity: Activity, enabled: Boolean) {
         if (activity.isFinishing || activity.isDestroyed) return
         val key = System.identityHashCode(activity)
 

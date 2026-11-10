@@ -122,5 +122,7 @@ class AutonomousCrawlerEngineTest {
         assertTrue(result.totalStepsExecuted >= 2)
         assertEquals(1, result.totalViolationsCount)
         assertTrue(fakeAdb.calls.any { it.contains("tap") })
+        assertTrue(result.graph.transitions.isNotEmpty())
+        assertTrue(result.graph.transitions.all { it.toHash != "pending" })
     }
 }

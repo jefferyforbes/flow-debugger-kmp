@@ -31,6 +31,14 @@ internal object AutonomousCrawlerEngine {
         val elements: List<CrawlElement>
     )
 
+    private data class ExplorationContext(
+        val pkg: String,
+        val config: CrawlCommandConfig,
+        val adb: AdbRunner,
+        val initialGraph: CrawlStateGraph,
+        val stepOffset: Int
+    )
+
     /**
      * Executes autonomous crawling for the target application [pkg] under [config].
      */
@@ -46,11 +54,13 @@ internal object AutonomousCrawlerEngine {
         for (env in testEnvironments) {
             applyEnvironment(adb, pkg, env)
             val subResult = exploreStateSpace(
-                pkg = pkg,
-                config = config,
-                adb = adb,
-                initialGraph = currentGraph,
-                stepOffset = totalSteps
+                ExplorationContext(
+                    pkg = pkg,
+                    config = config,
+                    adb = adb,
+                    initialGraph = currentGraph,
+                    stepOffset = totalSteps
+                )
             )
             currentGraph = subResult.graph
             totalSteps = subResult.totalStepsExecuted
@@ -119,24 +129,69 @@ internal object AutonomousCrawlerEngine {
         Proc.sleepMs(150)
     }
 
-    private fun exploreStateSpace(
-        pkg: String,
-        config: CrawlCommandConfig,
-        adb: AdbRunner,
-        initialGraph: CrawlStateGraph,
-        stepOffset: Int
-    ): CrawlResult {
-        var graph = initialGraph
-        var stepCount = stepOffset
+    private sealed interface StepAction {
+        data class Forward(val element: CrawlElement) : StepAction
+        data class Backtrack(val targetStateHash: String) : StepAction
+        data object Terminate : StepAction
+    }
+
+    private fun selectStepAction(
+        elements: List<CrawlElement>,
+        stateHash: String,
+        exploredKeys: Set<String>,
+        historyStack: List<String>
+    ): StepAction {
+        val nextElement = elements.firstOrNull { elem ->
+            !exploredKeys.contains("$stateHash|${elem.id}")
+        }
+        if (nextElement != null) return StepAction.Forward(nextElement)
+        if (historyStack.isNotEmpty()) return StepAction.Backtrack(historyStack.last())
+        return StepAction.Terminate
+    }
+
+    private fun recordStateNodeIfNeeded(
+        graph: CrawlStateGraph,
+        snapshot: ParsedAuditSnapshot,
+        stateHash: String
+    ): CrawlStateGraph {
+        if (graph.hasNode(stateHash)) return graph
+        val node = CrawlStateNode(
+            id = "state_${graph.totalStates()}",
+            hash = stateHash,
+            activityName = snapshot.activity,
+            screenWidthDp = snapshot.screenWidthDp,
+            screenHeightDp = snapshot.screenHeightDp,
+            density = snapshot.density,
+            interactiveElements = snapshot.elements,
+            touchTargetViolationsCount = snapshot.violationsCount
+        )
+        return graph.withNode(node)
+    }
+
+    private fun canContinueExploration(
+        stepCount: Int,
+        totalStates: Int,
+        ctx: ExplorationContext
+    ): Boolean = stepCount < (ctx.stepOffset + ctx.config.maxStates) && totalStates < ctx.config.maxStates
+
+    private fun resolvePendingTransition(
+        graph: CrawlStateGraph,
+        pending: CrawlTransition?,
+        targetHash: String
+    ): CrawlStateGraph {
+        return if (pending != null) graph.withTransition(pending.copy(toHash = targetHash)) else graph
+    }
+
+    private fun exploreStateSpace(ctx: ExplorationContext): CrawlResult {
+        var graph = ctx.initialGraph
+        var stepCount = ctx.stepOffset
         val exploredKeys = mutableSetOf<String>()
         val historyStack = mutableListOf<String>()
         var previousStateHash: String? = null
+        var pendingTransition: CrawlTransition? = null
 
-        while (stepCount < (stepOffset + config.maxStates) && graph.totalStates() < config.maxStates) {
-            val snapshot = captureAuditSnapshot(adb, pkg, config.minTouchTargetDp)
-            if (snapshot == null) {
-                break
-            }
+        while (canContinueExploration(stepCount, graph.totalStates(), ctx)) {
+            val snapshot = captureAuditSnapshot(ctx.adb, ctx.pkg, ctx.config.minTouchTargetDp) ?: break
 
             val stateHash = CrawlStateNode.computeStateHash(
                 activityName = snapshot.activity,
@@ -145,52 +200,36 @@ internal object AutonomousCrawlerEngine {
                 elements = snapshot.elements
             )
 
-            if (!graph.hasNode(stateHash)) {
-                val node = CrawlStateNode(
-                    id = "state_${graph.totalStates()}",
-                    hash = stateHash,
-                    activityName = snapshot.activity,
-                    screenWidthDp = snapshot.screenWidthDp,
-                    screenHeightDp = snapshot.screenHeightDp,
-                    density = snapshot.density,
-                    interactiveElements = snapshot.elements,
-                    touchTargetViolationsCount = snapshot.violationsCount
-                )
-                graph = graph.withNode(node)
-            }
+            graph = resolvePendingTransition(graph, pendingTransition, stateHash)
+            pendingTransition = null
+
+            graph = recordStateNodeIfNeeded(graph, snapshot, stateHash)
 
             if (previousStateHash != null && previousStateHash != stateHash) {
                 historyStack.add(previousStateHash)
             }
 
-            val nextElement = snapshot.elements.firstOrNull { elem ->
-                !exploredKeys.contains("$stateHash|${elem.id}")
+            when (val action = selectStepAction(snapshot.elements, stateHash, exploredKeys, historyStack)) {
+                is StepAction.Forward -> {
+                    exploredKeys.add("$stateHash|${action.element.id}")
+                    previousStateHash = stateHash
+                    pendingTransition = executeElementAction(ctx.adb, snapshot.density, action.element, stateHash)
+                    stepCount++
+                    Proc.sleepMs(ctx.config.delayMs)
+                }
+                is StepAction.Backtrack -> {
+                    historyStack.removeLast()
+                    previousStateHash = stateHash
+                    graph = graph.withTransition(executeBacktrackAction(ctx.adb, stateHash, action.targetStateHash))
+                    stepCount++
+                    Proc.sleepMs(ctx.config.delayMs)
+                }
+                is StepAction.Terminate -> break
             }
+        }
 
-            if (nextElement != null) {
-                exploredKeys.add("$stateHash|${nextElement.id}")
-                previousStateHash = stateHash
-                val transition = executeElementAction(adb, snapshot.density, nextElement, stateHash)
-                graph = graph.withTransition(transition)
-                stepCount++
-                Proc.sleepMs(config.delayMs)
-            } else if (historyStack.isNotEmpty()) {
-                val backtrackState = historyStack.removeLast()
-                previousStateHash = stateHash
-                adb.run(listOf("shell", "input", "keyevent", "4"))
-                val backTransition = CrawlTransition(
-                    fromHash = stateHash,
-                    toHash = backtrackState,
-                    actionType = "back",
-                    targetElementId = "KEYCODE_BACK",
-                    timestampMs = 0L
-                )
-                graph = graph.withTransition(backTransition)
-                stepCount++
-                Proc.sleepMs(config.delayMs)
-            } else {
-                break
-            }
+        if (previousStateHash != null) {
+            graph = resolvePendingTransition(graph, pendingTransition, previousStateHash)
         }
 
         return CrawlResult(
@@ -199,6 +238,21 @@ internal object AutonomousCrawlerEngine {
             totalStatesDiscovered = graph.totalStates(),
             totalViolationsCount = graph.totalViolations(),
             isSuccess = true
+        )
+    }
+
+    private fun executeBacktrackAction(
+        adb: AdbRunner,
+        stateHash: String,
+        targetStateHash: String
+    ): CrawlTransition {
+        adb.run(listOf("shell", "input", "keyevent", "4"))
+        return CrawlTransition(
+            fromHash = stateHash,
+            toHash = targetStateHash,
+            actionType = "back",
+            targetElementId = "KEYCODE_BACK",
+            timestampMs = 0L
         )
     }
 
@@ -215,7 +269,10 @@ internal object AutonomousCrawlerEngine {
             val sampleInput = InputMutationGenerator.sampleValue(InputPartition.Standard)
             adb.run(listOf("shell", "input", "tap", cx.toString(), cy.toString()))
             Proc.sleepMs(50)
-            adb.run(listOf("shell", "input", "text", sampleInput))
+            if (sampleInput.isNotEmpty()) {
+                val escapedInput = sampleInput.replace(" ", "%s")
+                adb.run(listOf("shell", "input", "text", escapedInput))
+            }
             return CrawlTransition(
                 fromHash = stateHash,
                 toHash = "pending",
@@ -241,6 +298,9 @@ internal object AutonomousCrawlerEngine {
         pkg: String,
         minTouchTargetDp: Int
     ): ParsedAuditSnapshot? {
+        adb.run(listOf("shell", "run-as", pkg, "rm", "-f", "files/layout_audit.json"))
+        adb.run(listOf("shell", "rm", "-f", "/sdcard/Android/data/$pkg/files/layout_audit.json", "/data/local/tmp/layout_audit.json"))
+
         adb.run(listOf(
             "shell", "am", "broadcast",
             "-a", AUDIT_ACTION,
@@ -286,24 +346,23 @@ internal object AutonomousCrawlerEngine {
         return runCatching { json.parseToJsonElement(trimmed) }.isSuccess
     }
 
-    internal fun parseAuditSnapshotFromJson(rawJson: String): ParsedAuditSnapshot? {
-        val root = runCatching { json.parseToJsonElement(rawJson.trim()).jsonObject }.getOrNull() ?: return null
-        val activity = root["activity"]?.jsonPrimitive?.content ?: "UnknownActivity"
-        val density = root["density"]?.jsonPrimitive?.doubleOrNull?.toFloat() ?: 1.0f
-        val screenWidthDp = root["screen_width_dp"]?.jsonPrimitive?.intOrNull ?: 412
-        val screenHeightDp = root["screen_height_dp"]?.jsonPrimitive?.intOrNull ?: 892
-        val violationsCount = root["touch_target_violations_count"]?.jsonPrimitive?.intOrNull ?: 0
-
-        val viewBoundsMap = mutableMapOf<String, Pair<Int, Int>>()
+    private fun extractViewBoundsMap(root: JsonObject): Map<String, Pair<Int, Int>> {
+        val map = mutableMapOf<String, Pair<Int, Int>>()
         root["views"]?.jsonArray?.forEach { v ->
             val vObj = v.jsonObject
             val id = vObj["id"]?.jsonPrimitive?.content ?: return@forEach
             val b = vObj["bounds_dp"]?.jsonObject
             val left = b?.get("left")?.jsonPrimitive?.intOrNull ?: 0
             val top = b?.get("top")?.jsonPrimitive?.intOrNull ?: 0
-            viewBoundsMap[id] = left to top
+            map[id] = left to top
         }
+        return map
+    }
 
+    private fun extractInteractiveElements(
+        root: JsonObject,
+        viewBounds: Map<String, Pair<Int, Int>>
+    ): List<CrawlElement> {
         val elements = mutableListOf<CrawlElement>()
         root["interactive_elements"]?.jsonArray?.forEach { elem ->
             val obj = elem.jsonObject
@@ -312,7 +371,7 @@ internal object AutonomousCrawlerEngine {
             val width = obj["width_dp"]?.jsonPrimitive?.intOrNull ?: 48
             val height = obj["height_dp"]?.jsonPrimitive?.intOrNull ?: 48
             val passes = obj["passes_48dp"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: true
-            val (left, top) = viewBoundsMap[id] ?: (0 to 0)
+            val (left, top) = viewBounds[id] ?: (0 to 0)
 
             val isInput = className.contains("Edit") ||
                 className.contains("TextField") ||
@@ -331,14 +390,19 @@ internal object AutonomousCrawlerEngine {
                 )
             )
         }
+        return elements
+    }
 
+    internal fun parseAuditSnapshotFromJson(rawJson: String): ParsedAuditSnapshot? {
+        val root = runCatching { json.parseToJsonElement(rawJson.trim()).jsonObject }.getOrNull() ?: return null
+        val boundsMap = extractViewBoundsMap(root)
         return ParsedAuditSnapshot(
-            activity = activity,
-            density = density,
-            screenWidthDp = screenWidthDp,
-            screenHeightDp = screenHeightDp,
-            violationsCount = violationsCount,
-            elements = elements
+            activity = root["activity"]?.jsonPrimitive?.content ?: "UnknownActivity",
+            density = root["density"]?.jsonPrimitive?.doubleOrNull?.toFloat() ?: 1.0f,
+            screenWidthDp = root["screen_width_dp"]?.jsonPrimitive?.intOrNull ?: 412,
+            screenHeightDp = root["screen_height_dp"]?.jsonPrimitive?.intOrNull ?: 892,
+            violationsCount = root["touch_target_violations_count"]?.jsonPrimitive?.intOrNull ?: 0,
+            elements = extractInteractiveElements(root, boundsMap)
         )
     }
 }

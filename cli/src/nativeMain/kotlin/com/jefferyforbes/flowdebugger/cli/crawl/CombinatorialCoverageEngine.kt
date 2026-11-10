@@ -111,34 +111,36 @@ object CombinatorialCoverageEngine {
         return result
     }
 
+    private fun findGreedyBestValue(
+        testCase: MutableMap<String, String>,
+        param: ParameterDefinition,
+        uncoveredTuples: Set<TargetTuple>
+    ): Pair<String, List<TargetTuple>> {
+        var bestValue = param.values.first()
+        var maxCoverage = -1
+        var coveredByBest = emptyList<TargetTuple>()
+
+        for (candidateVal in param.values) {
+            testCase[param.name] = candidateVal
+            val matching = uncoveredTuples.filter { it.matches(testCase) }
+            if (matching.size > maxCoverage) {
+                maxCoverage = matching.size
+                bestValue = candidateVal
+                coveredByBest = matching
+            }
+        }
+        return bestValue to coveredByBest
+    }
+
     private fun extendExistingTestsHorizontally(
         testCases: MutableList<MutableMap<String, String>>,
         currentParam: ParameterDefinition,
         uncoveredTuples: MutableSet<TargetTuple>
     ) {
         for (testCase in testCases) {
-            var bestValue = currentParam.values.first()
-            var maxCoverage = -1
-            val coveredByBest = mutableListOf<TargetTuple>()
-
-            for (candidateVal in currentParam.values) {
-                testCase[currentParam.name] = candidateVal
-                val matching = mutableListOf<TargetTuple>()
-                for (tuple in uncoveredTuples) {
-                    if (tuple.matches(testCase)) {
-                        matching.add(tuple)
-                    }
-                }
-                if (matching.size > maxCoverage) {
-                    maxCoverage = matching.size
-                    bestValue = candidateVal
-                    coveredByBest.clear()
-                    coveredByBest.addAll(matching)
-                }
-            }
-
+            val (bestValue, covered) = findGreedyBestValue(testCase, currentParam, uncoveredTuples)
             testCase[currentParam.name] = bestValue
-            uncoveredTuples.removeAll(coveredByBest.toSet())
+            uncoveredTuples.removeAll(covered.toSet())
         }
     }
 
@@ -160,29 +162,9 @@ object CombinatorialCoverageEngine {
 
             for (param in allParamsUpToCurrent) {
                 if (candidate.containsKey(param.name)) continue
-
-                var bestVal = param.values.first()
-                var maxCovered = -1
-                val coveredWithVal = mutableListOf<TargetTuple>()
-
-                for (v in param.values) {
-                    candidate[param.name] = v
-                    val matching = mutableListOf<TargetTuple>()
-                    for (tuple in uncoveredTuples) {
-                        if (tuple.matches(candidate)) {
-                            matching.add(tuple)
-                        }
-                    }
-                    if (matching.size > maxCovered) {
-                        maxCovered = matching.size
-                        bestVal = v
-                        coveredWithVal.clear()
-                        coveredWithVal.addAll(matching)
-                    }
-                }
-
+                val (bestVal, covered) = findGreedyBestValue(candidate, param, uncoveredTuples)
                 candidate[param.name] = bestVal
-                uncoveredTuples.removeAll(coveredWithVal.toSet())
+                uncoveredTuples.removeAll(covered.toSet())
             }
 
             testCases.add(candidate.toMutableMap())

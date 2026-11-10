@@ -37,8 +37,20 @@ data class CrawlStateGraph(
         val sb = StringBuilder()
         sb.appendLine("```mermaid")
         sb.appendLine("stateDiagram-v2")
+        if (nodes.isEmpty()) {
+            sb.appendLine("```")
+            return sb.toString()
+        }
         sb.appendLine("    [*] --> State_0")
 
+        val stateAliases = formatNodeAliases(sb)
+        formatTransitions(stateAliases, sb)
+
+        sb.appendLine("```")
+        return sb.toString()
+    }
+
+    private fun formatNodeAliases(sb: StringBuilder): Map<String, String> {
         val stateAliases = mutableMapOf<String, String>()
         var index = 0
         for ((hash, node) in nodes) {
@@ -49,7 +61,10 @@ data class CrawlStateGraph(
             sb.appendLine("    $alias: $cleanActivity$violationSuffix")
             index++
         }
+        return stateAliases
+    }
 
+    private fun formatTransitions(stateAliases: Map<String, String>, sb: StringBuilder) {
         for (transition in transitions) {
             val from = stateAliases[transition.fromHash] ?: "Unknown"
             val to = stateAliases[transition.toHash] ?: "Unknown"
@@ -60,8 +75,5 @@ data class CrawlStateGraph(
             }
             sb.appendLine("    $from --> $to: $label")
         }
-
-        sb.appendLine("```")
-        return sb.toString()
     }
 }
