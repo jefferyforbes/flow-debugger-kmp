@@ -1,0 +1,15 @@
+package com.jefferyforbes.flowdebugger.cli.crawl
+
+/**
+ * Execution parameters and constraints for autonomous UI crawling and state exploration.
+ */
+data class CrawlCommandConfig(
+    val maxDepth: Int = 10,
+    val maxStates: Int = 30,
+    val strength: Int = 3,
+    val delayMs: Long = 250L,
+    val assertTouch: Boolean = false,
+    val minTouchTargetDp: Int = 48,
+    val outputPath: String? = null,
+    val matrixPath: String? = null
+)
