@@ -18,3 +18,10 @@ tasks.register("test") {
     dependsOn(":flow-debugger:allTests", ":cli:allTests")
 }
 
+tasks.register("pitest") {
+    group = "verification"
+    description = "Runs Pitest mutation testing on the core library."
+    dependsOn(":flow-debugger:pitest")
+}
+
+
