@@ -24,42 +24,17 @@ object CrawlCommand {
         targetPackage: String?
     ): Int {
         val config = parseCrawlArgs(commandArgs)
-
-        val pkg = targetPackage?.takeIf { it.isNotBlank() }
-        if (pkg == null) {
+        val pkg = targetPackage?.takeIf { it.isNotBlank() } ?: run {
             printError("[-] Error: Could not detect target package for crawling. Please specify -p <package>.")
             return 1
         }
 
-        println("================================================================================")
-        println(" AUTONOMOUS UI SEMANTICS CRAWLER: $pkg")
-        println("================================================================================")
-        println("Max States: ${config.maxStates} | Strength: ${config.strength}-way | Delay: ${config.delayMs}ms")
-        if (config.matrixPath != null) {
-            println("Variation Matrix: ${config.matrixPath}")
-        }
-        println("--------------------------------------------------------------------------------")
-        println("[*] Beginning autonomous exploration...")
-
-        val adb = Adb(device)
-        val result = AutonomousCrawlerEngine.crawl(pkg, config, adb)
-
-        println("[+] Exploration completed.")
-        println("States Discovered:       ${result.totalStatesDiscovered}")
-        println("Total Actions Executed:  ${result.totalStepsExecuted}")
-        val violationColor = if (result.totalViolationsCount == 0) "\u001B[92m" else "\u001B[91m"
-        println("Touch Target Violations: $violationColor${result.totalViolationsCount}\u001B[0m")
-        println("--------------------------------------------------------------------------------")
-        println("DISCOVERED STATE DIAGRAM:")
-        println(result.graph.toMermaidDiagram())
+        printCrawlHeader(pkg, config)
+        val result = AutonomousCrawlerEngine.crawl(pkg, config, Adb(device))
+        printCrawlSummary(result)
 
         if (!config.outputPath.isNullOrBlank()) {
-            val jsonPayload = prettyJson.encodeToString(result)
-            if (CompareFiles.write(config.outputPath, jsonPayload)) {
-                println("[+] Crawl state graph saved to: ${config.outputPath}")
-            } else {
-                printError("[-] Error: Failed to write crawl graph to: ${config.outputPath}")
-            }
+            saveCrawlOutput(result, config.outputPath)
         }
 
         if (config.assertTouch && result.totalViolationsCount > 0) {
@@ -69,61 +44,67 @@ object CrawlCommand {
         return 0
     }
 
-    private fun parseCrawlArgs(args: List<String>): CrawlCommandConfig {
-        var maxDepth = 10
-        var maxStates = 30
-        var strength = 3
-        var delayMs = 250L
-        var assertTouch = false
-        var minTouchTarget = 48
-        var outputPath: String? = null
-        var matrixPath: String? = null
-
-        var i = 0
-        while (i < args.size) {
-            when (val arg = args[i]) {
-                "--max-depth" -> {
-                    if (i + 1 < args.size) maxDepth = args[++i].toIntOrNull() ?: maxDepth
-                }
-                "--max-states" -> {
-                    if (i + 1 < args.size) maxStates = args[++i].toIntOrNull() ?: maxStates
-                }
-                "--t-way", "--strength" -> {
-                    if (i + 1 < args.size) strength = args[++i].toIntOrNull() ?: strength
-                }
-                "--delay", "--delay-ms" -> {
-                    if (i + 1 < args.size) delayMs = args[++i].toLongOrNull() ?: delayMs
-                }
-                "--assert-touch" -> assertTouch = true
-                "-o", "--output" -> {
-                    if (i + 1 < args.size) outputPath = args[++i]
-                }
-                "--matrix" -> {
-                    if (i + 1 < args.size) matrixPath = args[++i]
-                }
-                "--min-touch-target", "--target-dp" -> {
-                    if (i + 1 < args.size) minTouchTarget = args[++i].toIntOrNull() ?: minTouchTarget
-                }
-                "-P", "--platform" -> {
-                    if (i + 1 < args.size) {
-                        val p = args[++i].lowercase()
-                        minTouchTarget = if (p == "ios") 44 else if (p == "desktop" || p == "web") 24 else 48
-                    }
-                }
-            }
-            i++
+    private fun printCrawlHeader(pkg: String, config: CrawlCommandConfig) {
+        println("================================================================================")
+        println(" AUTONOMOUS UI SEMANTICS CRAWLER: $pkg")
+        println("================================================================================")
+        println("Max States: ${config.maxStates} | Strength: ${config.strength}-way | Delay: ${config.delayMs}ms")
+        if (config.matrixPath != null) {
+            println("Variation Matrix: ${config.matrixPath}")
         }
+        println("--------------------------------------------------------------------------------")
+        println("[*] Beginning autonomous exploration...")
+    }
+
+    private fun printCrawlSummary(result: CrawlResult) {
+        println("[+] Exploration completed.")
+        println("States Discovered:       ${result.totalStatesDiscovered}")
+        println("Total Actions Executed:  ${result.totalStepsExecuted}")
+        val violationColor = if (result.totalViolationsCount == 0) "\u001B[92m" else "\u001B[91m"
+        println("Touch Target Violations: $violationColor${result.totalViolationsCount}\u001B[0m")
+        println("--------------------------------------------------------------------------------")
+        println("DISCOVERED STATE DIAGRAM:")
+        println(result.graph.toMermaidDiagram())
+    }
+
+    private fun saveCrawlOutput(result: CrawlResult, outputPath: String) {
+        val parent = outputPath.substringBeforeLast('/', "")
+        if (parent.isNotEmpty() && !CompareFiles.fileExists(parent)) {
+            runCatching { CompareFiles.mkdirs(parent) }
+        }
+        val jsonPayload = prettyJson.encodeToString(result)
+        if (CompareFiles.write(outputPath, jsonPayload)) {
+            println("[+] Crawl state graph saved to: $outputPath")
+        } else {
+            printError("[-] Error: Failed to write crawl graph to: $outputPath")
+        }
+    }
+
+    private fun parseCrawlArgs(args: List<String>): CrawlCommandConfig {
+        val platform = extractOption(args, "-P", "--platform")?.lowercase()
+        val platformDefault = when (platform) {
+            "ios" -> 44
+            "desktop", "web" -> 24
+            else -> 48
+        }
+        val minTarget = extractOption(args, "--min-touch-target", "--target-dp")?.toIntOrNull()
+            ?: (if (platform != null) platformDefault else 48)
 
         return CrawlCommandConfig(
-            maxDepth = maxDepth,
-            maxStates = maxStates,
-            strength = strength,
-            delayMs = delayMs,
-            assertTouch = assertTouch,
-            minTouchTargetDp = minTouchTarget,
-            outputPath = outputPath,
-            matrixPath = matrixPath
+            maxDepth = extractOption(args, "--max-depth")?.toIntOrNull() ?: 10,
+            maxStates = extractOption(args, "--max-states")?.toIntOrNull() ?: 30,
+            strength = extractOption(args, "--t-way", "--strength")?.toIntOrNull() ?: 3,
+            delayMs = extractOption(args, "--delay", "--delay-ms")?.toLongOrNull() ?: 250L,
+            assertTouch = args.contains("--assert-touch"),
+            minTouchTargetDp = minTarget,
+            outputPath = extractOption(args, "-o", "--output"),
+            matrixPath = extractOption(args, "--matrix")
         )
+    }
+
+    private fun extractOption(args: List<String>, flag: String, alias: String? = null): String? {
+        val idx = args.indexOfFirst { it == flag || (alias != null && it == alias) }
+        return if (idx >= 0 && idx + 1 < args.size) args[idx + 1] else null
     }
 
     private fun printError(message: String) {

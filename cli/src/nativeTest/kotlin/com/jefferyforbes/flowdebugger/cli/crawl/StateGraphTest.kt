@@ -81,4 +81,12 @@ class StateGraphTest {
         assertTrue(mermaid.contains("State_1: CartActivity (2 violations)"))
         assertTrue(mermaid.contains("State_0 --> State_1: tap [btn_cart]"))
     }
+
+    @Test
+    fun `toMermaidDiagram handles empty graph gracefully`() {
+        val graph = CrawlStateGraph()
+        val mermaid = graph.toMermaidDiagram()
+        assertTrue(mermaid.contains("stateDiagram-v2"))
+        assertFalse(mermaid.contains("[*] --> State_0"))
+    }
 }
