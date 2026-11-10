@@ -100,6 +100,34 @@ kotlin {
     }
 }
 
+val pitestConfiguration = configurations.create("pitest")
+
+dependencies {
+    pitestConfiguration(libs.pitest.command.line)
+}
+
+tasks.register<JavaExec>("pitest") {
+    group = "verification"
+    description = "Executes Pitest mutation testing on host unit and integration tests."
+    dependsOn("compileAndroidMain", "compileAndroidHostTest")
+
+    val testTask = tasks.named<Test>("testAndroidHostTest")
+    val reportDir = layout.buildDirectory.dir("reports/pitest").get().asFile
+
+    classpath = pitestConfiguration + files({ testTask.get().classpath })
+
+    mainClass.set("org.pitest.mutationtest.commandline.MutationCoverageReport")
+
+    args(
+        "--reportDir", reportDir.absolutePath,
+        "--targetClasses", "com.jefferyforbes.flowdebugger.*",
+        "--targetTests", "com.jefferyforbes.flowdebugger.*Test",
+        "--sourceDirs", "${projectDir}/src/commonMain/kotlin,${projectDir}/src/androidMain/kotlin",
+        "--outputFormats", "HTML,XML,CSV",
+        "--timestampedReports=false"
+    )
+}
+
 publishing {
     publications.withType<MavenPublication> {
         pom {

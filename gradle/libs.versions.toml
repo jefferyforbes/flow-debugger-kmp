@@ -8,6 +8,7 @@ mockk = "1.13.13"
 assertj = "3.26.3"
 junit = "4.13.2"
 json = "20240303"
+pitest = "1.17.4"
 
 [libraries]
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
@@ -26,6 +27,7 @@ junit = { module = "junit:junit", version.ref = "junit" }
 mockk = { module = "io.mockk:mockk", version.ref = "mockk" }
 assertj = { module = "org.assertj:assertj-core", version.ref = "assertj" }
 org-json = { module = "org.json:json", version.ref = "json" }
+pitest-command-line = { module = "org.pitest:pitest-command-line", version.ref = "pitest" }
 
 [plugins]
 androidLibrary = { id = "com.android.kotlin.multiplatform.library", version.ref = "agp" }

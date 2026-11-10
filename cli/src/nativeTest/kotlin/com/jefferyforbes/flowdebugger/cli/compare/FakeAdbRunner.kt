@@ -7,12 +7,14 @@ import com.jefferyforbes.flowdebugger.cli.compare.record.AdbRunner
 internal class FakeAdbRunner(
     private val defaultResult: AdbResult = AdbResult(0, ""),
     private val responses: Map<String, AdbResult> = emptyMap(),
+    private val handler: ((List<String>) -> AdbResult?)? = null
 ) : AdbRunner {
     val calls = mutableListOf<List<String>>()
     val callCount: Int get() = calls.size
 
     override fun run(args: List<String>): AdbResult {
         calls += args
+        handler?.invoke(args)?.let { return it }
         val key = args.joinToString(" ")
         return responses.entries.firstOrNull { key.contains(it.key) }?.value ?: defaultResult
     }
