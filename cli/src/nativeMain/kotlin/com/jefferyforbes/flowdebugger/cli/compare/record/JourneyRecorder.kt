@@ -23,7 +23,7 @@ internal object JourneyRecorder {
         CompareFiles.mkdirs(spec.outputDir)
         try {
             DeviceReadiness.ensureReady(adb)
-            if (spec.setupDevice) DeviceSetup.applyDeviceConfig(adb, spec.screenSize, spec.screenDensity)
+            if (spec.setupDevice) DeviceSetup.apply(adb, spec.screenSize, spec.screenDensity)
             for (mode in modes) recordMode(context, mode)
         } finally {
             if (spec.setupDevice) DeviceSetup.reset(adb)

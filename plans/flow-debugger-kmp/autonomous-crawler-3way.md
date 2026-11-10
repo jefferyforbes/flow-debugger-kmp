@@ -48,6 +48,7 @@ scope:
     - cli/src/nativeTest/kotlin/com/jefferyforbes/flowdebugger/cli/crawl/StateGraphTest.kt
     - cli/src/nativeTest/kotlin/com/jefferyforbes/flowdebugger/cli/crawl/InputMutationGeneratorTest.kt
     - cli/src/nativeTest/kotlin/com/jefferyforbes/flowdebugger/cli/crawl/AutonomousCrawlerEngineTest.kt
+    - plans/flow-debugger-kmp/autonomous-crawler-3way.md
   modules:
     - :cli
   architecture:

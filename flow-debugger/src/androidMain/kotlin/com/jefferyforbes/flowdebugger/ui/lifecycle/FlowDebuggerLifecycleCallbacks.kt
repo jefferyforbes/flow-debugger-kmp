@@ -60,7 +60,7 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
     init {
         PlatformDispatcher.screenOnDelegate = object : PlatformDispatcher.ScreenOnDelegate {
             override fun setKeepScreenOn(activity: Activity, enabled: Boolean) {
-                ActivityWindowKeepScreenOnHelper.applyKeepScreenOn(activity, enabled)
+                ActivityWindowKeepScreenOnHelper.apply(activity, enabled)
             }
             override fun removeActivity(activity: Activity) {
                 ActivityWindowKeepScreenOnHelper.removeActivity(activity)

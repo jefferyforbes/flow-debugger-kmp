@@ -24,7 +24,7 @@ class CompareTest {
     @Test
     fun testDeviceSetupApplyAndReset() {
         val fakeAdb = FakeAdbRunner()
-        DeviceSetup.applyDeviceConfig(fakeAdb, "1080x1920", "420")
+        DeviceSetup.apply(fakeAdb, "1080x1920", "420")
 
         assertTrue(fakeAdb.count("accelerometer_rotation 0") > 0)
         assertTrue(fakeAdb.count("user_rotation 0") > 0)
@@ -39,7 +39,7 @@ class CompareTest {
     @Test
     fun testDeviceSetupSkipsBlankSizeAndDensity() {
         val fakeAdb = FakeAdbRunner()
-        DeviceSetup.applyDeviceConfig(fakeAdb, null, "")
+        DeviceSetup.apply(fakeAdb, null, "")
 
         assertEquals(2, fakeAdb.callCount) // only rotation settings
         assertEquals(0, fakeAdb.count("wm size"))
