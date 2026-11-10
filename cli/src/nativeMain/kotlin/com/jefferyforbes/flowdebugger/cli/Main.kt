@@ -12,6 +12,7 @@ import com.jefferyforbes.flowdebugger.cli.capture.CaptureCommandOptions
 import com.jefferyforbes.flowdebugger.cli.compare.CompareCommand
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.compare.record.Proc
+import com.jefferyforbes.flowdebugger.cli.crawl.CrawlCommand
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.toKString
 import kotlinx.serialization.json.Json
@@ -612,6 +613,7 @@ private fun printUsage() {
           capture                Enable overlays, capture annotated screenshot, and revert
           status                 Query flow debugger status and active journey state
           compare                Side-by-side visual comparison pipeline (record, render, compose)
+          crawl                  Autonomous UI semantics crawler and 3-way combinatorial explorer
 
         Journey Playback Commands:
           play                   Start automated journey playback
@@ -658,6 +660,16 @@ private fun printUsage() {
           --highlight <spec>      Add highlight box ("x1,y1,x2,y2:Label:#Color:top|bottom" or "view_id:Label:#Color")
           --callout <spec>        Add callout card ("Title|Badge|#Color|Description")
           -a, --annotations <f>   Load banner, highlights, and callouts from JSON file
+
+        Crawl Options:
+          --max-depth <n>         Maximum navigation depth (default: 10)
+          --max-states <n>        Maximum unique states to discover (default: 30)
+          --t-way <2|3>           Combinatorial interaction testing strength (default: 3)
+          --matrix <path>         JSON file specifying combinatorial parameter matrix
+          --assert-touch          Exit with code 1 if <48dp violations found
+          --min-touch-target <dp> Minimum touch target threshold in dp (default: 48)
+          -P, --platform <name>   Platform preset for touch threshold (android, ios, desktop)
+          -o, --output <path>     Save discovered state graph JSON and Mermaid diagram
     """.trimIndent())
 }
 
@@ -864,6 +876,7 @@ private fun dispatchCommand(
         "push" -> cmdPush(device, targetPackage, commandArgs.firstOrNull { !it.startsWith("-") })
         "status" -> cmdStatus(device, targetPackage, commandArgs.contains("--json"))
         "compare" -> CompareCommand.run(commandArgs, device)
+        "crawl", "explore" -> CrawlCommand.run(commandArgs, device, resolveValidatedPackage(targetPackage, device))
         else -> {
             printError("[-] Error: Unknown command '$command'.")
             printUsage()
