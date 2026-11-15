@@ -9,8 +9,14 @@ import android.util.DisplayMetrics
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.widget.AutoCompleteTextView
+import android.widget.EditText
+import android.widget.MultiAutoCompleteTextView
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.fixtures.AppCompatEditText
+import com.jefferyforbes.flowdebugger.fixtures.CustomStoreField
 import com.jefferyforbes.flowdebugger.fixtures.CustomStoreSubclassView
+import com.jefferyforbes.flowdebugger.fixtures.TextInputEditText
 import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
 import com.jefferyforbes.flowdebugger.inspector.LayoutBoundsOverlayView
 import com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView
@@ -1534,6 +1540,906 @@ class LayoutAuditorTest {
         // Negative or zero values ignored
         overlay.minTouchTargetDp = -5
         assertThat(overlay.minTouchTargetDp).isEqualTo(24)
+    }
+
+    private fun createComposeAuditActivity(
+        rootNode: SemanticsNodeContract,
+        density: Float = 2f
+    ): Activity {
+        val semanticsOwner = mockk<SemanticsOwnerContract>()
+        every { semanticsOwner.getUnmergedRootSemanticsNode() } returns rootNode
+
+        val composeHostView = mockk<ComposeHostViewContract>(relaxed = true)
+        every { composeHostView.isShown } returns true
+        every { composeHostView.tag } returns null
+        every { composeHostView.id } returns -1
+        every { composeHostView.width } returns 720
+        every { composeHostView.height } returns 1280
+        every { composeHostView.isClickable } returns false
+        every { composeHostView.isLongClickable } returns false
+        every { composeHostView.isFocusable } returns false
+        every { composeHostView.hasOnClickListeners() } returns false
+        every { composeHostView.getSemanticsOwner() } returns semanticsOwner
+        every { composeHostView.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+
+        return createDecorAuditActivity(listOf(composeHostView), density)
+    }
+
+    private fun createDecorAuditActivity(
+        children: List<View>,
+        density: Float = 2f
+    ): Activity {
+        val activity = mockk<Activity>()
+        val window = mockk<Window>()
+        val decorView = mockk<ViewGroup>()
+        val resources = mockk<Resources>()
+        val displayMetrics = DisplayMetrics()
+        displayMetrics.density = density
+        displayMetrics.widthPixels = 720
+        displayMetrics.heightPixels = 1280
+
+        every { activity.window } returns window
+        every { window.decorView } returns decorView
+        every { activity.resources } returns resources
+        every { activity.filesDir } returns null
+        every { activity.getExternalFilesDir(null) } returns null
+        every { resources.displayMetrics } returns displayMetrics
+
+        every { decorView.isShown } returns true
+        every { decorView.tag } returns null
+        every { decorView.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+        every { decorView.width } returns 720
+        every { decorView.height } returns 1280
+        every { decorView.id } returns 0
+        every { decorView.isClickable } returns false
+        every { decorView.isLongClickable } returns false
+        every { decorView.isFocusable } returns false
+        every { decorView.hasOnClickListeners() } returns false
+        every { decorView.paddingLeft } returns 0
+        every { decorView.paddingTop } returns 0
+        every { decorView.paddingRight } returns 0
+        every { decorView.paddingBottom } returns 0
+        every { decorView.layoutParams } returns null
+        every { decorView.childCount } returns children.size
+        children.forEachIndexed { index, child ->
+            every { decorView.getChildAt(index) } returns child
+        }
+        return activity
+    }
+
+    private fun mockStrictAuditView(
+        view: View,
+        id: Int,
+        leftPx: Int,
+        topPx: Int,
+        widthPx: Int,
+        heightPx: Int,
+        resources: Resources,
+        idName: String
+    ) {
+        every { view.isShown } returns true
+        every { view.tag } returns null
+        every { view.id } returns id
+        every { view.isClickable } returns false
+        every { view.isLongClickable } returns false
+        every { view.isFocusable } returns false
+        every { view.hasOnClickListeners() } returns false
+        every { view.width } returns widthPx
+        every { view.height } returns heightPx
+        every { view.paddingLeft } returns 0
+        every { view.paddingTop } returns 0
+        every { view.paddingRight } returns 0
+        every { view.paddingBottom } returns 0
+        every { view.layoutParams } returns null
+        every { view.resources } returns resources
+        every { resources.getResourceEntryName(id) } returns idName
+        every { view.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = leftPx
+            arr[1] = topPx
+        }
+    }
+
+    @Test
+    fun `extractComposeNodes and audit detect isEditable across Compose editable keys and IsEditable`() {
+        val setTextNode = mockSemanticsNode(
+            id = 10,
+            left = 0f,
+            top = 0f,
+            right = 200f,
+            bottom = 100f,
+            props = mapOf("TestTag" to "field_set_text", "SetText" to "action")
+        )
+        val editableTextNode = mockSemanticsNode(
+            id = 11,
+            left = 0f,
+            top = 100f,
+            right = 200f,
+            bottom = 200f,
+            props = mapOf("TestTag" to "field_editable_text", "EditableText" to listOf("abc"))
+        )
+        val insertTextNode = mockSemanticsNode(
+            id = 12,
+            left = 0f,
+            top = 200f,
+            right = 200f,
+            bottom = 300f,
+            props = mapOf("TestTag" to "field_insert_text", "InsertTextAtCursor" to "action")
+        )
+        val imeActionNode = mockSemanticsNode(
+            id = 13,
+            left = 0f,
+            top = 300f,
+            right = 200f,
+            bottom = 400f,
+            props = mapOf("TestTag" to "field_ime", "OnImeAction" to "action")
+        )
+        val isEditableTrueNode = mockSemanticsNode(
+            id = 14,
+            left = 0f,
+            top = 400f,
+            right = 200f,
+            bottom = 500f,
+            props = mapOf("TestTag" to "field_is_editable", "IsEditable" to true)
+        )
+        val nonEditableButton = mockSemanticsNode(
+            id = 15,
+            left = 0f,
+            top = 500f,
+            right = 200f,
+            bottom = 600f,
+            props = mapOf("TestTag" to "btn_regular", "OnClick" to "click", "IsEditable" to false)
+        )
+        val readOnlyLabel = mockSemanticsNode(
+            id = 16,
+            left = 0f,
+            top = 600f,
+            right = 200f,
+            bottom = 700f,
+            props = mapOf("Text" to listOf("Static"), "IsEditable" to false)
+        )
+        val rootNode = mockSemanticsNode(
+            id = 1,
+            left = 0f,
+            top = 0f,
+            right = 720f,
+            bottom = 1280f,
+            props = emptyMap(),
+            children = listOf(
+                setTextNode,
+                editableTextNode,
+                insertTextNode,
+                imeActionNode,
+                isEditableTrueNode,
+                nonEditableButton,
+                readOnlyLabel
+            )
+        )
+        val activity = createComposeAuditActivity(rootNode)
+        val json = JSONObject(LayoutAuditor.audit(activity))
+        val interactive = json.getJSONArray("interactive_elements")
+
+        assertThat(json.getInt("total_interactive_elements")).isEqualTo(6)
+        assertThat(interactive.getJSONObject(0).getString("id")).isEqualTo("field_set_text")
+        assertThat(interactive.getJSONObject(0).getBoolean("is_editable")).isTrue()
+        assertThat(interactive.getJSONObject(1).getString("id")).isEqualTo("field_editable_text")
+        assertThat(interactive.getJSONObject(1).getBoolean("is_editable")).isTrue()
+        assertThat(interactive.getJSONObject(2).getString("id")).isEqualTo("field_insert_text")
+        assertThat(interactive.getJSONObject(2).getBoolean("is_editable")).isTrue()
+        assertThat(interactive.getJSONObject(3).getString("id")).isEqualTo("field_ime")
+        assertThat(interactive.getJSONObject(3).getBoolean("is_editable")).isTrue()
+        assertThat(interactive.getJSONObject(4).getString("id")).isEqualTo("field_is_editable")
+        assertThat(interactive.getJSONObject(4).getBoolean("is_editable")).isTrue()
+        assertThat(interactive.getJSONObject(5).getString("id")).isEqualTo("btn_regular")
+        assertThat(interactive.getJSONObject(5).getBoolean("is_editable")).isFalse()
+    }
+
+    @Test
+    fun `resolveDescendantLabel extracts deduplicated child labels and enforces depth, node, and char bounds`() {
+        val childIcon = mockSemanticsNode(
+            id = 21,
+            left = 10f,
+            top = 10f,
+            right = 40f,
+            bottom = 40f,
+            props = mapOf("ContentDescription" to listOf("Cart"))
+        )
+        val childText = mockSemanticsNode(
+            id = 22,
+            left = 50f,
+            top = 10f,
+            right = 150f,
+            bottom = 40f,
+            props = mapOf("Text" to listOf("Add", "Cart", "Item"))
+        )
+        val containerButton = mockSemanticsNode(
+            id = 20,
+            left = 0f,
+            top = 0f,
+            right = 200f,
+            bottom = 100f,
+            props = mapOf("TestTag" to "   ", "Role" to "Button", "OnClick" to "click"),
+            children = listOf(childIcon, childText)
+        )
+
+        val depth7Leaf = mockSemanticsNode(
+            id = 37,
+            left = 0f,
+            top = 200f,
+            right = 100f,
+            bottom = 300f,
+            props = mapOf("Text" to listOf("TooDeep"))
+        )
+        val depth6Leaf = mockSemanticsNode(
+            id = 36,
+            left = 0f,
+            top = 200f,
+            right = 100f,
+            bottom = 300f,
+            props = mapOf("Text" to listOf("AtDepth6")),
+            children = listOf(depth7Leaf)
+        )
+        var wrapped = depth6Leaf
+        for (depth in 5 downTo 1) {
+            wrapped = mockSemanticsNode(
+                id = 30 + depth,
+                left = 0f,
+                top = 200f,
+                right = 100f,
+                bottom = 300f,
+                props = emptyMap(),
+                children = listOf(wrapped)
+            )
+        }
+        val deepButton = mockSemanticsNode(
+            id = 30,
+            left = 0f,
+            top = 200f,
+            right = 200f,
+            bottom = 300f,
+            props = mapOf("OnClick" to "click"),
+            children = listOf(wrapped)
+        )
+
+        val longPartA = "A".repeat(120)
+        val longPartB = "B".repeat(20)
+        val longButton = mockSemanticsNode(
+            id = 40,
+            left = 0f,
+            top = 320f,
+            right = 200f,
+            bottom = 420f,
+            props = mapOf("OnClick" to "click"),
+            children = listOf(
+                mockSemanticsNode(41, 0f, 320f, 100f, 420f, props = mapOf("Text" to listOf(longPartA))),
+                mockSemanticsNode(42, 100f, 320f, 200f, 420f, props = mapOf("Text" to listOf(longPartB)))
+            )
+        )
+
+        val manyChildren = (0 until 40).map { idx ->
+            mockSemanticsNode(
+                id = 100 + idx,
+                left = 0f,
+                top = 440f,
+                right = 100f,
+                bottom = 540f,
+                props = mapOf("Text" to listOf("N$idx"))
+            )
+        }
+        val crowdedButton = mockSemanticsNode(
+            id = 50,
+            left = 0f,
+            top = 440f,
+            right = 200f,
+            bottom = 540f,
+            props = mapOf("OnClick" to "click"),
+            children = manyChildren
+        )
+
+        val rootNode = mockSemanticsNode(
+            id = 1,
+            left = 0f,
+            top = 0f,
+            right = 720f,
+            bottom = 1280f,
+            props = emptyMap(),
+            children = listOf(containerButton, deepButton, longButton, crowdedButton)
+        )
+        val activity = createComposeAuditActivity(rootNode)
+        val interactive = JSONObject(LayoutAuditor.audit(activity)).getJSONArray("interactive_elements")
+
+        assertThat(interactive.getJSONObject(0).getString("id")).isEqualTo("Cart Add Item")
+        assertThat(interactive.getJSONObject(1).getString("id")).isEqualTo("AtDepth6")
+
+        val truncatedId = interactive.getJSONObject(2).getString("id")
+        assertThat(truncatedId.length).isEqualTo(128)
+        assertThat(truncatedId).startsWith(longPartA)
+
+        val crowdedId = interactive.getJSONObject(3).getString("id")
+        assertThat(crowdedId).contains("N0")
+        assertThat(crowdedId).contains("N31")
+        assertThat(crowdedId).doesNotContain("N32")
+    }
+
+    @Test
+    fun `resolveDescendantLabel stops at interactive child barriers and prevents text leakage`() {
+        val grandchildPromo = mockSemanticsNode(
+            id = 64,
+            left = 10f,
+            top = 10f,
+            right = 90f,
+            bottom = 50f,
+            props = mapOf("Text" to listOf("Promo"))
+        )
+        val nestedButton = mockSemanticsNode(
+            id = 62,
+            left = 10f,
+            top = 10f,
+            right = 110f,
+            bottom = 60f,
+            props = mapOf("OnClick" to "click", "Text" to listOf("Apply Coupon")),
+            children = listOf(grandchildPromo)
+        )
+        val nestedEditable = mockSemanticsNode(
+            id = 63,
+            left = 120f,
+            top = 10f,
+            right = 220f,
+            bottom = 60f,
+            props = mapOf("IsEditable" to true, "Text" to listOf("Inner Input"))
+        )
+        val parentText = mockSemanticsNode(
+            id = 61,
+            left = 10f,
+            top = 70f,
+            right = 150f,
+            bottom = 110f,
+            props = mapOf("Text" to listOf("Checkout"))
+        )
+        val parentCard = mockSemanticsNode(
+            id = 60,
+            left = 0f,
+            top = 0f,
+            right = 300f,
+            bottom = 120f,
+            props = mapOf("OnClick" to "card_click"),
+            children = listOf(nestedButton, nestedEditable, parentText)
+        )
+        val rootNode = mockSemanticsNode(
+            id = 1,
+            left = 0f,
+            top = 0f,
+            right = 720f,
+            bottom = 1280f,
+            props = emptyMap(),
+            children = listOf(parentCard)
+        )
+        val activity = createComposeAuditActivity(rootNode)
+        val interactive = JSONObject(LayoutAuditor.audit(activity)).getJSONArray("interactive_elements")
+
+        assertThat(interactive.length()).isEqualTo(3)
+        assertThat(interactive.getJSONObject(0).getString("id")).isEqualTo("Checkout")
+        assertThat(interactive.getJSONObject(1).getString("id")).isEqualTo("Apply Coupon")
+        assertThat(interactive.getJSONObject(2).getString("id")).isEqualTo("Inner Input")
+    }
+
+    @Test
+    fun `resolveDescendantLabel skips InvisibleToUser and HideFromAccessibility subtrees`() {
+        val invisibleNode = mockSemanticsNode(
+            id = 71,
+            left = 0f,
+            top = 0f,
+            right = 100f,
+            bottom = 50f,
+            props = mapOf("InvisibleToUser" to Unit, "Text" to listOf("HiddenA")),
+            children = listOf(
+                mockSemanticsNode(72, 0f, 0f, 100f, 50f, props = mapOf("Text" to listOf("HiddenGrandchildA")))
+            )
+        )
+        val hiddenA11yNode = mockSemanticsNode(
+            id = 73,
+            left = 0f,
+            top = 0f,
+            right = 100f,
+            bottom = 50f,
+            props = mapOf("HideFromAccessibility" to Unit, "ContentDescription" to listOf("HiddenB")),
+            children = listOf(
+                mockSemanticsNode(74, 0f, 0f, 100f, 50f, props = mapOf("Text" to listOf("HiddenGrandchildB")))
+            )
+        )
+        val visibleLabel = mockSemanticsNode(
+            id = 75,
+            left = 0f,
+            top = 0f,
+            right = 100f,
+            bottom = 50f,
+            props = mapOf("Text" to listOf("Confirm"))
+        )
+        val button = mockSemanticsNode(
+            id = 70,
+            left = 0f,
+            top = 0f,
+            right = 200f,
+            bottom = 100f,
+            props = mapOf("OnClick" to "click"),
+            children = listOf(invisibleNode, hiddenA11yNode, visibleLabel)
+        )
+        val rootNode = mockSemanticsNode(
+            id = 1,
+            left = 0f,
+            top = 0f,
+            right = 720f,
+            bottom = 1280f,
+            props = emptyMap(),
+            children = listOf(button)
+        )
+        val activity = createComposeAuditActivity(rootNode)
+        val interactive = JSONObject(LayoutAuditor.audit(activity)).getJSONArray("interactive_elements")
+
+        assertThat(interactive.length()).isEqualTo(1)
+        assertThat(interactive.getJSONObject(0).getString("id")).isEqualTo("Confirm")
+    }
+
+    @Test
+    fun `EditableText changes never mutate Compose text field node ID`() {
+        val labelChild = mockSemanticsNode(
+            id = 81,
+            left = 0f,
+            top = 0f,
+            right = 200f,
+            bottom = 40f,
+            props = mapOf("Text" to listOf("Email"))
+        )
+        val editableChild = mockSemanticsNode(
+            id = 82,
+            left = 0f,
+            top = 40f,
+            right = 200f,
+            bottom = 80f,
+            props = mapOf("EditableText" to listOf("secret_input"))
+        )
+        val firstField = mockSemanticsNode(
+            id = 80,
+            left = 0f,
+            top = 0f,
+            right = 300f,
+            bottom = 100f,
+            props = mapOf(
+                "SetText" to "set_text",
+                "IsEditable" to true,
+                "EditableText" to listOf("alice@example.com")
+            ),
+            children = listOf(labelChild, editableChild)
+        )
+        val unlabeledEditableField = mockSemanticsNode(
+            id = 88,
+            left = 0f,
+            top = 120f,
+            right = 300f,
+            bottom = 220f,
+            props = mapOf(
+                "SetText" to "set_text",
+                "EditableText" to listOf("typed_secret")
+            )
+        )
+        val rootBefore = mockSemanticsNode(
+            id = 1,
+            left = 0f,
+            top = 0f,
+            right = 720f,
+            bottom = 1280f,
+            props = emptyMap(),
+            children = listOf(firstField, unlabeledEditableField)
+        )
+        val idsBefore = JSONObject(LayoutAuditor.audit(createComposeAuditActivity(rootBefore)))
+            .getJSONArray("interactive_elements")
+
+        val updatedField = mockSemanticsNode(
+            id = 80,
+            left = 0f,
+            top = 0f,
+            right = 300f,
+            bottom = 100f,
+            props = mapOf(
+                "SetText" to "set_text",
+                "IsEditable" to true,
+                "EditableText" to listOf("bob@example.com")
+            ),
+            children = listOf(labelChild, editableChild)
+        )
+        val rootAfter = mockSemanticsNode(
+            id = 1,
+            left = 0f,
+            top = 0f,
+            right = 720f,
+            bottom = 1280f,
+            props = emptyMap(),
+            children = listOf(updatedField, unlabeledEditableField)
+        )
+        val idsAfter = JSONObject(LayoutAuditor.audit(createComposeAuditActivity(rootAfter)))
+            .getJSONArray("interactive_elements")
+
+        assertThat(idsBefore.getJSONObject(0).getString("id")).isEqualTo("Email")
+        assertThat(idsAfter.getJSONObject(0).getString("id")).isEqualTo("Email")
+        assertThat(idsBefore.getJSONObject(0).getBoolean("is_editable")).isTrue()
+        assertThat(idsBefore.getJSONObject(1).getString("id")).isEqualTo("compose_node_82")
+        assertThat(idsBefore.getJSONObject(2).getString("id")).isEqualTo("compose_node_88")
+        assertThat(idsAfter.getJSONObject(2).getString("id")).isEqualTo("compose_node_88")
+    }
+
+    @Test
+    fun `extractComposeNodes and resolveDescendantLabel keep unkeyed id == 0 siblings while blocking cycles`() {
+        val rect = mockk<BoundsRectContract>()
+        every { rect.getLeft() } returns 0f
+        every { rect.getTop() } returns 0f
+        every { rect.getRight() } returns 200f
+        every { rect.getBottom() } returns 100f
+
+        val textKey = mockk<SemanticsKeyContract>()
+        every { textKey.getName() } returns "Text"
+        val clickKey = mockk<SemanticsKeyContract>()
+        every { clickKey.getName() } returns "OnClick"
+
+        fun entry(key: SemanticsKeyContract, value: Any?): SemanticsEntryContract {
+            val e = mockk<SemanticsEntryContract>()
+            every { e.getKey() } returns key
+            every { e.getValue() } returns value
+            return e
+        }
+
+        val siblingAlpha = mockk<SemanticsNodeContract>()
+        every { siblingAlpha.getId() } returns 0
+        every { siblingAlpha.getBoundsInRoot() } returns rect
+        every { siblingAlpha.getTouchBoundsInRoot() } returns rect
+        every { siblingAlpha.getConfig() } returns listOf(entry(textKey, listOf("Alpha")))
+        every { siblingAlpha.getReplacedChildren() } returns listOf(siblingAlpha)
+
+        val zeroChildPay = mockk<SemanticsNodeContract>()
+        val zeroChildNow = mockk<SemanticsNodeContract>()
+        val siblingButton = mockk<SemanticsNodeContract>()
+
+        every { zeroChildPay.getId() } returns 0
+        every { zeroChildPay.getBoundsInRoot() } returns rect
+        every { zeroChildPay.getTouchBoundsInRoot() } returns rect
+        every { zeroChildPay.getConfig() } returns listOf(entry(textKey, listOf("Pay")))
+        every { zeroChildPay.getReplacedChildren() } returns listOf(siblingButton)
+
+        every { zeroChildNow.getId() } returns 0
+        every { zeroChildNow.getBoundsInRoot() } returns rect
+        every { zeroChildNow.getTouchBoundsInRoot() } returns rect
+        every { zeroChildNow.getConfig() } returns listOf(entry(textKey, listOf("Now")))
+        every { zeroChildNow.getReplacedChildren() } returns emptyList()
+
+        every { siblingButton.getId() } returns 0
+        every { siblingButton.getBoundsInRoot() } returns rect
+        every { siblingButton.getTouchBoundsInRoot() } returns rect
+        every { siblingButton.getConfig() } returns listOf(entry(clickKey, "click"))
+        every { siblingButton.getReplacedChildren() } returns listOf(zeroChildPay, zeroChildNow)
+
+        val rootZero = mockSemanticsNode(
+            id = 0,
+            left = 0f,
+            top = 0f,
+            right = 720f,
+            bottom = 1280f,
+            props = emptyMap(),
+            children = listOf(siblingAlpha, siblingButton)
+        )
+        val activity = createComposeAuditActivity(rootZero)
+        val json = JSONObject(LayoutAuditor.audit(activity))
+        val interactive = json.getJSONArray("interactive_elements")
+
+        // Both id == 0 siblings and both id == 0 grandchildren were visited (4 Compose nodes + decor + host)
+        assertThat(json.getInt("total_views_inspected")).isEqualTo(6)
+        assertThat(interactive.length()).isEqualTo(1)
+        assertThat(interactive.getJSONObject(0).getString("id")).isEqualTo("Pay Now")
+    }
+
+    @Test
+    fun `audit emits bounds_dp and is_editable for EditText, subclasses, strict View mocks, and Compose touch bounds fallback`() {
+        val resources = mockk<Resources>()
+        val editTextView = mockk<EditText>()
+        mockStrictAuditView(
+            view = editTextView,
+            id = 501,
+            leftPx = 20,
+            topPx = 40,
+            widthPx = 200,
+            heightPx = 80,
+            resources = resources,
+            idName = "input_email"
+        )
+
+        val strictClickableView = mockk<View>()
+        mockStrictAuditView(
+            view = strictClickableView,
+            id = 502,
+            leftPx = 20,
+            topPx = 140,
+            widthPx = 120,
+            heightPx = 96,
+            resources = resources,
+            idName = "btn_strict"
+        )
+        every { strictClickableView.isClickable } returns true
+
+        val customAppCompatView = mockk<CustomStoreField>()
+        mockStrictAuditView(
+            view = customAppCompatView,
+            id = 503,
+            leftPx = 20,
+            topPx = 260,
+            widthPx = 160,
+            heightPx = 96,
+            resources = resources,
+            idName = "input_appcompat_subclass"
+        )
+
+        val textInputView = mockk<TextInputEditText>()
+        mockStrictAuditView(
+            view = textInputView,
+            id = 504,
+            leftPx = 20,
+            topPx = 380,
+            widthPx = 160,
+            heightPx = 96,
+            resources = resources,
+            idName = "input_material"
+        )
+
+        val autoCompleteView = mockk<AutoCompleteTextView>()
+        val multiAutoCompleteView = mockk<MultiAutoCompleteTextView>()
+        every { autoCompleteView.isClickable } returns false
+        every { autoCompleteView.isLongClickable } returns false
+        every { autoCompleteView.isFocusable } returns false
+        every { autoCompleteView.hasOnClickListeners() } returns false
+        every { multiAutoCompleteView.isClickable } returns false
+        every { multiAutoCompleteView.isLongClickable } returns false
+        every { multiAutoCompleteView.isFocusable } returns false
+        every { multiAutoCompleteView.hasOnClickListeners() } returns false
+        assertThat(LayoutAuditor.isInteractiveView(autoCompleteView)).isTrue()
+        assertThat(LayoutAuditor.isInteractiveView(multiAutoCompleteView)).isTrue()
+
+        val expandedTouchNode = mockSemanticsNode(
+            id = 91,
+            left = 24f,
+            top = 500f,
+            right = 72f,
+            bottom = 548f,
+            touchLeft = 0f,
+            touchTop = 476f,
+            touchRight = 96f,
+            touchBottom = 572f,
+            props = mapOf("TestTag" to "compose_expanded_icon", "OnClick" to "click")
+        )
+        val degenerateTouchNode = mockSemanticsNode(
+            id = 92,
+            left = 100f,
+            top = 500f,
+            right = 200f,
+            bottom = 600f,
+            touchLeft = 0f,
+            touchTop = 0f,
+            touchRight = 0f,
+            touchBottom = 0f,
+            props = mapOf("TestTag" to "compose_fallback_bounds", "OnClick" to "click")
+        )
+        val composeRoot = mockSemanticsNode(
+            id = 1,
+            left = 0f,
+            top = 0f,
+            right = 720f,
+            bottom = 1280f,
+            props = emptyMap(),
+            children = listOf(expandedTouchNode, degenerateTouchNode)
+        )
+        val semanticsOwner = mockk<SemanticsOwnerContract>()
+        every { semanticsOwner.getUnmergedRootSemanticsNode() } returns composeRoot
+
+        val composeHostView = mockk<ComposeHostViewContract>(relaxed = true)
+        every { composeHostView.isShown } returns true
+        every { composeHostView.tag } returns null
+        every { composeHostView.id } returns -1
+        every { composeHostView.width } returns 720
+        every { composeHostView.height } returns 1280
+        every { composeHostView.isClickable } returns false
+        every { composeHostView.isLongClickable } returns false
+        every { composeHostView.isFocusable } returns false
+        every { composeHostView.hasOnClickListeners() } returns false
+        every { composeHostView.getSemanticsOwner() } returns semanticsOwner
+        every { composeHostView.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+
+        val activity = createDecorAuditActivity(
+            listOf(editTextView, strictClickableView, customAppCompatView, textInputView, composeHostView),
+            density = 2f
+        )
+        val json = JSONObject(LayoutAuditor.audit(activity))
+        val interactive = json.getJSONArray("interactive_elements")
+
+        assertThat(interactive.length()).isEqualTo(6)
+
+        val itemEdit = interactive.getJSONObject(0)
+        assertThat(itemEdit.getString("id")).isEqualTo("input_email")
+        assertThat(itemEdit.getBoolean("is_editable")).isTrue()
+        val editBounds = itemEdit.getJSONObject("bounds_dp")
+        assertThat(editBounds.getInt("left")).isEqualTo(10)
+        assertThat(editBounds.getInt("top")).isEqualTo(20)
+        assertThat(editBounds.getInt("right")).isEqualTo(110)
+        assertThat(editBounds.getInt("bottom")).isEqualTo(60)
+        assertThat(editBounds.getInt("width")).isEqualTo(100)
+        assertThat(editBounds.getInt("height")).isEqualTo(40)
+
+        val itemStrict = interactive.getJSONObject(1)
+        assertThat(itemStrict.getString("id")).isEqualTo("btn_strict")
+        assertThat(itemStrict.getBoolean("is_editable")).isFalse()
+        assertThat(itemStrict.getJSONObject("bounds_dp").getInt("width")).isEqualTo(60)
+
+        val itemCustomAppCompat = interactive.getJSONObject(2)
+        assertThat(itemCustomAppCompat.getString("id")).isEqualTo("input_appcompat_subclass")
+        assertThat(itemCustomAppCompat.getBoolean("is_editable")).isTrue()
+
+        val itemMaterial = interactive.getJSONObject(3)
+        assertThat(itemMaterial.getString("id")).isEqualTo("input_material")
+        assertThat(itemMaterial.getBoolean("is_editable")).isTrue()
+
+        val itemExpandedCompose = interactive.getJSONObject(4)
+        assertThat(itemExpandedCompose.getString("id")).isEqualTo("compose_expanded_icon")
+        assertThat(itemExpandedCompose.getBoolean("is_editable")).isFalse()
+        val expandedBounds = itemExpandedCompose.getJSONObject("bounds_dp")
+        assertThat(expandedBounds.getInt("left")).isEqualTo(0)
+        assertThat(expandedBounds.getInt("top")).isEqualTo(238)
+        assertThat(expandedBounds.getInt("width")).isEqualTo(48)
+        assertThat(expandedBounds.getInt("height")).isEqualTo(48)
+
+        val itemFallbackCompose = interactive.getJSONObject(5)
+        assertThat(itemFallbackCompose.getString("id")).isEqualTo("compose_fallback_bounds")
+        val fallbackBounds = itemFallbackCompose.getJSONObject("bounds_dp")
+        assertThat(fallbackBounds.getInt("left")).isEqualTo(50)
+        assertThat(fallbackBounds.getInt("top")).isEqualTo(250)
+        assertThat(fallbackBounds.getInt("width")).isEqualTo(50)
+        assertThat(fallbackBounds.getInt("height")).isEqualTo(50)
+    }
+
+    @Test
+    fun `explicit IsEditable false overrides EditableText and hidden nodes skip descendants`() {
+        val hiddenInteractiveChild = mockSemanticsNode(
+            id = 201,
+            left = 0f,
+            top = 0f,
+            right = 40f,
+            bottom = 40f,
+            props = mapOf("TestTag" to "hidden_cta", "OnClick" to "click")
+        )
+        val invisibleContainer = mockSemanticsNode(
+            id = 200,
+            left = 0f,
+            top = 0f,
+            right = 200f,
+            bottom = 200f,
+            props = mapOf("TestTag" to "invisible_wrapper", "InvisibleToUser" to Unit),
+            children = listOf(hiddenInteractiveChild)
+        )
+        val readOnlyTextField = mockSemanticsNode(
+            id = 202,
+            left = 0f,
+            top = 200f,
+            right = 200f,
+            bottom = 300f,
+            props = mapOf("TestTag" to "readonly_value", "EditableText" to listOf("locked"), "IsEditable" to false)
+        )
+        val disabledClickable = mockSemanticsNode(
+            id = 203,
+            left = 0f,
+            top = 320f,
+            right = 200f,
+            bottom = 420f,
+            props = mapOf(
+                "TestTag" to "clickable_non_editable",
+                "OnClick" to "click",
+                "EditableText" to listOf("label"),
+                "IsEditable" to false
+            )
+        )
+        val rootNode = mockSemanticsNode(
+            id = 1,
+            left = 0f,
+            top = 0f,
+            right = 720f,
+            bottom = 1280f,
+            props = emptyMap(),
+            children = listOf(invisibleContainer, readOnlyTextField, disabledClickable)
+        )
+
+        val json = JSONObject(LayoutAuditor.audit(createComposeAuditActivity(rootNode)))
+        val interactive = json.getJSONArray("interactive_elements")
+        assertThat(interactive.length()).isEqualTo(1)
+        assertThat(interactive.getJSONObject(0).getString("id")).isEqualTo("clickable_non_editable")
+        assertThat(interactive.getJSONObject(0).getBoolean("is_editable")).isFalse()
+
+        val viewIds = (0 until json.getJSONArray("views").length()).map {
+            json.getJSONArray("views").getJSONObject(it).getString("id")
+        }
+        assertThat(viewIds).doesNotContain("invisible_wrapper", "hidden_cta")
+        assertThat(viewIds).contains("readonly_value", "clickable_non_editable")
+    }
+
+    @Test
+    fun `zero visual or single-axis touch span and shared SemanticsOwner deduplicate safely`() {
+        val zeroVisualInteractive = mockSemanticsNode(
+            id = 301,
+            left = 0f,
+            top = 0f,
+            right = 0f,
+            bottom = 0f,
+            touchLeft = 20f,
+            touchTop = 20f,
+            touchRight = 80f,
+            touchBottom = 80f,
+            props = mapOf("TestTag" to "touch_only_target", "OnClick" to "click")
+        )
+        val singleAxisTouchSliver = mockSemanticsNode(
+            id = 302,
+            left = 0f,
+            top = 100f,
+            right = 120f,
+            bottom = 220f,
+            touchLeft = 0f,
+            touchTop = 100f,
+            touchRight = 120f,
+            touchBottom = 100f,
+            props = mapOf("TestTag" to "sliver_target", "OnClick" to "click")
+        )
+        val rootNode = mockSemanticsNode(
+            id = 1,
+            left = 0f,
+            top = 0f,
+            right = 720f,
+            bottom = 1280f,
+            props = emptyMap(),
+            children = listOf(zeroVisualInteractive, singleAxisTouchSliver)
+        )
+        val sharedOwner = mockk<SemanticsOwnerContract>()
+        every { sharedOwner.getUnmergedRootSemanticsNode() } returns rootNode
+
+        val composeA = mockk<ComposeHostViewContract>(relaxed = true)
+        val composeB = mockk<ComposeHostViewContract>(relaxed = true)
+        listOf(composeA, composeB).forEach { host ->
+            every { host.isShown } returns true
+            every { host.width } returns 720
+            every { host.height } returns 1280
+            every { host.getSemanticsOwner() } returns sharedOwner
+            every { host.getLocationInWindow(any()) } answers {
+                val arr = firstArg<IntArray>()
+                arr[0] = 0
+                arr[1] = 0
+            }
+        }
+
+        val activity = createDecorAuditActivity(listOf(composeA, composeB), density = 0f)
+        val json = JSONObject(LayoutAuditor.audit(activity))
+        assertThat(json.getDouble("density")).isEqualTo(1.0)
+        val interactive = json.getJSONArray("interactive_elements")
+        assertThat(interactive.length()).isEqualTo(2)
+        val first = interactive.getJSONObject(0)
+        assertThat(first.getString("id")).isEqualTo("touch_only_target")
+        assertThat(first.getInt("width_dp")).isEqualTo(60)
+        assertThat(first.getInt("height_dp")).isEqualTo(60)
+        val second = interactive.getJSONObject(1)
+        assertThat(second.getString("id")).isEqualTo("sliver_target")
+        assertThat(second.getBoolean("passes_48dp")).isFalse()
+        assertThat(second.getInt("height_dp")).isEqualTo(0)
     }
 }
 

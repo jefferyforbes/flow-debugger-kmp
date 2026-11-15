@@ -4,6 +4,7 @@ import android.app.Activity
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
+import android.widget.EditText
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.model.ComponentBounds
 import com.jefferyforbes.flowdebugger.model.DeficitDp
@@ -14,8 +15,10 @@ import com.jefferyforbes.flowdebugger.model.ViewInspection
 import java.io.File
 import java.lang.reflect.Field
 import java.lang.reflect.Method
+import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -33,6 +36,9 @@ object LayoutAuditor {
     private const val TAG = "FLOW_DEBUGGER_AUDIT"
     private const val AUDIT_FILE_PATH = "/data/local/tmp/layout_audit.json"
     private const val MAX_CACHE_SIZE = 512
+    private const val MAX_LABEL_DEPTH = 6
+    private const val MAX_LABEL_NODES = 32
+    private const val MAX_LABEL_CHARS = 128
 
     private val auditIoScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -53,7 +59,8 @@ object LayoutAuditor {
         val touchTopPx: Float,
         val touchWidthPx: Float,
         val touchHeightPx: Float,
-        val isInteractive: Boolean
+        val isInteractive: Boolean,
+        val isEditable: Boolean = false
     )
 
     internal fun isInteractiveView(view: View): Boolean {
@@ -63,7 +70,21 @@ object LayoutAuditor {
         return view.isClickable ||
             view.isLongClickable ||
             view.isFocusable ||
-            view.hasOnClickListeners()
+            view.hasOnClickListeners() ||
+            isEditableView(view)
+    }
+
+    private fun isEditableView(view: View): Boolean {
+        return view is EditText || hasEditableClassAncestor(view.javaClass)
+    }
+
+    private fun hasEditableClassAncestor(clazz: Class<*>): Boolean {
+        var current: Class<*>? = clazz
+        while (current != null && current != Any::class.java) {
+            if (current.simpleName in EDITABLE_VIEW_CLASS_NAMES) return true
+            current = current.superclass
+        }
+        return false
     }
 
     internal fun isDebuggerOverlayView(view: View): Boolean {
@@ -77,7 +98,8 @@ object LayoutAuditor {
         val decorView = activity.window.decorView as? ViewGroup
             ?: return """{"error": "DecorView is not a ViewGroup"}"""
 
-        val density = activity.resources.displayMetrics.density
+        val rawDensity = activity.resources.displayMetrics.density
+        val density = if (rawDensity.isFinite() && rawDensity > 0f) rawDensity else 1f
         val screenWidthDp = (activity.resources.displayMetrics.widthPixels / density).roundToInt()
         val screenHeightDp = (activity.resources.displayMetrics.heightPixels / density).roundToInt()
 
@@ -137,6 +159,7 @@ object LayoutAuditor {
         val minTouchTargetDp: Int = 48
     ) {
         val locationBuffer = IntArray(2)
+        val seenSemanticsOwners: IdentityHashMap<Any, Boolean> = IdentityHashMap()
     }
 
     private fun inspectAllViews(
@@ -168,18 +191,19 @@ object LayoutAuditor {
         val entryName = getViewIdName(view)
         val className = view.javaClass.simpleName.ifEmpty { "View" }
 
+        val visualBoundsDp = ComponentBounds(
+            left = leftDp,
+            top = topDp,
+            right = leftDp + widthDp,
+            bottom = topDp + heightDp,
+            width = widthDp,
+            height = heightDp
+        )
         context.viewList.add(
             ViewInspection(
                 id = entryName,
                 className = className,
-                boundsDp = ComponentBounds(
-                    left = leftDp,
-                    top = topDp,
-                    right = leftDp + widthDp,
-                    bottom = topDp + heightDp,
-                    width = widthDp,
-                    height = heightDp
-                ),
+                boundsDp = visualBoundsDp,
                 paddingDp = SpacingInsets(
                     left = (view.paddingLeft / density).roundToInt(),
                     top = (view.paddingTop / density).roundToInt(),
@@ -193,7 +217,17 @@ object LayoutAuditor {
         if (!isInteractiveView(view) || view == context.decorView || view.id == android.R.id.content) {
             return 0
         }
-        val isViolation = recordInteractiveElement(InteractiveTargetCandidate(entryName, className, widthDp, heightDp), context)
+        val isViolation = recordInteractiveElement(
+            candidate = InteractiveTargetCandidate(
+                entryName = entryName,
+                className = className,
+                widthDp = widthDp,
+                heightDp = heightDp,
+                boundsDp = visualBoundsDp,
+                isEditable = isEditableView(view)
+            ),
+            context = context
+        )
         return if (isViolation) 1 else 0
     }
 
@@ -212,7 +246,7 @@ object LayoutAuditor {
         context: AuditTraversalContext
     ): Int {
         var violations = 0
-        for (composeNode in extractComposeNodes(view, context.rootLocation)) {
+        for (composeNode in extractComposeNodes(view, context.rootLocation, context.seenSemanticsOwners)) {
             if (recordSingleComposeNode(composeNode, context)) {
                 violations++
             }
@@ -229,36 +263,68 @@ object LayoutAuditor {
         val cTopDp = (composeNode.topPx / density).roundToInt()
         val cWidthDp = (composeNode.widthPx / density).roundToInt()
         val cHeightDp = (composeNode.heightPx / density).roundToInt()
-        if (cWidthDp <= 0 || cHeightDp <= 0) return false
-
-        context.viewList.add(
-            ViewInspection(
-                id = composeNode.id,
-                className = composeNode.className,
-                boundsDp = ComponentBounds(
-                    left = cLeftDp,
-                    top = cTopDp,
-                    right = cLeftDp + cWidthDp,
-                    bottom = cTopDp + cHeightDp,
-                    width = cWidthDp,
-                    height = cHeightDp
-                ),
-                paddingDp = SpacingInsets(left = 0, top = 0, right = 0, bottom = 0),
-                marginDp = null
-            )
-        )
+        val hasVisualBounds = cWidthDp > 0 && cHeightDp > 0
+        val visualBoundsDp = if (hasVisualBounds) {
+            ComponentBounds(
+                left = cLeftDp,
+                top = cTopDp,
+                right = cLeftDp + cWidthDp,
+                bottom = cTopDp + cHeightDp,
+                width = cWidthDp,
+                height = cHeightDp
+            ).also { visualBounds ->
+                context.viewList.add(
+                    ViewInspection(
+                        id = composeNode.id,
+                        className = composeNode.className,
+                        boundsDp = visualBounds,
+                        paddingDp = SpacingInsets(left = 0, top = 0, right = 0, bottom = 0),
+                        marginDp = null
+                    )
+                )
+            }
+        } else {
+            null
+        }
 
         if (!composeNode.isInteractive) return false
-        val touchWidthDp = (composeNode.touchWidthPx / density).roundToInt().takeIf { it > 0 } ?: cWidthDp
-        val touchHeightDp = (composeNode.touchHeightPx / density).roundToInt().takeIf { it > 0 } ?: cHeightDp
+        val touchBoundsDp = resolveComposeTouchBoundsDp(composeNode, visualBoundsDp, density)
+            ?: return false
         return recordInteractiveElement(
             candidate = InteractiveTargetCandidate(
                 entryName = composeNode.id,
                 className = composeNode.className,
-                widthDp = touchWidthDp,
-                heightDp = touchHeightDp
+                widthDp = touchBoundsDp.width,
+                heightDp = touchBoundsDp.height,
+                boundsDp = touchBoundsDp,
+                isEditable = composeNode.isEditable
             ),
             context = context
+        )
+    }
+
+    private fun resolveComposeTouchBoundsDp(
+        composeNode: ComposeNodeSnapshot,
+        visualBoundsDp: ComponentBounds?,
+        density: Float
+    ): ComponentBounds? {
+        if (composeNode.touchWidthPx <= 0f && composeNode.touchHeightPx <= 0f) {
+            return visualBoundsDp
+        }
+        val rawTouchWidthDp = (composeNode.touchWidthPx / density).roundToInt().coerceAtLeast(0)
+        val rawTouchHeightDp = (composeNode.touchHeightPx / density).roundToInt().coerceAtLeast(0)
+        if (rawTouchWidthDp <= 0 && rawTouchHeightDp <= 0) {
+            return visualBoundsDp
+        }
+        val tLeftDp = (composeNode.touchLeftPx / density).roundToInt()
+        val tTopDp = (composeNode.touchTopPx / density).roundToInt()
+        return ComponentBounds(
+            left = tLeftDp,
+            top = tTopDp,
+            right = tLeftDp + rawTouchWidthDp,
+            bottom = tTopDp + rawTouchHeightDp,
+            width = rawTouchWidthDp,
+            height = rawTouchHeightDp
         )
     }
 
@@ -270,14 +336,16 @@ object LayoutAuditor {
                     Log.i(TAG, part)
                 }
             }
-        } catch (_: Throwable) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: RuntimeException) {
             println(jsonString)
         }
     }
 
     private fun writeAuditReportToDiskAsync(activity: Activity, jsonString: String) {
-        val externalDir = try { activity.getExternalFilesDir(null) } catch (_: Throwable) { null }
-        val internalDir = try { activity.filesDir } catch (_: Throwable) { null }
+        val externalDir = try { activity.getExternalFilesDir(null) } catch (_: Exception) { null }
+        val internalDir = try { activity.filesDir } catch (_: Exception) { null }
         auditIoScope.launch {
             if (externalDir != null && externalDir.path.isNotBlank()) {
                 writeAtomicallySafely(File(externalDir, "layout_audit.json"), jsonString)
@@ -298,7 +366,9 @@ object LayoutAuditor {
             if (canWriteToTmp) {
                 writeAtomicallySafely(tmpFile, jsonString)
             }
-        } catch (_: Throwable) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
             // Best effort file write on device; inaccessible on non-rooted Android 10+
         }
     }
@@ -316,10 +386,14 @@ object LayoutAuditor {
                 targetFile.writeText(content)
                 tempFile.delete()
             }
-        } catch (_: Throwable) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
             try {
                 targetFile.writeText(content)
-            } catch (_: Throwable) {
+            } catch (nested: CancellationException) {
+                throw nested
+            } catch (_: Exception) {
                 // Best effort
             }
         }
@@ -329,7 +403,9 @@ object LayoutAuditor {
         val entryName: String,
         val className: String,
         val widthDp: Int,
-        val heightDp: Int
+        val heightDp: Int,
+        val boundsDp: ComponentBounds? = null,
+        val isEditable: Boolean = false
     )
 
     private fun recordInteractiveElement(
@@ -357,7 +433,9 @@ object LayoutAuditor {
                 passes48dp = passes,
                 targetThresholdDp = minTargetDp,
                 deficitDp = deficit,
-                suggestedRemediation = remediation
+                suggestedRemediation = remediation,
+                boundsDp = candidate.boundsDp,
+                isEditable = candidate.isEditable
             )
         )
         return !passes
@@ -372,9 +450,19 @@ object LayoutAuditor {
         }
     }
 
-    internal fun extractComposeNodes(view: View, rootLocation: IntArray): List<ComposeNodeSnapshot> {
+    internal fun extractComposeNodes(
+        view: View,
+        rootLocation: IntArray
+    ): List<ComposeNodeSnapshot> = extractComposeNodes(view, rootLocation, seenOwners = null)
+
+    private fun extractComposeNodes(
+        view: View,
+        rootLocation: IntArray,
+        seenOwners: IdentityHashMap<Any, Boolean>?
+    ): List<ComposeNodeSnapshot> {
         if (!isComposeView(view.javaClass)) return emptyList()
         val semanticsOwner = resolveSemanticsOwner(view) ?: return emptyList()
+        if (seenOwners != null && seenOwners.put(semanticsOwner, true) != null) return emptyList()
         val rootNode = invokeNoArg(semanticsOwner, "getUnmergedRootSemanticsNode")
             ?: invokeNoArg(semanticsOwner, "getRootSemanticsNode")
             ?: return emptyList()
@@ -398,11 +486,36 @@ object LayoutAuditor {
         return state.out
     }
 
+    private class VisitedNodeTracker {
+        private val refs = IdentityHashMap<Any, Boolean>()
+        private val ids = mutableSetOf<Int>()
+
+        fun tryVisit(node: Any): Boolean {
+            if (refs.put(node, true) != null) return false
+            val rawId = readRawNodeId(node)
+            return rawId <= 0 || ids.add(rawId)
+        }
+    }
+
     private class SemanticsTraversalState(
         val offsetX: Float,
         val offsetY: Float,
-        val visitedIds: MutableSet<Int> = mutableSetOf(),
+        val visited: VisitedNodeTracker = VisitedNodeTracker(),
         val out: MutableList<ComposeNodeSnapshot> = mutableListOf()
+    )
+
+    private class DescendantLabelState(
+        val visited: VisitedNodeTracker = VisitedNodeTracker(),
+        val parts: LinkedHashSet<String> = linkedSetOf(),
+        var visitedCount: Int = 0,
+        var charCount: Int = 0
+    )
+
+    private data class ComposeRectPx(
+        val left: Float,
+        val top: Float,
+        val width: Float,
+        val height: Float
     )
 
     private fun resolveSemanticsOwner(view: Any): Any? {
@@ -411,6 +524,8 @@ object LayoutAuditor {
             val field = findFieldInHierarchy(view.javaClass, "semanticsOwner")
             field?.isAccessible = true
             field?.get(view)
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             null
         }
@@ -422,11 +537,13 @@ object LayoutAuditor {
         isRoot: Boolean,
         state: SemanticsTraversalState
     ) {
-        val nodeIdNum = (invokeNoArg(node, "getId") as? Number)?.toInt() ?: 0
-        if (!state.visitedIds.add(nodeIdNum)) return
+        if (!state.visited.tryVisit(node)) return
+        val nodeIdNum = readRawNodeId(node)
 
         if (!isRoot) {
-            buildComposeNodeSnapshot(node, nodeIdNum, parentNodeId, state)?.let { state.out.add(it) }
+            val semanticsProps = extractSemanticsProperties(resolveSemanticsConfig(node))
+            if (isHiddenSemantics(semanticsProps)) return
+            buildComposeNodeSnapshot(node, parentNodeId, semanticsProps, state)?.let { state.out.add(it) }
         }
 
         val children = resolveSemanticsChildren(node)
@@ -442,63 +559,103 @@ object LayoutAuditor {
         }
     }
 
+    private fun readRawNodeId(node: Any): Int {
+        return (invokeNoArg(node, "getId") as? Number)?.toInt() ?: 0
+    }
+
     private fun resolveSemanticsChildren(node: Any): Iterable<*> {
-        return (invokeNoArg(node, "getReplacedChildren") as? Iterable<*>)
-            ?: (invokeNoArg(node, "getChildren") as? Iterable<*>)
-            ?: emptyList<Any>()
+        return try {
+            (invokeNoArg(node, "getReplacedChildren") as? Iterable<*>)
+                ?: (invokeNoArg(node, "getChildren") as? Iterable<*>)
+                ?: emptyList<Any>()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            emptyList<Any>()
+        }
     }
 
     private fun buildComposeNodeSnapshot(
         node: Any,
-        nodeIdNum: Int,
         parentNodeId: Int,
+        semanticsProps: Map<String, Any?>,
         state: SemanticsTraversalState
     ): ComposeNodeSnapshot? {
-        val visualBounds = resolveSemanticsVisualBounds(node) ?: return null
-        val left = readFloatProperty(visualBounds, "getLeft", "left")
-        val top = readFloatProperty(visualBounds, "getTop", "top")
-        val width = readFloatProperty(visualBounds, "getRight", "right") - left
-        val height = readFloatProperty(visualBounds, "getBottom", "bottom") - top
-        if (width <= 0f || height <= 0f) return null
+        val nodeIdNum = readRawNodeId(node)
+        val isEditable = isEditableSemantics(semanticsProps)
+        val isInteractive = isEditable || isInteractiveSemantics(semanticsProps)
+        val rawVisual = readRectPx(invokeNoArg(node, "getBoundsInRoot") ?: invokeNoArg(node, "getBoundsInWindow"))
+        val visualRect = rawVisual?.takeIf { it.width > 0f && it.height > 0f }
+        val explicitTouch = readRectPx(invokeNoArg(node, "getTouchBoundsInRoot"))
+        val hasPositiveTouchSpan = explicitTouch != null && (explicitTouch.width > 0f || explicitTouch.height > 0f)
+        if (visualRect == null && (!isInteractive || !hasPositiveTouchSpan)) return null
 
-        val semanticsProps = extractSemanticsProperties(resolveSemanticsConfig(node))
-        val isInteractive = INTERACTIVE_SEMANTICS_KEYS.any { it in semanticsProps }
-        val resolvedId = resolveComposeNodeId(semanticsProps, nodeIdNum, isInteractive) ?: return null
-
-        val touchBounds = invokeNoArg(node, "getTouchBoundsInRoot") ?: visualBounds
-        val tLeft = readFloatProperty(touchBounds, "getLeft", "left")
-        val tTop = readFloatProperty(touchBounds, "getTop", "top")
-        val tWidth = resolvePositiveSpan(readFloatProperty(touchBounds, "getRight", "right") - tLeft, width)
-        val tHeight = resolvePositiveSpan(readFloatProperty(touchBounds, "getBottom", "bottom") - tTop, height)
-
+        val resolvedId = resolveComposeNodeId(node, semanticsProps, nodeIdNum, isInteractive) ?: return null
+        val touchRect = resolveComposeTouchPx(explicitTouch, visualRect) ?: return null
+        val baseVisual = visualRect ?: ComposeRectPx(touchRect.left, touchRect.top, 0f, 0f)
         return ComposeNodeSnapshot(
             id = resolvedId,
             className = formatComposeRoleClassName(semanticsProps["Role"]),
             parentNodeId = parentNodeId,
-            leftPx = state.offsetX + left,
-            topPx = state.offsetY + top,
-            widthPx = width,
-            heightPx = height,
-            touchLeftPx = state.offsetX + tLeft,
-            touchTopPx = state.offsetY + tTop,
-            touchWidthPx = tWidth,
-            touchHeightPx = tHeight,
-            isInteractive = isInteractive
+            leftPx = state.offsetX + baseVisual.left,
+            topPx = state.offsetY + baseVisual.top,
+            widthPx = baseVisual.width,
+            heightPx = baseVisual.height,
+            touchLeftPx = state.offsetX + touchRect.left,
+            touchTopPx = state.offsetY + touchRect.top,
+            touchWidthPx = touchRect.width,
+            touchHeightPx = touchRect.height,
+            isInteractive = isInteractive,
+            isEditable = isEditable
         )
     }
 
-    private fun resolveSemanticsVisualBounds(node: Any): Any? {
-        return invokeNoArg(node, "getBoundsInRoot")
-            ?: invokeNoArg(node, "getBoundsInWindow")
-            ?: invokeNoArg(node, "getTouchBoundsInRoot")
+    private fun readRectPx(bounds: Any?): ComposeRectPx? {
+        if (bounds == null) return null
+        val left = readFloatProperty(bounds, "getLeft", "left")
+        val top = readFloatProperty(bounds, "getTop", "top")
+        val right = readFloatProperty(bounds, "getRight", "right")
+        val bottom = readFloatProperty(bounds, "getBottom", "bottom")
+        if (!left.isFinite() || !top.isFinite() || !right.isFinite() || !bottom.isFinite()) return null
+        return ComposeRectPx(left, top, right - left, bottom - top)
+    }
+
+    private fun resolveComposeTouchPx(
+        explicitTouch: ComposeRectPx?,
+        visualRect: ComposeRectPx?
+    ): ComposeRectPx? {
+        if (explicitTouch != null && (explicitTouch.width > 0f || explicitTouch.height > 0f)) {
+            return ComposeRectPx(
+                left = explicitTouch.left,
+                top = explicitTouch.top,
+                width = explicitTouch.width.coerceAtLeast(0f),
+                height = explicitTouch.height.coerceAtLeast(0f)
+            )
+        }
+        return visualRect
+    }
+
+    private fun isEditableSemantics(props: Map<String, Any?>): Boolean {
+        val explicit = props["IsEditable"] as? Boolean
+        if (explicit == false) return false
+        return explicit == true || EDITABLE_SEMANTICS_KEYS.any { it in props }
+    }
+
+    private fun isInteractiveSemantics(props: Map<String, Any?>): Boolean {
+        val explicitEditable = props["IsEditable"] as? Boolean
+        if (explicitEditable == true) return true
+        if (explicitEditable == false) {
+            return NON_EDITABLE_INTERACTIVE_SEMANTICS_KEYS.any { it in props }
+        }
+        return INTERACTIVE_SEMANTICS_KEYS.any { it in props }
+    }
+
+    private fun isHiddenSemantics(props: Map<String, Any?>): Boolean {
+        return HIDDEN_SEMANTICS_KEYS.any { it in props }
     }
 
     private fun resolveSemanticsConfig(node: Any): Any? {
         return invokeNoArg(node, "getConfig") ?: invokeNoArg(node, "getUnmergedConfig")
-    }
-
-    private fun resolvePositiveSpan(candidate: Float, fallback: Float): Float {
-        return if (candidate > 0f) candidate else fallback
     }
 
     private fun formatComposeRoleClassName(roleValue: Any?): String {
@@ -507,25 +664,107 @@ object LayoutAuditor {
     }
 
     private fun resolveComposeNodeId(
+        node: Any,
         semanticsProps: Map<String, Any?>,
         nodeIdNum: Int,
         isInteractive: Boolean
     ): String? {
         val testTag = semanticsProps["TestTag"]?.toString()?.takeIf { it.isNotBlank() }
         if (testTag == null && !isInteractive && semanticsProps.isEmpty()) return null
-        return testTag
+        val directLabel = testTag
             ?: extractFirstStringItem(semanticsProps["ContentDescription"])
             ?: extractFirstStringItem(semanticsProps["Text"])
-            ?: "compose_node_$nodeIdNum"
+        if (directLabel != null) return directLabel
+        if (isInteractive) {
+            resolveDescendantLabel(node)?.let { return it }
+        }
+        return "compose_node_$nodeIdNum"
+    }
+
+    private fun resolveDescendantLabel(node: Any): String? {
+        val state = DescendantLabelState()
+        state.visited.tryVisit(node)
+        descendIntoLabelChildren(node, nextDepth = 1, state = state)
+        if (state.parts.isEmpty()) return null
+        val joined = state.parts.joinToString(" ")
+        return if (joined.length > MAX_LABEL_CHARS) {
+            joined.substring(0, MAX_LABEL_CHARS).trimEnd()
+        } else {
+            joined
+        }
+    }
+
+    private fun collectDescendantLabelParts(
+        node: Any,
+        depth: Int,
+        state: DescendantLabelState
+    ) {
+        if (!canVisitDescendantNode(node, depth, state)) return
+
+        state.visitedCount++
+        val props = extractSemanticsProperties(resolveSemanticsConfig(node))
+        if (isDescendantLabelBarrier(props)) return
+
+        appendLabelValues(props["ContentDescription"], state)
+        appendLabelValues(props["Text"], state)
+        if (!hasLabelBudget(state)) return
+
+        descendIntoLabelChildren(node, depth + 1, state)
+    }
+
+    private fun canVisitDescendantNode(
+        node: Any,
+        depth: Int,
+        state: DescendantLabelState
+    ): Boolean {
+        if (depth > MAX_LABEL_DEPTH || !hasLabelBudget(state)) return false
+        return state.visited.tryVisit(node)
+    }
+
+    private fun descendIntoLabelChildren(
+        node: Any,
+        nextDepth: Int,
+        state: DescendantLabelState
+    ) {
+        for (child in resolveSemanticsChildren(node)) {
+            if (!hasLabelBudget(state)) break
+            if (child != null) {
+                collectDescendantLabelParts(child, nextDepth, state)
+            }
+        }
+    }
+
+    private fun hasLabelBudget(state: DescendantLabelState): Boolean {
+        return state.visitedCount < MAX_LABEL_NODES && state.charCount < MAX_LABEL_CHARS
+    }
+
+    private fun isDescendantLabelBarrier(props: Map<String, Any?>): Boolean {
+        return isInteractiveSemantics(props) || isHiddenSemantics(props)
+    }
+
+    private fun appendLabelValues(value: Any?, state: DescendantLabelState) {
+        for (item in extractStringItems(value)) {
+            if (state.charCount >= MAX_LABEL_CHARS) break
+            if (state.parts.add(item)) {
+                val sep = if (state.charCount > 0) 1 else 0
+                state.charCount += sep + item.length
+            }
+        }
     }
 
     private fun extractFirstStringItem(value: Any?): String? {
-        if (value == null) return null
+        return extractStringItems(value).firstOrNull()
+    }
+
+    private fun extractStringItems(value: Any?): List<String> {
+        if (value == null) return emptyList()
         if (value is Iterable<*>) {
-            val first = value.firstOrNull { it != null }?.toString()?.trim()
-            return first?.takeIf { it.isNotBlank() }
+            return value.mapNotNull { item ->
+                item?.toString()?.trim()?.takeIf { it.isNotBlank() }
+            }
         }
-        return value.toString().trim().takeIf { it.isNotBlank() }
+        val single = value.toString().trim()
+        return if (single.isNotBlank()) listOf(single) else emptyList()
     }
 
     internal fun extractSemanticsProperties(config: Any?): Map<String, Any?> {
@@ -549,11 +788,15 @@ object LayoutAuditor {
         val nameFromField = try {
             val field = findFieldInHierarchy(keyObj.javaClass, "name")
             (field?.get(keyObj) as? String)?.takeIf { it.isNotBlank() }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             null
         }
         val raw = nameFromField ?: try {
             keyObj.toString()
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             ""
         }
@@ -607,7 +850,7 @@ object LayoutAuditor {
         if (existing != null) {
             return existing as? Method
         }
-        val found = findZeroArgMethod(clazz, methodName)?.apply { isAccessible = true }
+        val found = findZeroArgMethod(clazz, methodName)?.also { it.isAccessible = true }
         storeInBoundedCache(methodCache, key, found ?: NO_METHOD_SENTINEL)
         return found
     }
@@ -636,7 +879,7 @@ object LayoutAuditor {
         if (existing != null) {
             return existing as? Field
         }
-        val match = findDeclaredFieldInHierarchy(clazz, fieldName)?.apply { isAccessible = true }
+        val match = findDeclaredFieldInHierarchy(clazz, fieldName)?.also { it.isAccessible = true }
         storeInBoundedCache(fieldCache, key, match ?: NO_FIELD_SENTINEL)
         return match
     }
@@ -664,6 +907,8 @@ object LayoutAuditor {
         val method = getCachedMethod(target.javaClass, methodName) ?: return null
         return try {
             method.invoke(target)
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             null
         }
@@ -674,6 +919,8 @@ object LayoutAuditor {
         return try {
             val field = findFieldInHierarchy(target.javaClass, fieldName)
             (field?.get(target) as? Number)?.toFloat() ?: 0f
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             0f
         }
@@ -683,15 +930,35 @@ object LayoutAuditor {
         return getCachedField(clazz, fieldName)
     }
 
-    private val INTERACTIVE_SEMANTICS_KEYS = setOf(
+    private val EDITABLE_SEMANTICS_KEYS = setOf(
+        "SetText",
+        "EditableText",
+        "InsertTextAtCursor",
+        "OnImeAction"
+    )
+
+    private val NON_EDITABLE_INTERACTIVE_SEMANTICS_KEYS = setOf(
         "OnClick",
         "OnLongClick",
-        "SetText",
-        "OnImeAction",
         "RequestFocus",
         "ToggleableState",
         "Selected",
         "ScrollBy"
+    )
+
+    private val INTERACTIVE_SEMANTICS_KEYS = EDITABLE_SEMANTICS_KEYS + NON_EDITABLE_INTERACTIVE_SEMANTICS_KEYS
+
+    private val HIDDEN_SEMANTICS_KEYS = setOf(
+        "InvisibleToUser",
+        "HideFromAccessibility"
+    )
+
+    private val EDITABLE_VIEW_CLASS_NAMES = setOf(
+        "EditText",
+        "AutoCompleteTextView",
+        "MultiAutoCompleteTextView",
+        "TextInputEditText",
+        "AppCompatEditText"
     )
 
     private fun collectVisibleViews(view: View?, result: MutableList<View>) {

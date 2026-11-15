@@ -15,5 +15,7 @@ data class TouchTargetViolation(
     @SerialName("passes_48dp") val passes48dp: Boolean,
     @SerialName("target_threshold_dp") val targetThresholdDp: Int = 48,
     @SerialName("deficit_dp") val deficitDp: DeficitDp? = null,
-    @SerialName("suggested_remediation") val suggestedRemediation: String? = null
+    @SerialName("suggested_remediation") val suggestedRemediation: String? = null,
+    @SerialName("bounds_dp") val boundsDp: ComponentBounds? = null,
+    @SerialName("is_editable") val isEditable: Boolean = false
 )
