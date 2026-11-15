@@ -917,4 +917,80 @@ class AutonomousCrawlerEngineTest {
         assertFalse(belowFold.passes48dp)
         assertTrue(result.totalViolationsCount >= 1)
     }
+
+    @Test
+    fun `crawl halts further ScrollBy attempts once scrollAttemptsPerState reaches MAX_SCROLLS_PER_STATE across distinct containers`() {
+        val stateAJson = """
+            {
+              "activity": "MultiScrollActivity",
+              "density": 1.0,
+              "screen_width_dp": 400,
+              "screen_height_dp": 800,
+              "touch_target_violations_count": 0,
+              "interactive_elements": [
+                {
+                  "id": "scroll_a",
+                  "class": "LazyColumn",
+                  "width_dp": 400,
+                  "height_dp": 200,
+                  "passes_48dp": true,
+                  "actions": ["ScrollBy"],
+                  "bounds_dp": { "left": 0, "top": 0, "right": 400, "bottom": 200, "width": 400, "height": 200 }
+                },
+                {
+                  "id": "scroll_b",
+                  "class": "LazyColumn",
+                  "width_dp": 400,
+                  "height_dp": 200,
+                  "passes_48dp": true,
+                  "actions": ["ScrollBy"],
+                  "bounds_dp": { "left": 0, "top": 220, "right": 400, "bottom": 420, "width": 400, "height": 200 }
+                },
+                {
+                  "id": "scroll_c",
+                  "class": "LazyColumn",
+                  "width_dp": 400,
+                  "height_dp": 200,
+                  "passes_48dp": true,
+                  "actions": ["ScrollBy"],
+                  "bounds_dp": { "left": 0, "top": 440, "right": 400, "bottom": 640, "width": 400, "height": 200 }
+                }
+              ]
+            }
+        """.trimIndent()
+        val stateBJson = auditJsonWithElements(
+            activity = "AfterScrollActivity",
+            elements = emptyList()
+        )
+
+        var onStateB = false
+        val fakeAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("cat files/layout_audit.json") -> AdbResult(0, if (onStateB) stateBJson else stateAJson)
+                cmd.contains("input swipe") -> {
+                    onStateB = true
+                    AdbResult(0, "")
+                }
+                cmd.contains("keyevent 4") -> {
+                    onStateB = false
+                    AdbResult(0, "")
+                }
+                else -> AdbResult(0, "")
+            }
+        }
+
+        val result = AutonomousCrawlerEngine.crawl(
+            pkg = "com.example.testapp",
+            config = CrawlCommandConfig(maxDepth = 5, maxStates = 10, delayMs = 0L),
+            adb = fakeAdb
+        )
+
+        assertTrue(result.isSuccess)
+        assertEquals(AutonomousCrawlerEngine.MAX_SCROLLS_PER_STATE, fakeAdb.calls.count { it.contains("swipe") })
+        val scrolledIds = result.graph.transitions
+            .filter { it.actionType == AutonomousCrawlerEngine.ACTION_SCROLL }
+            .mapNotNull { it.targetElementId }
+        assertEquals(listOf("scroll_a", "scroll_b"), scrolledIds)
+    }
 }

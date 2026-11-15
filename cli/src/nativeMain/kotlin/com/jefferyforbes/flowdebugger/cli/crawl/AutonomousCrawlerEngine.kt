@@ -292,26 +292,20 @@ internal object AutonomousCrawlerEngine {
         return true
     }
 
+    private fun findNextForwardCandidate(snapshot: ParsedAuditSnapshot, session: CrawlSessionState): CrawlElement? {
+        val stateHash = session.currentStateHash
+        val isUnexplored: (CrawlElement) -> Boolean = { elem -> !session.exploredKeys.contains("$stateHash|${elem.uniqueKey()}") }
+        snapshot.elements.firstOrNull { !it.hasScrollBy && isUnexplored(it) }?.let { return it }
+
+        val scrollCount = session.scrollAttemptsPerState[stateHash] ?: 0
+        val canScrollThisState = scrollCount < MAX_SCROLLS_PER_STATE && stateHash !in session.scrollNoOpStates
+        if (!canScrollThisState) return null
+        return snapshot.elements.firstOrNull { it.hasScrollBy && isUnexplored(it) }
+    }
+
     private fun selectStepAction(snapshot: ParsedAuditSnapshot, session: CrawlSessionState, maxDepth: Int): StepAction {
         if (session.historyStack.size < maxDepth) {
-            val scrollCount = session.scrollAttemptsPerState[session.currentStateHash] ?: 0
-            val canScrollThisState = scrollCount < MAX_SCROLLS_PER_STATE && session.currentStateHash !in session.scrollNoOpStates
-
-            val nonScrollCandidate = snapshot.elements.firstOrNull { elem ->
-                !elem.hasScrollBy && !session.exploredKeys.contains("${session.currentStateHash}|${elem.uniqueKey()}")
-            }
-            if (nonScrollCandidate != null) {
-                return StepAction.Forward(nonScrollCandidate)
-            }
-
-            if (canScrollThisState) {
-                val scrollCandidate = snapshot.elements.firstOrNull { elem ->
-                    elem.hasScrollBy && !session.exploredKeys.contains("${session.currentStateHash}|${elem.uniqueKey()}")
-                }
-                if (scrollCandidate != null) {
-                    return StepAction.Forward(scrollCandidate)
-                }
-            }
+            findNextForwardCandidate(snapshot, session)?.let { return StepAction.Forward(it) }
         }
         if (session.historyStack.isNotEmpty() && session.currentStateHash !in session.deadBacktrackStates) {
             return StepAction.Backtrack(session.historyStack.last())
