@@ -113,8 +113,9 @@ tasks.register<JavaExec>("pitest") {
 
     val testTask = tasks.named<Test>("testAndroidHostTest")
     val reportDir = layout.buildDirectory.dir("reports/pitest").get().asFile
+    val androidMainClassesDir = layout.buildDirectory.dir("classes/kotlin/android/main").get().asFile
 
-    classpath = pitestConfiguration + files({ testTask.get().classpath })
+    classpath = pitestConfiguration + files(androidMainClassesDir) + files({ testTask.get().classpath })
 
     mainClass.set("org.pitest.mutationtest.commandline.MutationCoverageReport")
 
@@ -122,6 +123,8 @@ tasks.register<JavaExec>("pitest") {
         "--reportDir", reportDir.absolutePath,
         "--targetClasses", "com.jefferyforbes.flowdebugger.*",
         "--targetTests", "com.jefferyforbes.flowdebugger.*Test",
+        "--mutableCodePaths", androidMainClassesDir.absolutePath,
+        "--excludedClasses", "*Test,*Test\$*,*TestKt,*TestKt\$*,com.jefferyforbes.flowdebugger.fixtures.*,*.ComposableSingletons*,*\$\$serializer,*\$\$inlined\$*",
         "--sourceDirs", "${projectDir}/src/commonMain/kotlin,${projectDir}/src/androidMain/kotlin",
         "--outputFormats", "HTML,XML,CSV",
         "--timestampedReports=false"

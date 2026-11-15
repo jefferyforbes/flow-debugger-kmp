@@ -15,3 +15,5 @@
 .kotlin
 /tools/audit_layout*
 /tools/flow_debugger*
+.tmp/
+.artifacts/
