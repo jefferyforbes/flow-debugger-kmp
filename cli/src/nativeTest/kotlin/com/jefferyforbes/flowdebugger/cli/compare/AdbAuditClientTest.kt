@@ -1,0 +1,386 @@
+@file:OptIn(ExperimentalEncodingApi::class)
+
+package com.jefferyforbes.flowdebugger.cli.compare
+
+import com.jefferyforbes.flowdebugger.cli.compare.record.AdbAuditClient
+import com.jefferyforbes.flowdebugger.cli.compare.record.AdbResult
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class AdbAuditClientTest {
+
+    @Test
+    fun `package-accepting methods reject invalid package names before running adb`() {
+        val fakeAdb = FakeAdbRunner()
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+        val invalidPackages = listOf("", "   ", "singleword", "123.invalid.pkg", "com.app; rm -rf /")
+
+        for (badPkg in invalidPackages) {
+            assertFailsWith<IllegalArgumentException> { client.clearAuditArtifacts(badPkg) }
+            assertFailsWith<IllegalArgumentException> { client.triggerAudit(badPkg) }
+            assertFailsWith<IllegalArgumentException> { client.pullAuditJsonOnce(badPkg) }
+            assertFailsWith<IllegalArgumentException> { client.captureAuditJson(badPkg) }
+            assertFailsWith<IllegalArgumentException> { client.fetchStatusJson(badPkg) }
+            assertFailsWith<IllegalArgumentException> { client.sendActionBroadcast(badPkg, "PLAY") }
+            assertFailsWith<IllegalArgumentException> {
+                client.restoreDisplayBaseline(badPkg, AdbAuditClient.DisplayBaseline())
+            }
+        }
+        assertEquals(0, fakeAdb.callCount)
+    }
+
+    @Test
+    fun `resolveActivePackage skips system windows and falls back to resumed activity`() {
+        val fakeAdb = FakeAdbRunner(
+            responses = mapOf(
+                "dumpsys window" to AdbResult(
+                    0,
+                    """
+                    mCurrentFocus=Window{1234 u0 com.android.systemui/com.android.systemui.Shade}
+                    mFocusedApp=ActivityRecord{5678 u0 com.google.android.gms/.auth.LoginActivity}
+                    """.trimIndent()
+                ),
+                "dumpsys activity activities" to AdbResult(
+                    0,
+                    "  mResumedActivity: ActivityRecord{999 u0 com.example.shop/.MainActivity t12}"
+                )
+            )
+        )
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+
+        assertEquals("com.example.shop", client.resolveActivePackage())
+        assertEquals(1, fakeAdb.count("dumpsys window"))
+        assertEquals(1, fakeAdb.count("dumpsys activity activities"))
+    }
+
+    @Test
+    fun `resolveActivePackage returns null when window and activity dumps yield no valid package`() {
+        val fakeAdb = FakeAdbRunner(
+            responses = mapOf(
+                "dumpsys window" to AdbResult(0, "mCurrentFocus=null"),
+                "dumpsys activity activities" to AdbResult(1, "error: device offline")
+            )
+        )
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+
+        assertNull(client.resolveActivePackage())
+    }
+
+    @Test
+    fun `captureAuditJson clears logcat and stale files before triggering audit broadcast`() {
+        val validJson = """{"activity":"HomeActivity","touch_target_violations_count":0}"""
+        val fakeAdb = FakeAdbRunner(
+            responses = mapOf(
+                "run-as com.example.app cat files/layout_audit.json" to AdbResult(0, validJson)
+            )
+        )
+        val sleeps = mutableListOf<Long>()
+        val client = AdbAuditClient(fakeAdb, sleepFn = { sleeps += it })
+
+        val result = client.captureAuditJson("com.example.app", minTouchTargetDp = 44)
+        assertEquals(validJson, result)
+        assertTrue(sleeps.isEmpty())
+
+        val logcatClearIdx = fakeAdb.calls.indexOfFirst { it == listOf("logcat", "-c") }
+        val runAsRmIdx = fakeAdb.calls.indexOfFirst { it.contains("run-as") && it.contains("rm") }
+        val tmpRmIdx = fakeAdb.calls.indexOfFirst { it.contains("/data/local/tmp/layout_audit.json") && it.contains("rm") }
+        val broadcastIdx = fakeAdb.calls.indexOfFirst {
+            it.contains("am") && it.contains("broadcast") && it.contains("com.jefferyforbes.flowdebugger.AUDIT_LAYOUT")
+        }
+
+        assertTrue(logcatClearIdx >= 0)
+        assertTrue(runAsRmIdx > logcatClearIdx)
+        assertTrue(tmpRmIdx > runAsRmIdx)
+        assertTrue(broadcastIdx > tmpRmIdx)
+        assertTrue(fakeAdb.calls[broadcastIdx].contains("--ei"))
+        assertTrue(fakeAdb.calls[broadcastIdx].contains("44"))
+    }
+
+    @Test
+    fun `captureAuditJson sleeps between misses and returns null after maxAttempts`() {
+        val fakeAdb = FakeAdbRunner(defaultResult = AdbResult(1, ""))
+        val sleeps = mutableListOf<Long>()
+        val client = AdbAuditClient(fakeAdb, sleepFn = { sleeps += it })
+
+        val result = client.captureAuditJson(
+            pkg = "com.example.app",
+            minTouchTargetDp = 48,
+            maxAttempts = 3,
+            intervalMs = 200L
+        )
+
+        assertNull(result)
+        assertEquals(listOf(200L, 200L), sleeps)
+        assertEquals(0, fakeAdb.count("min_touch_target"))
+    }
+
+    @Test
+    fun `pullAuditJsonOnce skips malformed and truncated files and falls back to logcat`() {
+        val logcatPayload = """
+            04-18 10:20:30.123  1234  5678 I FLOW_DEBUGGER_AUDIT: {
+            04-18 10:20:30.124  1234  5678 I FLOW_DEBUGGER_AUDIT:   "activity": "Checkout",
+            04-18 10:20:30.125  1234  5678 I FLOW_DEBUGGER_AUDIT:   "touch_target_violations_count": 2
+            04-18 10:20:30.126  1234  5678 I FLOW_DEBUGGER_AUDIT: }
+        """.trimIndent()
+        val fakeAdb = FakeAdbRunner(
+            responses = mapOf(
+                "run-as com.example.app cat" to AdbResult(1, "run-as: package not debuggable"),
+                "/sdcard/Android/data/com.example.app/files/layout_audit.json" to AdbResult(0, "{\"truncated\":"),
+                "/data/local/tmp/layout_audit.json" to AdbResult(0, "[{\"not\":\"object\"}]"),
+                "logcat -d -s FLOW_DEBUGGER_AUDIT:I" to AdbResult(0, logcatPayload)
+            )
+        )
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+
+        val pulled = client.pullAuditJsonOnce("com.example.app")
+        assertNotNull(pulled)
+        assertTrue(pulled.contains("\"Checkout\""))
+        assertTrue(pulled.startsWith("{") && pulled.endsWith("}"))
+    }
+
+    @Test
+    fun `fetchStatusJson clears logcat polls status and rejects incomplete json`() {
+        val validStatus = """{"activeScreen":"Cart","playbackState":"IDLE"}"""
+        var pollCount = 0
+        val fakeAdb = FakeAdbRunner { args ->
+            if (args == listOf("logcat", "-d", "-s", "FLOW_DEBUGGER_STATUS:I")) {
+                pollCount++
+                if (pollCount == 1) {
+                    AdbResult(0, "04-18 10:00:00.000 100 100 I FLOW_DEBUGGER_STATUS: {\"incomplete\":")
+                } else {
+                    AdbResult(0, "04-18 10:00:00.100 100 100 I FLOW_DEBUGGER_STATUS: $validStatus")
+                }
+            } else {
+                AdbResult(0, "")
+            }
+        }
+        val sleeps = mutableListOf<Long>()
+        val client = AdbAuditClient(fakeAdb, sleepFn = { sleeps += it })
+
+        val status = client.fetchStatusJson("com.example.app", maxAttempts = 3, intervalMs = 50L)
+        assertEquals(validStatus, status)
+        assertEquals(listOf(50L), sleeps)
+        assertEquals(1, fakeAdb.count("logcat -c"))
+        assertEquals(1, fakeAdb.count("com.jefferyforbes.flowdebugger.STATUS"))
+    }
+
+    @Test
+    fun `display baseline captures values clamps font scale and restores safely on uimode error`() {
+        val fakeAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("settings get system font_scale") -> AdbResult(0, "3.2")
+                cmd.contains("cmd uimode night") && args.size == 4 -> AdbResult(0, "Night mode: yes")
+                cmd.contains("cmd uimode night") && args.size == 5 -> AdbResult(1, "Error: uimode restricted")
+                else -> AdbResult(0, "")
+            }
+        }
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+
+        val baseline = client.captureDisplayBaseline()
+        assertEquals(2.0f, baseline.fontScale)
+        assertEquals("yes", baseline.nightMode)
+
+        client.restoreDisplayBaseline(
+            "com.example.app",
+            AdbAuditClient.DisplayBaseline(fontScale = 0.1f, nightMode = "corrupt; rm -rf /")
+        )
+        assertTrue(fakeAdb.calls.any { it == listOf("shell", "settings", "put", "system", "font_scale", "0.5") })
+        assertTrue(fakeAdb.calls.any { it == listOf("shell", "cmd", "uimode", "night", "no") })
+        assertTrue(
+            fakeAdb.calls.any {
+                it == listOf(
+                    "shell", "am", "broadcast",
+                    "-a", "com.jefferyforbes.flowdebugger.ACTION",
+                    "-p", "com.example.app",
+                    "--es", "action", "clear_toggles"
+                )
+            }
+        )
+    }
+
+    @Test
+    fun `sendInputText clears field on empty input even when clearFirst is false`() {
+        val fakeAdb = FakeAdbRunner()
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+
+        assertTrue(client.sendInputText("", clearFirst = false))
+        assertEquals(1, fakeAdb.count("KEYCODE_MOVE_END"))
+        assertEquals(1, fakeAdb.count("KEYCODE_DEL"))
+        assertEquals(0, fakeAdb.count("input text"))
+    }
+
+    @Test
+    fun `sendInputText escapes mksh metacharacters encodes whitespace and splits control keys`() {
+        val fakeAdb = FakeAdbRunner()
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+
+        val payload = "<script>test'\"& \$;|\n   \t\\`()*?~#{}[]!"
+        assertTrue(client.sendInputText(payload, clearFirst = true))
+
+        assertEquals(1, fakeAdb.count("KEYCODE_MOVE_END"))
+        assertEquals(1, fakeAdb.count("KEYCODE_DEL"))
+        assertEquals(1, fakeAdb.count("KEYCODE_ENTER"))
+        assertEquals(1, fakeAdb.count("KEYCODE_TAB"))
+
+        val textArgs = fakeAdb.calls
+            .filter { it.size == 4 && it[1] == "input" && it[2] == "text" }
+            .map { it[3] }
+        assertEquals(3, textArgs.size)
+        assertEquals("\\<script\\>test\\'\\\"\\&%s\\$\\;\\|", textArgs[0])
+        assertEquals("%s%s%s", textArgs[1])
+        assertEquals("\\\\\\`\\(\\)\\*\\?\\~\\#\\{\\}\\[\\]\\!", textArgs[2])
+    }
+
+    @Test
+    fun `sendInputText chunks long ASCII strings to 64 chars or fewer without splitting escapes`() {
+        val fakeAdb = FakeAdbRunner()
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+
+        val maxBoundary = "A".repeat(256)
+        assertTrue(client.sendInputText(maxBoundary, clearFirst = false))
+
+        val plainChunks = fakeAdb.calls
+            .filter { it.size == 4 && it[1] == "input" && it[2] == "text" }
+            .map { it[3] }
+        assertEquals(4, plainChunks.size)
+        assertTrue(plainChunks.all { it.length == 64 })
+
+        fakeAdb.calls.clear()
+        val boundaryAcrossEscape = "A".repeat(63) + "$ " + "B".repeat(63)
+        assertTrue(client.sendInputText(boundaryAcrossEscape, clearFirst = false))
+
+        val escapedChunks = fakeAdb.calls
+            .filter { it.size == 4 && it[1] == "input" && it[2] == "text" }
+            .map { it[3] }
+        assertTrue(escapedChunks.all { it.length <= 64 })
+        assertFalse(escapedChunks.any { it.endsWith("\\") || it.endsWith("%") })
+    }
+
+    @Test
+    fun `sendInputText uses ADBKeyboard base64 broadcast when enabled and falls back cleanly on stock IME`() {
+        val rtlArabic = "\u0645\u0631\u062d\u0628\u0627 \u0628\u0643"
+        val adbKeyboardAdb = FakeAdbRunner(
+            responses = mapOf(
+                "ime list -s" to AdbResult(0, "com.google.android.inputmethod.latin/.LatinIME\ncom.android.adbkeyboard/.AdbIME")
+            )
+        )
+        val adbKeyboardClient = AdbAuditClient(adbKeyboardAdb, sleepFn = {})
+        assertTrue(adbKeyboardClient.sendInputText(rtlArabic, clearFirst = true))
+
+        val b64Call = adbKeyboardAdb.calls.firstOrNull { it.contains("ADB_INPUT_B64") }
+        assertNotNull(b64Call)
+        val encodedArg = b64Call.last()
+        assertEquals(rtlArabic, Base64.decode(encodedArg).decodeToString())
+
+        val stockImeAdb = FakeAdbRunner(
+            responses = mapOf(
+                "ime list -s" to AdbResult(0, "com.google.android.inputmethod.latin/.LatinIME")
+            )
+        )
+        val warnings = mutableListOf<String>()
+        val stockClient = AdbAuditClient(stockImeAdb, sleepFn = {}).also {
+            it.warningLogger = { msg -> warnings += msg }
+        }
+        assertFalse(stockClient.sendInputText("\uD83D\uDE80\u2728", clearFirst = true))
+        assertEquals(1, stockImeAdb.count("ime list -s"))
+        assertEquals(0, stockImeAdb.count("ADB_INPUT_B64"))
+        assertEquals(0, stockImeAdb.count("KEYCODE_DEL"))
+        assertEquals(1, warnings.size)
+        assertTrue(warnings.first().contains("ADBKeyboard"))
+    }
+
+    @Test
+    fun `readAuditFromLogcat reassembles nested objects and skips prior truncated blocks`() {
+        val nestedPrettyLogcat = """
+            04-18 10:20:00.000  1234  5678 I FLOW_DEBUGGER_AUDIT: {
+            04-18 10:20:00.001  1234  5678 I FLOW_DEBUGGER_AUDIT:   "incomplete":
+            04-18 10:20:30.100  1234  5678 I FLOW_DEBUGGER_AUDIT: {
+            04-18 10:20:30.101  1234  5678 I FLOW_DEBUGGER_AUDIT:   "activity": "BasketActivity",
+            04-18 10:20:30.102  1234  5678 I FLOW_DEBUGGER_AUDIT:   "interactive_elements": [
+            04-18 10:20:30.103  1234  5678 I FLOW_DEBUGGER_AUDIT:     {
+            04-18 10:20:30.104  1234  5678 I FLOW_DEBUGGER_AUDIT:       "id": "pay_btn",
+            04-18 10:20:30.105  1234  5678 I FLOW_DEBUGGER_AUDIT:       "width_dp": 48
+            04-18 10:20:30.106  1234  5678 I FLOW_DEBUGGER_AUDIT:     }
+            04-18 10:20:30.107  1234  5678 I FLOW_DEBUGGER_AUDIT:   ],
+            04-18 10:20:30.108  1234  5678 I FLOW_DEBUGGER_AUDIT:   "touch_target_violations_count": 0
+            04-18 10:20:30.109  1234  5678 I FLOW_DEBUGGER_AUDIT: }
+        """.trimIndent()
+        val fakeAdb = FakeAdbRunner(
+            responses = mapOf(
+                "run-as com.example.app cat" to AdbResult(1, "denied"),
+                "/sdcard/Android/data/com.example.app/files/layout_audit.json" to AdbResult(1, ""),
+                "/data/local/tmp/layout_audit.json" to AdbResult(1, ""),
+                "logcat -d -s FLOW_DEBUGGER_AUDIT:I" to AdbResult(0, nestedPrettyLogcat)
+            )
+        )
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+        val pulled = client.pullAuditJsonOnce("com.example.app")
+        assertNotNull(pulled)
+        assertTrue(pulled.contains("\"BasketActivity\""))
+        assertTrue(pulled.contains("\"interactive_elements\""))
+        assertTrue(pulled.contains("\"pay_btn\""))
+    }
+
+    @Test
+    fun `display baseline maps custom uimode formats and decoupled helpers validate scale and night mode`() {
+        val fakeAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("settings get system font_scale") -> AdbResult(0, "1.3")
+                cmd.contains("cmd uimode night") && args.size == 4 -> AdbResult(0, "Night mode: custom (type=schedule)")
+                else -> AdbResult(0, "")
+            }
+        }
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+        val baseline = client.captureDisplayBaseline()
+        assertEquals(1.3f, baseline.fontScale)
+        assertEquals("custom_schedule", baseline.nightMode)
+
+        assertTrue(client.applyDisplayBaseline(AdbAuditClient.DisplayBaseline(fontScale = 4.0f, nightMode = "custom_bedtime")))
+        assertTrue(fakeAdb.calls.any { it == listOf("shell", "settings", "put", "system", "font_scale", "2.0") })
+        assertTrue(fakeAdb.calls.any { it == listOf("shell", "cmd", "uimode", "night", "custom_bedtime") })
+        assertEquals(0, fakeAdb.count("clear_toggles"))
+
+        assertTrue(client.clearStateToggles("com.example.app"))
+        assertEquals(1, fakeAdb.count("clear_toggles"))
+    }
+
+    @Test
+    fun `sendUnicodeText warns and aborts when ADBKeyboard is installed but inactive`() {
+        val warnings = mutableListOf<String>()
+        val fakeAdb = FakeAdbRunner(
+            responses = mapOf(
+                "ime list -s" to AdbResult(0, "com.google.android.inputmethod.latin/.LatinIME\ncom.android.adbkeyboard/.AdbIME"),
+                "settings get secure default_input_method" to AdbResult(0, "com.google.android.inputmethod.latin/.LatinIME")
+            )
+        )
+        val client = AdbAuditClient(fakeAdb, sleepFn = {}).also { it.warningLogger = { msg -> warnings += msg } }
+        assertFalse(client.sendInputText("\u0645\u0631\u062d\u0628\u0627", clearFirst = true))
+        assertEquals(0, fakeAdb.count("ADB_INPUT_B64"))
+        assertTrue(warnings.single().contains("inactive"))
+    }
+
+    @Test
+    fun `sendUnicodeText fails closed when querying default_input_method fails`() {
+        val warnings = mutableListOf<String>()
+        val fakeAdb = FakeAdbRunner(
+            responses = mapOf(
+                "ime list -s" to AdbResult(0, "com.android.adbkeyboard/.AdbIME"),
+                "settings get secure default_input_method" to AdbResult(1, "permission denied")
+            )
+        )
+        val client = AdbAuditClient(fakeAdb, sleepFn = {}).also { it.warningLogger = { msg -> warnings += msg } }
+        assertFalse(client.sendInputText("\u0645\u0631\u062d\u0628\u0627", clearFirst = true))
+        assertEquals(0, fakeAdb.count("KEYCODE_DEL"))
+        assertEquals(0, fakeAdb.count("ADB_INPUT_B64"))
+        assertTrue(warnings.single().contains("active IME"))
+    }
+}

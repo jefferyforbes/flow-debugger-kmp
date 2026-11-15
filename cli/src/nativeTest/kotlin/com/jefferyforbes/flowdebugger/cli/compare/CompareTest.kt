@@ -3,15 +3,22 @@ package com.jefferyforbes.flowdebugger.cli.compare
 import com.jefferyforbes.flowdebugger.cli.compare.compose.ComposeFilter
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.compare.evidence.LayoutEvidence
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.ProcessResult
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.StepEvidence
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
+import com.jefferyforbes.flowdebugger.cli.compare.record.AdbAuditClient
+import com.jefferyforbes.flowdebugger.cli.compare.record.AdbResult
 import com.jefferyforbes.flowdebugger.cli.compare.record.DeviceSetup
+import kotlinx.serialization.json.JsonObject
 import com.jefferyforbes.flowdebugger.cli.compare.record.JourneyEncoder
 import com.jefferyforbes.flowdebugger.cli.compare.record.Proc
 import com.jefferyforbes.flowdebugger.cli.compare.render.DrawGraph
 import com.jefferyforbes.flowdebugger.cli.compare.render.FfmpegColor
 import com.jefferyforbes.flowdebugger.cli.compare.render.TextWrap
+import platform.posix.remove
+import platform.posix.rmdir
+import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -251,6 +258,110 @@ class CompareTest {
             platform.posix.remove(v1)
             platform.posix.remove(v2)
             platform.posix.remove(out)
+        }
+    }
+
+    @Test
+    fun `LayoutEvidence captureWithClient resolves active package writes layout json and returns violations`() {
+        val tmpDir = "/tmp/layout_evidence_test_${Random.nextInt(100000)}"
+        val outPath = LayoutEvidence.layoutPath(tmpDir, "baseline", 0)
+        CompareFiles.mkdirs(tmpDir)
+        try {
+            val auditJson = """{"activity":"Login","touch_target_violations_count":3,"interactive_elements":[]}"""
+            val fakeAdb = FakeAdbRunner(
+                responses = mapOf(
+                    "dumpsys window" to AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.app/.LoginActivity}"),
+                    "run-as com.example.app cat files/layout_audit.json" to AdbResult(0, auditJson)
+                )
+            )
+            val client = AdbAuditClient(fakeAdb, sleepFn = {})
+            val spec = CompareSpec(
+                raw = JsonObject(emptyMap()),
+                outputDir = tmpDir,
+                packageName = null,
+                activity = null,
+                stepsCount = 2,
+                stepDuration = 4.0,
+                stepCommands = null,
+                serial = "emulator-5554",
+                startBroadcast = null,
+                setupDevice = false,
+                screenSize = null,
+                screenDensity = null,
+                flow = null,
+                captureMode = "stills"
+            )
+
+            val violations = LayoutEvidence.captureWithClient(client, spec, outPath, minTouchTargetDp = 44)
+            assertEquals(3, violations)
+            assertEquals(auditJson, CompareFiles.read(outPath))
+            assertEquals(1, fakeAdb.count("--ei min_touch_target 44"))
+            assertEquals(1, fakeAdb.count("logcat -c"))
+        } finally {
+            remove(outPath)
+        }
+    }
+
+    @Test
+    fun `LayoutEvidence captureWithClient returns null on invalid package without calling adb`() {
+        val fakeAdb = FakeAdbRunner()
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+        val spec = CompareSpec(
+            raw = JsonObject(emptyMap()),
+            outputDir = "/tmp/unused_layout_dir",
+            packageName = "invalid; rm -rf /",
+            activity = null,
+            stepsCount = 2,
+            stepDuration = 4.0,
+            stepCommands = null,
+            serial = null,
+            startBroadcast = null,
+            setupDevice = false,
+            screenSize = null,
+            screenDensity = null,
+            flow = null,
+            captureMode = "stills"
+        )
+
+        assertNull(LayoutEvidence.captureWithClient(client, spec, "/tmp/unused_layout_dir/step_a_0.layout.json"))
+        assertEquals(0, fakeAdb.callCount)
+    }
+
+    @Test
+    fun `LayoutEvidence captureWithClient creates missing parent dir and returns null if write fails`() {
+        val baseDir = "/tmp/layout_evidence_nested_${Random.nextInt(100000)}"
+        val nestedOut = "$baseDir/nested/step_baseline_0.layout.json"
+        val auditJson = """{"activity":"Home","touch_target_violations_count":1,"interactive_elements":[]}"""
+        val fakeAdb = FakeAdbRunner(
+            responses = mapOf(
+                "run-as com.example.app cat files/layout_audit.json" to AdbResult(0, auditJson)
+            )
+        )
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+        val spec = CompareSpec(
+            raw = JsonObject(emptyMap()),
+            outputDir = "$baseDir/nested",
+            packageName = "com.example.app",
+            activity = null,
+            stepsCount = 2,
+            stepDuration = 4.0,
+            stepCommands = null,
+            serial = "emulator-5554",
+            startBroadcast = null,
+            setupDevice = false,
+            screenSize = null,
+            screenDensity = null,
+            flow = null,
+            captureMode = "stills"
+        )
+        try {
+            val count = LayoutEvidence.captureWithClient(client, spec, nestedOut)
+            assertEquals(1, count)
+            assertEquals(auditJson, CompareFiles.read(nestedOut))
+        } finally {
+            remove(nestedOut)
+            rmdir("$baseDir/nested")
+            rmdir(baseDir)
         }
     }
 }
