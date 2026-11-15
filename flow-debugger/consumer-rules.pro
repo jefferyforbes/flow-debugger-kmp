@@ -3,24 +3,29 @@
     <init>();
 }
 
+# Retain reflection-loaded default lifecycle bridge under R8 release shrinking
+-keep class com.jefferyforbes.flowdebugger.ui.lifecycle.DefaultFlowDebuggerLifecycleBridge {
+    <init>();
+}
+
 # Retain kotlinx.serialization models and serializers for FlowDebugger
 -keepattributes *Annotation*, InnerClasses, EnclosingMethod
 
--keep,allowobfuscation,allowshrinking @kotlinx.serialization.Serializable class com.jefferyforbes.flowdebugger.model.** { *; }
+-keep,allowobfuscation,allowshrinking @kotlinx.serialization.Serializable class com.jefferyforbes.flowdebugger.** { *; }
 
--keepclassmembers class com.jefferyforbes.flowdebugger.model.** {
+-keepclassmembers class com.jefferyforbes.flowdebugger.** {
     *** Companion;
 }
 
--keepclasseswithmembers class com.jefferyforbes.flowdebugger.model.** {
+-keepclasseswithmembers class com.jefferyforbes.flowdebugger.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
 
--keep class com.jefferyforbes.flowdebugger.model.**$$serializer {
+-keep class com.jefferyforbes.flowdebugger.**$$serializer {
     *;
 }
 
--keep class com.jefferyforbes.flowdebugger.model.**$serializer {
+-keep class com.jefferyforbes.flowdebugger.**$serializer {
     *;
 }
 
@@ -37,6 +42,8 @@
     *** getConfig(...);
     *** getUnmergedConfig(...);
     *** getName(...);
+    *** getKey(...);
+    *** getValue(...);
     *** name;
 }
 
@@ -46,6 +53,10 @@
     public <fields>;
     public <methods>;
 }
+
+-keepnames class androidx.compose.ui.platform.AndroidComposeView
+-keepnames class androidx.compose.ui.platform.ComposeView
+-keepnames class androidx.compose.ui.platform.AbstractComposeView
 
 -keepclassmembers class androidx.compose.ui.platform.** {
     *** getSemanticsOwner(...);

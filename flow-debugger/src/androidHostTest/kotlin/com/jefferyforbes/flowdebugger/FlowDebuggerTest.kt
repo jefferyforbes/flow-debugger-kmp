@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.pm.ApplicationInfo
 import android.content.res.AssetManager
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.ui.lifecycle.DefaultFlowDebuggerLifecycleBridge
 import com.jefferyforbes.flowdebugger.ui.lifecycle.FlowDebuggerLifecycleCallbacks
 import io.mockk.every
 import io.mockk.mockk
@@ -14,6 +15,7 @@ import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.io.File
 
 class FlowDebuggerTest {
 
@@ -171,5 +173,68 @@ class FlowDebuggerTest {
         assertThat(FlowDebugger.isInitialized).isTrue()
         assertThat(callbackSlot.isCaptured).isTrue()
         assertThat(callbackSlot.captured).isInstanceOf(FlowDebuggerLifecycleCallbacks::class.java)
+    }
+
+    @Test
+    fun `FlowDebuggerLifecycleBridge provider resolves DefaultFlowDebuggerLifecycleBridge via reflection`() {
+        val bridge = FlowDebuggerLifecycleBridge.provider()
+        val reflectedBridge = DefaultFlowDebuggerLifecycleBridge::class.java
+            .getDeclaredConstructor()
+            .newInstance()
+
+        assertThat(bridge).isInstanceOf(DefaultFlowDebuggerLifecycleBridge::class.java)
+        assertThat(reflectedBridge).isInstanceOf(DefaultFlowDebuggerLifecycleBridge::class.java)
+
+        val application = createDebuggableApplication()
+        val callbackSlot = slot<Application.ActivityLifecycleCallbacks>()
+        every { application.registerActivityLifecycleCallbacks(capture(callbackSlot)) } returns Unit
+
+        bridge.register(application)
+
+        assertThat(callbackSlot.isCaptured).isTrue()
+        assertThat(callbackSlot.captured).isInstanceOf(FlowDebuggerLifecycleCallbacks::class.java)
+    }
+
+    @Test
+    fun `consumer ProGuard rules retain DefaultFlowDebuggerLifecycleBridge constructor`() {
+        val rulesFile = listOf(
+            File("consumer-rules.pro"),
+            File("flow-debugger/consumer-rules.pro")
+        ).firstOrNull { it.isFile }
+
+        assertThat(rulesFile)
+            .withFailMessage("Expected consumer-rules.pro to exist in module or repo root")
+            .isNotNull()
+
+        val rulesText = requireNotNull(rulesFile).readText()
+        assertThat(rulesText).isNotBlank()
+
+        val bridgeClassName = DefaultFlowDebuggerLifecycleBridge::class.java.name
+        val keepRuleRegex = Regex(
+            """-keep\s+class\s+${Regex.escape(bridgeClassName)}\s*\{[^}]*<init>\(\);[^}]*\}"""
+        )
+        assertThat(keepRuleRegex.containsMatchIn(rulesText))
+            .withFailMessage("Expected consumer-rules.pro to keep $bridgeClassName { <init>(); }")
+            .isTrue()
+    }
+
+    @Test
+    fun `consumer ProGuard rules preserve Compose view names, semantics fallbacks, and serialization`() {
+        val reflectedClass = Class.forName(DefaultFlowDebuggerLifecycleBridge::class.java.name)
+        assertThat(reflectedClass.getDeclaredConstructor().newInstance())
+            .isInstanceOf(DefaultFlowDebuggerLifecycleBridge::class.java)
+
+        val rulesFile = listOf(
+            File("consumer-rules.pro"),
+            File("flow-debugger/consumer-rules.pro")
+        ).firstOrNull { it.isFile }
+        val rulesText = requireNotNull(rulesFile).readText()
+
+        assertThat(rulesText).contains("-keepnames class androidx.compose.ui.platform.AndroidComposeView")
+        assertThat(rulesText).contains("-keepnames class androidx.compose.ui.platform.ComposeView")
+        assertThat(rulesText).contains("-keepnames class androidx.compose.ui.platform.AbstractComposeView")
+        assertThat(rulesText).contains("*** getKey(...);")
+        assertThat(rulesText).contains("*** getValue(...);")
+        assertThat(rulesText).contains("com.jefferyforbes.flowdebugger.**")
     }
 }
