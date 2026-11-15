@@ -95,6 +95,8 @@ internal object AutonomousCrawlerEngine {
         val deadBacktrackStates = mutableSetOf<String>()
         val backtrackNoOpCounts = mutableMapOf<String, Int>()
         val backtrackEdgeCounts = mutableMapOf<Pair<String, String>, Int>()
+        val scrollAttemptsPerState = mutableMapOf<String, Int>()
+        val scrollNoOpStates = mutableSetOf<String>()
         var pendingTransition: PendingAction? = null
         var currentStateHash: String = ""
     }
@@ -275,6 +277,9 @@ internal object AutonomousCrawlerEngine {
     }
 
     private fun resolveForwardOutcome(session: CrawlSessionState, pending: PendingAction, currentHash: String) {
+        if (pending.actionType == ACTION_SCROLL && currentHash == pending.fromHash) {
+            session.scrollNoOpStates.add(currentHash)
+        }
         if (currentHash != pending.fromHash && !unwindHistoryStackTo(session.historyStack, currentHash)) {
             session.historyStack.add(pending.fromHash)
         }
@@ -289,8 +294,24 @@ internal object AutonomousCrawlerEngine {
 
     private fun selectStepAction(snapshot: ParsedAuditSnapshot, session: CrawlSessionState, maxDepth: Int): StepAction {
         if (session.historyStack.size < maxDepth) {
-            snapshot.elements.firstOrNull { !session.exploredKeys.contains("${session.currentStateHash}|${it.uniqueKey()}") }
-                ?.let { return StepAction.Forward(it) }
+            val scrollCount = session.scrollAttemptsPerState[session.currentStateHash] ?: 0
+            val canScrollThisState = scrollCount < MAX_SCROLLS_PER_STATE && session.currentStateHash !in session.scrollNoOpStates
+
+            val nonScrollCandidate = snapshot.elements.firstOrNull { elem ->
+                !elem.hasScrollBy && !session.exploredKeys.contains("${session.currentStateHash}|${elem.uniqueKey()}")
+            }
+            if (nonScrollCandidate != null) {
+                return StepAction.Forward(nonScrollCandidate)
+            }
+
+            if (canScrollThisState) {
+                val scrollCandidate = snapshot.elements.firstOrNull { elem ->
+                    elem.hasScrollBy && !session.exploredKeys.contains("${session.currentStateHash}|${elem.uniqueKey()}")
+                }
+                if (scrollCandidate != null) {
+                    return StepAction.Forward(scrollCandidate)
+                }
+            }
         }
         if (session.historyStack.isNotEmpty() && session.currentStateHash !in session.deadBacktrackStates) {
             return StepAction.Backtrack(session.historyStack.last())
@@ -359,6 +380,9 @@ internal object AutonomousCrawlerEngine {
         snapshot: ParsedAuditSnapshot,
         element: CrawlElement
     ): PendingAction {
+        if (element.hasScrollBy) {
+            return executeScrollAction(ctx, session, snapshot, element)
+        }
         val safeDensity = normalizeDensity(snapshot.density)
         val cx = element.centerX(safeDensity, screenPx(snapshot.screenWidthDp, safeDensity))
         val cy = element.centerY(safeDensity, screenPx(snapshot.screenHeightDp, safeDensity))
@@ -378,6 +402,48 @@ internal object AutonomousCrawlerEngine {
             )
         }
         return PendingAction(session.currentStateHash, null, ACTION_TAP, element.id)
+    }
+
+    private fun executeScrollAction(
+        ctx: ExplorationContext,
+        session: CrawlSessionState,
+        snapshot: ParsedAuditSnapshot,
+        element: CrawlElement
+    ): PendingAction {
+        val safeDensity = normalizeDensity(snapshot.density)
+        val maxWidthPx = screenPx(snapshot.screenWidthDp, safeDensity)
+        val maxHeightPx = screenPx(snapshot.screenHeightDp, safeDensity)
+        val cx = element.centerX(safeDensity, maxWidthPx)
+
+        val rawTopPx = (element.topDp * safeDensity).roundToInt()
+        val rawBottomPx = ((element.topDp + element.heightDp) * safeDensity).roundToInt()
+        val containerTopPx = if (maxHeightPx != null && maxHeightPx > 0) {
+            rawTopPx.coerceIn(0, (maxHeightPx - 1).coerceAtLeast(0))
+        } else {
+            rawTopPx.coerceAtLeast(0)
+        }
+        val containerBottomPx = if (maxHeightPx != null && maxHeightPx > 0) {
+            rawBottomPx.coerceIn(containerTopPx + 1, maxHeightPx)
+        } else {
+            rawBottomPx.coerceAtLeast(containerTopPx + 1)
+        }
+        val containerHeightPx = (containerBottomPx - containerTopPx).coerceAtLeast(1)
+        var startY = (containerTopPx + (containerHeightPx * 0.8f)).roundToInt()
+        var endY = (containerTopPx + (containerHeightPx * 0.2f)).roundToInt()
+        if (startY == endY) {
+            startY = containerBottomPx
+            endY = containerTopPx
+        }
+
+        val attempts = (session.scrollAttemptsPerState[session.currentStateHash] ?: 0) + 1
+        session.scrollAttemptsPerState[session.currentStateHash] = attempts
+
+        val res = ctx.adb.run(listOf("shell", "input", "swipe", cx.toString(), startY.toString(), cx.toString(), endY.toString(), "300"))
+        if (res.exitCode != 0) {
+            logWarn("Scroll swipe failed (exit=${res.exitCode}) on '${element.id}' at ($cx,$startY)->($cx,$endY)")
+            return PendingAction(session.currentStateHash, null, ACTION_SCROLL_FAILED, element.id)
+        }
+        return PendingAction(session.currentStateHash, null, ACTION_SCROLL, element.id)
     }
 
     private fun screenPx(dp: Int, density: Float): Int? =
@@ -455,7 +521,8 @@ internal object AutonomousCrawlerEngine {
         if (bounds.width <= 0 || bounds.height <= 0) return null
         val passes = (obj["passes_48dp"] as? JsonPrimitive)?.booleanOrNull ?: true
         val editable = resolveEditableFlag(obj, id, className)
-        return CrawlElement(id, className, bounds.left, bounds.top, bounds.width, bounds.height, passes, editable, editable)
+        val actions = (obj["actions"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull } ?: emptyList()
+        return CrawlElement(id, className, bounds.left, bounds.top, bounds.width, bounds.height, passes, editable, editable, actions)
     }
 
     private fun resolveElementBounds(
@@ -516,10 +583,13 @@ internal object AutonomousCrawlerEngine {
         fflush(stderr)
     }
 
-    private const val ACTION_TAP = "tap"
-    private const val ACTION_TAP_FAILED = "tap_failed"
-    private const val ACTION_INPUT = "input"
-    private const val ACTION_INPUT_SKIPPED = "input_skipped"
-    private const val ACTION_BACKTRACK = "backtrack"
+    internal const val ACTION_TAP = "tap"
+    internal const val ACTION_TAP_FAILED = "tap_failed"
+    internal const val ACTION_INPUT = "input"
+    internal const val ACTION_INPUT_SKIPPED = "input_skipped"
+    internal const val ACTION_BACKTRACK = "backtrack"
+    internal const val ACTION_SCROLL = "scroll"
+    internal const val ACTION_SCROLL_FAILED = "scroll_failed"
+    internal const val MAX_SCROLLS_PER_STATE = 2
     private const val KEYCODE_BACK_ID = "KEYCODE_BACK"
 }

@@ -17,8 +17,11 @@ data class CrawlElement(
     @SerialName("height_dp") val heightDp: Int,
     @SerialName("passes_48dp") val passes48dp: Boolean,
     @SerialName("is_input_field") val isInputField: Boolean = false,
-    @SerialName("is_editable") val isEditable: Boolean = false
+    @SerialName("is_editable") val isEditable: Boolean = false,
+    @SerialName("actions") val actions: List<String> = emptyList()
 ) {
+    val hasScrollBy: Boolean get() = actions.contains("ScrollBy")
+
     /** Stable per-bounds identity distinguishing sibling elements that share the same [id]. */
     fun uniqueKey(): String = "$id@$leftDp,$topDp,${widthDp}x${heightDp}"
 

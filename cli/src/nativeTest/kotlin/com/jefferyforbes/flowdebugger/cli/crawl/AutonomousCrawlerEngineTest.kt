@@ -634,4 +634,287 @@ class AutonomousCrawlerEngineTest {
         assertEquals(0, failedTapAdb.count("input text"))
         assertTrue(failedTapRes.graph.transitions.any { it.actionType == "tap_failed" })
     }
+
+    @Test
+    fun `parseAuditSnapshotFromJson parses actions array and identifies ScrollBy semantics`() {
+        val auditJson = """
+            {
+              "activity": "ScrollableListActivity",
+              "density": 2.0,
+              "screen_width_dp": 400,
+              "screen_height_dp": 800,
+              "touch_target_violations_count": 0,
+              "interactive_elements": [
+                {
+                  "id": "item_list",
+                  "class": "LazyColumn",
+                  "width_dp": 400,
+                  "height_dp": 700,
+                  "passes_48dp": true,
+                  "actions": ["ScrollBy"],
+                  "bounds_dp": { "left": 0, "top": 50, "right": 400, "bottom": 750, "width": 400, "height": 700 }
+                },
+                {
+                  "id": "btn_add",
+                  "class": "Button",
+                  "width_dp": 100,
+                  "height_dp": 48,
+                  "passes_48dp": true,
+                  "actions": ["OnClick"],
+                  "bounds_dp": { "left": 16, "top": 760, "right": 116, "bottom": 808, "width": 100, "height": 48 }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val snapshot = AutonomousCrawlerEngine.parseAuditSnapshotFromJson(auditJson)
+        assertNotNull(snapshot)
+        val listElem = snapshot.elements.first { it.id == "item_list" }
+        assertTrue(listElem.hasScrollBy)
+        assertEquals(listOf("ScrollBy"), listElem.actions)
+
+        val btnElem = snapshot.elements.first { it.id == "btn_add" }
+        assertFalse(btnElem.hasScrollBy)
+        assertEquals(listOf("OnClick"), btnElem.actions)
+    }
+
+    @Test
+    fun `crawl dispatches input swipe gesture for ScrollBy elements and bounds coordinate calculations`() {
+        val scrollAuditJson = """
+            {
+              "activity": "ScrollableListActivity",
+              "density": 2.0,
+              "screen_width_dp": 400,
+              "screen_height_dp": 800,
+              "touch_target_violations_count": 0,
+              "interactive_elements": [
+                {
+                  "id": "scrollable_container",
+                  "class": "LazyColumn",
+                  "width_dp": 400,
+                  "height_dp": 600,
+                  "passes_48dp": true,
+                  "actions": ["ScrollBy"],
+                  "bounds_dp": { "left": 0, "top": 100, "right": 400, "bottom": 700, "width": 400, "height": 600 }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val fakeAdb = FakeAdbRunner(
+            defaultResult = AdbResult(0, ""),
+            responses = mapOf(
+                "cat files/layout_audit.json" to AdbResult(0, scrollAuditJson)
+            )
+        )
+
+        val config = CrawlCommandConfig(
+            maxDepth = 2,
+            maxStates = 2,
+            delayMs = 0L
+        )
+
+        val result = AutonomousCrawlerEngine.crawl(
+            pkg = "com.example.testapp",
+            config = config,
+            adb = fakeAdb
+        )
+
+        assertTrue(result.isSuccess)
+        val swipeCall = fakeAdb.calls.firstOrNull { it.contains("swipe") }
+        assertNotNull(swipeCall)
+
+        // Density is 2.0. Container bounds: left=0, top=100dp (200px), width=400dp (800px), height=600dp (1200px), bottom=1400px, screenHeight=1600px
+        // cx = 400 (center of 0..800px)
+        // startY = 200 + (1200 * 0.8) = 1160
+        // endY = 200 + (1200 * 0.2) = 440
+        assertEquals(listOf("shell", "input", "swipe", "400", "1160", "400", "440", "300"), swipeCall)
+        assertTrue(result.graph.transitions.any { it.actionType == AutonomousCrawlerEngine.ACTION_SCROLL && it.targetElementId == "scrollable_container" })
+    }
+
+    @Test
+    fun `crawl prioritizes actionable non-scroll elements before executing scroll gestures`() {
+        val auditJson = """
+            {
+              "activity": "FeedActivity",
+              "density": 1.0,
+              "screen_width_dp": 400,
+              "screen_height_dp": 800,
+              "touch_target_violations_count": 0,
+              "interactive_elements": [
+                {
+                  "id": "scroll_feed",
+                  "class": "LazyColumn",
+                  "width_dp": 400,
+                  "height_dp": 700,
+                  "passes_48dp": true,
+                  "actions": ["ScrollBy"],
+                  "bounds_dp": { "left": 0, "top": 50, "right": 400, "bottom": 750, "width": 400, "height": 700 }
+                },
+                {
+                  "id": "btn_filter",
+                  "class": "Button",
+                  "width_dp": 80,
+                  "height_dp": 48,
+                  "passes_48dp": true,
+                  "actions": ["OnClick"],
+                  "bounds_dp": { "left": 16, "top": 0, "right": 96, "bottom": 48, "width": 80, "height": 48 }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val fakeAdb = FakeAdbRunner(
+            defaultResult = AdbResult(0, ""),
+            responses = mapOf(
+                "cat files/layout_audit.json" to AdbResult(0, auditJson)
+            )
+        )
+
+        val result = AutonomousCrawlerEngine.crawl(
+            pkg = "com.example.testapp",
+            config = CrawlCommandConfig(maxDepth = 3, maxStates = 2, delayMs = 0L),
+            adb = fakeAdb
+        )
+
+        assertTrue(result.isSuccess)
+        val actionCalls = fakeAdb.calls.filter { it.contains("tap") || it.contains("swipe") }
+        assertTrue(actionCalls.size >= 2)
+        // First action must be tap on btn_filter
+        assertTrue(actionCalls[0].contains("tap"))
+        // Subsequent action is scroll swipe
+        assertTrue(actionCalls[1].contains("swipe"))
+    }
+
+    @Test
+    fun `crawl bounds scroll execution per state hash up to MAX_SCROLLS_PER_STATE and terminates loops`() {
+        val staticScrollJson = """
+            {
+              "activity": "StaticListActivity",
+              "density": 1.0,
+              "screen_width_dp": 400,
+              "screen_height_dp": 800,
+              "touch_target_violations_count": 0,
+              "interactive_elements": [
+                {
+                  "id": "fixed_list",
+                  "class": "LazyColumn",
+                  "width_dp": 400,
+                  "height_dp": 800,
+                  "passes_48dp": true,
+                  "actions": ["ScrollBy"],
+                  "bounds_dp": { "left": 0, "top": 0, "right": 400, "bottom": 800, "width": 400, "height": 800 }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val fakeAdb = FakeAdbRunner(
+            defaultResult = AdbResult(0, ""),
+            responses = mapOf(
+                "cat files/layout_audit.json" to AdbResult(0, staticScrollJson)
+            )
+        )
+
+        val result = AutonomousCrawlerEngine.crawl(
+            pkg = "com.example.testapp",
+            config = CrawlCommandConfig(maxDepth = 10, maxStates = 10, delayMs = 0L),
+            adb = fakeAdb
+        )
+
+        assertTrue(result.isSuccess)
+        val swipeCount = fakeAdb.calls.count { it.contains("swipe") }
+        assertTrue(swipeCount <= AutonomousCrawlerEngine.MAX_SCROLLS_PER_STATE)
+    }
+
+    @Test
+    fun `crawl discovers below-the-fold elements and audits them after scroll gesture`() {
+        val screenTopJson = """
+            {
+              "activity": "ProductDetailActivity",
+              "density": 1.0,
+              "screen_width_dp": 400,
+              "screen_height_dp": 800,
+              "touch_target_violations_count": 0,
+              "interactive_elements": [
+                {
+                  "id": "scroll_view",
+                  "class": "LazyColumn",
+                  "width_dp": 400,
+                  "height_dp": 800,
+                  "passes_48dp": true,
+                  "actions": ["ScrollBy"],
+                  "bounds_dp": { "left": 0, "top": 0, "right": 400, "bottom": 800, "width": 400, "height": 800 }
+                },
+                {
+                  "id": "header_cart_btn",
+                  "class": "Button",
+                  "width_dp": 48,
+                  "height_dp": 48,
+                  "passes_48dp": true,
+                  "actions": ["OnClick"],
+                  "bounds_dp": { "left": 340, "top": 10, "right": 388, "bottom": 58, "width": 48, "height": 48 }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val screenScrolledJson = """
+            {
+              "activity": "ProductDetailActivity",
+              "density": 1.0,
+              "screen_width_dp": 400,
+              "screen_height_dp": 800,
+              "touch_target_violations_count": 1,
+              "interactive_elements": [
+                {
+                  "id": "scroll_view",
+                  "class": "LazyColumn",
+                  "width_dp": 400,
+                  "height_dp": 800,
+                  "passes_48dp": true,
+                  "actions": ["ScrollBy"],
+                  "bounds_dp": { "left": 0, "top": 0, "right": 400, "bottom": 800, "width": 400, "height": 800 }
+                },
+                {
+                  "id": "below_fold_review_btn",
+                  "class": "Button",
+                  "width_dp": 32,
+                  "height_dp": 32,
+                  "passes_48dp": false,
+                  "actions": ["OnClick"],
+                  "bounds_dp": { "left": 20, "top": 500, "right": 52, "bottom": 532, "width": 32, "height": 32 }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        var currentLayout = screenTopJson
+        val fakeAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("cat files/layout_audit.json") -> AdbResult(0, currentLayout)
+                cmd.contains("input swipe") -> {
+                    currentLayout = screenScrolledJson
+                    AdbResult(0, "")
+                }
+                else -> AdbResult(0, "")
+            }
+        }
+
+        val result = AutonomousCrawlerEngine.crawl(
+            pkg = "com.example.testapp",
+            config = CrawlCommandConfig(maxDepth = 5, maxStates = 5, delayMs = 0L),
+            adb = fakeAdb
+        )
+
+        assertTrue(result.isSuccess)
+        assertEquals(2, result.totalStatesDiscovered)
+        assertTrue(result.graph.transitions.any { it.actionType == AutonomousCrawlerEngine.ACTION_SCROLL && it.targetElementId == "scroll_view" })
+        val allElements = result.graph.nodes.values.flatMap { it.interactiveElements }
+        val belowFold = allElements.firstOrNull { it.id == "below_fold_review_btn" }
+        assertNotNull(belowFold)
+        assertFalse(belowFold.passes48dp)
+        assertTrue(result.totalViolationsCount >= 1)
+    }
 }
