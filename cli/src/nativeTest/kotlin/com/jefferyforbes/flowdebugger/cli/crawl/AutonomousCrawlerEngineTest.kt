@@ -4,6 +4,7 @@ import com.jefferyforbes.flowdebugger.cli.compare.FakeAdbRunner
 import com.jefferyforbes.flowdebugger.cli.compare.record.AdbResult
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -124,5 +125,513 @@ class AutonomousCrawlerEngineTest {
         assertTrue(fakeAdb.calls.any { it.contains("tap") })
         assertTrue(result.graph.transitions.isNotEmpty())
         assertTrue(result.graph.transitions.all { it.toHash != "pending" })
+    }
+
+    @Test
+    fun `parseAuditSnapshotFromJson prioritizes explicit is_editable over class name heuristic`() {
+        val composeJson = """
+            {
+              "activity": "LoginActivity",
+              "density": 2.0,
+              "screen_width_dp": 412,
+              "screen_height_dp": 892,
+              "touch_target_violations_count": 0,
+              "interactive_elements": [
+                {
+                  "id": "compose_email",
+                  "class": "ComposeNode",
+                  "width_dp": 240,
+                  "height_dp": 56,
+                  "passes_48dp": true,
+                  "is_editable": true,
+                  "bounds_dp": { "left": 24, "top": 120, "right": 264, "bottom": 176, "width": 240, "height": 56 }
+                },
+                {
+                  "id": "btn_edit_profile",
+                  "class": "EditButton",
+                  "width_dp": 120,
+                  "height_dp": 48,
+                  "passes_48dp": true,
+                  "is_editable": false,
+                  "bounds_dp": { "left": 24, "top": 200, "right": 144, "bottom": 248, "width": 120, "height": 48 }
+                },
+                {
+                  "id": "legacy_edit_box",
+                  "class": "AppCompatEditText",
+                  "width_dp": 200,
+                  "height_dp": 48,
+                  "passes_48dp": true
+                },
+                {
+                  "id": "input_promo",
+                  "class": "CustomContainer",
+                  "width_dp": 180,
+                  "height_dp": 48,
+                  "passes_48dp": true
+                },
+                {
+                  "id": "btn_search_icon",
+                  "class": "SearchButton",
+                  "width_dp": 48,
+                  "height_dp": 48,
+                  "passes_48dp": true
+                }
+              ],
+              "views": []
+            }
+        """.trimIndent()
+
+        val snapshot = AutonomousCrawlerEngine.parseAuditSnapshotFromJson(composeJson)
+        assertNotNull(snapshot)
+        assertEquals(5, snapshot.elements.size)
+
+        val composeEmail = snapshot.elements.first { it.id == "compose_email" }
+        assertTrue(composeEmail.isEditable)
+        assertTrue(composeEmail.isInputField)
+
+        val editButton = snapshot.elements.first { it.id == "btn_edit_profile" }
+        assertFalse(editButton.isEditable)
+        assertFalse(editButton.isInputField)
+
+        val legacyEdit = snapshot.elements.first { it.id == "legacy_edit_box" }
+        assertTrue(legacyEdit.isEditable)
+        assertTrue(legacyEdit.isInputField)
+
+        val inputPromo = snapshot.elements.first { it.id == "input_promo" }
+        assertTrue(inputPromo.isEditable)
+        assertTrue(inputPromo.isInputField)
+
+        val searchBtn = snapshot.elements.first { it.id == "btn_search_icon" }
+        assertFalse(searchBtn.isEditable)
+        assertFalse(searchBtn.isInputField)
+    }
+
+    @Test
+    fun `parseAuditSnapshotFromJson reads direct bounds_dp consumes duplicate no-id views pool and skips zero-area`() {
+        val json = """
+            {
+              "activity": "CatalogActivity",
+              "density": 0.0,
+              "screen_width_dp": 412,
+              "screen_height_dp": 892,
+              "touch_target_violations_count": 0,
+              "interactive_elements": [
+                {
+                  "id": "direct_rect",
+                  "class": "ComposeNode",
+                  "passes_48dp": true,
+                  "bounds_dp": { "left": 20, "top": 40, "right": 140, "bottom": 88 }
+                },
+                {
+                  "id": "no-id",
+                  "class": "Button",
+                  "width_dp": 120,
+                  "height_dp": 48,
+                  "passes_48dp": true
+                },
+                {
+                  "id": "no-id",
+                  "class": "Button",
+                  "width_dp": 80,
+                  "height_dp": 48,
+                  "passes_48dp": true
+                },
+                {
+                  "id": "zero_width",
+                  "class": "View",
+                  "width_dp": 0,
+                  "height_dp": 48,
+                  "passes_48dp": false
+                },
+                {
+                  "id": "zero_bounds_rect",
+                  "class": "ComposeNode",
+                  "passes_48dp": false,
+                  "bounds_dp": { "left": 50, "top": 50, "right": 50, "bottom": 98 }
+                },
+                {
+                  "id": "negative_height",
+                  "class": "View",
+                  "width_dp": 48,
+                  "height_dp": -4,
+                  "passes_48dp": false
+                }
+              ],
+              "views": [
+                {
+                  "id": "direct_rect",
+                  "bounds_dp": { "left": 999, "top": 999, "width": 10, "height": 10 }
+                },
+                {
+                  "id": "no-id",
+                  "bounds_dp": { "left": 16, "top": 100, "width": 120, "height": 48 }
+                },
+                {
+                  "id": "no-id",
+                  "bounds_dp": { "left": 16, "top": 200, "width": 80, "height": 48 }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val snapshot = AutonomousCrawlerEngine.parseAuditSnapshotFromJson(json)
+        assertNotNull(snapshot)
+        assertEquals(1.0f, snapshot.density)
+        assertEquals(3, snapshot.elements.size)
+
+        val direct = snapshot.elements[0]
+        assertEquals("direct_rect", direct.id)
+        assertEquals(20, direct.leftDp)
+        assertEquals(40, direct.topDp)
+        assertEquals(120, direct.widthDp)
+        assertEquals(48, direct.heightDp)
+
+        val firstNoId = snapshot.elements[1]
+        val secondNoId = snapshot.elements[2]
+        assertEquals(16, firstNoId.leftDp)
+        assertEquals(100, firstNoId.topDp)
+        assertEquals(120, firstNoId.widthDp)
+        assertEquals(16, secondNoId.leftDp)
+        assertEquals(200, secondNoId.topDp)
+        assertEquals(80, secondNoId.widthDp)
+        assertTrue(firstNoId.uniqueKey() != secondNoId.uniqueKey())
+    }
+
+    @Test
+    fun `crawl explores duplicate no-id siblings at distinct rects and clamps tap coordinates`() {
+        val siblingJson = """
+            {
+              "activity": "ListActivity",
+              "density": 2.0,
+              "screen_width_dp": 412,
+              "screen_height_dp": 892,
+              "touch_target_violations_count": 0,
+              "interactive_elements": [
+                {
+                  "id": "no-id",
+                  "class": "Button",
+                  "width_dp": 100,
+                  "height_dp": 48,
+                  "passes_48dp": true
+                },
+                {
+                  "id": "no-id",
+                  "class": "Button",
+                  "width_dp": 100,
+                  "height_dp": 48,
+                  "passes_48dp": true,
+                  "bounds_dp": { "left": 450, "top": 950, "width": 100, "height": 48 }
+                }
+              ],
+              "views": [
+                {
+                  "id": "no-id",
+                  "bounds_dp": { "left": 16, "top": 100, "width": 100, "height": 48 }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val fakeAdb = FakeAdbRunner(
+            responses = mapOf("cat files/layout_audit.json" to AdbResult(0, siblingJson))
+        )
+        val config = CrawlCommandConfig(maxDepth = 3, maxStates = 5, delayMs = 0L)
+        val result = AutonomousCrawlerEngine.crawl("com.example.testapp", config, fakeAdb)
+
+        val tapCalls = fakeAdb.calls.filter { it.contains("input") && it.contains("tap") }
+        assertEquals(2, tapCalls.size)
+        // First sibling: (16 + 50) * 2 = 132, (100 + 24) * 2 = 248
+        assertEquals(listOf("shell", "input", "tap", "132", "248"), tapCalls[0])
+        // Second sibling offscreen: clamped to [0, 823] x [0, 1783]
+        assertEquals(listOf("shell", "input", "tap", "823", "1783"), tapCalls[1])
+        assertEquals(2, result.totalStepsExecuted)
+    }
+
+    @Test
+    fun `crawl enforces maxDepth zero maxStates zero and maxDepth one boundaries`() {
+        val homeJson = auditJsonWithElements(
+            activity = "HomeActivity",
+            elements = listOf("""{"id":"btn_detail","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}""")
+        )
+        val detailJson = auditJsonWithElements(
+            activity = "DetailActivity",
+            elements = listOf("""{"id":"btn_sub","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}""")
+        )
+        val subDetailJson = auditJsonWithElements(
+            activity = "SubDetailActivity",
+            elements = listOf("""{"id":"btn_leaf","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}""")
+        )
+
+        // maxDepth = 0 captures root only without dispatching any actions
+        val zeroDepthAdb = FakeAdbRunner(responses = mapOf("cat files/layout_audit.json" to AdbResult(0, homeJson)))
+        val zeroDepthResult = AutonomousCrawlerEngine.crawl(
+            "com.example.testapp",
+            CrawlCommandConfig(maxDepth = 0, maxStates = 5, delayMs = 0L),
+            zeroDepthAdb
+        )
+        assertEquals(1, zeroDepthResult.totalStatesDiscovered)
+        assertEquals(0, zeroDepthResult.totalStepsExecuted)
+        assertEquals(0, zeroDepthAdb.count("input tap"))
+        assertEquals(0, zeroDepthAdb.count("keyevent 4"))
+
+        // maxStates = 0 captures root only without dispatching any actions
+        val zeroStatesAdb = FakeAdbRunner(responses = mapOf("cat files/layout_audit.json" to AdbResult(0, homeJson)))
+        val zeroStatesResult = AutonomousCrawlerEngine.crawl(
+            "com.example.testapp",
+            CrawlCommandConfig(maxDepth = 5, maxStates = 0, delayMs = 0L),
+            zeroStatesAdb
+        )
+        assertEquals(1, zeroStatesResult.totalStatesDiscovered)
+        assertEquals(0, zeroStatesResult.totalStepsExecuted)
+        assertEquals(0, zeroStatesAdb.count("input tap"))
+
+        // maxDepth = 1 explores depth 1 (Detail) and backtracks, never tapping into depth 2 (SubDetail)
+        var screen = "home"
+        val depthOneAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("cat files/layout_audit.json") -> AdbResult(
+                    0,
+                    when (screen) {
+                        "home" -> homeJson
+                        "detail" -> detailJson
+                        else -> subDetailJson
+                    }
+                )
+                cmd.contains("input tap") -> {
+                    screen = if (screen == "home") "detail" else "subdetail"
+                    AdbResult(0, "")
+                }
+                cmd.contains("keyevent 4") -> {
+                    screen = if (screen == "detail") "home" else "detail"
+                    AdbResult(0, "")
+                }
+                else -> AdbResult(0, "")
+            }
+        }
+        val depthOneResult = AutonomousCrawlerEngine.crawl(
+            "com.example.testapp",
+            CrawlCommandConfig(maxDepth = 1, maxStates = 10, delayMs = 0L),
+            depthOneAdb
+        )
+        val activities = depthOneResult.graph.nodes.values.map { it.activityName }.toSet()
+        assertEquals(setOf("HomeActivity", "DetailActivity"), activities)
+        assertFalse(activities.contains("SubDetailActivity"))
+        assertEquals(1, depthOneAdb.count("input tap"))
+        assertEquals(1, depthOneAdb.count("keyevent 4"))
+    }
+
+    @Test
+    fun `crawl blacklists deadBacktrackStates after two swallowed KEYCODE_BACK attempts`() {
+        val homeJson = auditJsonWithElements(
+            activity = "HomeActivity",
+            elements = listOf("""{"id":"btn_modal","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}""")
+        )
+        val modalJson = auditJsonWithElements(
+            activity = "LockedModalActivity",
+            elements = listOf("""{"id":"btn_stay","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":100,"width":120,"height":48}}""")
+        )
+
+        var onModal = false
+        val fakeAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("cat files/layout_audit.json") -> AdbResult(0, if (onModal) modalJson else homeJson)
+                cmd.contains("input tap") -> {
+                    onModal = true
+                    AdbResult(0, "")
+                }
+                // Modal swallows KEYCODE_BACK without dismissing
+                cmd.contains("keyevent 4") -> AdbResult(0, "")
+                else -> AdbResult(0, "")
+            }
+        }
+
+        val result = AutonomousCrawlerEngine.crawl(
+            "com.example.testapp",
+            CrawlCommandConfig(maxDepth = 5, maxStates = 10, delayMs = 0L),
+            fakeAdb
+        )
+
+        assertEquals(2, result.totalStatesDiscovered)
+        assertEquals(4, result.totalStepsExecuted) // tap modal, tap btn_stay, back#1, back#2 -> Terminate
+        assertEquals(2, fakeAdb.count("keyevent 4"))
+        val backtrackTransitions = result.graph.transitions.filter { it.actionType == "backtrack" }
+        assertEquals(2, backtrackTransitions.size)
+        assertTrue(backtrackTransitions.all { it.fromHash == it.toHash })
+    }
+
+    @Test
+    fun `crawl drops unconfirmed exit transition without self-loop and runs post-loop final audit`() {
+        val homeJson = auditJsonWithElements(
+            activity = "HomeActivity",
+            elements = listOf("""{"id":"btn_exit","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}""")
+        )
+
+        var exited = false
+        val exitAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("cat files/layout_audit.json") ->
+                    if (exited) AdbResult(1, "") else AdbResult(0, homeJson)
+                cmd.contains("input tap") -> {
+                    exited = true
+                    AdbResult(0, "")
+                }
+                else -> AdbResult(0, "")
+            }
+        }
+
+        // maxStates = 1 exits the loop right after tapping btn_exit, then post-loop final audit observes null
+        val exitResult = AutonomousCrawlerEngine.crawl(
+            "com.example.testapp",
+            CrawlCommandConfig(maxDepth = 5, maxStates = 1, delayMs = 0L),
+            exitAdb
+        )
+        assertEquals(1, exitResult.totalStatesDiscovered)
+        assertEquals(1, exitResult.totalStepsExecuted)
+        assertTrue(exitResult.graph.transitions.isEmpty())
+
+        // maxStates = 1 staying on HomeActivity confirms transition via single post-loop observation
+        val stayAdb = FakeAdbRunner(responses = mapOf("cat files/layout_audit.json" to AdbResult(0, homeJson)))
+        val stayResult = AutonomousCrawlerEngine.crawl(
+            "com.example.testapp",
+            CrawlCommandConfig(maxDepth = 5, maxStates = 1, delayMs = 0L),
+            stayAdb
+        )
+        assertEquals(1, stayResult.totalStatesDiscovered)
+        assertEquals(1, stayResult.graph.transitions.size)
+        assertEquals("btn_exit", stayResult.graph.transitions.first().targetElementId)
+    }
+
+    @Test
+    fun `crawl unwinds historyStack when forward action cycles back to an ancestor state`() {
+        val homeJson = auditJsonWithElements(
+            activity = "HomeActivity",
+            elements = listOf("""{"id":"btn_next","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}""")
+        )
+        val confirmJson = auditJsonWithElements(
+            activity = "ConfirmActivity",
+            elements = listOf("""{"id":"btn_done_home","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":50,"width":120,"height":48}}""")
+        )
+
+        var current = "home"
+        val fakeAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("cat files/layout_audit.json") ->
+                    AdbResult(0, if (current == "home") homeJson else confirmJson)
+                cmd.contains("input tap") -> {
+                    current = if (current == "home") "confirm" else "home"
+                    AdbResult(0, "")
+                }
+                else -> AdbResult(0, "")
+            }
+        }
+
+        val result = AutonomousCrawlerEngine.crawl(
+            "com.example.testapp",
+            CrawlCommandConfig(maxDepth = 5, maxStates = 5, delayMs = 0L),
+            fakeAdb
+        )
+
+        assertEquals(2, result.totalStatesDiscovered)
+        // Only 2 taps (home -> confirm, confirm -> home); stack unwound so 0 KEYCODE_BACK calls needed
+        assertEquals(2, result.totalStepsExecuted)
+        assertEquals(0, fakeAdb.count("keyevent 4"))
+    }
+
+    @Test
+    fun `selectInputPartition cycles deterministically across all 7 partitions starting with Standard`() {
+        val expected = listOf(
+            InputPartition.Standard,
+            InputPartition.Empty,
+            InputPartition.MaxBoundary,
+            InputPartition.RtlArabic,
+            InputPartition.EmojiUnicode,
+            InputPartition.Whitespace,
+            InputPartition.SpecialChars,
+            InputPartition.Standard
+        )
+        expected.forEachIndexed { idx, partition ->
+            assertEquals(partition, AutonomousCrawlerEngine.selectInputPartition(idx))
+        }
+        assertEquals(InputPartition.SpecialChars, AutonomousCrawlerEngine.selectInputPartition(-1))
+    }
+
+    private fun auditJsonWithElements(activity: String, elements: List<String>): String {
+        return """
+            {
+              "activity": "$activity",
+              "density": 2.0,
+              "screen_width_dp": 412,
+              "screen_height_dp": 892,
+              "touch_target_violations_count": 0,
+              "interactive_elements": [${elements.joinToString(",")}],
+              "views": []
+            }
+        """.trimIndent()
+    }
+
+    @Test
+    fun `crawl handles backtrack unrelated landing oscillation TextField heuristic and fail closed tap`() {
+        // Unrelated landing preserves historyStack & terminates 2-state backtrack A<->B oscillation
+        val home = auditJsonWithElements(
+            "HomeActivity",
+            listOf("""{"id":"btn_go","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}""")
+        )
+        val screenA = auditJsonWithElements(
+            "ScreenA",
+            listOf("""{"id":"btn_b","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}""")
+        )
+        val screenB = auditJsonWithElements("ScreenB", emptyList())
+
+        var state = "home"
+        val oscillationAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("cat files/layout_audit.json") -> AdbResult(
+                    0,
+                    when (state) {
+                        "home" -> home
+                        "a" -> screenA
+                        else -> screenB
+                    }
+                )
+                cmd.contains("input tap") -> {
+                    state = if (state == "home") "a" else "b"
+                    AdbResult(0, "")
+                }
+                cmd.contains("keyevent 4") -> {
+                    state = if (state == "b") "a" else "b"
+                    AdbResult(0, "")
+                }
+                else -> AdbResult(0, "")
+            }
+        }
+        val oscResult = AutonomousCrawlerEngine.crawl("com.example.testapp", CrawlCommandConfig(maxDepth = 5, maxStates = 10, delayMs = 0L), oscillationAdb)
+        assertEquals(3, oscResult.totalStatesDiscovered)
+        assertTrue(oscResult.totalStepsExecuted < 10)
+
+        // Legacy TextField + failed tap skips text injection
+        val textFieldJson = auditJsonWithElements(
+            "ComposeTextActivity",
+            listOf("""{"id":"email_box","class":"BasicTextField","width_dp":200,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":200,"height":48}}""")
+        )
+        val parsedTf = AutonomousCrawlerEngine.parseAuditSnapshotFromJson(textFieldJson)
+        assertNotNull(parsedTf)
+        assertTrue(parsedTf.elements.single().isEditable)
+
+        val failedTapAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("cat files/layout_audit.json") -> AdbResult(0, textFieldJson)
+                cmd.contains("input tap") -> AdbResult(1, "failed tap")
+                else -> AdbResult(0, "")
+            }
+        }
+        val failedTapRes = AutonomousCrawlerEngine.crawl("com.example.testapp", CrawlCommandConfig(maxDepth = 2, maxStates = 2, delayMs = 0L), failedTapAdb)
+        assertEquals(0, failedTapAdb.count("input text"))
+        assertTrue(failedTapRes.graph.transitions.any { it.actionType == "tap_failed" })
     }
 }

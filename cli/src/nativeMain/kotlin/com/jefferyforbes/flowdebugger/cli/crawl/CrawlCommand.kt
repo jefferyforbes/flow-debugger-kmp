@@ -30,7 +30,12 @@ object CrawlCommand {
         }
 
         printCrawlHeader(pkg, config)
-        val result = AutonomousCrawlerEngine.crawl(pkg, config, Adb(device))
+        val result = try {
+            AutonomousCrawlerEngine.crawl(pkg, config, Adb(device))
+        } catch (e: IllegalArgumentException) {
+            printError("[-] Error: ${e.message}")
+            return 1
+        }
         printCrawlSummary(result)
 
         if (!config.outputPath.isNullOrBlank()) {

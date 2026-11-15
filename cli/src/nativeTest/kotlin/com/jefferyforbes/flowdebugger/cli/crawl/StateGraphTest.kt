@@ -89,4 +89,65 @@ class StateGraphTest {
         assertTrue(mermaid.contains("stateDiagram-v2"))
         assertFalse(mermaid.contains("[*] --> State_0"))
     }
+
+    @Test
+    fun `computeStateHash preserves 4-arg hash for empty environment and differentiates non-empty environments`() {
+        val elem = CrawlElement("btn_1", "Button", 10, 20, 50, 50, true)
+        val sig = CrawlStateNode.ScreenSignature("MainActivity", 412, 892, listOf(elem))
+        val hash4Arg = CrawlStateNode.computeStateHash("MainActivity", 412, 892, listOf(elem))
+        val hashEmptyMap = CrawlStateNode.computeStateHash(sig, emptyMap())
+        assertEquals(hash4Arg, hashEmptyMap)
+
+        val envA = mapOf("font_scale" to "1.5", "dark_mode" to "true")
+        val envAReordered = mapOf("dark_mode" to "true", "font_scale" to "1.5")
+        val envB = mapOf("font_scale" to "2.0", "dark_mode" to "true")
+
+        val hashEnvA = CrawlStateNode.computeStateHash(sig, envA)
+        val hashEnvAReordered = CrawlStateNode.computeStateHash(sig, envAReordered)
+        val hashEnvB = CrawlStateNode.computeStateHash(sig, envB)
+
+        assertEquals(hashEnvA, hashEnvAReordered)
+        assertTrue(hashEnvA != hash4Arg)
+        assertTrue(hashEnvA != hashEnvB)
+    }
+
+    @Test
+    fun `CrawlElement uniqueKey and constructor compatibility preserve defaults and distinguish bounds`() {
+        val elem7 = CrawlElement("no-id", "Button", 16, 100, 120, 48, true)
+        val elemSibling = CrawlElement("no-id", "Button", 16, 200, 120, 48, true)
+        val elem8 = CrawlElement("et_email", "EditText", 16, 300, 200, 48, true, isInputField = true)
+        val elem9 = CrawlElement("compose_email", "ComposeNode", 16, 360, 200, 48, true, isInputField = true, isEditable = true)
+
+        assertFalse(elem7.isInputField)
+        assertFalse(elem7.isEditable)
+        assertTrue(elem8.isInputField)
+        assertFalse(elem8.isEditable)
+        assertTrue(elem9.isEditable)
+
+        assertEquals("no-id@16,100,120x48", elem7.uniqueKey())
+        assertEquals("no-id@16,200,120x48", elemSibling.uniqueKey())
+        assertTrue(elem7.uniqueKey() != elemSibling.uniqueKey())
+    }
+
+    @Test
+    fun `CrawlElement centerX and centerY guard invalid density and clamp to screen pixels`() {
+        val elem = CrawlElement("btn", "Button", leftDp = 10, topDp = 20, widthDp = 40, heightDp = 50, passes48dp = true)
+        // centerDp: x = 30, y = 45 -> invalid density falls back to 1.0f
+        assertEquals(30, elem.centerX(0f))
+        assertEquals(45, elem.centerY(0f))
+        assertEquals(30, elem.centerX(-2.0f))
+        assertEquals(45, elem.centerY(Float.NaN))
+        assertEquals(30, elem.centerX(Float.POSITIVE_INFINITY))
+
+        // Out-of-bounds right/bottom clamped to [0, maxPx - 1]
+        val offscreenRight = CrawlElement("off_r", "Button", leftDp = 500, topDp = 1000, widthDp = 40, heightDp = 40, passes48dp = true)
+        assertEquals(823, offscreenRight.centerX(2.0f, maxWidthPx = 824))
+        assertEquals(1783, offscreenRight.centerY(2.0f, maxHeightPx = 1784))
+
+        // Out-of-bounds left/top clamped to 0 when bounds specified, unclamped for 1-arg callers
+        val offscreenLeft = CrawlElement("off_l", "Button", leftDp = -50, topDp = -30, widthDp = 20, heightDp = 10, passes48dp = true)
+        assertEquals(-80, offscreenLeft.centerX(2.0f))
+        assertEquals(0, offscreenLeft.centerX(2.0f, maxWidthPx = 824))
+        assertEquals(0, offscreenLeft.centerY(2.0f, maxHeightPx = 1784))
+    }
 }
