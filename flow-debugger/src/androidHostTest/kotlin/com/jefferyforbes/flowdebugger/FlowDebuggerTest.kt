@@ -79,6 +79,44 @@ class FlowDebuggerTest {
     }
 
     @Test
+    fun `FlowDebugger init does not overwrite explicit hot reload manifest when hasExplicitHotReload is true`() {
+        val application = createDebuggableApplication()
+        val hotReloadJson = """
+            {
+              "flows": [
+                {
+                  "id": "hot_reload_flow",
+                  "name": "Hot Reload Flow",
+                  "steps": []
+                }
+              ]
+            }
+        """.trimIndent()
+        FlowDebuggerController.loadManifestJson(hotReloadJson)
+        FlowDebuggerController.recordInlineHotReload()
+        assertThat(FlowDebuggerController.hasExplicitHotReload).isTrue()
+        assertThat(FlowDebuggerController.allPresets.value).anyMatch { it.id == "hot_reload_flow" }
+
+        val bundledManifestJson = """
+            {
+              "flows": [
+                {
+                  "id": "bundled_flow",
+                  "name": "Bundled Flow",
+                  "steps": []
+                }
+              ]
+            }
+        """.trimIndent()
+
+        FlowDebugger.init(application, defaultManifestJson = bundledManifestJson)
+
+        assertThat(FlowDebugger.isInitialized).isTrue()
+        assertThat(FlowDebuggerController.allPresets.value).noneMatch { it.id == "bundled_flow" }
+        assertThat(FlowDebuggerController.allPresets.value).anyMatch { it.id == "hot_reload_flow" }
+    }
+
+    @Test
     fun `FlowDebugger init loads manifest from assets if no custom manifest provided`() {
         val application = createDebuggableApplication()
         val assets = mockk<AssetManager>()

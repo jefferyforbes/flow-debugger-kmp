@@ -110,9 +110,12 @@ object FlowDebugger {
 
     private suspend fun loadInitialManifestAsync(application: Application, defaultManifestJson: String?) {
         val rawJson = readDefaultOrBundledManifest(application, defaultManifestJson) ?: return
+        if (FlowDebuggerController.hasExplicitHotReload) return
         val parsed = FlowDebuggerController.parseAndValidateManifest(rawJson) ?: return
         withContext(mainDispatcher) {
-            FlowDebuggerController.applyManifest(parsed)
+            if (!FlowDebuggerController.hasExplicitHotReload) {
+                FlowDebuggerController.applyManifest(parsed)
+            }
         }
     }
 

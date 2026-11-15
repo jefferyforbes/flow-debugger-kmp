@@ -145,6 +145,75 @@ class FlowDebuggerBroadcastReceiverTest {
     }
 
     @Test
+    fun `TOUCH_BOUNDS_ON broadcast updates touch target overlay threshold from min_touch_target extra`() {
+        val context = mockk<Context>()
+        val appInfo = ApplicationInfo().apply {
+            flags = ApplicationInfo.FLAG_DEBUGGABLE
+        }
+        every { context.applicationInfo } returns appInfo
+
+        val intent = mockk<Intent>()
+        every { intent.action } returns "com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_ON"
+        every { intent.getIntExtra("min_touch_target", -1) } returns 56
+        every { intent.getIntExtra("target_dp", -1) } returns -1
+        every { intent.getStringExtra("platform") } returns null
+        every { intent.getStringExtra("target_platform") } returns null
+
+        receiver.onReceive(context, intent)
+
+        verify(exactly = 1) { FlowDebuggerController.setTouchTargetOverlayEnabled(true, 56) }
+    }
+
+    @Test
+    fun `TOUCH_BOUNDS_ON broadcast resolves platform extra to touch threshold`() {
+        val context = mockk<Context>()
+        val appInfo = ApplicationInfo().apply {
+            flags = ApplicationInfo.FLAG_DEBUGGABLE
+        }
+        every { context.applicationInfo } returns appInfo
+
+        val intent = mockk<Intent>()
+        every { intent.action } returns "com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_ON"
+        every { intent.getIntExtra("min_touch_target", -1) } returns -1
+        every { intent.getIntExtra("target_dp", -1) } returns -1
+        every { intent.getStringExtra("platform") } returns "ios"
+
+        receiver.onReceive(context, intent)
+
+        verify(exactly = 1) { FlowDebuggerController.setTouchTargetOverlayEnabled(true, 44) }
+    }
+
+    @Test
+    fun `composite ACTION with touch_bounds_on action updates touch target overlay threshold`() {
+        val context = mockk<Context>()
+        val appInfo = ApplicationInfo().apply {
+            flags = ApplicationInfo.FLAG_DEBUGGABLE
+        }
+        every { context.applicationInfo } returns appInfo
+
+        val intent = mockk<Intent>()
+        every { intent.action } returns "com.jefferyforbes.flowdebugger.ACTION"
+        every { intent.getStringExtra("action") } returns "touch_bounds_on"
+        every { intent.getStringExtra("sub_action") } returns null
+        every { intent.getStringExtra("command") } returns null
+        every { intent.getStringExtra("preset") } returns null
+        every { intent.getIntExtra("min_touch_target", -1) } returns 52
+        every { intent.getIntExtra("target_dp", -1) } returns -1
+        every { intent.getStringExtra("platform") } returns null
+        every { intent.getStringExtra("target_platform") } returns null
+        every { intent.hasExtra("min_touch_target") } returns true
+        every { intent.hasExtra("target_dp") } returns false
+        every { intent.hasExtra("platform") } returns false
+        every { intent.hasExtra("touch_bounds") } returns false
+        every { intent.hasExtra("layout_bounds") } returns false
+        every { intent.getIntExtra("delay", -1) } returns -1
+
+        receiver.onReceive(context, intent)
+
+        verify(exactly = 1) { FlowDebuggerController.setTouchTargetOverlayEnabled(true, 52) }
+    }
+
+    @Test
     fun `hot reload rejects paths outside data local tmp and sibling prefix directories`() {
         val context = mockk<Context>()
         val appInfo = ApplicationInfo().apply {

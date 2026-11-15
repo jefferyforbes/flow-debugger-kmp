@@ -24,4 +24,10 @@ tasks.register("pitest") {
     dependsOn(":flow-debugger:pitest")
 }
 
+tasks.register("macosArm64Test") {
+    group = "verification"
+    description = "Runs native CLI tests on macOS Arm64."
+    dependsOn(":cli:hostTest")
+}
+
 
