@@ -275,26 +275,52 @@ private fun cmdBroadcast(
     return 0
 }
 
-private fun queryOverlayStates(pkg: String, device: String?): Pair<Boolean, Boolean>? {
+internal data class OverlayRestorePlan(
+    val layoutAction: String,
+    val touchAction: String,
+    val touchExtraArgs: List<String> = emptyList(),
+    val minTouchTargetDp: Int = 48
+)
+
+internal fun parseOverlaySnapshot(root: JsonObject): OverlayRestorePlan {
+    val layoutOn = root.strField("layoutBoundsOverlay", "false").toBooleanStrictOrNull() ?: false
+    val touchOn = root.strField("touchBoundsOverlay", "false").toBooleanStrictOrNull() ?: false
+    val threshold = root.intField("minTouchTargetDp", 48).takeIf { it > 0 } ?: 48
+    return buildOverlayRestorationPlan(layoutOn, touchOn, threshold)
+}
+
+internal fun buildOverlayRestorationPlan(
+    layoutOn: Boolean,
+    touchOn: Boolean,
+    minTouchTargetDp: Int = 48
+): OverlayRestorePlan {
+    val layoutAction = if (layoutOn) "LAYOUT_BOUNDS_ON" else "LAYOUT_BOUNDS_OFF"
+    val touchAction = if (touchOn) "TOUCH_BOUNDS_ON" else "TOUCH_BOUNDS_OFF"
+    val touchExtras = if (touchOn && minTouchTargetDp > 0 && minTouchTargetDp != 48) {
+        listOf("--ei", "min_touch_target", minTouchTargetDp.toString())
+    } else {
+        emptyList()
+    }
+    return OverlayRestorePlan(layoutAction, touchAction, touchExtras, minTouchTargetDp)
+}
+
+private fun queryOverlayStates(pkg: String, device: String?): OverlayRestorePlan? {
     val statusObj = fetchStatusObject(pkg, device) ?: return null
-    val layoutOn = statusObj.strField("layoutBoundsOverlay", "false").toBooleanStrictOrNull() ?: false
-    val touchOn = statusObj.strField("touchBoundsOverlay", "false").toBooleanStrictOrNull() ?: false
-    return Pair(layoutOn, touchOn)
+    return parseOverlaySnapshot(statusObj)
 }
 
 internal fun determineOverlayRestorationActions(priorStates: Pair<Boolean, Boolean>?): Pair<String, String>? {
     val (priorLayoutOn, priorTouchOn) = priorStates ?: return null
-    val layoutAction = if (priorLayoutOn) "LAYOUT_BOUNDS_ON" else "LAYOUT_BOUNDS_OFF"
-    val touchAction = if (priorTouchOn) "TOUCH_BOUNDS_ON" else "TOUCH_BOUNDS_OFF"
-    return Pair(layoutAction, touchAction)
+    val plan = buildOverlayRestorationPlan(priorLayoutOn, priorTouchOn)
+    return Pair(plan.layoutAction, plan.touchAction)
 }
 
-private fun restoreOverlayStates(pkg: String, device: String?, priorStates: Pair<Boolean, Boolean>?) {
-    val (layoutAction, touchAction) = determineOverlayRestorationActions(priorStates) ?: return
-    if (cmdBroadcast(layoutAction, device, pkg) != 0) {
+private fun restoreOverlayStates(pkg: String, device: String?, priorPlan: OverlayRestorePlan?) {
+    val plan = priorPlan ?: return
+    if (cmdBroadcast(plan.layoutAction, device, pkg) != 0) {
         printError("[!] Warning: Failed to restore layout bounds overlay for $pkg")
     }
-    if (cmdBroadcast(touchAction, device, pkg) != 0) {
+    if (cmdBroadcast(plan.touchAction, device, pkg, plan.touchExtraArgs) != 0) {
         printError("[!] Warning: Failed to restore touch bounds overlay for $pkg")
     }
 }
@@ -506,6 +532,11 @@ internal fun formatParsedStatusLines(root: JsonObject): List<String> {
     lines.add("Delay Interval:         ${root.intField("delaySeconds", 3)}s")
     lines.add("Touch Bounds Overlay:   ${root.strField("touchBoundsOverlay", "false")}")
     lines.add("Layout Bounds Overlay:  ${root.strField("layoutBoundsOverlay", "false")}")
+
+    val minTouchTargetDp = root.intField("minTouchTargetDp", -1)
+    if (minTouchTargetDp > 0 && minTouchTargetDp != 48) {
+        lines.add("Touch Target Threshold: ${minTouchTargetDp}dp")
+    }
 
     val violations = root.intField("lastAuditViolations", -1)
     if (violations >= 0) {
@@ -800,62 +831,77 @@ private fun dispatchSimplePlaybackCommand(command: String, device: String?, targ
     return code
 }
 
-internal fun buildStateToggleBroadcastArgs(commandArgs: List<String>): List<String>? {
-    if (commandArgs.isEmpty()) return null
-    if (commandArgs.any { it == "--es" || it == "--ez" || it == "--ei" }) {
-        return commandArgs
-    }
+private data class ToggleParseState(
+    val key: String? = null,
+    val value: String? = null,
+    val reset: Boolean = false,
+    val positional: List<String> = emptyList()
+)
+
+private val STEP_FLAG_TO_EXTRA = mapOf(
+    "--type" to "step_type",
+    "--step_type" to "step_type",
+    "--target" to "target",
+    "--name" to "name"
+)
+
+private fun scanToggleArgs(commandArgs: List<String>): ToggleParseState {
     var key: String? = null
     var value: String? = null
     val reset = commandArgs.contains("--reset")
-
-    var i = 0
     val positional = mutableListOf<String>()
+    var i = 0
     while (i < commandArgs.size) {
         val arg = commandArgs[i]
-        when (arg) {
-            "--reset" -> i++
-            "--key", "-k" -> {
-                if (i + 1 < commandArgs.size) { key = commandArgs[i + 1]; i += 2 } else i++
+        val next = commandArgs.getOrNull(i + 1)
+        when {
+            arg == "--reset" -> i++
+            (arg == "--key" || arg == "-k") && next != null -> {
+                key = next
+                i += 2
             }
-            "--value", "-v" -> {
-                if (i + 1 < commandArgs.size) { value = commandArgs[i + 1]; i += 2 } else i++
+            (arg == "--value" || arg == "-v") && next != null -> {
+                value = next
+                i += 2
             }
             else -> {
-                if (!arg.startsWith("-")) {
-                    positional.add(arg)
-                }
+                if (!arg.startsWith("-")) positional.add(arg)
                 i++
             }
         }
     }
+    return ToggleParseState(key, value, reset, positional)
+}
 
-    if (key == null && positional.isNotEmpty()) {
-        val first = positional[0]
+private fun resolveToggleKeyAndValue(parsed: ToggleParseState): Pair<String, String?>? {
+    var key = parsed.key
+    var value = parsed.value
+    if (key == null && parsed.positional.isNotEmpty()) {
+        val first = parsed.positional[0]
         if (first.contains("=")) {
             key = first.substringBefore("=")
             value = first.substringAfter("=")
         } else {
             key = first
-            if (positional.size > 1 && value == null) {
-                value = positional[1]
-            }
+            value = value ?: parsed.positional.getOrNull(1)
         }
     }
+    val validKey = key?.takeIf { it.isNotBlank() } ?: return null
+    return Pair(validKey, value)
+}
 
-    if (key.isNullOrBlank()) return null
-    val extraArgs = mutableListOf<String>()
-    if (value != null) {
-        val boolVal = value.toBooleanStrictOrNull()
-        if (boolVal != null) {
-            extraArgs.addAll(listOf("--es", "toggle_key", key, "--ez", "toggle_value", boolVal.toString()))
-        } else {
-            extraArgs.addAll(listOf("--es", "state_key", key, "--es", "state_value", value))
-        }
-    } else {
-        extraArgs.addAll(listOf("--es", "toggle_key", key, "--ez", "toggle_value", "true"))
+internal fun buildStateToggleBroadcastArgs(commandArgs: List<String>): List<String>? {
+    if (commandArgs.isEmpty()) return null
+    if (commandArgs.any { it == "--es" || it == "--ez" || it == "--ei" }) return commandArgs
+    val parsed = scanToggleArgs(commandArgs)
+    val (key, value) = resolveToggleKeyAndValue(parsed) ?: return null
+    val boolVal = value?.toBooleanStrictOrNull()
+    val extraArgs = when {
+        value == null -> mutableListOf("--es", "toggle_key", key, "--ez", "toggle_value", "true")
+        boolVal != null -> mutableListOf("--es", "toggle_key", key, "--ez", "toggle_value", boolVal.toString())
+        else -> mutableListOf("--es", "state_key", key, "--es", "state_value", value)
     }
-    if (reset) {
+    if (parsed.reset) {
         extraArgs.addAll(listOf("--ez", "reset_existing", "true"))
     }
     return extraArgs
@@ -875,6 +921,23 @@ internal fun buildScenarioBroadcastArgs(commandArgs: List<String>): List<String>
     return extraArgs
 }
 
+private fun mapStepComponentArgs(commandArgs: List<String>): List<String> {
+    val out = mutableListOf<String>()
+    var i = 0
+    while (i < commandArgs.size) {
+        val arg = commandArgs[i]
+        val extraKey = STEP_FLAG_TO_EXTRA[arg]
+        if (extraKey != null && i + 1 < commandArgs.size) {
+            out.addAll(listOf("--es", extraKey, commandArgs[i + 1]))
+            i += 2
+        } else {
+            out.add(arg)
+            i++
+        }
+    }
+    return out
+}
+
 internal fun buildDispatchStepBroadcastArgs(commandArgs: List<String>): List<String>? {
     if (commandArgs.isEmpty()) return null
     val first = commandArgs.firstOrNull { !it.startsWith("-") }
@@ -888,36 +951,7 @@ internal fun buildDispatchStepBroadcastArgs(commandArgs: List<String>): List<Str
     if (commandArgs.any { it == "--es" || it == "--ez" || it == "--ei" }) {
         return commandArgs
     }
-    val out = mutableListOf<String>()
-    var i = 0
-    while (i < commandArgs.size) {
-        val arg = commandArgs[i]
-        when (arg) {
-            "--type", "--step_type" -> {
-                if (i + 1 < commandArgs.size) {
-                    out.addAll(listOf("--es", "step_type", commandArgs[i + 1]))
-                    i += 2
-                } else i++
-            }
-            "--target" -> {
-                if (i + 1 < commandArgs.size) {
-                    out.addAll(listOf("--es", "target", commandArgs[i + 1]))
-                    i += 2
-                } else i++
-            }
-            "--name" -> {
-                if (i + 1 < commandArgs.size) {
-                    out.addAll(listOf("--es", "name", commandArgs[i + 1]))
-                    i += 2
-                } else i++
-            }
-            else -> {
-                out.add(arg)
-                i++
-            }
-        }
-    }
-    return if (out.isNotEmpty()) out else null
+    return mapStepComponentArgs(commandArgs).takeIf { it.isNotEmpty() }
 }
 
 internal fun resolveCommandRoute(command: String): String? {
