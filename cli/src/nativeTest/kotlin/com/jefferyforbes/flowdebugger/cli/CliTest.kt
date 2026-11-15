@@ -1,5 +1,8 @@
 package com.jefferyforbes.flowdebugger.cli
 
+import com.jefferyforbes.flowdebugger.cli.compare.FakeAdbRunner
+import com.jefferyforbes.flowdebugger.cli.compare.record.AdbAuditClient
+import com.jefferyforbes.flowdebugger.cli.compare.record.AdbResult
 import kotlin.experimental.ExperimentalNativeApi
 import kotlin.native.OsFamily
 import kotlin.test.Test
@@ -231,5 +234,41 @@ class CliTest {
 
         val missingPackage = CliPlatformUtils.parseGlobalCliArgs(listOf("audit", "-p"))
         assertNotNull(missingPackage.error)
+    }
+
+    @Test
+    fun `isValidPackageName rejects path traversal trailing dot and flags`() {
+        assertFalse(CliPlatformUtils.isValidPackageName("../com.example"))
+        assertFalse(CliPlatformUtils.isValidPackageName("com.example."))
+        assertFalse(CliPlatformUtils.isValidPackageName("--package"))
+        assertFalse(CliPlatformUtils.isValidPackageName("com.example app"))
+    }
+
+    @Test
+    fun `AdbAuditClient sendActionBroadcast qualifies short action names and preserves custom actions`() {
+        val fakeAdb = FakeAdbRunner(defaultResult = AdbResult(0, "Broadcasting: result=0"))
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+
+        val shortRes = client.sendActionBroadcast(
+            "com.example.app",
+            "SET_DELAY",
+            listOf("--ei", "delay", "5")
+        )
+        assertEquals(0, shortRes.exitCode)
+        assertEquals(
+            listOf(
+                "shell", "am", "broadcast",
+                "-a", "com.jefferyforbes.flowdebugger.SET_DELAY",
+                "-p", "com.example.app",
+                "--ei", "delay", "5"
+            ),
+            fakeAdb.calls.last()
+        )
+
+        client.sendActionBroadcast("com.example.app", "com.custom.PING")
+        assertEquals(
+            listOf("shell", "am", "broadcast", "-a", "com.custom.PING", "-p", "com.example.app"),
+            fakeAdb.calls.last()
+        )
     }
 }
