@@ -17,8 +17,12 @@ import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.PlaybackState
 import com.jefferyforbes.flowdebugger.model.StepType
 import com.jefferyforbes.flowdebugger.receiver.FlowDebuggerBroadcastReceiver
+import io.mockk.EqMatcher
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkConstructor
+import io.mockk.unmockkAll
+import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -50,6 +54,7 @@ class FlowDebuggerIntegrationTest {
 
     @After
     fun tearDown() {
+        unmockkAll()
         FlowDebugger.resetForTesting()
         FlowDebuggerController.resetForTesting()
         PlatformDispatcher.clearActivityForTesting()
@@ -297,5 +302,135 @@ class FlowDebuggerIntegrationTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `state toggle and scenario broadcasts forward APPLY_STATE intent without self-loop`() {
+        mockkConstructor(Intent::class)
+        every { constructedWith<Intent>(EqMatcher("com.jefferyforbes.flowdebugger.APPLY_STATE")).action } returns
+            "com.jefferyforbes.flowdebugger.APPLY_STATE"
+
+        val activity = mockk<Activity>(relaxed = true)
+        every { activity.packageName } returns "com.example.integration"
+        PlatformDispatcher.attachActivity(activity)
+
+        val dispatchedViaListener = mutableListOf<FlowStep>()
+        FlowDebuggerController.setOnStepDispatchedListener { dispatchedViaListener.add(it) }
+
+        val context = createDebuggableContext()
+        receiver.onReceive(
+            context,
+            createMockIntent(
+                "com.jefferyforbes.flowdebugger.ACTION",
+                mapOf("action" to "state_toggle", "scenario" to "loyalty_active=true")
+            )
+        )
+        receiver.onReceive(
+            context,
+            createMockIntent(
+                "com.jefferyforbes.flowdebugger.ACTION",
+                mapOf("action" to "state_toggle", "scenario" to "network=offline")
+            )
+        )
+        receiver.onReceive(
+            context,
+            createMockIntent(
+                "com.jefferyforbes.flowdebugger.SCENARIO",
+                mapOf("scenario" to "checkout_empty")
+            )
+        )
+
+        val sentIntents = mutableListOf<Intent>()
+        verify(exactly = 3) { activity.sendBroadcast(capture(sentIntents)) }
+        verify(atLeast = 1) {
+            constructedWith<Intent>(EqMatcher("com.jefferyforbes.flowdebugger.APPLY_STATE"))
+                .putExtra("scenario_id", "checkout_empty")
+        }
+        verify(atLeast = 1) {
+            constructedWith<Intent>(EqMatcher("com.jefferyforbes.flowdebugger.APPLY_STATE"))
+                .putExtra("toggle_loyalty_active", true)
+        }
+        verify(atLeast = 1) {
+            constructedWith<Intent>(EqMatcher("com.jefferyforbes.flowdebugger.APPLY_STATE"))
+                .putExtra("network", "offline")
+        }
+        assertThat(dispatchedViaListener).isEmpty()
+
+        // Feeding outbound APPLY_STATE back into receiver must be a no-op (zero self-loop)
+        receiver.onReceive(context, sentIntents.last())
+        verify(exactly = 3) { activity.sendBroadcast(any()) }
+    }
+
+    @Test
+    fun `dispatchStep merges controller scenario and toggles with step overrides on outbound intent`() {
+        mockkConstructor(Intent::class)
+
+        val activity = mockk<Activity>(relaxed = true)
+        every { activity.packageName } returns "com.example.integration"
+        PlatformDispatcher.attachActivity(activity)
+
+        val context = createDebuggableContext()
+        receiver.onReceive(
+            context,
+            createMockIntent(
+                "com.jefferyforbes.flowdebugger.SCENARIO",
+                mapOf(
+                    "scenario" to "base_scenario",
+                    "state_toggles" to """{"loyalty":false,"vip":true}""",
+                    "state_extras" to """{"network":"offline"}"""
+                )
+            )
+        )
+
+        val stepJson =
+            """{"name":"Override Step","type":"route","target":"checkout/pay","scenario_id":"step_scenario","state_toggles":{"loyalty":true},"extras":{"network":"online","cart_id":"99"}}"""
+        receiver.onReceive(
+            context,
+            createMockIntent(
+                "com.jefferyforbes.flowdebugger.DISPATCH_STEP",
+                mapOf("step" to stepJson)
+            )
+        )
+
+        verify(exactly = 1) {
+            constructedWith<Intent>(EqMatcher("com.jefferyforbes.flowdebugger.NAVIGATE_ROUTE"))
+                .putExtra("route", "checkout/pay")
+        }
+        verify(exactly = 1) {
+            constructedWith<Intent>(EqMatcher("com.jefferyforbes.flowdebugger.NAVIGATE_ROUTE"))
+                .putExtra("scenario_id", "step_scenario")
+        }
+        verify(exactly = 1) {
+            constructedWith<Intent>(EqMatcher("com.jefferyforbes.flowdebugger.NAVIGATE_ROUTE"))
+                .putExtra("toggle_loyalty", true)
+        }
+        verify(exactly = 1) {
+            constructedWith<Intent>(EqMatcher("com.jefferyforbes.flowdebugger.NAVIGATE_ROUTE"))
+                .putExtra("toggle_vip", true)
+        }
+        verify(exactly = 1) {
+            constructedWith<Intent>(EqMatcher("com.jefferyforbes.flowdebugger.NAVIGATE_ROUTE"))
+                .putExtra("network", "online")
+        }
+        verify(exactly = 1) {
+            constructedWith<Intent>(EqMatcher("com.jefferyforbes.flowdebugger.NAVIGATE_ROUTE"))
+                .putExtra("cart_id", "99")
+        }
+
+        // clear_toggles resets scenario/toggles/extras and emits clean APPLY_STATE without listener events
+        val dispatched = mutableListOf<FlowStep>()
+        FlowDebuggerController.setOnStepDispatchedListener { dispatched.add(it) }
+        receiver.onReceive(
+            context,
+            createMockIntent(
+                "com.jefferyforbes.flowdebugger.ACTION",
+                mapOf("action" to "clear_toggles")
+            )
+        )
+        assertThat(FlowDebuggerController.activeScenario.value).isNull()
+        assertThat(FlowDebuggerController.stateToggles.value).isEmpty()
+        assertThat(FlowDebuggerController.stateExtras.value).isEmpty()
+        assertThat(dispatched).isEmpty()
+        assertThat(FlowDebuggerBroadcastReceiver.buildStatusJson()).contains("\"activeScenario\":null")
     }
 }

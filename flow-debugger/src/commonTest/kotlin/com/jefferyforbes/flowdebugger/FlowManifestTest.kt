@@ -20,6 +20,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -302,5 +303,82 @@ class FlowManifestTest {
         assertEquals(StepType.BROADCAST, steps[5].type)
         assertEquals(StepType.BROADCAST, steps[6].type)
         assertEquals(StepType.DEEPLINK, steps[7].type)
+    }
+
+    @Test
+    fun testApplyManifestResetsStepDispatchedOnLoadScenarioStateAndGuardsEmptyFlows() {
+        val dispatched = mutableListOf<String>()
+        FlowDebuggerController.setOnStepDispatchedListener { dispatched.add(it.name) }
+
+        val initialPreset = FlowDefinition(
+            id = "initial",
+            name = "Initial",
+            steps = listOf(
+                FlowStep(name = "Init 0", target = "i0"),
+                FlowStep(name = "Init 1", target = "i1")
+            )
+        )
+        FlowDebuggerController.loadPreset(initialPreset, autoExecuteFirstStep = true)
+        FlowDebuggerController.updateScenarioState(
+            scenarioId = "old_scenario",
+            toggles = mapOf("old_flag" to true),
+            extras = mapOf("network" to "offline")
+        )
+        dispatched.clear()
+
+        val freshManifest = FlowManifest(
+            version = 1,
+            appId = "com.example.app",
+            flows = listOf(
+                FlowDefinition(
+                    id = "fresh",
+                    name = "Fresh",
+                    steps = listOf(
+                        FlowStep(name = "Fresh 0", target = "f0"),
+                        FlowStep(name = "Fresh 1", target = "f1")
+                    )
+                )
+            )
+        )
+        assertTrue(FlowDebuggerController.loadManifestJson(json.encodeToString(freshManifest)))
+        assertNull(FlowDebuggerController.activeScenario.value)
+        assertTrue(FlowDebuggerController.stateToggles.value.isEmpty())
+        assertTrue(FlowDebuggerController.stateExtras.value.isEmpty())
+        assertEquals(PlaybackState.IDLE, FlowDebuggerController.playbackState.value)
+
+        // stepDispatchedOnLoad must have been cleared by applyManifest so first stepNext runs Fresh 0
+        FlowDebuggerController.stepNext()
+        assertEquals(0, FlowDebuggerController.currentStepIndex.value)
+        assertEquals(listOf("Fresh 0"), dispatched)
+
+        // Empty flows manifest does not throw IndexOutOfBoundsException
+        FlowDebuggerController.applyManifest(FlowManifest(version = 1, appId = "com.example.app", flows = emptyList()))
+        assertEquals("default_empty", FlowDebuggerController.activePreset.value.id)
+        assertEquals(PlaybackState.IDLE, FlowDebuggerController.playbackState.value)
+    }
+
+    @Test
+    fun testLoadPresetWithAutoExecuteTrueAdvancesToStepOneOnStepNext() {
+        val dispatched = mutableListOf<String>()
+        FlowDebuggerController.setOnStepDispatchedListener { dispatched.add(it.name) }
+
+        val twoStepFlow = FlowDefinition(
+            id = "two_steps",
+            name = "Two Steps",
+            steps = listOf(
+                FlowStep(name = "Step 0", target = "s0"),
+                FlowStep(name = "Step 1", target = "s1")
+            )
+        )
+        FlowDebuggerController.loadPreset(twoStepFlow, autoExecuteFirstStep = true)
+        assertEquals(PlaybackState.IDLE, FlowDebuggerController.playbackState.value)
+        assertEquals(0, FlowDebuggerController.currentStepIndex.value)
+        assertEquals(listOf("Step 0"), dispatched)
+
+        // Even though loadPreset stayed IDLE, stepNext advances to index 1 because step 0 already dispatched
+        FlowDebuggerController.stepNext()
+        assertEquals(1, FlowDebuggerController.currentStepIndex.value)
+        assertEquals(PlaybackState.PAUSED, FlowDebuggerController.playbackState.value)
+        assertEquals(listOf("Step 0", "Step 1"), dispatched)
     }
 }

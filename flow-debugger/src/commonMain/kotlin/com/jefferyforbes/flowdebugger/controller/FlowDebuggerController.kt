@@ -8,6 +8,7 @@ import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.PlaybackState
 import com.jefferyforbes.flowdebugger.model.StepType
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,9 +21,12 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlin.concurrent.Volatile
+import kotlin.coroutines.EmptyCoroutineContext
 
 /**
  * Central state machine and reactive controller for Flow Debugger playback, presets,
@@ -46,6 +50,10 @@ object FlowDebuggerController {
     private val supervisorJob = SupervisorJob()
     @Volatile
     private var playbackJob: Job? = null
+    @Volatile
+    private var playbackGeneration: Long = 0L
+    @Volatile
+    internal var playbackDispatcherOverride: CoroutineDispatcher? = null
     @Volatile
     private var onStepDispatchedListener: ((FlowStep) -> Unit)? = null
     @Volatile
@@ -111,6 +119,15 @@ object FlowDebuggerController {
     val dispatchedSteps: SharedFlow<FlowStep> = _dispatchedSteps.asSharedFlow()
     private val _targetAppId = MutableStateFlow<String?>(null)
     val targetAppId: StateFlow<String?> = _targetAppId.asStateFlow()
+
+    private val _activeScenario = MutableStateFlow<String?>(null)
+    val activeScenario: StateFlow<String?> = _activeScenario.asStateFlow()
+
+    private val _stateToggles = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    val stateToggles: StateFlow<Map<String, Boolean>> = _stateToggles.asStateFlow()
+
+    private val _stateExtras = MutableStateFlow<Map<String, String>>(emptyMap())
+    val stateExtras: StateFlow<Map<String, String>> = _stateExtras.asStateFlow()
 
     fun setTargetAppId(appId: String?) {
         _targetAppId.value = appId
@@ -197,9 +214,16 @@ object FlowDebuggerController {
         _lastAuditReport.value = report
     }
 
-    fun resetForTesting() {
+    private fun cancelPlayback(): Long {
+        val nextGen = ++playbackGeneration
         playbackJob?.cancel()
         playbackJob = null
+        return nextGen
+    }
+
+    fun resetForTesting() {
+        cancelPlayback()
+        playbackDispatcherOverride = null
         onStepDispatchedListener = null
         _isOpen.value = false
         _allPresets.value = listOf(defaultPreset)
@@ -218,10 +242,89 @@ object FlowDebuggerController {
         _lastAuditReport.value = null
         _lastError.value = null
         _targetAppId.value = null
+        _activeScenario.value = null
+        _stateToggles.value = emptyMap()
+        _stateExtras.value = emptyMap()
         lastHotReloadModifiedMs = -1L
         lastHotReloadModifiedByPath.value = emptyMap()
         hasExplicitHotReload = false
         stepDispatchedOnLoad = false
+    }
+
+    private fun mergeScenarioMetadata(
+        scenarioId: String?,
+        toggles: Map<String, Boolean>,
+        extras: Map<String, String>,
+        resetExisting: Boolean = false
+    ) {
+        val normalizedScenario = scenarioId?.takeIf { it.isNotBlank() }
+        if (resetExisting) {
+            _activeScenario.value = normalizedScenario
+            _stateToggles.value = toggles.toMap()
+            _stateExtras.value = extras.toMap()
+            return
+        }
+        if (normalizedScenario != null) {
+            _activeScenario.value = normalizedScenario
+        }
+        if (toggles.isNotEmpty()) {
+            _stateToggles.value = _stateToggles.value + toggles
+        }
+        if (extras.isNotEmpty()) {
+            _stateExtras.value = _stateExtras.value + extras
+        }
+    }
+
+    /**
+     * Updates active scenario, boolean toggles, and categorical state extras,
+     * then broadcasts the merged state to the host without emitting step-player events.
+     */
+    fun updateScenarioState(
+        scenarioId: String? = null,
+        toggles: Map<String, Boolean> = emptyMap(),
+        extras: Map<String, String> = emptyMap(),
+        resetExisting: Boolean = false
+    ) {
+        mergeScenarioMetadata(scenarioId, toggles, extras, resetExisting)
+        dispatchStateUpdateBroadcast()
+    }
+
+    /**
+     * Clears active scenario, boolean toggles, and categorical state extras,
+     * then broadcasts the cleared state to the host without emitting step-player events.
+     */
+    fun clearScenarioState() {
+        _activeScenario.value = null
+        _stateToggles.value = emptyMap()
+        _stateExtras.value = emptyMap()
+        dispatchStateUpdateBroadcast()
+    }
+
+    /**
+     * Dispatches an ad-hoc [FlowStep] immediately, synchronizing its scenario/toggle/extra
+     * metadata into controller state without altering the preset playback cursor.
+     */
+    fun dispatchStep(step: FlowStep) {
+        mergeScenarioMetadata(step.scenarioId, step.stateToggles, step.extras)
+        executeStep(step)
+    }
+
+    private fun dispatchStateUpdateBroadcast() {
+        try {
+            PlatformDispatcher.dispatchStep(
+                FlowStep(
+                    name = "state_update",
+                    type = StepType.BROADCAST,
+                    target = "",
+                    extras = _stateExtras.value,
+                    scenarioId = _activeScenario.value,
+                    stateToggles = _stateToggles.value
+                )
+            )
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            _lastError.value = t.message ?: t.toString()
+        }
     }
 
     fun setMinTouchTargetDp(dp: Int) {
@@ -260,7 +363,9 @@ object FlowDebuggerController {
                 _lastAuditReport.value = parsed
                 return resultJson
             }
-        } catch (_: Exception) {
+        } catch (_: SerializationException) {
+            // Check for stubbed or error JSON payload below
+        } catch (_: IllegalArgumentException) {
             // Check for stubbed or error JSON payload below
         }
         if (resultJson.contains("\"status\"") && resultJson.contains("\"stubbed\"")) {
@@ -279,15 +384,25 @@ object FlowDebuggerController {
                 return null
             }
             if (manifest.flows.isNotEmpty()) manifest else null
-        } catch (_: Exception) {
+        } catch (_: SerializationException) {
+            null
+        } catch (_: IllegalArgumentException) {
             null
         }
     }
 
     internal fun applyManifest(manifest: FlowManifest) {
-        pause()
+        cancelPlayback()
+        _remainingCountdown.value = 0
+        stepDispatchedOnLoad = false
+        val hasScenarioState = _activeScenario.value != null ||
+            _stateToggles.value.isNotEmpty() ||
+            _stateExtras.value.isNotEmpty()
+        if (hasScenarioState) {
+            clearScenarioState()
+        }
         _allPresets.value = manifest.flows
-        _activePreset.value = manifest.flows[0]
+        _activePreset.value = if (manifest.flows.isEmpty()) defaultPreset else manifest.flows[0]
         _currentStepIndex.value = 0
         _playbackState.value = PlaybackState.IDLE
         updateEngagedState()
@@ -300,14 +415,15 @@ object FlowDebuggerController {
     }
 
     fun loadPreset(preset: FlowDefinition, autoExecuteFirstStep: Boolean = true) {
-        pause()
+        cancelPlayback()
+        _remainingCountdown.value = 0
+        _playbackState.value = PlaybackState.IDLE
         _activePreset.value = preset
         _currentStepIndex.value = 0
         if (autoExecuteFirstStep && preset.steps.isNotEmpty()) {
-            executeStep(preset.steps[0])
             stepDispatchedOnLoad = true
+            executeStep(preset.steps[0])
         } else {
-            _playbackState.value = PlaybackState.IDLE
             stepDispatchedOnLoad = false
         }
         updateEngagedState()
@@ -325,16 +441,14 @@ object FlowDebuggerController {
     }
 
     fun pause() {
-        playbackJob?.cancel()
-        playbackJob = null
+        cancelPlayback()
         _playbackState.value = PlaybackState.PAUSED
         _remainingCountdown.value = 0
         updateEngagedState()
     }
 
     fun stop() {
-        playbackJob?.cancel()
-        playbackJob = null
+        cancelPlayback()
         _playbackState.value = PlaybackState.IDLE
         _currentStepIndex.value = 0
         _remainingCountdown.value = 0
@@ -345,8 +459,11 @@ object FlowDebuggerController {
     fun stepNext() {
         val steps = _activePreset.value.steps
         if (steps.isEmpty()) return
+        val alreadyDispatchedOnLoad = stepDispatchedOnLoad
         stepDispatchedOnLoad = false
-        val wasIdleAtStart = _playbackState.value == PlaybackState.IDLE && _currentStepIndex.value == 0
+        val wasIdleAtStart = !alreadyDispatchedOnLoad &&
+            _playbackState.value == PlaybackState.IDLE &&
+            _currentStepIndex.value == 0
         pause()
         if (wasIdleAtStart) {
             executeStep(steps[0])
@@ -365,9 +482,10 @@ object FlowDebuggerController {
     fun stepPrevious() {
         val steps = _activePreset.value.steps
         if (steps.isEmpty()) return
+        val prevIndex = _currentStepIndex.value - 1
+        if (prevIndex < 0 && _playbackState.value != PlaybackState.PLAYING) return
         stepDispatchedOnLoad = false
         pause()
-        val prevIndex = _currentStepIndex.value - 1
         if (prevIndex >= 0) {
             _currentStepIndex.value = prevIndex
             executeStep(steps[prevIndex])
@@ -383,19 +501,44 @@ object FlowDebuggerController {
         }
     }
 
+    private fun resolvePlaybackDispatcher(): CoroutineDispatcher {
+        return playbackDispatcherOverride ?: runCatching {
+            Dispatchers.Main.also { it.isDispatchNeeded(EmptyCoroutineContext) }
+        }.getOrElse {
+            Dispatchers.Default
+        }
+    }
+
     private fun startPlaybackLoop(wasIdleOrCompleted: Boolean) {
-        playbackJob?.cancel()
-        playbackJob = CoroutineScope(supervisorJob + Dispatchers.Main + exceptionHandler).launch {
+        val generation = cancelPlayback()
+        if (_activePreset.value.steps.isEmpty()) {
+            _playbackState.value = PlaybackState.IDLE
+            updateEngagedState()
+            return
+        }
+        val dispatcher = resolvePlaybackDispatcher()
+        playbackJob = CoroutineScope(supervisorJob + dispatcher + exceptionHandler).launch {
             val initialSteps = _activePreset.value.steps
             if (initialSteps.isEmpty()) {
-                _playbackState.value = PlaybackState.IDLE
-                updateEngagedState()
+                if (isActive && playbackGeneration == generation) {
+                    _playbackState.value = PlaybackState.IDLE
+                    updateEngagedState()
+                }
                 return@launch
             }
             prepareInitialPlaybackStep(wasIdleOrCompleted, initialSteps)
-            while (_currentStepIndex.value < _activePreset.value.steps.size) {
+            while (
+                isActive &&
+                playbackGeneration == generation &&
+                _currentStepIndex.value < _activePreset.value.steps.size
+            ) {
                 runStepCountdown()
+                if (!isActive || playbackGeneration != generation) return@launch
                 if (!advanceOrCompletePlayback()) break
+            }
+            if (isActive && playbackGeneration == generation && _playbackState.value == PlaybackState.PLAYING) {
+                _playbackState.value = PlaybackState.COMPLETED
+                updateEngagedState()
             }
         }
     }

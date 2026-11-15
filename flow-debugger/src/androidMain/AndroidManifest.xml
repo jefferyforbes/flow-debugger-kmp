@@ -23,6 +23,9 @@
                 <action android:name="com.jefferyforbes.flowdebugger.HOT_RELOAD" />
                 <action android:name="com.jefferyforbes.flowdebugger.STATUS" />
                 <action android:name="com.jefferyforbes.flowdebugger.ACTION" />
+                <action android:name="com.jefferyforbes.flowdebugger.STATE_TOGGLE" />
+                <action android:name="com.jefferyforbes.flowdebugger.SCENARIO" />
+                <action android:name="com.jefferyforbes.flowdebugger.DISPATCH_STEP" />
             </intent-filter>
         </receiver>
     </application>

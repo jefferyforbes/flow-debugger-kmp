@@ -24,6 +24,8 @@ actual object PlatformDispatcher {
     }
 
     private const val TAG = "FlowDebugger"
+    internal const val APPLY_STATE_ACTION = "com.jefferyforbes.flowdebugger.APPLY_STATE"
+    internal const val NAVIGATE_ROUTE_ACTION = "com.jefferyforbes.flowdebugger.NAVIGATE_ROUTE"
 
     private var currentActivityRef: WeakReference<Activity>? = null
 
@@ -63,55 +65,67 @@ actual object PlatformDispatcher {
     actual fun dispatchStep(step: FlowStep) {
         val activity = currentActivityRef?.get()
         if (activity == null || activity.isFinishing || activity.isDestroyed) {
-            FlowDebuggerController.reportError("Cannot dispatch step '${step.name}': no active Activity")
+            if (!(step.type == StepType.BROADCAST && step.target.isBlank())) {
+                FlowDebuggerController.reportError("Cannot dispatch step '${step.name}': no active Activity")
+            }
             return
         }
         when (step.type) {
-            StepType.ACTIVITY -> {
-                try {
-                    val targetClass = Class.forName(step.target)
-                    val intent = Intent(activity, targetClass).apply {
-                        putStepExtras(step)
-                    }
-                    activity.startActivity(intent)
-                } catch (e: Exception) {
-                    logDispatchFailure(step, e)
-                }
+            StepType.ACTIVITY -> dispatchActivityStep(activity, step)
+            StepType.DEEPLINK -> dispatchDeeplinkStep(activity, step)
+            StepType.BROADCAST -> dispatchPackageBroadcast(
+                activity = activity,
+                step = step,
+                action = step.target.ifBlank { APPLY_STATE_ACTION }
+            )
+            StepType.ROUTE -> if (!FlowDebuggerController.hasStepDispatchedListener()) {
+                dispatchPackageBroadcast(
+                    activity = activity,
+                    step = step,
+                    action = NAVIGATE_ROUTE_ACTION,
+                    routeTarget = step.target
+                )
             }
-            StepType.DEEPLINK -> {
-                try {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(step.target)).apply {
-                        putStepExtras(step)
-                    }
-                    activity.startActivity(intent)
-                } catch (e: Exception) {
-                    logDispatchFailure(step, e)
-                }
+        }
+    }
+
+    private fun dispatchActivityStep(activity: Activity, step: FlowStep) {
+        try {
+            val targetClass = Class.forName(step.target)
+            val intent = Intent(activity, targetClass)
+            putStepExtras(intent, step)
+            activity.startActivity(intent)
+        } catch (e: Exception) {
+            logDispatchFailure(step, e)
+        }
+    }
+
+    private fun dispatchDeeplinkStep(activity: Activity, step: FlowStep) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(step.target))
+            putStepExtras(intent, step)
+            activity.startActivity(intent)
+        } catch (e: Exception) {
+            logDispatchFailure(step, e)
+        }
+    }
+
+    private fun dispatchPackageBroadcast(
+        activity: Activity,
+        step: FlowStep,
+        action: String,
+        routeTarget: String? = null
+    ) {
+        try {
+            val intent = Intent(action)
+            intent.setPackage(activity.packageName)
+            if (routeTarget != null) {
+                intent.putExtra("route", routeTarget)
             }
-            StepType.BROADCAST -> {
-                try {
-                    val intent = Intent(step.target).apply {
-                        setPackage(activity.packageName)
-                        putStepExtras(step)
-                    }
-                    activity.sendBroadcast(intent)
-                } catch (e: Exception) {
-                    logDispatchFailure(step, e)
-                }
-            }
-            StepType.ROUTE -> {
-                if (FlowDebuggerController.hasStepDispatchedListener()) return
-                try {
-                    val intent = Intent("com.jefferyforbes.flowdebugger.NAVIGATE_ROUTE").apply {
-                        setPackage(activity.packageName)
-                        putExtra("route", step.target)
-                        putStepExtras(step)
-                    }
-                    activity.sendBroadcast(intent)
-                } catch (e: Exception) {
-                    logDispatchFailure(step, e)
-                }
-            }
+            putStepExtras(intent, step)
+            activity.sendBroadcast(intent)
+        } catch (e: Exception) {
+            logDispatchFailure(step, e)
         }
     }
 
@@ -126,12 +140,24 @@ actual object PlatformDispatcher {
         }
     }
 
-    private fun Intent.putStepExtras(step: FlowStep) {
-        if (!step.scenarioId.isNullOrBlank()) {
-            putExtra("scenario_id", step.scenarioId)
+    private fun isReservedExtraKey(key: String): Boolean {
+        return key == "scenario_id" || key == "route" || key.startsWith("toggle_")
+    }
+
+    private fun putStepExtras(intent: Intent, step: FlowStep) {
+        val mergedExtras = FlowDebuggerController.stateExtras.value + step.extras
+        mergedExtras.forEach { (k, v) ->
+            if (!isReservedExtraKey(k)) {
+                intent.putExtra(k, v)
+            }
         }
-        step.stateToggles.forEach { (k, v) -> putExtra("toggle_$k", v) }
-        step.extras.forEach { (k, v) -> putExtra(k, v) }
+        val mergedToggles = FlowDebuggerController.stateToggles.value + step.stateToggles
+        mergedToggles.forEach { (k, v) -> intent.putExtra("toggle_$k", v) }
+        val effectiveScenario = step.scenarioId?.takeIf { it.isNotBlank() }
+            ?: FlowDebuggerController.activeScenario.value?.takeIf { it.isNotBlank() }
+        if (effectiveScenario != null) {
+            intent.putExtra("scenario_id", effectiveScenario)
+        }
     }
 
     private fun logDispatchFailure(step: FlowStep, error: Exception) {
