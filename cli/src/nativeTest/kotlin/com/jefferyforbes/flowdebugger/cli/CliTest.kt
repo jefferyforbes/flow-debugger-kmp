@@ -11,6 +11,9 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 
 @OptIn(ExperimentalNativeApi::class)
 class CliTest {
@@ -270,5 +273,162 @@ class CliTest {
             listOf("shell", "am", "broadcast", "-a", "com.custom.PING", "-p", "com.example.app"),
             fakeAdb.calls.last()
         )
+    }
+
+    @Test
+    fun testDetermineOverlayRestorationActions() {
+        assertEquals(
+            Pair("LAYOUT_BOUNDS_ON", "TOUCH_BOUNDS_ON"),
+            determineOverlayRestorationActions(Pair(true, true))
+        )
+        assertEquals(
+            Pair("LAYOUT_BOUNDS_OFF", "TOUCH_BOUNDS_OFF"),
+            determineOverlayRestorationActions(Pair(false, false))
+        )
+        assertEquals(
+            Pair("LAYOUT_BOUNDS_ON", "TOUCH_BOUNDS_OFF"),
+            determineOverlayRestorationActions(Pair(true, false))
+        )
+        assertEquals(
+            Pair("LAYOUT_BOUNDS_OFF", "TOUCH_BOUNDS_ON"),
+            determineOverlayRestorationActions(Pair(false, true))
+        )
+        assertNull(determineOverlayRestorationActions(null))
+    }
+
+    @Test
+    fun testFormatParsedStatusLinesOutputsRichFields() {
+        val rootWithFields = buildJsonObject {
+            put("activeScreen", "HomeScreen")
+            put("isOpen", "false")
+            put("playbackState", "IDLE")
+            put("isKeepScreenOn", "true")
+            put("delaySeconds", 2)
+            put("touchBoundsOverlay", "true")
+            put("layoutBoundsOverlay", "false")
+            put("lastAuditViolations", 3)
+            put("activeScenario", "checkout_flow")
+            putJsonObject("activeStateToggles") {
+                put("dark_mode", true)
+                put("compact_view", false)
+            }
+            putJsonObject("activeStateExtras") {
+                put("user_tier", "gold")
+            }
+            put("lastError", "Device disconnected")
+        }
+
+        val lines = formatParsedStatusLines(rootWithFields)
+        assertTrue(lines.contains("Active Screen:          HomeScreen"))
+        assertTrue(lines.contains("Last Audit Violations:  3"))
+        assertTrue(lines.contains("Active Scenario:        checkout_flow"))
+        assertTrue(lines.any { it.startsWith("Active State Toggles:") && it.contains("dark_mode=true") })
+        assertTrue(lines.contains("Active State Extras:    user_tier=gold"))
+        assertTrue(lines.contains("Last Error:             Device disconnected"))
+
+        val rootWithoutFields = buildJsonObject {
+            put("activeScreen", "LoginScreen")
+        }
+        val emptyLines = formatParsedStatusLines(rootWithoutFields)
+        assertFalse(emptyLines.any { it.startsWith("Active Scenario:") })
+        assertFalse(emptyLines.any { it.startsWith("Active State Toggles:") })
+        assertFalse(emptyLines.any { it.startsWith("Active State Extras:") })
+        assertFalse(emptyLines.any { it.startsWith("Last Error:") })
+    }
+
+    @Test
+    fun testBuildStateToggleBroadcastArgs() {
+        val positionalBool = buildStateToggleBroadcastArgs(listOf("dark_mode", "true"))
+        assertEquals(
+            listOf("--es", "toggle_key", "dark_mode", "--ez", "toggle_value", "true"),
+            positionalBool
+        )
+
+        val keyValueBool = buildStateToggleBroadcastArgs(listOf("dark_mode=false"))
+        assertEquals(
+            listOf("--es", "toggle_key", "dark_mode", "--ez", "toggle_value", "false"),
+            keyValueBool
+        )
+
+        val positionalExtra = buildStateToggleBroadcastArgs(listOf("user_tier", "gold"))
+        assertEquals(
+            listOf("--es", "state_key", "user_tier", "--es", "state_value", "gold"),
+            positionalExtra
+        )
+
+        val withReset = buildStateToggleBroadcastArgs(listOf("dark_mode", "true", "--reset"))
+        assertEquals(
+            listOf("--es", "toggle_key", "dark_mode", "--ez", "toggle_value", "true", "--ez", "reset_existing", "true"),
+            withReset
+        )
+
+        val namedFlags = buildStateToggleBroadcastArgs(listOf("--key", "vip_user", "--value", "true"))
+        assertEquals(
+            listOf("--es", "toggle_key", "vip_user", "--ez", "toggle_value", "true"),
+            namedFlags
+        )
+
+        val defaultTrue = buildStateToggleBroadcastArgs(listOf("experimental_ui"))
+        assertEquals(
+            listOf("--es", "toggle_key", "experimental_ui", "--ez", "toggle_value", "true"),
+            defaultTrue
+        )
+
+        val rawPassthrough = buildStateToggleBroadcastArgs(listOf("--es", "custom_key", "val"))
+        assertEquals(listOf("--es", "custom_key", "val"), rawPassthrough)
+
+        assertNull(buildStateToggleBroadcastArgs(emptyList()))
+    }
+
+    @Test
+    fun testBuildScenarioBroadcastArgs() {
+        val scenarioArgs = buildScenarioBroadcastArgs(listOf("onboarding_flow"))
+        assertEquals(listOf("--es", "scenario", "onboarding_flow"), scenarioArgs)
+
+        val scenarioWithReset = buildScenarioBroadcastArgs(listOf("onboarding_flow", "--reset"))
+        assertEquals(
+            listOf("--es", "scenario", "onboarding_flow", "--ez", "reset_existing", "true"),
+            scenarioWithReset
+        )
+
+        val namedScenario = buildScenarioBroadcastArgs(listOf("--scenario", "checkout_v2"))
+        assertEquals(listOf("--es", "scenario", "checkout_v2"), namedScenario)
+
+        assertNull(buildScenarioBroadcastArgs(emptyList()))
+    }
+
+    @Test
+    fun testBuildDispatchStepBroadcastArgs() {
+        val jsonStep = "{\"name\":\"tap_btn\",\"type\":\"TAP\"}"
+        val stepArgs = buildDispatchStepBroadcastArgs(listOf(jsonStep))
+        assertEquals(listOf("--es", "step", jsonStep), stepArgs)
+
+        val namedStep = buildDispatchStepBroadcastArgs(listOf("--step", jsonStep))
+        assertEquals(listOf("--es", "step", jsonStep), namedStep)
+
+        val componentArgs = buildDispatchStepBroadcastArgs(
+            listOf("--type", "TAP", "--target", "btn_submit", "--name", "submit_step")
+        )
+        assertEquals(
+            listOf("--es", "step_type", "TAP", "--es", "target", "btn_submit", "--es", "name", "submit_step"),
+            componentArgs
+        )
+
+        assertNull(buildDispatchStepBroadcastArgs(emptyList()))
+    }
+
+    @Test
+    fun testResolveCommandRoute() {
+        assertEquals("state_toggle", resolveCommandRoute("state-toggle"))
+        assertEquals("state_toggle", resolveCommandRoute("STATE_TOGGLE"))
+        assertEquals("state_toggle", resolveCommandRoute("state_toggle"))
+        assertEquals("scenario", resolveCommandRoute("scenario"))
+        assertEquals("scenario", resolveCommandRoute("SCENARIO"))
+        assertEquals("dispatch_step", resolveCommandRoute("dispatch-step"))
+        assertEquals("dispatch_step", resolveCommandRoute("DISPATCH_STEP"))
+        assertEquals("clear_toggles", resolveCommandRoute("clear-toggles"))
+        assertEquals("clear_toggles", resolveCommandRoute("clear_toggles"))
+        assertEquals("clear_toggles", resolveCommandRoute("CLEAR_TOGGLES"))
+        assertNull(resolveCommandRoute("unknown_command"))
     }
 }

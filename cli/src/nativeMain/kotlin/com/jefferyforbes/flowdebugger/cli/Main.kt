@@ -21,6 +21,7 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
@@ -281,12 +282,19 @@ private fun queryOverlayStates(pkg: String, device: String?): Pair<Boolean, Bool
     return Pair(layoutOn, touchOn)
 }
 
+internal fun determineOverlayRestorationActions(priorStates: Pair<Boolean, Boolean>?): Pair<String, String>? {
+    val (priorLayoutOn, priorTouchOn) = priorStates ?: return null
+    val layoutAction = if (priorLayoutOn) "LAYOUT_BOUNDS_ON" else "LAYOUT_BOUNDS_OFF"
+    val touchAction = if (priorTouchOn) "TOUCH_BOUNDS_ON" else "TOUCH_BOUNDS_OFF"
+    return Pair(layoutAction, touchAction)
+}
+
 private fun restoreOverlayStates(pkg: String, device: String?, priorStates: Pair<Boolean, Boolean>?) {
-    val (priorLayoutOn, priorTouchOn) = priorStates ?: Pair(false, false)
-    if (!priorLayoutOn && cmdBroadcast("LAYOUT_BOUNDS_OFF", device, pkg) != 0) {
+    val (layoutAction, touchAction) = determineOverlayRestorationActions(priorStates) ?: return
+    if (cmdBroadcast(layoutAction, device, pkg) != 0) {
         printError("[!] Warning: Failed to restore layout bounds overlay for $pkg")
     }
-    if (!priorTouchOn && cmdBroadcast("TOUCH_BOUNDS_OFF", device, pkg) != 0) {
+    if (cmdBroadcast(touchAction, device, pkg) != 0) {
         printError("[!] Warning: Failed to restore touch bounds overlay for $pkg")
     }
 }
@@ -480,7 +488,8 @@ private fun printHumanStatusReport(pkg: String, statusJson: String) {
     println("================================================================================")
 }
 
-private fun printParsedStatusFields(root: JsonObject) {
+internal fun formatParsedStatusLines(root: JsonObject): List<String> {
+    val lines = mutableListOf<String>()
     val presetObj = root["activePreset"]?.jsonObject
     val presetName = presetObj?.strField("name", "Unknown") ?: "Unknown"
     val presetId = presetObj?.strField("id", "Unknown") ?: "Unknown"
@@ -488,19 +497,48 @@ private fun printParsedStatusFields(root: JsonObject) {
     val totalSteps = presetObj?.intField("totalSteps", 0) ?: 0
     val stepLabel = CliPlatformUtils.formatStepProgressLabel(currentStepZeroBased, totalSteps)
 
-    println("Active Screen:          ${root.strField("activeScreen", "unknown")}")
-    println("Drawer Open:            ${root.strField("isOpen", "unknown")}")
-    println("Playback State:         ${root.strField("playbackState", "unknown")}")
-    println("Keep Screen Awake:      ${root.strField("isKeepScreenOn", "false")}")
-    println("Active Preset:          $presetName ($presetId)")
-    println("Current Step:           $stepLabel")
-    println("Delay Interval:         ${root.intField("delaySeconds", 3)}s")
-    println("Touch Bounds Overlay:   ${root.strField("touchBoundsOverlay", "false")}")
-    println("Layout Bounds Overlay:  ${root.strField("layoutBoundsOverlay", "false")}")
+    lines.add("Active Screen:          ${root.strField("activeScreen", "unknown")}")
+    lines.add("Drawer Open:            ${root.strField("isOpen", "unknown")}")
+    lines.add("Playback State:         ${root.strField("playbackState", "unknown")}")
+    lines.add("Keep Screen Awake:      ${root.strField("isKeepScreenOn", "false")}")
+    lines.add("Active Preset:          $presetName ($presetId)")
+    lines.add("Current Step:           $stepLabel")
+    lines.add("Delay Interval:         ${root.intField("delaySeconds", 3)}s")
+    lines.add("Touch Bounds Overlay:   ${root.strField("touchBoundsOverlay", "false")}")
+    lines.add("Layout Bounds Overlay:  ${root.strField("layoutBoundsOverlay", "false")}")
+
     val violations = root.intField("lastAuditViolations", -1)
     if (violations >= 0) {
-        println("Last Audit Violations:  $violations")
+        lines.add("Last Audit Violations:  $violations")
     }
+
+    val activeScenario = root["activeScenario"]?.jsonPrimitive?.contentOrNull
+    if (!activeScenario.isNullOrBlank()) {
+        lines.add("Active Scenario:        $activeScenario")
+    }
+
+    val toggles = root["activeStateToggles"]?.jsonObject
+    if (toggles != null && toggles.isNotEmpty()) {
+        val togglesStr = toggles.entries.joinToString(", ") { "${it.key}=${it.value.jsonPrimitive.content}" }
+        lines.add("Active State Toggles:   $togglesStr")
+    }
+
+    val extras = root["activeStateExtras"]?.jsonObject
+    if (extras != null && extras.isNotEmpty()) {
+        val extrasStr = extras.entries.joinToString(", ") { "${it.key}=${it.value.jsonPrimitive.content}" }
+        lines.add("Active State Extras:    $extrasStr")
+    }
+
+    val lastError = root["lastError"]?.jsonPrimitive?.contentOrNull
+    if (!lastError.isNullOrBlank()) {
+        lines.add("Last Error:             $lastError")
+    }
+
+    return lines
+}
+
+private fun printParsedStatusFields(root: JsonObject) {
+    formatParsedStatusLines(root).forEach { println(it) }
 }
 
 private fun printUsage() {
@@ -525,6 +563,10 @@ private fun printUsage() {
           preset <id> [--play]   Load journey preset by ID (optionally start playback)
           delay <seconds>        Set playback interval in seconds
           push <manifest-path>   Push flow manifest JSON to device via ADB file transfer
+          state-toggle <k> <v>   Set scenario boolean toggle or extra state
+          scenario <scenario_id> Set active flow scenario
+          dispatch-step <json>   Dispatch single step action to runtime
+          clear-toggles          Clear active scenario and all state toggles
 
         Global Options:
           -s, --device <serial>   Specific adb device serial
@@ -758,6 +800,205 @@ private fun dispatchSimplePlaybackCommand(command: String, device: String?, targ
     return code
 }
 
+internal fun buildStateToggleBroadcastArgs(commandArgs: List<String>): List<String>? {
+    if (commandArgs.isEmpty()) return null
+    if (commandArgs.any { it == "--es" || it == "--ez" || it == "--ei" }) {
+        return commandArgs
+    }
+    var key: String? = null
+    var value: String? = null
+    val reset = commandArgs.contains("--reset")
+
+    var i = 0
+    val positional = mutableListOf<String>()
+    while (i < commandArgs.size) {
+        val arg = commandArgs[i]
+        when (arg) {
+            "--reset" -> i++
+            "--key", "-k" -> {
+                if (i + 1 < commandArgs.size) { key = commandArgs[i + 1]; i += 2 } else i++
+            }
+            "--value", "-v" -> {
+                if (i + 1 < commandArgs.size) { value = commandArgs[i + 1]; i += 2 } else i++
+            }
+            else -> {
+                if (!arg.startsWith("-")) {
+                    positional.add(arg)
+                }
+                i++
+            }
+        }
+    }
+
+    if (key == null && positional.isNotEmpty()) {
+        val first = positional[0]
+        if (first.contains("=")) {
+            key = first.substringBefore("=")
+            value = first.substringAfter("=")
+        } else {
+            key = first
+            if (positional.size > 1 && value == null) {
+                value = positional[1]
+            }
+        }
+    }
+
+    if (key.isNullOrBlank()) return null
+    val extraArgs = mutableListOf<String>()
+    if (value != null) {
+        val boolVal = value.toBooleanStrictOrNull()
+        if (boolVal != null) {
+            extraArgs.addAll(listOf("--es", "toggle_key", key, "--ez", "toggle_value", boolVal.toString()))
+        } else {
+            extraArgs.addAll(listOf("--es", "state_key", key, "--es", "state_value", value))
+        }
+    } else {
+        extraArgs.addAll(listOf("--es", "toggle_key", key, "--ez", "toggle_value", "true"))
+    }
+    if (reset) {
+        extraArgs.addAll(listOf("--ez", "reset_existing", "true"))
+    }
+    return extraArgs
+}
+
+internal fun buildScenarioBroadcastArgs(commandArgs: List<String>): List<String>? {
+    val scenarioId = commandArgs.firstOrNull { !it.startsWith("-") }
+        ?: commandArgs.indexOfFirst { it == "--scenario" || it == "-s" }
+            .takeIf { it >= 0 && it + 1 < commandArgs.size }
+            ?.let { commandArgs[it + 1] }
+    if (scenarioId.isNullOrBlank()) return null
+    val reset = commandArgs.contains("--reset")
+    val extraArgs = mutableListOf("--es", "scenario", scenarioId)
+    if (reset) {
+        extraArgs.addAll(listOf("--ez", "reset_existing", "true"))
+    }
+    return extraArgs
+}
+
+internal fun buildDispatchStepBroadcastArgs(commandArgs: List<String>): List<String>? {
+    if (commandArgs.isEmpty()) return null
+    val first = commandArgs.firstOrNull { !it.startsWith("-") }
+    if (first != null && first.trimStart().startsWith("{")) {
+        return listOf("--es", "step", first)
+    }
+    val stepIdx = commandArgs.indexOf("--step")
+    if (stepIdx >= 0 && stepIdx + 1 < commandArgs.size) {
+        return listOf("--es", "step", commandArgs[stepIdx + 1])
+    }
+    if (commandArgs.any { it == "--es" || it == "--ez" || it == "--ei" }) {
+        return commandArgs
+    }
+    val out = mutableListOf<String>()
+    var i = 0
+    while (i < commandArgs.size) {
+        val arg = commandArgs[i]
+        when (arg) {
+            "--type", "--step_type" -> {
+                if (i + 1 < commandArgs.size) {
+                    out.addAll(listOf("--es", "step_type", commandArgs[i + 1]))
+                    i += 2
+                } else i++
+            }
+            "--target" -> {
+                if (i + 1 < commandArgs.size) {
+                    out.addAll(listOf("--es", "target", commandArgs[i + 1]))
+                    i += 2
+                } else i++
+            }
+            "--name" -> {
+                if (i + 1 < commandArgs.size) {
+                    out.addAll(listOf("--es", "name", commandArgs[i + 1]))
+                    i += 2
+                } else i++
+            }
+            else -> {
+                out.add(arg)
+                i++
+            }
+        }
+    }
+    return if (out.isNotEmpty()) out else null
+}
+
+internal fun resolveCommandRoute(command: String): String? {
+    val normalized = command.lowercase()
+    return when (normalized) {
+        "play", "pause", "stop", "next", "prev", "toggle" -> "playback"
+        "audit" -> "audit"
+        "overlay" -> "overlay"
+        "capture" -> "capture"
+        "delay" -> "delay"
+        "preset" -> "preset"
+        "push" -> "push"
+        "status" -> "status"
+        "compare" -> "compare"
+        "crawl", "explore" -> "crawl"
+        "state-toggle", "state_toggle", "state_toggles" -> "state_toggle"
+        "scenario" -> "scenario"
+        "dispatch-step", "dispatch_step" -> "dispatch_step"
+        "clear-toggles", "clear_toggles" -> "clear_toggles"
+        else -> null
+    }
+}
+
+private fun dispatchStateToggleCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
+    val extraArgs = buildStateToggleBroadcastArgs(commandArgs)
+    if (extraArgs == null) {
+        printError("[-] Error: Missing key/value for state toggle. Usage: flow_debugger state-toggle <key> <value> [--reset]")
+        return 1
+    }
+    val code = cmdBroadcast(
+        actionName = "STATE_TOGGLE",
+        device = device,
+        explicitPackage = targetPackage,
+        extraArgs = extraArgs
+    )
+    if (code == 0) println("[+] State toggle applied to ${targetPackage ?: "active app"}.")
+    return code
+}
+
+private fun dispatchScenarioCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
+    val extraArgs = buildScenarioBroadcastArgs(commandArgs)
+    if (extraArgs == null) {
+        printError("[-] Error: Missing scenario ID. Usage: flow_debugger scenario <scenario_id> [--reset]")
+        return 1
+    }
+    val code = cmdBroadcast(
+        actionName = "SCENARIO",
+        device = device,
+        explicitPackage = targetPackage,
+        extraArgs = extraArgs
+    )
+    if (code == 0) println("[+] Active scenario updated for ${targetPackage ?: "active app"}.")
+    return code
+}
+
+private fun dispatchStepCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
+    val extraArgs = buildDispatchStepBroadcastArgs(commandArgs)
+    if (extraArgs == null) {
+        printError("[-] Error: Missing step payload. Usage: flow_debugger dispatch-step '<step_json>' OR --step '<json>'")
+        return 1
+    }
+    val code = cmdBroadcast(
+        actionName = "DISPATCH_STEP",
+        device = device,
+        explicitPackage = targetPackage,
+        extraArgs = extraArgs
+    )
+    if (code == 0) println("[+] Step dispatched to ${targetPackage ?: "active app"}.")
+    return code
+}
+
+private fun dispatchClearTogglesCommand(device: String?, targetPackage: String?): Int {
+    val code = cmdBroadcast(
+        actionName = "CLEAR_TOGGLES",
+        device = device,
+        explicitPackage = targetPackage
+    )
+    if (code == 0) println("[+] State toggles and scenario cleared for ${targetPackage ?: "active app"}.")
+    return code
+}
+
 private fun dispatchCommand(
     command: String,
     device: String?,
@@ -767,7 +1008,7 @@ private fun dispatchCommand(
     val normalized = command.lowercase()
     dispatchSimplePlaybackCommand(normalized, device, targetPackage)?.let { return it }
 
-    return when (normalized) {
+    return when (resolveCommandRoute(normalized)) {
         "audit" -> dispatchAuditCommand(device, targetPackage, commandArgs)
         "overlay" -> dispatchOverlayCommand(device, targetPackage, commandArgs)
         "capture" -> dispatchCaptureCommand(device, targetPackage, commandArgs)
@@ -776,7 +1017,11 @@ private fun dispatchCommand(
         "push" -> cmdPush(device, targetPackage, commandArgs.firstOrNull { !it.startsWith("-") })
         "status" -> cmdStatus(device, targetPackage, commandArgs.contains("--json"))
         "compare" -> CompareCommand.run(commandArgs, resolveTargetDevice(device))
-        "crawl", "explore" -> CrawlCommand.run(commandArgs, resolveTargetDevice(device), resolveValidatedPackage(targetPackage, device))
+        "crawl" -> CrawlCommand.run(commandArgs, resolveTargetDevice(device), resolveValidatedPackage(targetPackage, device))
+        "state_toggle" -> dispatchStateToggleCommand(device, targetPackage, commandArgs)
+        "scenario" -> dispatchScenarioCommand(device, targetPackage, commandArgs)
+        "dispatch_step" -> dispatchStepCommand(device, targetPackage, commandArgs)
+        "clear_toggles" -> dispatchClearTogglesCommand(device, targetPackage)
         else -> {
             printError("[-] Error: Unknown command '$command'.")
             printUsage()

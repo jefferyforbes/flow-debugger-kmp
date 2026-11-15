@@ -235,8 +235,10 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
             "HOT_RELOAD" -> handleHotReload(context, intent)
             "ACTION" -> handleCompositeAction(intent)
             "AUDIT_LAYOUT" -> FlowDebuggerController.auditLayout(resolveMinTouchTarget(intent))
+            "TOUCH_BOUNDS_ON" -> FlowDebuggerController.setTouchTargetOverlayEnabled(true, resolveMinTouchTarget(intent))
             "STATE_TOGGLE", "SCENARIO" -> handleStateMutation(intent)
             "DISPATCH_STEP" -> handleDispatchStep(intent)
+            "CLEAR_TOGGLES" -> FlowDebuggerController.clearScenarioState()
             else -> simpleActionCommands[command]?.invoke()
         }
     }
@@ -331,6 +333,7 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
         when (action) {
             "load", "set_delay" -> if (hasAnyStateMutationExtra(intent)) handleStateMutation(intent)
             "audit_layout" -> FlowDebuggerController.auditLayout(resolveMinTouchTarget(intent))
+            "touch_bounds_on" -> FlowDebuggerController.setTouchTargetOverlayEnabled(true, resolveMinTouchTarget(intent))
             "state_toggle", "state-toggle", "scenario" -> handleStateMutation(intent)
             "dispatch_step" -> handleDispatchStep(intent)
             "clear_toggles", "reset_toggles" -> FlowDebuggerController.clearScenarioState()
