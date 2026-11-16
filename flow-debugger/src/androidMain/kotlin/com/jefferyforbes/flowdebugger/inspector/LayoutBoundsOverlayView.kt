@@ -216,30 +216,34 @@ class LayoutBoundsOverlayView(
         nodes: List<LayoutAuditor.ComposeNodeSnapshot>,
         density: Float
     ) {
-        for (i in 0 until nodes.size - 1) {
-            val n1 = nodes[i]
-            val closestH = findClosestHorizontalComposeSibling(n1, nodes, i + 1, density)
-            val closestV = findClosestVerticalComposeSibling(n1, nodes, i + 1, density)
-            if (closestH != null) {
-                drawComposeNodeGap(canvas, n1, closestH, density)
-            }
-            if (closestV != null && closestV != closestH) {
-                drawComposeNodeGap(canvas, n1, closestV, density)
+        val siblingsByParent = nodes.filter { it.parentNodeId >= 0 }.groupBy { it.parentNodeId }
+        for ((_, siblings) in siblingsByParent) {
+            if (siblings.size < 2) continue
+            for (i in 0 until siblings.size - 1) {
+                val n1 = siblings[i]
+                val closestH = findClosestHorizontalComposeSibling(n1, siblings, i + 1, density)
+                val closestV = findClosestVerticalComposeSibling(n1, siblings, i + 1, density)
+                if (closestH != null) {
+                    drawComposeNodeGap(canvas, n1, closestH, density)
+                }
+                if (closestV != null && closestV != closestH) {
+                    drawComposeNodeGap(canvas, n1, closestV, density)
+                }
             }
         }
     }
 
     private fun findClosestHorizontalComposeSibling(
         n1: LayoutAuditor.ComposeNodeSnapshot,
-        nodes: List<LayoutAuditor.ComposeNodeSnapshot>,
+        siblings: List<LayoutAuditor.ComposeNodeSnapshot>,
         startIndex: Int,
         density: Float
     ): LayoutAuditor.ComposeNodeSnapshot? {
         var closest: LayoutAuditor.ComposeNodeSnapshot? = null
         var minGap = Float.MAX_VALUE
         val maxGap = 80f * density
-        for (j in startIndex until nodes.size) {
-            val n2 = nodes[j]
+        for (j in startIndex until siblings.size) {
+            val n2 = siblings[j]
             if (n2.parentNodeId != n1.parentNodeId) continue
             val hGap = n2.leftPx - (n1.leftPx + n1.widthPx)
             val overlapsY = hasOrthogonalOverlap(n1.topPx, n1.topPx + n1.heightPx, n2.topPx, n2.topPx + n2.heightPx)
@@ -253,15 +257,15 @@ class LayoutBoundsOverlayView(
 
     private fun findClosestVerticalComposeSibling(
         n1: LayoutAuditor.ComposeNodeSnapshot,
-        nodes: List<LayoutAuditor.ComposeNodeSnapshot>,
+        siblings: List<LayoutAuditor.ComposeNodeSnapshot>,
         startIndex: Int,
         density: Float
     ): LayoutAuditor.ComposeNodeSnapshot? {
         var closest: LayoutAuditor.ComposeNodeSnapshot? = null
         var minGap = Float.MAX_VALUE
         val maxGap = 80f * density
-        for (j in startIndex until nodes.size) {
-            val n2 = nodes[j]
+        for (j in startIndex until siblings.size) {
+            val n2 = siblings[j]
             if (n2.parentNodeId != n1.parentNodeId) continue
             val vGap = n2.topPx - (n1.topPx + n1.heightPx)
             val overlapsX = hasOrthogonalOverlap(n1.leftPx, n1.leftPx + n1.widthPx, n2.leftPx, n2.leftPx + n2.widthPx)
