@@ -594,10 +594,13 @@ class FlowDebuggerBroadcastReceiverTest {
         assertThat(statusJson).contains("\"activePreset\":")
         assertThat(statusJson).contains("\"delaySeconds\":")
         assertThat(statusJson).contains("\"isKeepScreenOn\":false")
+        assertThat(statusJson).contains("\"minTouchTargetDp\":48")
 
         FlowDebuggerController.open()
+        FlowDebuggerController.setMinTouchTargetDp(44)
         val engagedStatusJson = FlowDebuggerBroadcastReceiver.buildStatusJson()
         assertThat(engagedStatusJson).contains("\"isKeepScreenOn\":true")
+        assertThat(engagedStatusJson).contains("\"minTouchTargetDp\":44")
     }
 
     @Test
@@ -901,7 +904,31 @@ class FlowDebuggerBroadcastReceiverTest {
         assertThat(manifestXml).contains("com.jefferyforbes.flowdebugger.STATE_TOGGLE")
         assertThat(manifestXml).contains("com.jefferyforbes.flowdebugger.SCENARIO")
         assertThat(manifestXml).contains("com.jefferyforbes.flowdebugger.DISPATCH_STEP")
+        assertThat(manifestXml).contains("com.jefferyforbes.flowdebugger.CLEAR_TOGGLES")
         assertThat(manifestXml).doesNotContain("com.jefferyforbes.flowdebugger.APPLY_STATE")
+    }
+
+    @Test
+    fun `CLEAR_TOGGLES broadcast clears scenario toggles and extras`() {
+        unmockkAll()
+        FlowDebuggerController.resetForTesting()
+        FlowDebuggerController.updateScenarioState(
+            scenarioId = "checkout",
+            toggles = mapOf("vip" to true),
+            extras = mapOf("tier" to "gold")
+        )
+        val context = mockk<Context>()
+        val appInfo = ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+        every { context.applicationInfo } returns appInfo
+
+        val intent = mockk<Intent>()
+        every { intent.action } returns "com.jefferyforbes.flowdebugger.CLEAR_TOGGLES"
+
+        receiver.onReceive(context, intent)
+
+        assertThat(FlowDebuggerController.activeScenario.value).isNull()
+        assertThat(FlowDebuggerController.stateToggles.value).isEmpty()
+        assertThat(FlowDebuggerController.stateExtras.value).isEmpty()
     }
 
     @Test
