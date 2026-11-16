@@ -34,6 +34,7 @@ internal object AutonomousCrawlerEngine {
     private val VALID_NIGHT_MODES = setOf("yes", "no", "auto", "custom_schedule", "custom_bedtime")
     private const val MAX_STEPS_MULTIPLIER = 4
     private const val MAX_BACKTRACK_NO_OPS = 2
+    internal const val MAX_RECOVERY_ATTEMPTS = 3
     private const val DEFAULT_ELEMENT_SIZE_DP = 48
     private const val DEFAULT_SCREEN_WIDTH_DP = 412
     private const val DEFAULT_SCREEN_HEIGHT_DP = 892
@@ -228,8 +229,27 @@ internal object AutonomousCrawlerEngine {
         }
 
         val stepLimit = session.stepCount + (ctx.config.maxStates * MAX_STEPS_MULTIPLIER).coerceAtLeast(1)
+        var consecutiveRecoveryAttempts = 0
         while (session.stepCount < stepLimit && session.graph.totalStates() < ctx.config.maxStates) {
-            val snapshot = captureAuditSnapshot(ctx) ?: run { session.pendingTransition = null; break }
+            val activePkg = ctx.adbClient.resolveActivePackage()
+            val isExternal = activePkg != null && activePkg != ctx.pkg
+            val snapshot = if (!isExternal) captureAuditSnapshot(ctx) else null
+
+            if (isExternal || snapshot == null) {
+                if (consecutiveRecoveryAttempts < MAX_RECOVERY_ATTEMPTS) {
+                    consecutiveRecoveryAttempts++
+                    session.stepCount++
+                    session.pendingTransition = null
+                    ctx.adb.run(listOf("shell", "input", "keyevent", "4"))
+                    ctx.sleepFn(ctx.config.delayMs)
+                    continue
+                } else {
+                    session.pendingTransition = null
+                    break
+                }
+            }
+            consecutiveRecoveryAttempts = 0
+
             session.currentStateHash = resolveAndRecordCurrentState(ctx, session, snapshot)
             if (session.graph.totalStates() >= ctx.config.maxStates && (ctx.config.maxStates > 1 || session.stepCount > 0)) break
             if (!dispatchStepAction(ctx, session, snapshot)) break
@@ -455,6 +475,7 @@ internal object AutonomousCrawlerEngine {
 
     internal fun parseAuditSnapshotFromJson(rawJson: String): ParsedAuditSnapshot? {
         val root = parseJsonObjectOrNull(rawJson) ?: return null
+        if ("error" in root) return null
         val viewPool = extractViewBoundsPool(root)
         val rawDensity = (root["density"] as? JsonPrimitive)?.doubleOrNull?.toFloat() ?: 1.0f
         return ParsedAuditSnapshot(

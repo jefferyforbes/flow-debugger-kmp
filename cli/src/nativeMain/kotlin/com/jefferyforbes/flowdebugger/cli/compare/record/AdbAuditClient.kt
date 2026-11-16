@@ -244,9 +244,9 @@ internal class AdbAuditClient(
         return lines
     }
 
-    private fun extractLastValidJsonObject(lines: List<String>, requireAuditRoot: Boolean): String? {
+    internal fun extractLastValidJsonObject(lines: List<String>, requireAuditRoot: Boolean): String? {
         if (lines.isEmpty()) return null
-        val candidateStarts = lines.indices.filter { lines[it].startsWith("{") }
+        val candidateStarts = lines.indices.filter { lines[it].indexOf('{') >= 0 }
         for (startIdx in candidateStarts.reversed()) {
             val joined = joinLogcatLines(lines, startIdx)
             val balanced = extractFirstBalancedJsonObject(joined) ?: continue
@@ -273,10 +273,11 @@ internal class AdbAuditClient(
         return sb.toString()
     }
 
-    private fun extractFirstBalancedJsonObject(text: String): String? {
+    internal fun extractFirstBalancedJsonObject(text: String): String? {
         var inString = false
         var escaped = false
         var depth = 0
+        var startIdx = -1
         for (i in text.indices) {
             val c = text[i]
             if (inString) {
@@ -287,11 +288,15 @@ internal class AdbAuditClient(
             }
             when (c) {
                 '"' -> inString = true
-                '{' -> depth++
+                '{' -> {
+                    if (depth == 0) startIdx = i
+                    depth++
+                }
                 '}' -> {
-                    depth--
-                    if (depth == 0) return text.substring(0, i + 1).trim()
-                    if (depth < 0) return null
+                    if (depth > 0) {
+                        depth--
+                        if (depth == 0 && startIdx != -1) return text.substring(startIdx, i + 1).trim()
+                    }
                 }
             }
         }

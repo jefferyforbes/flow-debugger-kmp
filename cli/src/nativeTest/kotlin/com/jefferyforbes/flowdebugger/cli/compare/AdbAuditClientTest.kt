@@ -383,4 +383,61 @@ class AdbAuditClientTest {
         assertEquals(0, fakeAdb.count("ADB_INPUT_B64"))
         assertTrue(warnings.single().contains("active IME"))
     }
+
+    @Test
+    fun `extractFirstBalancedJsonObject handles leading whitespace logcat tags and nested braces`() {
+        val fakeAdb = FakeAdbRunner()
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+
+        // Leading whitespace
+        val whitespaceInput = "   {\"activity\": \"Main\"}"
+        assertEquals("{\"activity\": \"Main\"}", client.extractFirstBalancedJsonObject(whitespaceInput))
+
+        // Logcat prefix and trailing text
+        val prefixedInput = "11-16 12:00:00.000 1234 1234 I FLOW_AUDIT: {\"activity\": \"Home\", \"count\": 2} [end]"
+        assertEquals("{\"activity\": \"Home\", \"count\": 2}", client.extractFirstBalancedJsonObject(prefixedInput))
+
+        // Nested objects with braces inside strings
+        val complexInput = "[TAG] {\"title\": \"A {test}\", \"nested\": {\"valid\": true}} trailing"
+        assertEquals("{\"title\": \"A {test}\", \"nested\": {\"valid\": true}}", client.extractFirstBalancedJsonObject(complexInput))
+
+        // Stray closing brace before opening brace
+        val strayInput = "some prefix } before {\"activity\": \"Detail\"}"
+        assertEquals("{\"activity\": \"Detail\"}", client.extractFirstBalancedJsonObject(strayInput))
+
+        // No valid JSON or unclosed brace
+        assertNull(client.extractFirstBalancedJsonObject("plain logcat line without json"))
+        assertNull(client.extractFirstBalancedJsonObject("{\"unclosed\": true"))
+        assertNull(client.extractFirstBalancedJsonObject("} stray only"))
+    }
+
+    @Test
+    fun `extractLastValidJsonObject tolerates leading whitespace and logcat prefixes across multiple lines`() {
+        val fakeAdb = FakeAdbRunner()
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+
+        val logcatLines = listOf(
+            "11-16 10:00:00.000 100 100 I FLOW: {\"activity\": \"FirstActivity\"}",
+            "random unformatted logcat line",
+            "11-16 10:00:01.000 100 100 I FLOW: {\"activity\": \"SecondActivity\", \"touch_target_violations_count\": 0}"
+        )
+
+        val extracted = client.extractLastValidJsonObject(logcatLines, requireAuditRoot = true)
+        assertEquals("{\"activity\": \"SecondActivity\", \"touch_target_violations_count\": 0}", extracted)
+
+        // Multiline chunk with indentation
+        val multiline = listOf(
+            "   {\"activity\": \"IndentedActivity\",",
+            "    \"touch_target_violations_count\": 1}"
+        )
+        val extractedMultiline = client.extractLastValidJsonObject(multiline, requireAuditRoot = true)
+        assertNotNull(extractedMultiline)
+        assertTrue(extractedMultiline.contains("IndentedActivity"))
+        assertTrue(extractedMultiline.startsWith("{"))
+
+        // Non-audit root filtering
+        val nonAuditLines = listOf("[TAG] {\"unknown_key\": 42}")
+        assertNull(client.extractLastValidJsonObject(nonAuditLines, requireAuditRoot = true))
+        assertEquals("{\"unknown_key\": 42}", client.extractLastValidJsonObject(nonAuditLines, requireAuditRoot = false))
+    }
 }
