@@ -60,7 +60,8 @@ object LayoutAuditor {
         val touchWidthPx: Float,
         val touchHeightPx: Float,
         val isInteractive: Boolean,
-        val isEditable: Boolean = false
+        val isEditable: Boolean = false,
+        val actions: List<String> = emptyList()
     )
 
     internal fun isInteractiveView(view: View): Boolean {
@@ -297,7 +298,8 @@ object LayoutAuditor {
                 widthDp = touchBoundsDp.width,
                 heightDp = touchBoundsDp.height,
                 boundsDp = touchBoundsDp,
-                isEditable = composeNode.isEditable
+                isEditable = composeNode.isEditable,
+                actions = composeNode.actions
             ),
             context = context
         )
@@ -405,7 +407,8 @@ object LayoutAuditor {
         val widthDp: Int,
         val heightDp: Int,
         val boundsDp: ComponentBounds? = null,
-        val isEditable: Boolean = false
+        val isEditable: Boolean = false,
+        val actions: List<String> = emptyList()
     )
 
     private fun recordInteractiveElement(
@@ -435,7 +438,8 @@ object LayoutAuditor {
                 deficitDp = deficit,
                 suggestedRemediation = remediation,
                 boundsDp = candidate.boundsDp,
-                isEditable = candidate.isEditable
+                isEditable = candidate.isEditable,
+                actions = candidate.actions
             )
         )
         return !passes
@@ -593,6 +597,7 @@ object LayoutAuditor {
         val resolvedId = resolveComposeNodeId(node, semanticsProps, nodeIdNum, isInteractive) ?: return null
         val touchRect = resolveComposeTouchPx(explicitTouch, visualRect) ?: return null
         val baseVisual = visualRect ?: ComposeRectPx(touchRect.left, touchRect.top, 0f, 0f)
+        val interactiveActions = semanticsProps.keys.filter { it in INTERACTIVE_SEMANTICS_KEYS }
         return ComposeNodeSnapshot(
             id = resolvedId,
             className = formatComposeRoleClassName(semanticsProps["Role"]),
@@ -606,7 +611,8 @@ object LayoutAuditor {
             touchWidthPx = touchRect.width,
             touchHeightPx = touchRect.height,
             isInteractive = isInteractive,
-            isEditable = isEditable
+            isEditable = isEditable,
+            actions = interactiveActions
         )
     }
 
