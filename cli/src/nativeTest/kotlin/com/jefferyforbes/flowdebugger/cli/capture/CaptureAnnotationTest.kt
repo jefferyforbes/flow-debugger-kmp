@@ -13,6 +13,10 @@ import kotlin.test.assertTrue
 
 class CaptureAnnotationTest {
 
+    companion object {
+        private const val EXPECTED_BADGE_TEXT = "PASS 48DP"
+    }
+
     @AfterTest
     fun tearDown() {
         ToolLocator.drawtextOverride = null
@@ -81,7 +85,7 @@ class CaptureAnnotationTest {
               "step_tag": "STEP 1",
               "screen_name": "Basket Summary",
               "screen_sub": "Masterbrand Token Refresh",
-              "badge_text": "PASS 48DP",
+              "badge_text": "$EXPECTED_BADGE_TEXT",
               "highlights": [
                 {"box": [40, 120, 500, 220], "label": "Header Bar", "color": "#38BDF8", "chip_pos": "bottom"},
                 {"target": "btn_checkout", "label": "Checkout Button", "color": "#00A859"}
@@ -98,7 +102,7 @@ class CaptureAnnotationTest {
         assertEquals("STEP 1", spec.banner?.tag)
         assertEquals("Basket Summary", spec.banner?.title)
         assertEquals("Masterbrand Token Refresh", spec.banner?.subtitle)
-        assertEquals("PASS 48DP", spec.banner?.badge)
+        assertEquals(EXPECTED_BADGE_TEXT, spec.banner?.badge)
         assertEquals(2, spec.highlights.size)
         assertEquals(listOf(40, 120, 500, 220), spec.highlights[0].box)
         assertEquals("btn_checkout", spec.highlights[1].target)

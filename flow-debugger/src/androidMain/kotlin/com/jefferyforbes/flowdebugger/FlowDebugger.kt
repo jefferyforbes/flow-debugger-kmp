@@ -11,6 +11,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Core entry point for initializing Flow Debugger in Android applications.
@@ -110,8 +111,13 @@ object FlowDebugger {
 
     private suspend fun loadInitialManifestAsync(application: Application, defaultManifestJson: String?) {
         val rawJson = readDefaultOrBundledManifest(application, defaultManifestJson) ?: return
-        if (FlowDebuggerController.hasExplicitHotReload) return
-        val parsed = FlowDebuggerController.parseAndValidateManifest(rawJson) ?: return
+        
+        val parsed = FlowDebuggerController.mutex.withLock {
+            if (FlowDebuggerController.hasExplicitHotReload) return@withLock null
+            
+            FlowDebuggerController.parseAndValidateManifest(rawJson)
+        } ?: return
+        
         withContext(mainDispatcher) {
             if (!FlowDebuggerController.hasExplicitHotReload) {
                 FlowDebuggerController.applyManifest(parsed)
