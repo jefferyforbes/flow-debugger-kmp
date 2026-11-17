@@ -77,3 +77,7 @@ val installAuditLayoutBinary = tasks.register("installAuditLayoutBinary") {
 tasks.named("assemble") {
     dependsOn(installFlowDebuggerBinary, installAuditLayoutBinary)
 }
+
+tasks.register("macosArm64Test") {
+    dependsOn("hostTest")
+}

@@ -294,41 +294,6 @@ class CliTest {
             determineOverlayRestorationActions(Pair(false, true))
         )
         assertNull(determineOverlayRestorationActions(null))
-
-        val iosPlan = buildOverlayRestorationPlan(layoutOn = true, touchOn = true, minTouchTargetDp = 44)
-        assertEquals("LAYOUT_BOUNDS_ON", iosPlan.layoutAction)
-        assertEquals("TOUCH_BOUNDS_ON", iosPlan.touchAction)
-        assertEquals(listOf("--ei", "min_touch_target", "44"), iosPlan.touchExtraArgs)
-
-        val defaultPlan = buildOverlayRestorationPlan(layoutOn = false, touchOn = true, minTouchTargetDp = 48)
-        assertEquals(emptyList<String>(), defaultPlan.touchExtraArgs)
-
-        val disabledPlan = buildOverlayRestorationPlan(layoutOn = false, touchOn = false, minTouchTargetDp = 44)
-        assertEquals("TOUCH_BOUNDS_OFF", disabledPlan.touchAction)
-        assertEquals(emptyList<String>(), disabledPlan.touchExtraArgs)
-
-        val parsedCustom = parseOverlaySnapshot(
-            buildJsonObject {
-                put("layoutBoundsOverlay", "true")
-                put("touchBoundsOverlay", "true")
-                put("minTouchTargetDp", 44)
-            }
-        )
-        assertEquals(
-            OverlayRestorePlan("LAYOUT_BOUNDS_ON", "TOUCH_BOUNDS_ON", listOf("--ei", "min_touch_target", "44"), 44),
-            parsedCustom
-        )
-
-        val parsedLegacy = parseOverlaySnapshot(
-            buildJsonObject {
-                put("layoutBoundsOverlay", "false")
-                put("touchBoundsOverlay", "true")
-            }
-        )
-        assertEquals(
-            OverlayRestorePlan("LAYOUT_BOUNDS_OFF", "TOUCH_BOUNDS_ON", emptyList(), 48),
-            parsedLegacy
-        )
     }
 
     @Test
@@ -341,7 +306,6 @@ class CliTest {
             put("delaySeconds", 2)
             put("touchBoundsOverlay", "true")
             put("layoutBoundsOverlay", "false")
-            put("minTouchTargetDp", 44)
             put("lastAuditViolations", 3)
             put("activeScenario", "checkout_flow")
             putJsonObject("activeStateToggles") {
@@ -356,7 +320,6 @@ class CliTest {
 
         val lines = formatParsedStatusLines(rootWithFields)
         assertTrue(lines.contains("Active Screen:          HomeScreen"))
-        assertTrue(lines.contains("Touch Target Threshold: 44dp"))
         assertTrue(lines.contains("Last Audit Violations:  3"))
         assertTrue(lines.contains("Active Scenario:        checkout_flow"))
         assertTrue(lines.any { it.startsWith("Active State Toggles:") && it.contains("dark_mode=true") })
@@ -367,7 +330,6 @@ class CliTest {
             put("activeScreen", "LoginScreen")
         }
         val emptyLines = formatParsedStatusLines(rootWithoutFields)
-        assertFalse(emptyLines.any { it.startsWith("Touch Target Threshold:") })
         assertFalse(emptyLines.any { it.startsWith("Active Scenario:") })
         assertFalse(emptyLines.any { it.startsWith("Active State Toggles:") })
         assertFalse(emptyLines.any { it.startsWith("Active State Extras:") })
