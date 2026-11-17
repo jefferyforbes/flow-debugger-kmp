@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlin.concurrent.Volatile
@@ -33,6 +34,8 @@ import kotlin.coroutines.EmptyCoroutineContext
  * visual inspection overlays, and layout audit results across platforms.
  */
 object FlowDebuggerController {
+
+    internal val mutex = Mutex()
 
     private val json = Json {
         ignoreUnknownKeys = true
