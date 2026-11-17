@@ -66,7 +66,7 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
             "PAUSE" to { FlowDebuggerController.pause() },
             "STOP" to { FlowDebuggerController.stop() },
             "TOGGLE_TOUCH_BOUNDS" to { FlowDebuggerController.toggleTouchTargetOverlay() },
-            "TOUCH_BOUNDS_ON" to { FlowDebuggerController.setTouchTargetOverlayEnabled(true) },
+            "TOUCH_BOUNDS_ON" to { FlowDebuggerController.setTouchTargetOverlayEnabled(true, 48) },
             "TOUCH_BOUNDS_OFF" to { FlowDebuggerController.setTouchTargetOverlayEnabled(false) },
             "TOGGLE_LAYOUT_BOUNDS" to { FlowDebuggerController.toggleLayoutBounds() },
             "LAYOUT_BOUNDS_ON" to { FlowDebuggerController.setLayoutBoundsEnabled(true) },
