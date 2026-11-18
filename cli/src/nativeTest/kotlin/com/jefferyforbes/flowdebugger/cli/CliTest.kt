@@ -99,8 +99,41 @@ class CliTest {
 
     @Test
     fun testBuildStateToggleBroadcastArgs() {
-        val passThrough = FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("key", "val"))
-        assertEquals(listOf("--es", "key", "val"), passThrough)
+        val positionalBool = FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("dark_mode", "true"))
+        assertEquals(
+            listOf("--es", "toggle_key", "dark_mode", "--ez", "toggle_value", "true"),
+            positionalBool
+        )
+
+        val keyValueBool = FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("dark_mode=false"))
+        assertEquals(
+            listOf("--es", "toggle_key", "dark_mode", "--ez", "toggle_value", "false"),
+            keyValueBool
+        )
+
+        val positionalExtra = FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("user_tier", "gold"))
+        assertEquals(
+            listOf("--es", "state_key", "user_tier", "--es", "state_value", "gold"),
+            positionalExtra
+        )
+
+        val withReset = FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("dark_mode", "true", "--reset"))
+        assertEquals(
+            listOf("--es", "toggle_key", "dark_mode", "--ez", "toggle_value", "true", "--ez", "reset_existing", "true"),
+            withReset
+        )
+
+        val namedFlags = FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("--key", "vip_user", "--value", "true"))
+        assertEquals(
+            listOf("--es", "toggle_key", "vip_user", "--ez", "toggle_value", "true"),
+            namedFlags
+        )
+
+        val defaultTrue = FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("experimental_ui"))
+        assertEquals(
+            listOf("--es", "toggle_key", "experimental_ui", "--ez", "toggle_value", "true"),
+            defaultTrue
+        )
 
         val rawPassthrough = FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("--es", "custom_key", "val"))
         assertEquals(listOf("--es", "custom_key", "val"), rawPassthrough)
