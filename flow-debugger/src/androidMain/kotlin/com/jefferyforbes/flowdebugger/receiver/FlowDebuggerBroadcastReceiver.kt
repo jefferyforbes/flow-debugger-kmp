@@ -149,7 +149,8 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
             val isKeepScreenOn: Boolean = false,
             val activeScenario: String? = null,
             val activeStateToggles: Map<String, Boolean> = emptyMap(),
-            val activeStateExtras: Map<String, String> = emptyMap()
+            val activeStateExtras: Map<String, String> = emptyMap(),
+            val minTouchTargetDp: Int = 48
         )
 
         internal fun buildStatusJson(): String {
@@ -173,7 +174,8 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
                 isKeepScreenOn = FlowDebuggerController.isEngaged.value,
                 activeScenario = FlowDebuggerController.activeScenario.value,
                 activeStateToggles = FlowDebuggerController.stateToggles.value,
-                activeStateExtras = FlowDebuggerController.stateExtras.value
+                activeStateExtras = FlowDebuggerController.stateExtras.value,
+                minTouchTargetDp = FlowDebuggerController.minTouchTargetDp.value
             )
             return statusJsonEncoder.encodeToString(StatusPayload.serializer(), payload)
         }

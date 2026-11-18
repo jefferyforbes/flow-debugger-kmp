@@ -26,6 +26,7 @@
                 <action android:name="com.jefferyforbes.flowdebugger.STATE_TOGGLE" />
                 <action android:name="com.jefferyforbes.flowdebugger.SCENARIO" />
                 <action android:name="com.jefferyforbes.flowdebugger.DISPATCH_STEP" />
+                <action android:name="com.jefferyforbes.flowdebugger.CLEAR_TOGGLES" />
             </intent-filter>
         </receiver>
     </application>

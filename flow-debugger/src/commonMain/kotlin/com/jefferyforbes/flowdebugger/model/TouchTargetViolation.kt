@@ -17,5 +17,6 @@ data class TouchTargetViolation(
     @SerialName("deficit_dp") val deficitDp: DeficitDp? = null,
     @SerialName("suggested_remediation") val suggestedRemediation: String? = null,
     @SerialName("bounds_dp") val boundsDp: ComponentBounds? = null,
-    @SerialName("is_editable") val isEditable: Boolean = false
+    @SerialName("is_editable") val isEditable: Boolean = false,
+    @SerialName("actions") val actions: List<String> = emptyList()
 )
