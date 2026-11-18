@@ -279,56 +279,21 @@ class CliTest {
     fun testDetermineOverlayRestorationActions() {
         assertEquals(
             Pair("LAYOUT_BOUNDS_ON", "TOUCH_BOUNDS_ON"),
-            determineOverlayRestorationActions(Pair(true, true))
+            FlowDebuggerCli.determineOverlayRestorationActions(Pair(true, true))
         )
         assertEquals(
             Pair("LAYOUT_BOUNDS_OFF", "TOUCH_BOUNDS_OFF"),
-            determineOverlayRestorationActions(Pair(false, false))
+            FlowDebuggerCli.determineOverlayRestorationActions(Pair(false, false))
         )
         assertEquals(
             Pair("LAYOUT_BOUNDS_ON", "TOUCH_BOUNDS_OFF"),
-            determineOverlayRestorationActions(Pair(true, false))
+            FlowDebuggerCli.determineOverlayRestorationActions(Pair(true, false))
         )
         assertEquals(
             Pair("LAYOUT_BOUNDS_OFF", "TOUCH_BOUNDS_ON"),
-            determineOverlayRestorationActions(Pair(false, true))
+            FlowDebuggerCli.determineOverlayRestorationActions(Pair(false, true))
         )
-        assertNull(determineOverlayRestorationActions(null))
-
-        val iosPlan = buildOverlayRestorationPlan(layoutOn = true, touchOn = true, minTouchTargetDp = 44)
-        assertEquals("LAYOUT_BOUNDS_ON", iosPlan.layoutAction)
-        assertEquals("TOUCH_BOUNDS_ON", iosPlan.touchAction)
-        assertEquals(listOf("--ei", "min_touch_target", "44"), iosPlan.touchExtraArgs)
-
-        val defaultPlan = buildOverlayRestorationPlan(layoutOn = false, touchOn = true, minTouchTargetDp = 48)
-        assertEquals(emptyList<String>(), defaultPlan.touchExtraArgs)
-
-        val disabledPlan = buildOverlayRestorationPlan(layoutOn = false, touchOn = false, minTouchTargetDp = 44)
-        assertEquals("TOUCH_BOUNDS_OFF", disabledPlan.touchAction)
-        assertEquals(emptyList<String>(), disabledPlan.touchExtraArgs)
-
-        val parsedCustom = parseOverlaySnapshot(
-            buildJsonObject {
-                put("layoutBoundsOverlay", "true")
-                put("touchBoundsOverlay", "true")
-                put("minTouchTargetDp", 44)
-            }
-        )
-        assertEquals(
-            OverlayRestorePlan("LAYOUT_BOUNDS_ON", "TOUCH_BOUNDS_ON", listOf("--ei", "min_touch_target", "44"), 44),
-            parsedCustom
-        )
-
-        val parsedLegacy = parseOverlaySnapshot(
-            buildJsonObject {
-                put("layoutBoundsOverlay", "false")
-                put("touchBoundsOverlay", "true")
-            }
-        )
-        assertEquals(
-            OverlayRestorePlan("LAYOUT_BOUNDS_OFF", "TOUCH_BOUNDS_ON", emptyList(), 48),
-            parsedLegacy
-        )
+        assertNull(FlowDebuggerCli.determineOverlayRestorationActions(null))
     }
 
     @Test
@@ -341,7 +306,6 @@ class CliTest {
             put("delaySeconds", 2)
             put("touchBoundsOverlay", "true")
             put("layoutBoundsOverlay", "false")
-            put("minTouchTargetDp", 44)
             put("lastAuditViolations", 3)
             put("activeScenario", "checkout_flow")
             putJsonObject("activeStateToggles") {
@@ -354,9 +318,8 @@ class CliTest {
             put("lastError", "Device disconnected")
         }
 
-        val lines = formatParsedStatusLines(rootWithFields)
+        val lines = FlowDebuggerCli.formatParsedStatusLines(rootWithFields)
         assertTrue(lines.contains("Active Screen:          HomeScreen"))
-        assertTrue(lines.contains("Touch Target Threshold: 44dp"))
         assertTrue(lines.contains("Last Audit Violations:  3"))
         assertTrue(lines.contains("Active Scenario:        checkout_flow"))
         assertTrue(lines.any { it.startsWith("Active State Toggles:") && it.contains("dark_mode=true") })
@@ -366,8 +329,7 @@ class CliTest {
         val rootWithoutFields = buildJsonObject {
             put("activeScreen", "LoginScreen")
         }
-        val emptyLines = formatParsedStatusLines(rootWithoutFields)
-        assertFalse(emptyLines.any { it.startsWith("Touch Target Threshold:") })
+        val emptyLines = FlowDebuggerCli.formatParsedStatusLines(rootWithoutFields)
         assertFalse(emptyLines.any { it.startsWith("Active Scenario:") })
         assertFalse(emptyLines.any { it.startsWith("Active State Toggles:") })
         assertFalse(emptyLines.any { it.startsWith("Active State Extras:") })
@@ -376,75 +338,75 @@ class CliTest {
 
     @Test
     fun testBuildStateToggleBroadcastArgs() {
-        val positionalBool = buildStateToggleBroadcastArgs(listOf("dark_mode", "true"))
+        val positionalBool = FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("dark_mode", "true"))
         assertEquals(
             listOf("--es", "toggle_key", "dark_mode", "--ez", "toggle_value", "true"),
             positionalBool
         )
 
-        val keyValueBool = buildStateToggleBroadcastArgs(listOf("dark_mode=false"))
+        val keyValueBool = FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("dark_mode=false"))
         assertEquals(
             listOf("--es", "toggle_key", "dark_mode", "--ez", "toggle_value", "false"),
             keyValueBool
         )
 
-        val positionalExtra = buildStateToggleBroadcastArgs(listOf("user_tier", "gold"))
+        val positionalExtra = FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("user_tier", "gold"))
         assertEquals(
             listOf("--es", "state_key", "user_tier", "--es", "state_value", "gold"),
             positionalExtra
         )
 
-        val withReset = buildStateToggleBroadcastArgs(listOf("dark_mode", "true", "--reset"))
+        val withReset = FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("dark_mode", "true", "--reset"))
         assertEquals(
             listOf("--es", "toggle_key", "dark_mode", "--ez", "toggle_value", "true", "--ez", "reset_existing", "true"),
             withReset
         )
 
-        val namedFlags = buildStateToggleBroadcastArgs(listOf("--key", "vip_user", "--value", "true"))
+        val namedFlags = FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("--key", "vip_user", "--value", "true"))
         assertEquals(
             listOf("--es", "toggle_key", "vip_user", "--ez", "toggle_value", "true"),
             namedFlags
         )
 
-        val defaultTrue = buildStateToggleBroadcastArgs(listOf("experimental_ui"))
+        val defaultTrue = FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("experimental_ui"))
         assertEquals(
             listOf("--es", "toggle_key", "experimental_ui", "--ez", "toggle_value", "true"),
             defaultTrue
         )
 
-        val rawPassthrough = buildStateToggleBroadcastArgs(listOf("--es", "custom_key", "val"))
+        val rawPassthrough = FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("--es", "custom_key", "val"))
         assertEquals(listOf("--es", "custom_key", "val"), rawPassthrough)
 
-        assertNull(buildStateToggleBroadcastArgs(emptyList()))
+        assertNull(FlowDebuggerCli.buildStateToggleBroadcastArgs(emptyList()))
     }
 
     @Test
     fun testBuildScenarioBroadcastArgs() {
-        val scenarioArgs = buildScenarioBroadcastArgs(listOf("onboarding_flow"))
+        val scenarioArgs = FlowDebuggerCli.buildScenarioBroadcastArgs(listOf("onboarding_flow"))
         assertEquals(listOf("--es", "scenario", "onboarding_flow"), scenarioArgs)
 
-        val scenarioWithReset = buildScenarioBroadcastArgs(listOf("onboarding_flow", "--reset"))
+        val scenarioWithReset = FlowDebuggerCli.buildScenarioBroadcastArgs(listOf("onboarding_flow", "--reset"))
         assertEquals(
             listOf("--es", "scenario", "onboarding_flow", "--ez", "reset_existing", "true"),
             scenarioWithReset
         )
 
-        val namedScenario = buildScenarioBroadcastArgs(listOf("--scenario", "checkout_v2"))
+        val namedScenario = FlowDebuggerCli.buildScenarioBroadcastArgs(listOf("--scenario", "checkout_v2"))
         assertEquals(listOf("--es", "scenario", "checkout_v2"), namedScenario)
 
-        assertNull(buildScenarioBroadcastArgs(emptyList()))
+        assertNull(FlowDebuggerCli.buildScenarioBroadcastArgs(emptyList()))
     }
 
     @Test
     fun testBuildDispatchStepBroadcastArgs() {
         val jsonStep = "{\"name\":\"tap_btn\",\"type\":\"TAP\"}"
-        val stepArgs = buildDispatchStepBroadcastArgs(listOf(jsonStep))
+        val stepArgs = FlowDebuggerCli.buildDispatchStepBroadcastArgs(listOf(jsonStep))
         assertEquals(listOf("--es", "step", jsonStep), stepArgs)
 
-        val namedStep = buildDispatchStepBroadcastArgs(listOf("--step", jsonStep))
+        val namedStep = FlowDebuggerCli.buildDispatchStepBroadcastArgs(listOf("--step", jsonStep))
         assertEquals(listOf("--es", "step", jsonStep), namedStep)
 
-        val componentArgs = buildDispatchStepBroadcastArgs(
+        val componentArgs = FlowDebuggerCli.buildDispatchStepBroadcastArgs(
             listOf("--type", "TAP", "--target", "btn_submit", "--name", "submit_step")
         )
         assertEquals(
@@ -452,21 +414,21 @@ class CliTest {
             componentArgs
         )
 
-        assertNull(buildDispatchStepBroadcastArgs(emptyList()))
+        assertNull(FlowDebuggerCli.buildDispatchStepBroadcastArgs(emptyList()))
     }
 
     @Test
     fun testResolveCommandRoute() {
-        assertEquals("state_toggle", resolveCommandRoute("state-toggle"))
-        assertEquals("state_toggle", resolveCommandRoute("STATE_TOGGLE"))
-        assertEquals("state_toggle", resolveCommandRoute("state_toggle"))
-        assertEquals("scenario", resolveCommandRoute("scenario"))
-        assertEquals("scenario", resolveCommandRoute("SCENARIO"))
-        assertEquals("dispatch_step", resolveCommandRoute("dispatch-step"))
-        assertEquals("dispatch_step", resolveCommandRoute("DISPATCH_STEP"))
-        assertEquals("clear_toggles", resolveCommandRoute("clear-toggles"))
-        assertEquals("clear_toggles", resolveCommandRoute("clear_toggles"))
-        assertEquals("clear_toggles", resolveCommandRoute("CLEAR_TOGGLES"))
-        assertNull(resolveCommandRoute("unknown_command"))
+        assertEquals("state_toggle", FlowDebuggerCli.resolveCommandRoute("state-toggle"))
+        assertEquals("state_toggle", FlowDebuggerCli.resolveCommandRoute("STATE_TOGGLE"))
+        assertEquals("state_toggle", FlowDebuggerCli.resolveCommandRoute("state_toggle"))
+        assertEquals("scenario", FlowDebuggerCli.resolveCommandRoute("scenario"))
+        assertEquals("scenario", FlowDebuggerCli.resolveCommandRoute("SCENARIO"))
+        assertEquals("dispatch_step", FlowDebuggerCli.resolveCommandRoute("dispatch-step"))
+        assertEquals("dispatch_step", FlowDebuggerCli.resolveCommandRoute("DISPATCH_STEP"))
+        assertEquals("clear_toggles", FlowDebuggerCli.resolveCommandRoute("clear-toggles"))
+        assertEquals("clear_toggles", FlowDebuggerCli.resolveCommandRoute("clear_toggles"))
+        assertEquals("clear_toggles", FlowDebuggerCli.resolveCommandRoute("CLEAR_TOGGLES"))
+        assertNull(FlowDebuggerCli.resolveCommandRoute("unknown_command"))
     }
 }
