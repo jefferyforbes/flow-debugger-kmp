@@ -1004,6 +1004,197 @@ class LayoutAuditorTest {
     }
 
     @Test
+    fun `LayoutBoundsOverlayView draws sibling spacing exclusively between true siblings sharing parentNodeId`() {
+        // Group A (parentNodeId = 10): two siblings with horizontal gap = 20px at y=[20, 60]
+        val childA1 = mockSemanticsNode(11, 10f, 20f, 50f, 60f, props = mapOf("TestTag" to "a1"))
+        val childA2 = mockSemanticsNode(12, 70f, 20f, 110f, 60f, props = mapOf("TestTag" to "a2"))
+        val groupA = mockSemanticsNode(10, 10f, 20f, 110f, 60f, props = emptyMap(), children = listOf(childA1, childA2))
+
+        // Group B (parentNodeId = 20): two siblings with horizontal gap = 20px at y=[100, 140]
+        val childB1 = mockSemanticsNode(21, 10f, 100f, 50f, 140f, props = mapOf("TestTag" to "b1"))
+        val childB2 = mockSemanticsNode(22, 70f, 100f, 110f, 140f, props = mapOf("TestTag" to "b2"))
+        val groupB = mockSemanticsNode(20, 10f, 100f, 110f, 140f, props = emptyMap(), children = listOf(childB1, childB2))
+
+        // Root semantics node (id = 0) holds groupA and groupB
+        val rootNode = mockSemanticsNode(0, 0f, 0f, 500f, 500f, props = emptyMap(), children = listOf(groupA, groupB))
+
+        val (_, canvas) = createBoundsOverlayWithComposeRoot(rootNode)
+
+        // Horizontal spacing lines within Group A (at midY = 40f) and Group B (at midY = 120f) ARE drawn
+        verify(atLeast = 1) { canvas.drawLine(50f, 40f, 70f, 40f, any<Paint>()) }
+        verify(atLeast = 1) { canvas.drawLine(50f, 120f, 70f, 120f, any<Paint>()) }
+        verify(atLeast = 2) { canvas.drawText("20dp", any(), any(), any<Paint>()) }
+
+        // Cross-parent vertical spacing lines between Group A and Group B (y: 60f to 100f, verticalGap = 40px) MUST NOT be drawn
+        verify(exactly = 0) { canvas.drawLine(30f, 60f, 30f, 100f, any<Paint>()) }
+        verify(exactly = 0) { canvas.drawLine(90f, 60f, 90f, 100f, any<Paint>()) }
+        verify(exactly = 0) { canvas.drawText("40dp", any(), any(), any<Paint>()) }
+    }
+
+    @Test
+    fun `LayoutBoundsOverlayView does not draw sibling spacing between parent and child nodes`() {
+        // Child node (parentNodeId = 10) positioned vertically adjacent to its parent
+        val childNode = mockSemanticsNode(11, 10f, 90f, 100f, 130f, props = mapOf("TestTag" to "child_item"))
+        // Parent node (id = 10, parentNodeId = 1) containing childNode
+        val parentNode = mockSemanticsNode(10, 10f, 20f, 100f, 80f, props = mapOf("TestTag" to "parent_card"), children = listOf(childNode))
+        val rootNode = mockSemanticsNode(1, 0f, 0f, 500f, 500f, props = emptyMap(), children = listOf(parentNode))
+
+        val (_, canvas) = createBoundsOverlayWithComposeRoot(rootNode)
+
+        // Mid-X is (10+100)/2 = 55f, vertical gap is 90f - 80f = 10px. Spacing line MUST NOT be drawn between parent and child
+        verify(exactly = 0) { canvas.drawLine(55f, 80f, 55f, 90f, any<Paint>()) }
+        verify(exactly = 0) { canvas.drawLine(any(), any(), any(), any(), any<Paint>()) }
+        verify(exactly = 0) { canvas.drawText("10dp", any(), any(), any<Paint>()) }
+    }
+
+    @Test
+    fun `LayoutBoundsOverlayView ignores unparented nodes with negative parentNodeId`() {
+        // Two adjacent nodes placed within a root whose id is -1 (yielding parentNodeId = -1 for direct children)
+        val node1 = mockSemanticsNode(101, 10f, 20f, 50f, 60f, props = mapOf("TestTag" to "unparented1"))
+        val node2 = mockSemanticsNode(102, 70f, 20f, 110f, 60f, props = mapOf("TestTag" to "unparented2"))
+        val rootNode = mockSemanticsNode(-1, 0f, 0f, 500f, 500f, props = emptyMap(), children = listOf(node1, node2))
+
+        val (_, canvas) = createBoundsOverlayWithComposeRoot(rootNode)
+
+        // Horizontal gap is 20px, but parentNodeId is -1 (< 0), so no spacing lines or badges should be drawn
+        verify(exactly = 0) { canvas.drawLine(any(), any(), any(), any(), any<Paint>()) }
+        verify(exactly = 0) { canvas.drawText("20dp", any(), any(), any<Paint>()) }
+    }
+
+    @Test
+    fun `LayoutBoundsOverlayView does not draw sibling spacing across separate ComposeView hosts even with colliding parentNodeIds`() {
+        // Host 1: direct child of root1 (id = 0) -> parentNodeId = 0
+        val nodeInHost1 = mockSemanticsNode(11, 10f, 20f, 50f, 60f, props = mapOf("TestTag" to "host1_node"))
+        val root1 = mockSemanticsNode(0, 0f, 0f, 500f, 500f, props = emptyMap(), children = listOf(nodeInHost1))
+
+        // Host 2: direct child of root2 (id = 0) -> colliding parentNodeId = 0, placed adjacent with 20px vertical gap
+        val nodeInHost2 = mockSemanticsNode(21, 10f, 80f, 50f, 120f, props = mapOf("TestTag" to "host2_node"))
+        val root2 = mockSemanticsNode(0, 0f, 0f, 500f, 500f, props = emptyMap(), children = listOf(nodeInHost2))
+
+        val (_, canvas) = createBoundsOverlayWithComposeRoots(listOf(root1, root2))
+
+        // Despite identical parentNodeId = 0, 20px gap, and orthogonal X overlap, nodes belong to separate ComposeView hosts
+        verify(exactly = 0) { canvas.drawLine(any(), any(), any(), any(), any<Paint>()) }
+        verify(exactly = 0) { canvas.drawText("20dp", any(), any(), any<Paint>()) }
+    }
+
+    @Test
+    fun `LayoutBoundsOverlayView draws sibling spacing regardless of RTL or zIndex semantics traversal order`() {
+        // Horizontal siblings listed right-to-left (x=[70..110] before x=[10..50]) with 20px gap at midY = 40f
+        val rightSibling = mockSemanticsNode(11, 70f, 20f, 110f, 60f, props = mapOf("TestTag" to "right_first"))
+        val leftSibling = mockSemanticsNode(12, 10f, 20f, 50f, 60f, props = mapOf("TestTag" to "left_second"))
+        // Vertical sibling listed bottom-to-top below leftSibling (y=[85..125], gap = 25px at midX = 30f)
+        val bottomSibling = mockSemanticsNode(13, 10f, 85f, 50f, 125f, props = mapOf("TestTag" to "bottom_first"))
+        val parent = mockSemanticsNode(
+            10,
+            0f,
+            0f,
+            200f,
+            200f,
+            props = emptyMap(),
+            children = listOf(rightSibling, bottomSibling, leftSibling)
+        )
+        val root = mockSemanticsNode(0, 0f, 0f, 500f, 500f, props = emptyMap(), children = listOf(parent))
+
+        val (_, canvas) = createBoundsOverlayWithComposeRoot(root)
+
+        verify(atLeast = 1) { canvas.drawLine(50f, 40f, 70f, 40f, any<Paint>()) }
+        verify(atLeast = 1) { canvas.drawText("20dp", any(), any(), any<Paint>()) }
+        verify(atLeast = 1) { canvas.drawLine(30f, 60f, 30f, 85f, any<Paint>()) }
+        verify(atLeast = 1) { canvas.drawText("25dp", any(), any(), any<Paint>()) }
+    }
+
+    @Test
+    fun `LayoutBoundsOverlayView skips touching overlapping and strictly diagonal Compose siblings`() {
+        val anchor = mockSemanticsNode(11, 10f, 20f, 50f, 60f, props = mapOf("TestTag" to "anchor"))
+        // Touching right edge (x = 50f, hGap = 0px)
+        val touching = mockSemanticsNode(12, 50f, 20f, 90f, 60f, props = mapOf("TestTag" to "touching"))
+        // Overlapping horizontally (x = 30f..70f, hGap = -20px)
+        val overlapping = mockSemanticsNode(13, 30f, 20f, 70f, 60f, props = mapOf("TestTag" to "overlapping"))
+        // Strictly diagonal / corner-touching (x = 50f..90f, y = 60f..100f -> zero orthogonal overlap)
+        val diagonal = mockSemanticsNode(14, 50f, 60f, 90f, 100f, props = mapOf("TestTag" to "diagonal"))
+        val parent = mockSemanticsNode(
+            10,
+            0f,
+            0f,
+            200f,
+            200f,
+            props = emptyMap(),
+            children = listOf(anchor, touching, overlapping, diagonal)
+        )
+        val root = mockSemanticsNode(0, 0f, 0f, 500f, 500f, props = emptyMap(), children = listOf(parent))
+
+        val (_, canvas) = createBoundsOverlayWithComposeRoot(root)
+
+        verify(exactly = 0) { canvas.drawLine(any(), any(), any(), any(), any<Paint>()) }
+    }
+
+    private fun createBoundsOverlayWithComposeRoots(
+        roots: List<SemanticsNodeContract>,
+        densityVal: Float = 1.0f
+    ): Pair<LayoutBoundsOverlayView, Canvas> {
+        val context = mockk<Context>(relaxed = true)
+        val activity = mockk<Activity>()
+        val window = mockk<Window>()
+        val decorView = mockk<ViewGroup>(relaxed = true)
+        val resources = mockk<Resources>()
+        val displayMetrics = DisplayMetrics().apply {
+            density = densityVal
+            widthPixels = 1080
+            heightPixels = 2400
+        }
+
+        every { activity.window } returns window
+        every { window.decorView } returns decorView
+        every { activity.resources } returns resources
+        every { resources.displayMetrics } returns displayMetrics
+        every { decorView.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+
+        val hosts = roots.map { root ->
+            val owner = mockk<SemanticsOwnerContract>()
+            every { owner.getUnmergedRootSemanticsNode() } returns root
+            val host = mockk<ComposeHostViewContract>(relaxed = true)
+            every { host.isShown } returns true
+            every { host.visibility } returns View.VISIBLE
+            every { host.tag } returns null
+            every { host.width } returns 1080
+            every { host.height } returns 2400
+            every { host.getSemanticsOwner() } returns owner
+            every { host.getLocationInWindow(any()) } answers {
+                val arr = firstArg<IntArray>()
+                arr[0] = 0
+                arr[1] = 0
+            }
+            host
+        }
+
+        every { decorView.isShown } returns true
+        every { decorView.visibility } returns View.VISIBLE
+        every { decorView.tag } returns null
+        every { decorView.childCount } returns hosts.size
+        hosts.forEachIndexed { index, host ->
+            every { decorView.getChildAt(index) } returns host
+        }
+        every { decorView.width } returns 1080
+        every { decorView.height } returns 2400
+
+        val boundsOverlay = LayoutBoundsOverlayView(context, activity)
+        val canvas = mockk<Canvas>(relaxed = true)
+        boundsOverlay.onDraw(canvas)
+        return Pair(boundsOverlay, canvas)
+    }
+
+    private fun createBoundsOverlayWithComposeRoot(
+        rootSemanticsNode: SemanticsNodeContract,
+        densityVal: Float = 1.0f
+    ): Pair<LayoutBoundsOverlayView, Canvas> =
+        createBoundsOverlayWithComposeRoots(listOf(rootSemanticsNode), densityVal)
+
+    @Test
     fun `TouchTargetOverlayView and LayoutBoundsOverlayView do not re-extract Compose nodes on subsequent draw frames`() {
         val context = mockk<Context>(relaxed = true)
         val activity = mockk<Activity>()

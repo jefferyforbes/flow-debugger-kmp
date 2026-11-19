@@ -61,6 +61,8 @@ class LayoutBoundsOverlayView(
     private val siblingLocation2 = IntArray(2)
     private val tempRect = RectF()
     private val siblingChildrenBuffer = mutableListOf<View>()
+    private val cachedComposeSiblingGroups = mutableListOf<List<LayoutAuditor.ComposeNodeSnapshot>>()
+    private val hostSiblingGroupsBuffer = HashMap<Int, MutableList<LayoutAuditor.ComposeNodeSnapshot>>()
 
     companion object {
         internal fun hasOrthogonalOverlap(start1: Float, end1: Float, start2: Float, end2: Float): Boolean {
@@ -150,6 +152,29 @@ class LayoutBoundsOverlayView(
         }
     }
 
+    internal override fun onBeforeComposeCacheRebuild() {
+        cachedComposeSiblingGroups.clear()
+    }
+
+    internal override fun onComposeHostNodesExtracted(hostNodes: List<LayoutAuditor.ComposeNodeSnapshot>) {
+        hostSiblingGroupsBuffer.clear()
+        for (node in hostNodes) {
+            if (node.parentNodeId < 0) continue
+            var group = hostSiblingGroupsBuffer[node.parentNodeId]
+            if (group == null) {
+                group = ArrayList()
+                hostSiblingGroupsBuffer[node.parentNodeId] = group
+            }
+            group.add(node)
+        }
+        for (group in hostSiblingGroupsBuffer.values) {
+            if (group.size >= 2) {
+                cachedComposeSiblingGroups.add(group)
+            }
+        }
+        hostSiblingGroupsBuffer.clear()
+    }
+
     private fun drawCachedComposeHierarchy(canvas: Canvas, density: Float) {
         if (!isCacheValid) {
             updateComposeNodeCache()
@@ -161,8 +186,8 @@ class LayoutBoundsOverlayView(
             canvas.drawRect(bounds.left, bounds.top, bounds.right, bounds.bottom, boundsPaint)
             drawDimensionBadgeIfFits(canvas, bounds, density)
         }
-        if (cachedComposeNodes.size > 1) {
-            drawComposeSiblingSpacing(canvas, cachedComposeNodes, density)
+        if (cachedComposeSiblingGroups.isNotEmpty()) {
+            drawComposeSiblingSpacing(canvas, density)
         }
     }
 
@@ -211,62 +236,47 @@ class LayoutBoundsOverlayView(
             !LayoutAuditor.isDebuggerOverlayView(child)
     }
 
-    private fun drawComposeSiblingSpacing(
-        canvas: Canvas,
-        nodes: List<LayoutAuditor.ComposeNodeSnapshot>,
-        density: Float
-    ) {
-        for (i in 0 until nodes.size - 1) {
-            val n1 = nodes[i]
-            val closestH = findClosestHorizontalComposeSibling(n1, nodes, i + 1, density)
-            val closestV = findClosestVerticalComposeSibling(n1, nodes, i + 1, density)
-            if (closestH != null) {
-                drawComposeNodeGap(canvas, n1, closestH, density)
-            }
-            if (closestV != null && closestV != closestH) {
-                drawComposeNodeGap(canvas, n1, closestV, density)
+    private fun drawComposeSiblingSpacing(canvas: Canvas, density: Float) {
+        for (siblings in cachedComposeSiblingGroups) {
+            for (i in siblings.indices) {
+                val n1 = siblings[i]
+                val closestH = findClosestComposeSibling(n1, siblings, i, density, horizontal = true)
+                val closestV = findClosestComposeSibling(n1, siblings, i, density, horizontal = false)
+                if (closestH != null) {
+                    drawComposeNodeGap(canvas, n1, closestH, density)
+                }
+                if (closestV != null) {
+                    drawComposeNodeGap(canvas, n1, closestV, density)
+                }
             }
         }
     }
 
-    private fun findClosestHorizontalComposeSibling(
+    private fun findClosestComposeSibling(
         n1: LayoutAuditor.ComposeNodeSnapshot,
-        nodes: List<LayoutAuditor.ComposeNodeSnapshot>,
-        startIndex: Int,
-        density: Float
+        siblings: List<LayoutAuditor.ComposeNodeSnapshot>,
+        selfIndex: Int,
+        density: Float,
+        horizontal: Boolean
     ): LayoutAuditor.ComposeNodeSnapshot? {
         var closest: LayoutAuditor.ComposeNodeSnapshot? = null
         var minGap = Float.MAX_VALUE
         val maxGap = 80f * density
-        for (j in startIndex until nodes.size) {
-            val n2 = nodes[j]
-            if (n2.parentNodeId != n1.parentNodeId) continue
-            val hGap = n2.leftPx - (n1.leftPx + n1.widthPx)
-            val overlapsY = hasOrthogonalOverlap(n1.topPx, n1.topPx + n1.heightPx, n2.topPx, n2.topPx + n2.heightPx)
-            if (hGap in 2f..maxGap && overlapsY && hGap < minGap) {
-                minGap = hGap
-                closest = n2
+        for (j in siblings.indices) {
+            if (j == selfIndex) continue
+            val n2 = siblings[j]
+            val gap = if (horizontal) {
+                n2.leftPx - (n1.leftPx + n1.widthPx)
+            } else {
+                n2.topPx - (n1.topPx + n1.heightPx)
             }
-        }
-        return closest
-    }
-
-    private fun findClosestVerticalComposeSibling(
-        n1: LayoutAuditor.ComposeNodeSnapshot,
-        nodes: List<LayoutAuditor.ComposeNodeSnapshot>,
-        startIndex: Int,
-        density: Float
-    ): LayoutAuditor.ComposeNodeSnapshot? {
-        var closest: LayoutAuditor.ComposeNodeSnapshot? = null
-        var minGap = Float.MAX_VALUE
-        val maxGap = 80f * density
-        for (j in startIndex until nodes.size) {
-            val n2 = nodes[j]
-            if (n2.parentNodeId != n1.parentNodeId) continue
-            val vGap = n2.topPx - (n1.topPx + n1.heightPx)
-            val overlapsX = hasOrthogonalOverlap(n1.leftPx, n1.leftPx + n1.widthPx, n2.leftPx, n2.leftPx + n2.widthPx)
-            if (vGap in 2f..maxGap && overlapsX && vGap < minGap) {
-                minGap = vGap
+            val overlaps = if (horizontal) {
+                hasOrthogonalOverlap(n1.topPx, n1.topPx + n1.heightPx, n2.topPx, n2.topPx + n2.heightPx)
+            } else {
+                hasOrthogonalOverlap(n1.leftPx, n1.leftPx + n1.widthPx, n2.leftPx, n2.leftPx + n2.widthPx)
+            }
+            if (gap in 2f..maxGap && overlaps && gap < minGap) {
+                minGap = gap
                 closest = n2
             }
         }

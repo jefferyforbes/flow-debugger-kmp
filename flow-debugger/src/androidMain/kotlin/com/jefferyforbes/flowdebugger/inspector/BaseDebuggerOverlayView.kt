@@ -89,15 +89,24 @@ abstract class BaseDebuggerOverlayView(
         isTreeObserverAttached = false
     }
 
+    internal open fun onBeforeComposeCacheRebuild() {}
+
+    internal open fun onComposeHostNodesExtracted(hostNodes: List<LayoutAuditor.ComposeNodeSnapshot>) {}
+
     internal fun updateComposeNodeCache() {
         val decorView = hostActivity?.window?.decorView as? ViewGroup ?: return
         getLocationInWindow(rootLocation)
         composeViewsBuffer.clear()
         collectVisibleViews(decorView, composeViewsBuffer)
         cachedComposeNodes.clear()
+        onBeforeComposeCacheRebuild()
         for (v in composeViewsBuffer) {
             if (v == this || v == decorView || v.id == android.R.id.content) continue
-            cachedComposeNodes.addAll(LayoutAuditor.extractComposeNodes(v, rootLocation))
+            val hostNodes = LayoutAuditor.extractComposeNodes(v, rootLocation)
+            if (hostNodes.isNotEmpty()) {
+                cachedComposeNodes.addAll(hostNodes)
+                onComposeHostNodesExtracted(hostNodes)
+            }
         }
         isCacheValid = true
     }
