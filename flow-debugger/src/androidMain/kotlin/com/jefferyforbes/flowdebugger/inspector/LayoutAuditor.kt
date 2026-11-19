@@ -229,9 +229,12 @@ object LayoutAuditor {
         if (view === primaryDecor) return true
 
         var ctx = view.context
-        while (ctx is ContextWrapper) {
+        var depth = 0
+        while (ctx is ContextWrapper && depth++ < 20) {
             if (ctx === activity) return true
-            ctx = ctx.baseContext
+            val next = ctx.baseContext
+            if (next === ctx) break
+            ctx = next
         }
 
         val activityDecor = primaryDecor ?: activity.window?.decorView
@@ -256,6 +259,8 @@ object LayoutAuditor {
             rootView.getLocationOnScreen(rootLoc)
             activityDecor.getLocationOnScreen(primaryLoc)
             (rootLoc[0] - primaryLoc[0]) to (rootLoc[1] - primaryLoc[1])
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             0 to 0
         }

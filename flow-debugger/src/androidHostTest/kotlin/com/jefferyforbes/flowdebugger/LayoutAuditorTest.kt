@@ -2838,5 +2838,158 @@ class LayoutAuditorTest {
         assertThat(secondBounds.getInt("left")).isEqualTo(40)
         assertThat(secondBounds.getInt("top")).isEqualTo(120)
     }
+
+    @Test
+    fun `getActiveRootViews matches LayoutParams token and terminates on self-referential ContextWrapper`() {
+        val activity = mockk<Activity>()
+        val window = mockk<Window>()
+        val primaryDecor = mockk<ViewGroup>()
+        val appToken = mockk<IBinder>()
+        val windowToken = mockk<IBinder>()
+        every { activity.window } returns window
+        every { window.decorView } returns primaryDecor
+        every { primaryDecor.applicationWindowToken } returns appToken
+        every { primaryDecor.windowToken } returns windowToken
+        every { primaryDecor.isShown } returns true
+        every { primaryDecor.visibility } returns View.VISIBLE
+        every { primaryDecor.tag } returns null
+
+        val cyclicContext = mockk<ContextWrapper>()
+        every { cyclicContext.baseContext } returns cyclicContext
+
+        val tokenMatchedDecor = mockk<ViewGroup>()
+        every { tokenMatchedDecor.context } returns cyclicContext
+        every { tokenMatchedDecor.applicationWindowToken } returns null
+        every { tokenMatchedDecor.isShown } returns true
+        every { tokenMatchedDecor.visibility } returns View.VISIBLE
+        every { tokenMatchedDecor.tag } returns null
+        val tokenMatchedParams = WindowManager.LayoutParams().apply { token = windowToken }
+
+        val unrelatedDecor = mockk<ViewGroup>()
+        every { unrelatedDecor.context } returns cyclicContext
+        every { unrelatedDecor.applicationWindowToken } returns mockk<IBinder>()
+        every { unrelatedDecor.isShown } returns true
+        every { unrelatedDecor.visibility } returns View.VISIBLE
+        every { unrelatedDecor.tag } returns null
+        val unrelatedParams = WindowManager.LayoutParams().apply { token = mockk<IBinder>() }
+
+        val fakeWmg = FakeWindowManagerGlobal(
+            mViews = listOf(primaryDecor, tokenMatchedDecor, unrelatedDecor),
+            mParams = listOf(null, tokenMatchedParams, unrelatedParams)
+        )
+
+        val roots = LayoutAuditor.getActiveRootViews(
+            activity = activity,
+            customWmgClass = FakeWindowManagerGlobal::class.java,
+            customWmgInstance = fakeWmg
+        )
+
+        assertThat(roots).containsExactly(primaryDecor, tokenMatchedDecor)
+    }
+
+    @Test
+    fun `audit applies secondary window screen offset to Compose SemanticsNode bounds in dialog decor`() {
+        val dialogCta = mockSemanticsNode(
+            id = 501,
+            left = 20f,
+            top = 30f,
+            right = 80f,
+            bottom = 90f,
+            props = mapOf("TestTag" to "dialog_confirm_cta", "OnClick" to "confirm")
+        )
+        val dialogRootSemantics = mockSemanticsNode(
+            id = 500,
+            left = 0f,
+            top = 0f,
+            right = 400f,
+            bottom = 300f,
+            props = emptyMap(),
+            children = listOf(dialogCta)
+        )
+        val semanticsOwner = mockk<SemanticsOwnerContract>()
+        every { semanticsOwner.getUnmergedRootSemanticsNode() } returns dialogRootSemantics
+
+        val composeHostView = mockk<ComposeHostViewContract>(relaxed = true)
+        every { composeHostView.isShown } returns true
+        every { composeHostView.visibility } returns View.VISIBLE
+        every { composeHostView.tag } returns null
+        every { composeHostView.id } returns -1
+        every { composeHostView.width } returns 400
+        every { composeHostView.height } returns 300
+        every { composeHostView.getSemanticsOwner() } returns semanticsOwner
+        every { composeHostView.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+
+        val primaryDecor = mockk<ViewGroup>(relaxed = true)
+        every { primaryDecor.isShown } returns true
+        every { primaryDecor.tag } returns null
+        every { primaryDecor.width } returns 720
+        every { primaryDecor.height } returns 1280
+        every { primaryDecor.id } returns 0
+        every { primaryDecor.childCount } returns 0
+        every { primaryDecor.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+        every { primaryDecor.getLocationOnScreen(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+
+        val dialogDecor = mockk<ViewGroup>(relaxed = true)
+        every { dialogDecor.isShown } returns true
+        every { dialogDecor.visibility } returns View.VISIBLE
+        every { dialogDecor.tag } returns null
+        every { dialogDecor.width } returns 400
+        every { dialogDecor.height } returns 300
+        every { dialogDecor.id } returns -1
+        every { dialogDecor.childCount } returns 1
+        every { dialogDecor.getChildAt(0) } returns composeHostView
+        every { dialogDecor.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+        every { dialogDecor.getLocationOnScreen(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 100
+            arr[1] = 300
+        }
+
+        val activity = mockk<Activity>()
+        val window = mockk<Window>()
+        val resources = mockk<Resources>()
+        val displayMetrics = DisplayMetrics().apply {
+            density = 2f
+            widthPixels = 720
+            heightPixels = 1280
+        }
+        every { activity.window } returns window
+        every { window.decorView } returns primaryDecor
+        every { activity.resources } returns resources
+        every { activity.filesDir } returns null
+        every { activity.getExternalFilesDir(null) } returns null
+        every { resources.displayMetrics } returns displayMetrics
+
+        LayoutAuditor.activeRootViewsProvider = { listOf(primaryDecor, dialogDecor) }
+
+        val json = JSONObject(LayoutAuditor.audit(activity, minTouchTargetDp = 48))
+        val interactive = json.getJSONArray("interactive_elements")
+        assertThat(interactive.length()).isEqualTo(1)
+        val element = interactive.getJSONObject(0)
+        assertThat(element.getString("id")).isEqualTo("dialog_confirm_cta")
+
+        // (20 + 100) / 2 = 60dp, (30 + 300) / 2 = 165dp, 60px / 2 = 30dp
+        val bounds = element.getJSONObject("bounds_dp")
+        assertThat(bounds.getInt("left")).isEqualTo(60)
+        assertThat(bounds.getInt("top")).isEqualTo(165)
+        assertThat(bounds.getInt("width")).isEqualTo(30)
+        assertThat(bounds.getInt("height")).isEqualTo(30)
+    }
 }
 
