@@ -15,7 +15,7 @@ import kotlin.system.exitProcess
 fun main(args: Array<String>) {
     val rawArgs = args.toList()
     if (rawArgs.contains("-v") || rawArgs.contains("--version")) {
-        println("flow_debugger 1.0.2")
+        println("flow_debugger $CLI_VERSION")
         exitProcess(0)
     }
 

@@ -7,8 +7,8 @@ plugins {
     `maven-publish`
 }
 
-group = "com.jefferyforbes.flowdebugger"
-version = "1.0.2"
+group = providers.gradleProperty("VERSION_GROUP").get()
+version = providers.gradleProperty("VERSION_NAME").get()
 
 composeCompiler {
     stabilityConfigurationFiles.add(rootProject.layout.projectDirectory.file("stability_config.conf"))
@@ -132,6 +132,20 @@ tasks.register<JavaExec>("pitest") {
 }
 
 publishing {
+    repositories {
+        maven {
+            name = "GitHubPackages"
+            url = uri("https://maven.pkg.github.com/jefferyforbes/flow-debugger-kmp")
+            credentials {
+                username = providers.gradleProperty("gpr.user")
+                    .orElse(providers.environmentVariable("GITHUB_ACTOR"))
+                    .orNull
+                password = providers.gradleProperty("gpr.key")
+                    .orElse(providers.environmentVariable("GITHUB_TOKEN"))
+                    .orNull
+            }
+        }
+    }
     publications.withType<MavenPublication> {
         pom {
             name.set("Flow Debugger")

@@ -3,8 +3,26 @@ plugins {
     alias(libs.plugins.kotlinSerialization)
 }
 
-group = "com.jefferyforbes.flowdebugger"
-version = "1.0.2"
+group = providers.gradleProperty("VERSION_GROUP").get()
+version = providers.gradleProperty("VERSION_NAME").get()
+
+val generateCliVersion by tasks.registering {
+    val versionValue = project.version.toString()
+    val outputDir = layout.buildDirectory.dir("generated/cliVersion/kotlin")
+    inputs.property("version", versionValue)
+    outputs.dir(outputDir)
+    doLast {
+        val pkgDir = outputDir.get().asFile.resolve("com/jefferyforbes/flowdebugger/cli")
+        pkgDir.mkdirs()
+        pkgDir.resolve("CliVersion.kt").writeText(
+            """
+            |package com.jefferyforbes.flowdebugger.cli
+            |
+            |internal const val CLI_VERSION: String = "$versionValue"
+            |""".trimMargin()
+        )
+    }
+}
 
 kotlin {
     val isAarch64 = System.getProperty("os.arch") in listOf("aarch64", "arm64")
@@ -26,9 +44,12 @@ kotlin {
     }
 
     sourceSets {
-        commonMain.dependencies {
-            implementation(libs.kotlinx.serialization.json)
-            implementation("com.orion:orion-native-io:0.1.0")
+        commonMain {
+            kotlin.srcDir(generateCliVersion)
+            dependencies {
+                implementation(libs.kotlinx.serialization.json)
+                implementation("com.orion:orion-native-io:0.1.0")
+            }
         }
         commonTest.dependencies {
             implementation(kotlin("test"))
