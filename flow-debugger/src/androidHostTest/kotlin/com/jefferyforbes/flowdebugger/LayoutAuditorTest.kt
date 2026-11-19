@@ -70,6 +70,7 @@ class LayoutAuditorTest {
     @Before
     fun setUp() {
         FlowDebuggerController.resetForTesting()
+        LayoutAuditor.activeRootViewsProvider = null
     }
 
     @After
@@ -2990,6 +2991,211 @@ class LayoutAuditorTest {
         assertThat(bounds.getInt("top")).isEqualTo(165)
         assertThat(bounds.getInt("width")).isEqualTo(30)
         assertThat(bounds.getInt("height")).isEqualTo(30)
+    }
+
+    @Test
+    fun `audit subtracts each root own window origin when primary and secondary roots have non-zero getLocationInWindow`() {
+        val primaryDecor = mockk<ViewGroup>(relaxed = true)
+        val primaryButton = mockk<View>(relaxed = true)
+        every { primaryDecor.isShown } returns true
+        every { primaryDecor.tag } returns null
+        every { primaryDecor.width } returns 720
+        every { primaryDecor.height } returns 1280
+        every { primaryDecor.id } returns 0
+        every { primaryDecor.childCount } returns 1
+        every { primaryDecor.getChildAt(0) } returns primaryButton
+        every { primaryDecor.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 10
+            arr[1] = 20
+        }
+        every { primaryDecor.getLocationOnScreen(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 100
+            arr[1] = 200
+        }
+
+        every { primaryButton.isShown } returns true
+        every { primaryButton.visibility } returns View.VISIBLE
+        every { primaryButton.tag } returns null
+        every { primaryButton.id } returns 201
+        every { primaryButton.resources } returns null
+        every { primaryButton.width } returns 80
+        every { primaryButton.height } returns 80
+        every { primaryButton.isClickable } returns true
+        every { primaryButton.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 30
+            arr[1] = 60
+        }
+
+        val dialogDecor = mockk<ViewGroup>(relaxed = true)
+        val dialogButton = mockk<View>(relaxed = true)
+        every { dialogDecor.isShown } returns true
+        every { dialogDecor.visibility } returns View.VISIBLE
+        every { dialogDecor.tag } returns null
+        every { dialogDecor.width } returns 400
+        every { dialogDecor.height } returns 300
+        every { dialogDecor.id } returns -1
+        every { dialogDecor.childCount } returns 1
+        every { dialogDecor.getChildAt(0) } returns dialogButton
+        every { dialogDecor.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 40
+            arr[1] = 80
+        }
+        every { dialogDecor.getLocationOnScreen(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 160
+            arr[1] = 300
+        }
+
+        every { dialogButton.isShown } returns true
+        every { dialogButton.visibility } returns View.VISIBLE
+        every { dialogButton.tag } returns null
+        every { dialogButton.id } returns 202
+        every { dialogButton.resources } returns null
+        every { dialogButton.width } returns 80
+        every { dialogButton.height } returns 80
+        every { dialogButton.isClickable } returns true
+        every { dialogButton.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 50
+            arr[1] = 120
+        }
+
+        val activity = mockk<Activity>()
+        val window = mockk<Window>()
+        val resources = mockk<Resources>()
+        val displayMetrics = DisplayMetrics().apply {
+            density = 2f
+            widthPixels = 720
+            heightPixels = 1280
+        }
+        every { activity.window } returns window
+        every { window.decorView } returns primaryDecor
+        every { activity.resources } returns resources
+        every { activity.filesDir } returns null
+        every { activity.getExternalFilesDir(null) } returns null
+        every { resources.displayMetrics } returns displayMetrics
+
+        LayoutAuditor.activeRootViewsProvider = { listOf(primaryDecor, dialogDecor) }
+
+        val json = JSONObject(LayoutAuditor.audit(activity, minTouchTargetDp = 48))
+        val interactive = json.getJSONArray("interactive_elements")
+        assertThat(interactive.length()).isEqualTo(2)
+
+        // Primary button: ((30 - 10) + 0) / 2 = 10dp, ((60 - 20) + 0) / 2 = 20dp
+        val firstBounds = interactive.getJSONObject(0).getJSONObject("bounds_dp")
+        assertThat(firstBounds.getInt("left")).isEqualTo(10)
+        assertThat(firstBounds.getInt("top")).isEqualTo(20)
+
+        // Dialog button: ((50 - 40) + (160 - 100)) / 2 = 35dp, ((120 - 80) + (300 - 200)) / 2 = 70dp
+        val secondBounds = interactive.getJSONObject(1).getJSONObject("bounds_dp")
+        assertThat(secondBounds.getInt("left")).isEqualTo(35)
+        assertThat(secondBounds.getInt("top")).isEqualTo(70)
+    }
+
+    @Test
+    fun `getActiveRootViews filters overlays hidden views token mismatches and resolves appToken and 2-hop cycles safely`() {
+        val activity = mockk<Activity>()
+        val window = mockk<Window>()
+        val primaryDecor = mockk<ViewGroup>()
+        val appToken = mockk<IBinder>()
+        val windowToken = mockk<IBinder>()
+        every { activity.window } returns window
+        every { window.decorView } returns primaryDecor
+        every { primaryDecor.applicationWindowToken } returns appToken
+        every { primaryDecor.windowToken } returns windowToken
+        every { primaryDecor.isShown } returns true
+        every { primaryDecor.visibility } returns View.VISIBLE
+        every { primaryDecor.tag } returns null
+
+        // Hidden and debugger-overlay views must be skipped
+        val hiddenView = mockk<View>(relaxed = true)
+        every { hiddenView.isShown } returns false
+        every { hiddenView.visibility } returns View.VISIBLE
+
+        val invisibleView = mockk<View>(relaxed = true)
+        every { invisibleView.isShown } returns true
+        every { invisibleView.visibility } returns View.INVISIBLE
+
+        val debuggerOverlay = mockk<View>(relaxed = true)
+        every { debuggerOverlay.isShown } returns true
+        every { debuggerOverlay.visibility } returns View.VISIBLE
+        every { debuggerOverlay.tag } returns "TAG_TOUCH_TARGET"
+
+        // Mismatched applicationWindowToken must fail fast even if ContextWrapper wraps activity
+        val activityContext = mockk<ContextWrapper>()
+        every { activityContext.baseContext } returns activity
+        val mismatchedTokenView = mockk<View>(relaxed = true)
+        every { mismatchedTokenView.isShown } returns true
+        every { mismatchedTokenView.visibility } returns View.VISIBLE
+        every { mismatchedTokenView.tag } returns null
+        every { mismatchedTokenView.context } returns activityContext
+        every { mismatchedTokenView.applicationWindowToken } returns mockk<IBinder>()
+
+        // 2-hop ContextWrapper cycle terminates cleanly without match
+        val hopA = mockk<ContextWrapper>()
+        val hopB = mockk<ContextWrapper>()
+        every { hopA.baseContext } returns hopB
+        every { hopB.baseContext } returns hopA
+        val cyclicView = mockk<View>(relaxed = true)
+        every { cyclicView.isShown } returns true
+        every { cyclicView.visibility } returns View.VISIBLE
+        every { cyclicView.tag } returns null
+        every { cyclicView.context } returns hopA
+        every { cyclicView.applicationWindowToken } returns null
+
+        // Standalone match via view.applicationWindowToken == appToken (without ContextWrapper)
+        val appTokenView = mockk<View>(relaxed = true)
+        every { appTokenView.isShown } returns true
+        every { appTokenView.visibility } returns View.VISIBLE
+        every { appTokenView.tag } returns null
+        every { appTokenView.context } returns mockk<Context>()
+        every { appTokenView.applicationWindowToken } returns appToken
+
+        // Match via params.token == appToken (with mParams shorter than mViews below? Put this inside mParams range)
+        val paramsAppTokenView = mockk<View>(relaxed = true)
+        every { paramsAppTokenView.isShown } returns true
+        every { paramsAppTokenView.visibility } returns View.VISIBLE
+        every { paramsAppTokenView.tag } returns null
+        every { paramsAppTokenView.context } returns mockk<Context>()
+        every { paramsAppTokenView.applicationWindowToken } returns null
+        val appTokenParams = WindowManager.LayoutParams().apply { token = appToken }
+
+        val fakeWmg = FakeWindowManagerGlobal(
+            mViews = listOf(
+                primaryDecor,
+                hiddenView,
+                invisibleView,
+                debuggerOverlay,
+                mismatchedTokenView,
+                paramsAppTokenView,
+                cyclicView,
+                appTokenView
+            ),
+            // Shorter mParams list than mViews to verify bounds safety
+            mParams = listOf(null, null, null, null, null, appTokenParams)
+        )
+
+        val roots = LayoutAuditor.getActiveRootViews(
+            activity = activity,
+            customWmgClass = FakeWindowManagerGlobal::class.java,
+            customWmgInstance = fakeWmg
+        )
+
+        assertThat(roots).containsExactly(primaryDecor, paramsAppTokenView, appTokenView)
+    }
+
+    @Test
+    fun `resolveWindowOffset handles null primary decor and getLocationOnScreen exceptions gracefully`() {
+        val rootView = mockk<View>()
+        assertThat(LayoutAuditor.resolveWindowOffset(rootView, null)).isEqualTo(0 to 0)
+
+        val primaryDecor = mockk<View>()
+        every { rootView.getLocationOnScreen(any()) } throws IllegalStateException("detached")
+        assertThat(LayoutAuditor.resolveWindowOffset(rootView, primaryDecor)).isEqualTo(0 to 0)
     }
 }
 
