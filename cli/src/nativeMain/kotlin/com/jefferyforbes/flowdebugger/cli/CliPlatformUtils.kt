@@ -92,15 +92,48 @@ internal object CliPlatformUtils {
     }
 
     fun extractBalancedJsonObjects(text: String): List<String> {
+        return extractBalancedJsonObjectsFrom(text, 0).first
+    }
+
+    fun extractBalancedJsonObjectsRecoveringPrefix(text: String, maxRestarts: Int = 32): List<String> {
+        val allObjects = mutableListOf<String>()
+        var cursor = 0
+        var restarts = 0
+        while (cursor < text.length && restarts <= maxRestarts) {
+            val (objects, unclosedStart) = extractBalancedJsonObjectsFrom(text, cursor)
+            allObjects.addAll(objects)
+            if (unclosedStart < 0) break
+            val nextNewline = text.indexOf('\n', unclosedStart)
+            cursor = if (nextNewline >= 0) {
+                nextNewline + 1
+            } else if (!isLikelyTruncatedJsonObject(text, unclosedStart)) {
+                unclosedStart + 1
+            } else {
+                break
+            }
+            restarts++
+        }
+        return allObjects
+    }
+
+    private fun isLikelyTruncatedJsonObject(text: String, openBraceIdx: Int): Boolean {
+        var i = openBraceIdx + 1
+        while (i < text.length && text[i].isWhitespace()) i++
+        return i < text.length && text[i] == '"'
+    }
+
+    private fun extractBalancedJsonObjectsFrom(text: String, startIndex: Int): Pair<List<String>, Int> {
         val objects = mutableListOf<String>()
         val state = BraceScanState()
-        for (i in text.indices) {
+        for (i in startIndex until text.length) {
             val completed = stepBraceScanner(text, i, state)
             if (completed != null) {
                 objects.add(completed)
+                state.currentStart = -1
             }
         }
-        return objects
+        val unclosedStart = if (state.depth > 0 && state.currentStart >= 0) state.currentStart else -1
+        return objects to unclosedStart
     }
 
     private fun stepBraceScanner(text: String, index: Int, state: BraceScanState): String? {

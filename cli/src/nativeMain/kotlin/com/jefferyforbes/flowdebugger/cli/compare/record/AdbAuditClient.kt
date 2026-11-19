@@ -204,7 +204,9 @@ internal class AdbAuditClient(
         val res = adb.run(args)
         if (res.exitCode != 0) return null
         val trimmed = res.stdout.trim()
-        return if (parseValidJsonObject(trimmed, requireAuditRoot = false) != null) trimmed else null
+        val obj = parseValidJsonObject(trimmed, requireAuditRoot = false) ?: return null
+        if ("error" in obj) return null
+        return trimmed
     }
 
     private fun readAuditFromLogcat(): String? {
@@ -244,26 +246,37 @@ internal class AdbAuditClient(
         return lines
     }
 
-    private fun extractLastValidJsonObject(lines: List<String>, requireAuditRoot: Boolean): String? {
+    internal fun extractLastValidJsonObject(lines: List<String>, requireAuditRoot: Boolean): String? {
         if (lines.isEmpty()) return null
-        val candidateStarts = lines.indices.filter { lines[it].startsWith("{") }
-        for (startIdx in candidateStarts.reversed()) {
-            val joined = joinLogcatLines(lines, startIdx)
-            val balanced = extractFirstBalancedJsonObject(joined) ?: continue
-            if (parseValidJsonObject(balanced, requireAuditRoot) != null) return balanced
+        val joinedWithNewlines = joinLogcatLines(lines)
+        findLastValidCandidate(joinedWithNewlines, requireAuditRoot)?.let { return it }
+        if (lines.size > 1) {
+            val joinedCompact = lines.joinToString("") { stripOptionalLogcatHeader(it) }
+            findLastValidCandidate(joinedCompact, requireAuditRoot)?.let { return it }
         }
-        val allJoined = joinLogcatLines(lines, 0)
-        for (candidate in CliPlatformUtils.extractBalancedJsonObjects(allJoined).asReversed()) {
+        return null
+    }
+
+    private fun findLastValidCandidate(text: String, requireAuditRoot: Boolean): String? {
+        for (candidate in CliPlatformUtils.extractBalancedJsonObjectsRecoveringPrefix(text).asReversed()) {
             if (parseValidJsonObject(candidate, requireAuditRoot) != null) return candidate
         }
         return null
     }
 
-    private fun joinLogcatLines(lines: List<String>, startIdx: Int): String {
+    private fun stripOptionalLogcatHeader(line: String): String {
+        val headerMatch = LOGCAT_HEADER_REGEX.find(line) ?: return line
+        val colonIdx = line.indexOf(':', startIndex = headerMatch.range.first)
+        if (colonIdx < 0) return line
+        val after = line.substring(colonIdx + 1)
+        return if (after.startsWith(" ")) after.substring(1) else after
+    }
+
+    private fun joinLogcatLines(lines: List<String>): String {
         val sb = StringBuilder()
         var prevLen = -1
-        for (i in startIdx until lines.size) {
-            val part = lines[i]
+        for (rawPart in lines) {
+            val part = stripOptionalLogcatHeader(rawPart)
             if (prevLen in 0 until LOGCAT_CHUNK_LEN) {
                 sb.append('\n')
             }
@@ -273,30 +286,8 @@ internal class AdbAuditClient(
         return sb.toString()
     }
 
-    private fun extractFirstBalancedJsonObject(text: String): String? {
-        var inString = false
-        var escaped = false
-        var depth = 0
-        for (i in text.indices) {
-            val c = text[i]
-            if (inString) {
-                if (escaped) escaped = false
-                else if (c == '\\') escaped = true
-                else if (c == '"') inString = false
-                continue
-            }
-            when (c) {
-                '"' -> inString = true
-                '{' -> depth++
-                '}' -> {
-                    depth--
-                    if (depth == 0) return text.substring(0, i + 1).trim()
-                    if (depth < 0) return null
-                }
-            }
-        }
-        return null
-    }
+    internal fun extractFirstBalancedJsonObject(text: String): String? =
+        CliPlatformUtils.extractBalancedJsonObjects(text).firstOrNull()
 
     private fun parseValidJsonObject(candidate: String, requireAuditRoot: Boolean): JsonObject? {
         val trimmed = candidate.trim()
