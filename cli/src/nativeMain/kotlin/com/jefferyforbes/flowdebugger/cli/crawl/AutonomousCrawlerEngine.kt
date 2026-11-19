@@ -228,34 +228,72 @@ internal object AutonomousCrawlerEngine {
             return buildCrawlResult(session.graph, session.stepCount)
         }
 
-        val stepLimit = session.stepCount + (ctx.config.maxStates * MAX_STEPS_MULTIPLIER).coerceAtLeast(1)
+        val explorationLimit = (ctx.config.maxStates * MAX_STEPS_MULTIPLIER).coerceAtLeast(1)
+        val totalIterationLimit = explorationLimit + (MAX_RECOVERY_ATTEMPTS * ctx.config.maxStates.coerceAtLeast(1))
+        var explorationSteps = 0
+        var totalIterations = 0
         var consecutiveRecoveryAttempts = 0
-        while (session.stepCount < stepLimit && session.graph.totalStates() < ctx.config.maxStates) {
+        while (explorationSteps < explorationLimit && totalIterations < totalIterationLimit && session.graph.totalStates() < ctx.config.maxStates) {
+            totalIterations++
             val activePkg = ctx.adbClient.resolveActivePackage()
             val isExternal = activePkg != null && activePkg != ctx.pkg
             val snapshot = if (!isExternal) captureAuditSnapshot(ctx) else null
 
             if (isExternal || snapshot == null) {
-                if (consecutiveRecoveryAttempts < MAX_RECOVERY_ATTEMPTS) {
+                if (recoverToTargetPackage(ctx, session, isExternal, consecutiveRecoveryAttempts)) {
                     consecutiveRecoveryAttempts++
-                    session.stepCount++
-                    session.pendingTransition = null
-                    ctx.adb.run(listOf("shell", "input", "keyevent", "4"))
-                    ctx.sleepFn(ctx.config.delayMs)
                     continue
-                } else {
-                    session.pendingTransition = null
-                    break
                 }
+                break
             }
+            val wasRecovering = consecutiveRecoveryAttempts > 0
             consecutiveRecoveryAttempts = 0
 
             session.currentStateHash = resolveAndRecordCurrentState(ctx, session, snapshot)
-            if (session.graph.totalStates() >= ctx.config.maxStates && (ctx.config.maxStates > 1 || session.stepCount > 0)) break
+            if (wasRecovering) {
+                unwindHistoryStackTo(session.historyStack, session.currentStateHash)
+            }
+            if (session.graph.totalStates() >= ctx.config.maxStates && (ctx.config.maxStates > 1 || explorationSteps > 0)) break
             if (!dispatchStepAction(ctx, session, snapshot)) break
+            explorationSteps++
         }
         resolveFinalPendingTransition(ctx, session)
         return buildCrawlResult(session.graph, session.stepCount)
+    }
+
+    private fun recoverToTargetPackage(
+        ctx: ExplorationContext,
+        session: CrawlSessionState,
+        isExternal: Boolean,
+        consecutiveRecoveryAttempts: Int
+    ): Boolean {
+        session.pendingTransition = null
+        if (!isExternal && session.historyStack.isEmpty() && consecutiveRecoveryAttempts == 0) {
+            ctx.sleepFn(ctx.config.delayMs)
+            return true
+        }
+        if (consecutiveRecoveryAttempts >= MAX_RECOVERY_ATTEMPTS) {
+            logWarn("Exhausted $MAX_RECOVERY_ATTEMPTS recovery attempts; aborting crawl.")
+            return false
+        }
+        session.stepCount++
+        val backResult = ctx.adb.run(listOf("shell", "input", "keyevent", "4"))
+        if (backResult.exitCode != 0) {
+            logWarn("Recovery KEYCODE_BACK failed (exit=${backResult.exitCode})")
+        }
+        if (isExternal && consecutiveRecoveryAttempts == MAX_RECOVERY_ATTEMPTS - 1) {
+            val postBackPkg = ctx.adbClient.resolveActivePackage()
+            if (postBackPkg != null && postBackPkg != ctx.pkg) {
+                val launch = ctx.adb.run(
+                    listOf("shell", "monkey", "-p", ctx.pkg, "-c", "android.intent.category.LAUNCHER", "1")
+                )
+                if (launch.exitCode != 0) {
+                    logWarn("Recovery foreground relaunch failed for ${ctx.pkg} (exit=${launch.exitCode})")
+                }
+            }
+        }
+        ctx.sleepFn(ctx.config.delayMs)
+        return true
     }
 
     private fun resolveAndRecordCurrentState(ctx: ExplorationContext, session: CrawlSessionState, snapshot: ParsedAuditSnapshot): String {
@@ -355,6 +393,8 @@ internal object AutonomousCrawlerEngine {
     private fun resolveFinalPendingTransition(ctx: ExplorationContext, session: CrawlSessionState) {
         val pending = session.pendingTransition ?: return
         session.pendingTransition = null
+        val activePkg = ctx.adbClient.resolveActivePackage()
+        if (activePkg != null && activePkg != ctx.pkg) return
         val finalSnapshot = captureAuditSnapshot(ctx) ?: return
         val finalHash = computeSnapshotHash(finalSnapshot, ctx.environment)
         if (!session.graph.hasNode(finalHash) && session.graph.totalStates() < ctx.config.maxStates) {

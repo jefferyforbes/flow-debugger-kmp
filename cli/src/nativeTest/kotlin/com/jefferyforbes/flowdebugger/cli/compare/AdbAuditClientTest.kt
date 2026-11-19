@@ -440,4 +440,61 @@ class AdbAuditClientTest {
         assertNull(client.extractLastValidJsonObject(nonAuditLines, requireAuditRoot = true))
         assertEquals("{\"unknown_key\": 42}", client.extractLastValidJsonObject(nonAuditLines, requireAuditRoot = false))
     }
+
+    @Test
+    fun `extractLastValidJsonObject handles same-line noise braces unclosed prefixes and nested multiline status json`() {
+        val client = AdbAuditClient(FakeAdbRunner(), sleepFn = {})
+
+        // Same-line noise brace before valid JSON after an older line
+        val sameLineNoise = listOf(
+            "{\"activity\": \"Old\"}",
+            "D/Tag: {info} {\"activity\": \"New\"}"
+        )
+        assertEquals("{\"activity\": \"New\"}", client.extractLastValidJsonObject(sameLineNoise, requireAuditRoot = true))
+
+        // Unclosed prefix brace before valid JSON
+        val unclosedPrefix = listOf(
+            "{\"activity\": \"Old\"}",
+            "D/Tag: {broken {\"activity\": \"Recovered\"}"
+        )
+        assertEquals("{\"activity\": \"Recovered\"}", client.extractLastValidJsonObject(unclosedPrefix, requireAuditRoot = true))
+
+        // Nested multiline JSON with requireAuditRoot = false must return outer root, not inner {"v": 1}
+        val nestedStatus = listOf(
+            "{",
+            "  \"activeScreen\": \"Cart\",",
+            "  \"meta\": {",
+            "    \"v\": 1",
+            "  }",
+            "}"
+        )
+        val extractedStatus = client.extractLastValidJsonObject(nestedStatus, requireAuditRoot = false)
+        assertNotNull(extractedStatus)
+        assertTrue(extractedStatus.contains("\"activeScreen\""))
+        assertTrue(extractedStatus.contains("\"meta\""))
+
+        // Truncated outer JSON must not peel into inner nested fragment
+        val truncatedNested = listOf("{\"unclosed\": {\"nested\": 1}")
+        assertNull(client.extractLastValidJsonObject(truncatedNested, requireAuditRoot = false))
+    }
+
+    @Test
+    fun `captureAuditJson skips transient error json file and polls until valid audit arrives`() {
+        var catAttempts = 0
+        val fakeAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("cat files/layout_audit.json") -> {
+                    catAttempts++
+                    if (catAttempts == 1) AdbResult(0, """{"error": "No active activity"}""")
+                    else AdbResult(0, """{"activity": "HomeActivity", "touch_target_violations_count": 0}""")
+                }
+                else -> AdbResult(0, "")
+            }
+        }
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+        val result = client.captureAuditJson("com.example.app", maxAttempts = 3, intervalMs = 0L)
+        assertEquals("""{"activity": "HomeActivity", "touch_target_violations_count": 0}""", result)
+        assertEquals(2, catAttempts)
+    }
 }

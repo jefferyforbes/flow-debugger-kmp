@@ -1089,4 +1089,80 @@ class AutonomousCrawlerEngineTest {
         assertEquals(0, result.graph.totalStates())
         assertEquals(AutonomousCrawlerEngine.MAX_RECOVERY_ATTEMPTS, result.totalStepsExecuted)
     }
+
+    @Test
+    fun `crawl retries transient null snapshot at root without KEYCODE_BACK and still dispatches action when maxStates is 1`() {
+        val homeJson = auditJsonWithElements(
+            activity = "HomeActivity",
+            elements = listOf("""{"id":"btn_cta","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}""")
+        )
+        var catAttempts = 0
+        val fakeAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("dumpsys window") -> {
+                    AdbResult(0, "mCurrentFocus=Window{123 u0 com.example.testapp/com.example.testapp.HomeActivity}")
+                }
+                cmd.contains("cat files/layout_audit.json") -> {
+                    catAttempts++
+                    if (catAttempts <= 3) AdbResult(1, "not ready") else AdbResult(0, homeJson)
+                }
+                else -> AdbResult(0, "")
+            }
+        }
+
+        val result = AutonomousCrawlerEngine.crawl(
+            pkg = "com.example.testapp",
+            config = CrawlCommandConfig(maxDepth = 2, maxStates = 1, delayMs = 0L),
+            adb = fakeAdb
+        )
+
+        assertTrue(result.isSuccess)
+        assertEquals(1, result.graph.totalStates())
+        // Must not fire KEYCODE_BACK on transient root null snapshot
+        assertEquals(0, fakeAdb.calls.count { it == listOf("shell", "input", "keyevent", "4") })
+        // Must still dispatch 1 tap action even though 1 recovery iteration occurred before state 0
+        assertEquals(1, fakeAdb.calls.count { it.joinToString(" ").contains("input tap") })
+    }
+
+    @Test
+    fun `crawl skips final pending transition capture when last step navigated to external package`() {
+        val homeJson = auditJsonWithElements(
+            activity = "HomeActivity",
+            elements = listOf("""{"id":"btn_ext","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}""")
+        )
+        var tapped = false
+        var auditBroadcastsAfterTap = 0
+        val fakeAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("dumpsys window") -> {
+                    if (tapped) {
+                        AdbResult(0, "mCurrentFocus=Window{123 u0 com.example.externalapp/com.example.externalapp.BrowserActivity}")
+                    } else {
+                        AdbResult(0, "mCurrentFocus=Window{123 u0 com.example.testapp/com.example.testapp.HomeActivity}")
+                    }
+                }
+                cmd.contains("AUDIT_LAYOUT") -> {
+                    if (tapped) auditBroadcastsAfterTap++
+                    AdbResult(0, "")
+                }
+                cmd.contains("cat files/layout_audit.json") -> AdbResult(0, homeJson)
+                cmd.contains("input tap") -> {
+                    tapped = true
+                    AdbResult(0, "")
+                }
+                else -> AdbResult(0, "")
+            }
+        }
+
+        val result = AutonomousCrawlerEngine.crawl(
+            pkg = "com.example.testapp",
+            config = CrawlCommandConfig(maxDepth = 2, maxStates = 1, delayMs = 0L),
+            adb = fakeAdb
+        )
+
+        assertTrue(result.isSuccess)
+        assertEquals(0, auditBroadcastsAfterTap)
+    }
 }
