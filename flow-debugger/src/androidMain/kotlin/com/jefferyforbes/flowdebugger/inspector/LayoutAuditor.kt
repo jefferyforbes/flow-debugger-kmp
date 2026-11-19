@@ -1,6 +1,8 @@
 package com.jefferyforbes.flowdebugger.inspector
 
 import android.app.Activity
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
@@ -17,6 +19,8 @@ import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -96,7 +100,39 @@ object LayoutAuditor {
     }
 
     fun audit(activity: Activity, minTouchTargetDp: Int = 48): String {
-        val decorView = activity.window.decorView as? ViewGroup
+        return runOnMainThreadIfNeeded {
+            auditInternal(activity, minTouchTargetDp)
+        }
+    }
+
+    private fun runOnMainThreadIfNeeded(block: () -> String): String {
+        val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull() ?: return block()
+        val currentLooper = runCatching { Looper.myLooper() }.getOrNull()
+        if (currentLooper == mainLooper) return block()
+
+        val latch = CountDownLatch(1)
+        var result: String? = null
+        var failure: Throwable? = null
+        val posted = Handler(mainLooper).post {
+            try {
+                result = block()
+            } catch (t: Throwable) {
+                failure = t
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (!posted) return block()
+        latch.await(5, TimeUnit.SECONDS)
+        failure?.let {
+            if (it is CancellationException) throw it
+            return """{"error": "Layout audit failed on main thread: ${it.message ?: it.javaClass.simpleName}"}"""
+        }
+        return result ?: """{"error": "Layout audit timed out waiting for main thread"}"""
+    }
+
+    private fun auditInternal(activity: Activity, minTouchTargetDp: Int): String {
+        val primaryDecor = activity.window.decorView as? ViewGroup
             ?: return """{"error": "DecorView is not a ViewGroup"}"""
 
         val rawDensity = activity.resources.displayMetrics.density
@@ -104,23 +140,26 @@ object LayoutAuditor {
         val screenWidthDp = (activity.resources.displayMetrics.widthPixels / density).roundToInt()
         val screenHeightDp = (activity.resources.displayMetrics.heightPixels / density).roundToInt()
 
-        val rootLocation = IntArray(2)
-        decorView.getLocationInWindow(rootLocation)
-
-        val allViews = mutableListOf<View>()
-        collectVisibleViews(decorView, allViews)
-
+        val activeRoots = getActiveRootViews(activity)
         val interactiveList = mutableListOf<TouchTargetViolation>()
         val viewList = mutableListOf<ViewInspection>()
         val context = AuditTraversalContext(
-            decorView = decorView,
-            rootLocation = rootLocation,
+            decorView = primaryDecor,
             density = density,
             viewList = viewList,
             interactiveList = interactiveList,
             minTouchTargetDp = minTouchTargetDp
         )
-        val violationCount = inspectAllViews(allViews, context)
+
+        var violationCount = 0
+        for (root in activeRoots) {
+            context.currentRoot = root
+            root.getLocationInWindow(context.currentRootLocation)
+            context.currentWindowOffset = resolveWindowOffset(root, primaryDecor)
+            val rootViews = mutableListOf<View>()
+            collectVisibleViews(root, rootViews)
+            violationCount += inspectAllViews(rootViews, context)
+        }
 
         val report = LayoutAuditReport(
             activityName = resolveCleanActivityName(activity),
@@ -151,14 +190,31 @@ object LayoutAuditor {
             .ifEmpty { "Activity" }
     }
 
+    @Volatile
+    internal var activeRootViewsProvider: ((Activity) -> List<View>)? = null
+
+    internal fun getActiveRootViews(
+        activity: Activity,
+        customWmgClass: Class<*>? = null,
+        customWmgInstance: Any? = null
+    ): List<View> {
+        activeRootViewsProvider?.let { return it(activity) }
+        return WindowRootResolver.resolveActiveRootViews(activity, customWmgClass, customWmgInstance)
+    }
+
+    internal fun resolveWindowOffset(rootView: View, activityDecor: View?): Pair<Int, Int> =
+        WindowRootResolver.resolveWindowOffset(rootView, activityDecor)
+
     private class AuditTraversalContext(
         val decorView: ViewGroup,
-        val rootLocation: IntArray,
         val density: Float,
         val viewList: MutableList<ViewInspection>,
         val interactiveList: MutableList<TouchTargetViolation>,
-        val minTouchTargetDp: Int = 48
+        val minTouchTargetDp: Int = 48,
+        var currentRoot: View = decorView,
+        var currentWindowOffset: Pair<Int, Int> = 0 to 0
     ) {
+        val currentRootLocation = IntArray(2)
         val locationBuffer = IntArray(2)
         val seenSemanticsOwners: IdentityHashMap<Any, Boolean> = IdentityHashMap()
     }
@@ -183,8 +239,9 @@ object LayoutAuditor {
         view.getLocationInWindow(context.locationBuffer)
 
         val density = context.density
-        val leftDp = ((context.locationBuffer[0] - context.rootLocation[0]) / density).roundToInt()
-        val topDp = ((context.locationBuffer[1] - context.rootLocation[1]) / density).roundToInt()
+        val (offX, offY) = context.currentWindowOffset
+        val leftDp = ((context.locationBuffer[0] - context.currentRootLocation[0] + offX) / density).roundToInt()
+        val topDp = ((context.locationBuffer[1] - context.currentRootLocation[1] + offY) / density).roundToInt()
         val widthDp = (view.width / density).roundToInt()
         val heightDp = (view.height / density).roundToInt()
         if (widthDp <= 0 || heightDp <= 0) return 0
@@ -215,7 +272,7 @@ object LayoutAuditor {
             )
         )
 
-        if (!isInteractiveView(view) || view == context.decorView || view.id == android.R.id.content) {
+        if (!isInteractiveView(view) || view === context.currentRoot || view == context.decorView || view.id == android.R.id.content) {
             return 0
         }
         val isViolation = recordInteractiveElement(
@@ -247,7 +304,8 @@ object LayoutAuditor {
         context: AuditTraversalContext
     ): Int {
         var violations = 0
-        for (composeNode in extractComposeNodes(view, context.rootLocation, context.seenSemanticsOwners)) {
+        val (offX, offY) = context.currentWindowOffset
+        for (composeNode in extractComposeNodes(view, context.currentRootLocation, context.seenSemanticsOwners, offX.toFloat(), offY.toFloat())) {
             if (recordSingleComposeNode(composeNode, context)) {
                 violations++
             }
@@ -456,13 +514,10 @@ object LayoutAuditor {
 
     internal fun extractComposeNodes(
         view: View,
-        rootLocation: IntArray
-    ): List<ComposeNodeSnapshot> = extractComposeNodes(view, rootLocation, seenOwners = null)
-
-    private fun extractComposeNodes(
-        view: View,
         rootLocation: IntArray,
-        seenOwners: IdentityHashMap<Any, Boolean>?
+        seenOwners: IdentityHashMap<Any, Boolean>? = null,
+        windowOffsetX: Float = 0f,
+        windowOffsetY: Float = 0f
     ): List<ComposeNodeSnapshot> {
         if (!isComposeView(view.javaClass)) return emptyList()
         val semanticsOwner = resolveSemanticsOwner(view) ?: return emptyList()
@@ -473,8 +528,8 @@ object LayoutAuditor {
 
         val hostLocation = IntArray(2)
         view.getLocationInWindow(hostLocation)
-        val offsetX = (hostLocation[0] - rootLocation[0]).toFloat()
-        val offsetY = (hostLocation[1] - rootLocation[1]).toFloat()
+        val offsetX = (hostLocation[0] - rootLocation[0]).toFloat() + windowOffsetX
+        val offsetY = (hostLocation[1] - rootLocation[1]).toFloat() + windowOffsetY
 
         val rootNodeId = (invokeNoArg(rootNode, "getId") as? Number)?.toInt() ?: -1
         val state = SemanticsTraversalState(
@@ -845,6 +900,7 @@ object LayoutAuditor {
     }
 
     internal fun clearCacheForTesting() {
+        activeRootViewsProvider = null
         methodCache.clear()
         fieldCache.clear()
         composeClassCache.clear()
