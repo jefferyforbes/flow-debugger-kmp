@@ -2,6 +2,7 @@ package com.jefferyforbes.flowdebugger.cli
 
 import java.io.File
 import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -108,11 +109,22 @@ internal actual object CliRuntime {
         return if (file.isFile) file.readBytes() else null
     }
 
-    actual fun renameFile(sourcePath: String, targetPath: String): Boolean = try {
-        Files.move(Path.of(sourcePath), Path.of(targetPath), StandardCopyOption.REPLACE_EXISTING)
-        true
-    } catch (_: IOException) {
-        false
+    actual fun renameFile(sourcePath: String, targetPath: String): Boolean {
+        val src = Path.of(sourcePath)
+        val dst = Path.of(targetPath)
+        return try {
+            Files.move(src, dst, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            true
+        } catch (_: AtomicMoveNotSupportedException) {
+            try {
+                Files.move(src, dst, StandardCopyOption.REPLACE_EXISTING)
+                true
+            } catch (_: IOException) {
+                false
+            }
+        } catch (_: IOException) {
+            false
+        }
     }
 
     actual fun removeFile(path: String): Boolean = try {

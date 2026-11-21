@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalForeignApi::class, ExperimentalNativeApi::class)
+@file:OptIn(ExperimentalForeignApi::class, ExperimentalNativeApi::class, ExperimentalAtomicApi::class)
 
 package com.jefferyforbes.flowdebugger.cli
 
@@ -17,6 +17,9 @@ import platform.posix.rename
 import platform.posix.rmdir
 import platform.posix.stderr
 import kotlin.concurrent.Volatile
+import kotlin.concurrent.atomics.AtomicLong
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.concurrent.atomics.incrementAndFetch
 import kotlin.experimental.ExperimentalNativeApi
 import kotlin.native.OsFamily
 
@@ -47,6 +50,8 @@ internal actual object CliRuntime {
     @Volatile
     actual var sleeperOverride: ((Long) -> Unit)? = null
 
+    private val nextBackupSeq = AtomicLong(0L)
+
     actual fun getenv(name: String): String? = posixGetenv(name)?.toKString()
 
     actual fun printStderr(message: String) {
@@ -62,8 +67,20 @@ internal actual object CliRuntime {
     actual fun readFileBytes(path: String): ByteArray? =
         if (PlatformFileSystem.isRegularFile(path)) Proc.readBytes(path) else null
 
-    actual fun renameFile(sourcePath: String, targetPath: String): Boolean =
-        rename(sourcePath, targetPath) == 0
+    actual fun renameFile(sourcePath: String, targetPath: String): Boolean {
+        if (hostOs != HostOs.WINDOWS) {
+            return rename(sourcePath, targetPath) == 0
+        }
+        return CliPlatformUtils.replaceFileWithBackup(
+            sourcePath = sourcePath,
+            targetPath = targetPath,
+            exists = ::fileExists,
+            rename = { from, to -> rename(from, to) == 0 },
+            remove = ::removeFile,
+            processId = processId(),
+            nextSeq = { nextBackupSeq.incrementAndFetch() }
+        )
+    }
 
     actual fun removeFile(path: String): Boolean = remove(path) == 0
 

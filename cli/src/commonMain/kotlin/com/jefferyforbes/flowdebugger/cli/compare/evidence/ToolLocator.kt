@@ -5,6 +5,8 @@ import com.jefferyforbes.flowdebugger.cli.CliRuntime
 /** Resolves executables from PATH first, then standard fallback locations. */
 object ToolLocator {
     internal var drawtextOverride: Boolean? = null
+    internal var ffmpegOverride: String? = null
+    internal var ffprobeOverride: String? = null
     private var cachedHasDrawtext: Boolean? = null
 
     fun find(name: String, fallback: String? = null): String? {
@@ -28,9 +30,15 @@ object ToolLocator {
         return null
     }
 
-    fun ffmpeg(): String? = find("ffmpeg")
+    fun ffmpeg(): String? {
+        ffmpegOverride?.let { return it.ifEmpty { null } }
+        return find("ffmpeg")
+    }
 
-    fun ffprobe(): String? = find("ffprobe")
+    fun ffprobe(): String? {
+        ffprobeOverride?.let { return it.ifEmpty { null } }
+        return find("ffprobe")
+    }
 
     fun hasDrawtext(): Boolean {
         drawtextOverride?.let { return it }

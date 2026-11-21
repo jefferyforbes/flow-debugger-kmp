@@ -19,7 +19,11 @@ object StepOverlayRenderer {
         input: StepOverlayInput
     ): Boolean {
         val g = buildGraph(outputDir, input)
-        return FfmpegImage.render(g, "black@0.0", "$outputDir/overlay_step${input.index}.png")
+        return try {
+            FfmpegImage.render(g, "black@0.0", "$outputDir/overlay_step${input.index}.png")
+        } finally {
+            g.cleanup()
+        }
     }
 
     internal fun buildGraph(
@@ -97,15 +101,30 @@ object StepOverlayRenderer {
         if (boxArr.size != 4) return
         val box = boxArr.mapNotNull { SafeJson.numberToIntOrNull(it) }
         if (box.size != 4) return
-        val (x1, y1, x2, y2) = box
+        val (rawX1, rawY1, rawX2, rawY2) = box
+        if (rawX2 <= rawX1 || rawY2 <= rawY1) return
+        if (rawX2 <= 0 || rawX1 >= FfmpegImage.WIDTH || rawY2 <= 0 || rawY1 >= FfmpegImage.HEIGHT) return
+
+        val x1 = rawX1.coerceIn(0, FfmpegImage.WIDTH - 1)
+        val y1 = rawY1.coerceIn(0, FfmpegImage.HEIGHT - 1)
+        val x2 = rawX2.coerceIn(x1 + 1, FfmpegImage.WIDTH)
+        val y2 = rawY2.coerceIn(y1 + 1, FfmpegImage.HEIGHT)
+
         val color = FfmpegColor.parseToFfmpegColor(SafeJson.strOrNull(hl["color"]), "#38BDF8")
-        g.outline(x1 - 1, y1 - 1, x2 - x1 + 2, y2 - y1 + 2, color, 3)
+        val outlineX = (x1 - 1).coerceAtLeast(0)
+        val outlineY = (y1 - 1).coerceAtLeast(0)
+        val outlineW = ((x2 + 1).coerceAtMost(FfmpegImage.WIDTH) - outlineX).coerceAtLeast(1)
+        val outlineH = ((y2 + 1).coerceAtMost(FfmpegImage.HEIGHT) - outlineY).coerceAtLeast(1)
+        g.outline(outlineX, outlineY, outlineW, outlineH, color, 3)
+
         val label = SafeJson.strOrNull(hl["label"]).orEmpty()
         if (label.isEmpty()) return
-        val lw = label.length * 9 + 22
-        val chipY = if (SafeJson.strOrNull(hl["chip_pos"]) == "bottom") y2 + 8 else maxOf(10, y1 - 34)
-        g.fill(x1 + 12, chipY, lw, 28, "0x0F172A@0.94")
-        g.outline(x1 + 12, chipY, lw, 28, color, 2)
-        g.text(label, x1 + 22, chipY + 5, 13, color, bold = true)
+        val chipW = (label.length * 9 + 22).coerceIn(1, FfmpegImage.WIDTH)
+        val chipX = (x1 + 12).coerceIn(0, FfmpegImage.WIDTH - chipW)
+        val rawChipY = if (SafeJson.strOrNull(hl["chip_pos"]) == "bottom") y2 + 8 else maxOf(10, y1 - 34)
+        val chipY = rawChipY.coerceIn(0, FfmpegImage.HEIGHT - 28)
+        g.fill(chipX, chipY, chipW, 28, "0x0F172A@0.94")
+        g.outline(chipX, chipY, chipW, 28, color, 2)
+        g.text(label, chipX + 10, chipY + 5, 13, color, bold = true)
     }
 }

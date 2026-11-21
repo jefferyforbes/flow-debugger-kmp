@@ -1,8 +1,15 @@
 package com.jefferyforbes.flowdebugger.cli.capture
 
+import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
+import com.jefferyforbes.flowdebugger.cli.CliRuntime
+import com.jefferyforbes.flowdebugger.cli.HostOs
 import com.jefferyforbes.flowdebugger.cli.ProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
+import com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver
+import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
+import com.jefferyforbes.flowdebugger.cli.compare.render.DrawGraph
+import com.orion.nativeio.fs.PlatformFileSystem
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.AfterTest
@@ -22,7 +29,11 @@ class CaptureAnnotationTest {
     @AfterTest
     fun tearDown() {
         ToolLocator.drawtextOverride = null
+        ToolLocator.ffmpegOverride = null
+        ToolLocator.ffprobeOverride = null
         ArgvProcess.executorOverride = null
+        AtlasResolver.runnerOverride = null
+        DrawGraph.fontResolverOverride = null
     }
 
     @Test
@@ -337,5 +348,515 @@ class CaptureAnnotationTest {
             assertTrue(CaptureAnnotationRenderer.renderOntoImage("/tmp/unused_capture.png", spec))
         }
         assertEquals(0, callCount)
+    }
+
+    @Test
+    fun `buildGraph skips drawing on non-positive dimensions and rejects invalid or off-screen highlights`() {
+        // Arrange
+        ToolLocator.drawtextOverride = true
+        val tmpDir = PlatformFileSystem.createTempDir("cap_cli01_reject_")
+        try {
+            val degenerateSpecs = listOf(
+                CaptureAnnotationRenderer.GraphBuildContext(0, 100, tmpDir, "z1"),
+                CaptureAnnotationRenderer.GraphBuildContext(100, 0, tmpDir, "z2"),
+                CaptureAnnotationRenderer.GraphBuildContext(-5, 100, tmpDir, "z3"),
+                CaptureAnnotationRenderer.GraphBuildContext(100, -5, tmpDir, "z4")
+            )
+            val fullSpec = CaptureAnnotationSpec(
+                banner = CaptureBanner(title = "Should Skip"),
+                highlights = listOf(CaptureHighlight(box = listOf(10, 10, 50, 50), label = "Box")),
+                callouts = listOf(CaptureCallout(title = "Card", desc = "Desc"))
+            )
+
+            // Act & Assert
+            for (ctx in degenerateSpecs) {
+                val g = CaptureAnnotationRenderer.buildGraph(fullSpec, ctx)
+                assertEquals("null", g.build())
+                g.cleanup()
+            }
+
+            val rejectedBoxes = listOf(
+                null,
+                listOf(10, 20, 30),
+                listOf(50, 10, 40, 40),
+                listOf(10, 50, 40, 30),
+                listOf(50, 10, 50, 40),
+                listOf(10, 50, 40, 50),
+                listOf(-10, 10, 0, 40),
+                listOf(1080, 10, 1100, 40),
+                listOf(10, -10, 40, 0),
+                listOf(10, 1920, 40, 1950)
+            )
+            val rejectedSpec = CaptureAnnotationSpec(
+                highlights = rejectedBoxes.map { CaptureHighlight(box = it, label = "Skip") }
+            )
+            val rejectedGraph = CaptureAnnotationRenderer.buildGraph(
+                rejectedSpec,
+                CaptureAnnotationRenderer.GraphBuildContext(1080, 1920, tmpDir, "rej")
+            )
+            assertEquals("null", rejectedGraph.build())
+            rejectedGraph.cleanup()
+        } finally {
+            CliRuntime.removeDir(tmpDir)
+        }
+    }
+
+    @Test
+    fun `buildGraph clamps partial off-screen highlights and tiny 1x1 chips safely`() {
+        // Arrange
+        ToolLocator.drawtextOverride = true
+        val tmpDir = PlatformFileSystem.createTempDir("cap_cli01_clamp_")
+        try {
+            val partialSpec = CaptureAnnotationSpec(
+                highlights = listOf(
+                    CaptureHighlight(box = listOf(-50, -20, 100, 80), label = ""),
+                    CaptureHighlight(box = listOf(1000, 1850, 1200, 2000), label = ""),
+                    CaptureHighlight(box = listOf(1079, 1919, 1080, 1920), label = "")
+                )
+            )
+            val tinySpec = CaptureAnnotationSpec(
+                highlights = listOf(
+                    CaptureHighlight(box = listOf(-5, -5, 5, 5), label = "A", chipPos = "top"),
+                    CaptureHighlight(box = listOf(-5, -5, 5, 5), label = "B", chipPos = "bottom")
+                )
+            )
+
+            // Act
+            val partialGraph = CaptureAnnotationRenderer.buildGraph(
+                partialSpec,
+                CaptureAnnotationRenderer.GraphBuildContext(1080, 1920, tmpDir, "part")
+            )
+            val partialFilter = partialGraph.build()
+            val tinyGraph = CaptureAnnotationRenderer.buildGraph(
+                tinySpec,
+                CaptureAnnotationRenderer.GraphBuildContext(1, 1, tmpDir, "tiny")
+            )
+            val tinyFilter = tinyGraph.build()
+
+            // Assert
+            assertTrue(partialFilter.contains("drawbox=x=0:y=0:w=100:h=80:color=0x38BDF8@0.14:t=fill:replace=1"))
+            assertTrue(partialFilter.contains("drawbox=x=1000:y=1850:w=80:h=70:color=0x38BDF8@0.14:t=fill:replace=1"))
+            assertTrue(partialFilter.contains("drawbox=x=1079:y=1919:w=1:h=1:color=0x38BDF8@0.14:t=fill:replace=1"))
+            assertTrue(tinyFilter.contains("drawbox=x=0:y=0:w=1:h=1:color=0x38BDF8@0.14:t=fill:replace=1"))
+            assertTrue(tinyFilter.contains("drawbox=x=8:y=8:w=1:h=34:color=0x0F172A@0.94:t=fill:replace=1"))
+
+            partialGraph.cleanup()
+            tinyGraph.cleanup()
+        } finally {
+            CliRuntime.removeDir(tmpDir)
+        }
+    }
+
+    @Test
+    fun `buildGraph emits exact banner highlight and callout coordinates and respects stack overflow bounds`() {
+        // Arrange
+        ToolLocator.drawtextOverride = true
+        val tmpDir = PlatformFileSystem.createTempDir("cap_exact_coords_")
+        try {
+            val topSpec = CaptureAnnotationSpec(
+                banner = CaptureBanner(
+                    title = "Checkout",
+                    subtitle = "Payment step",
+                    tag = "STEP 1",
+                    badge = "PASS",
+                    position = "top",
+                    accentColor = "#003ADC"
+                ),
+                highlights = listOf(
+                    CaptureHighlight(box = listOf(20, 10, 120, 60), label = "Top", color = "#00A859", chipPos = "top"),
+                    CaptureHighlight(box = listOf(20, 1890, 120, 1915), label = "Bot", color = "#EE1C2E", chipPos = "bottom")
+                ),
+                callouts = listOf(
+                    CaptureCallout(
+                        title = "First",
+                        badge = "OK",
+                        badgeColor = "#00A859",
+                        desc = "This is a deliberately long callout description that wraps across multiple lines in the card."
+                    )
+                )
+            )
+            val bottomSpec = CaptureAnnotationSpec(
+                banner = CaptureBanner(title = "BottomOnly", subtitle = "   ", tag = null, badge = null, position = "bottom"),
+                callouts = listOf(
+                    CaptureCallout(title = "Older", desc = "Skipped on short canvas"),
+                    CaptureCallout(title = "Latest", desc = "Fits at bottom")
+                )
+            )
+
+            // Act
+            val topGraph = CaptureAnnotationRenderer.buildGraph(
+                topSpec,
+                CaptureAnnotationRenderer.GraphBuildContext(1080, 1920, tmpDir, "top")
+            )
+            val topFilter = topGraph.build()
+            val bottomGraph = CaptureAnnotationRenderer.buildGraph(
+                bottomSpec,
+                CaptureAnnotationRenderer.GraphBuildContext(1080, 1920, tmpDir, "bot")
+            )
+            val bottomFilter = bottomGraph.build()
+            val boundaryFitGraph = CaptureAnnotationRenderer.buildGraph(
+                CaptureAnnotationSpec(callouts = listOf(CaptureCallout(title = "ExactFit", desc = "Ok"))),
+                CaptureAnnotationRenderer.GraphBuildContext(1080, 188, tmpDir, "fit")
+            )
+            val boundarySkipGraph = CaptureAnnotationRenderer.buildGraph(
+                CaptureAnnotationSpec(callouts = listOf(CaptureCallout(title = "TooShort", desc = "No"))),
+                CaptureAnnotationRenderer.GraphBuildContext(1080, 187, tmpDir, "skip")
+            )
+            val shortBottomGraph = CaptureAnnotationRenderer.buildGraph(
+                CaptureAnnotationSpec(banner = CaptureBanner(title = "Short", position = "bottom")),
+                CaptureAnnotationRenderer.GraphBuildContext(400, 50, tmpDir, "short")
+            )
+
+            // Assert
+            assertTrue(topFilter.contains("drawbox=x=0:y=0:w=1080:h=108:color=0x0B0F19@0.92:t=fill:replace=1"))
+            assertTrue(topFilter.contains("drawbox=x=0:y=104:w=1080:h=4:color=0x003ADC@1.0:t=fill:replace=1"))
+            assertTrue(topFilter.contains("drawbox=x=28:y=20:w=84:h=32:color=0x1E293B@1.0:t=fill:replace=1"))
+            assertTrue(topFilter.contains("drawbox=x=28:y=20:w=84:h=32:color=0x38BDF8@1.0:t=2:replace=1"))
+            assertTrue(topFilter.contains("x=40:y=28:fontsize=15:fontcolor=0x38BDF8@1.0"))
+            assertTrue(topFilter.contains("x=130:y=18:fontsize=26:fontcolor=0xFFFFFF@1.0"))
+            assertTrue(topFilter.contains("x=130:y=56:fontsize=17:fontcolor=0x94A3B8@1.0"))
+            assertTrue(topFilter.contains("drawbox=x=952:y=20:w=100:h=36:color=0x003ADC@1.0:t=fill:replace=1"))
+            assertTrue(topFilter.contains("drawbox=x=952:y=20:w=100:h=36:color=0x38BDF8@1.0:t=1:replace=1"))
+            assertTrue(topFilter.contains("x=966:y=29:fontsize=15:fontcolor=0xFFFFFF@1.0"))
+            assertTrue(topFilter.contains("drawbox=x=18:y=8:w=104:h=54:color=0x00A859@1.0:t=4:replace=1"))
+            assertTrue(topFilter.contains("drawbox=x=24:y=8:w=58:h=34:color=0x0F172A@0.94:t=fill:replace=1"))
+            assertTrue(topFilter.contains("drawbox=x=24:y=8:w=58:h=34:color=0x00A859@1.0:t=2:replace=1"))
+            assertTrue(topFilter.contains("x=36:y=16:fontsize=16:fontcolor=0x00A859@1.0"))
+            assertTrue(topFilter.contains("drawbox=x=24:y=1878:w=58:h=34:color=0x0F172A@0.94:t=fill:replace=1"))
+            assertTrue(topFilter.contains("drawbox=x=376:y=1756:w=680:h=136:color=0x0F172A@0.92:t=fill:replace=1"))
+            assertTrue(topFilter.contains("drawbox=x=376:y=1756:w=680:h=136:color=0x334155@1.0:t=2:replace=1"))
+            assertTrue(topFilter.contains("x=396:y=1772:fontsize=19:fontcolor=0xF1F5F9@1.0"))
+            assertTrue(topFilter.contains("drawbox=x=974:y=1770:w=64:h=26:color=0x00A859@1.0:t=fill:replace=1"))
+            assertTrue(topFilter.contains("x=985:y=1775:fontsize=13:fontcolor=0xFFFFFF@1.0"))
+            assertTrue(topFilter.contains("x=396:y=1808:fontsize=15:fontcolor=0xCBD5E1@1.0"))
+            assertTrue(topFilter.contains("x=396:y=1832:fontsize=15:fontcolor=0xCBD5E1@1.0"))
+            assertEquals("STEP 1", CompareFiles.read("$tmpDir/top_0.txt"))
+            assertEquals("Checkout", CompareFiles.read("$tmpDir/top_1.txt"))
+
+            assertTrue(bottomFilter.contains("drawbox=x=0:y=1842:w=1080:h=78:color=0x0B0F19@0.92:t=fill:replace=1"))
+            assertTrue(bottomFilter.contains("drawbox=x=0:y=1842:w=1080:h=4:color=0x003ADC@1.0:t=fill:replace=1"))
+            assertTrue(bottomFilter.contains("x=28:y=1866:fontsize=26:fontcolor=0xFFFFFF@1.0"))
+            assertTrue(bottomFilter.contains("drawbox=x=376:y=1660:w=680:h=136:color=0x0F172A@0.92:t=fill:replace=1"))
+            assertTrue(bottomFilter.contains("drawbox=x=376:y=1508:w=680:h=136:color=0x0F172A@0.92:t=fill:replace=1"))
+
+            assertTrue(boundaryFitGraph.build().contains("drawbox=x=376:y=24:w=680:h=136:"))
+            assertEquals("null", boundarySkipGraph.build())
+            assertTrue(shortBottomGraph.build().contains("drawbox=x=0:y=0:w=400:h=78:"))
+
+            topGraph.cleanup()
+            bottomGraph.cleanup()
+            boundaryFitGraph.cleanup()
+            boundarySkipGraph.cleanup()
+            shortBottomGraph.cleanup()
+        } finally {
+            CliRuntime.removeDir(tmpDir)
+        }
+    }
+
+    @Test
+    fun `resolveParentDir and resolveTempDir preserve root slash and normalize separators across POSIX and Windows`() {
+        // Arrange & Act & Assert
+        assertEquals("/", CliPlatformUtils.resolveParentDir("/", HostOs.MACOSX))
+        assertEquals("/", CliPlatformUtils.resolveParentDir("/foo.png", HostOs.MACOSX))
+        assertEquals("/", CliPlatformUtils.resolveParentDir("//foo.png", HostOs.LINUX))
+        assertEquals("/a/b", CliPlatformUtils.resolveParentDir("/a/b/foo.png", HostOs.MACOSX))
+        assertEquals("a/b", CliPlatformUtils.resolveParentDir("a/b/foo.png", HostOs.MACOSX))
+        assertEquals(".", CliPlatformUtils.resolveParentDir("foo.png", HostOs.MACOSX))
+        assertEquals(".", CliPlatformUtils.resolveParentDir("", HostOs.MACOSX))
+        assertEquals(".", CliPlatformUtils.resolveParentDir("C:\\foo.png", HostOs.MACOSX))
+        assertEquals("C:\\", CliPlatformUtils.resolveParentDir("C:\\foo.png", HostOs.WINDOWS))
+        assertEquals("C:\\a\\b", CliPlatformUtils.resolveParentDir("C:\\a\\b\\foo.png", HostOs.WINDOWS))
+
+        assertEquals("/var/tmp", CliPlatformUtils.resolveTempDir(HostOs.MACOSX) { key ->
+            if (key == "TMPDIR") "/var/tmp/" else null
+        })
+        assertEquals("/", CliPlatformUtils.resolveTempDir(HostOs.LINUX) { key ->
+            if (key == "TMPDIR") "/" else null
+        })
+        assertEquals("/", CliPlatformUtils.resolveTempDir(HostOs.LINUX) { key ->
+            if (key == "TMPDIR") "///" else null
+        })
+        assertEquals("/custom", CliPlatformUtils.resolveTempDir(HostOs.MACOSX) { key ->
+            when (key) {
+                "TMPDIR" -> "   "
+                "TMP" -> "/custom/"
+                else -> null
+            }
+        })
+        assertEquals("/tmp", CliPlatformUtils.resolveTempDir(HostOs.MACOSX) { null })
+        assertEquals("C:\\Temp", CliPlatformUtils.resolveTempDir(HostOs.WINDOWS) { key ->
+            if (key == "TEMP") "C:\\Temp\\" else null
+        })
+        assertEquals("C:\\", CliPlatformUtils.resolveTempDir(HostOs.WINDOWS) { key ->
+            if (key == "TEMP") "C:\\" else null
+        })
+        assertEquals(".", CliPlatformUtils.resolveTempDir(HostOs.WINDOWS) { null })
+    }
+
+    @Test
+    fun `renderOntoImage rejects invalid paths and missing ffmpeg without invoking processes`() {
+        // Arrange
+        var processCalls = 0
+        ArgvProcess.executorOverride = object : ProcessExecutor {
+            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
+            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                processCalls++
+                return 0 to ""
+            }
+            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+            override fun await(handle: Int): Int = 0
+        }
+        val spec = CaptureAnnotationSpec(banner = CaptureBanner(title = "Banner"))
+
+        // Act & Assert
+        ToolLocator.ffmpegOverride = "/fake/ffmpeg"
+        for (invalidPath in listOf("", "   ", "/tmp/", "folder\\")) {
+            assertFalse(CaptureAnnotationRenderer.renderOntoImage(invalidPath, spec))
+        }
+        ToolLocator.ffmpegOverride = ""
+        assertFalse(CaptureAnnotationRenderer.renderOntoImage("/tmp/valid.png", spec))
+        assertEquals(0, processCalls)
+    }
+
+    @Test
+    fun `renderOntoImage writes textDir under TMPDIR replaces target atomically and cleans up on success failure and null filter`() {
+        // Arrange
+        val tmpDir = PlatformFileSystem.createTempDir("cap_render_e2e_")
+        val imagePath = "$tmpDir/capture.png"
+        val expectedTempOut = "$imagePath.annotated.${CliRuntime.processId()}.png"
+        val resolvedTmpRoot = CliPlatformUtils.resolveTempDir()
+        try {
+            ToolLocator.ffmpegOverride = "/fake/ffmpeg"
+            ToolLocator.ffprobeOverride = "/fake/ffprobe"
+            ToolLocator.drawtextOverride = true
+
+            val spec = CaptureAnnotationSpec(
+                banner = CaptureBanner(title = "Annotated"),
+                highlights = listOf(CaptureHighlight(box = listOf(10, 20, 100, 120), label = "Target"))
+            )
+            var capturedTextDir: String? = null
+            var capturedTempOutArg: String? = null
+            var capturedProbeArgv: List<String>? = null
+            var capturedFfmpegArgv: List<String>? = null
+
+            // Act 1: Success path
+            assertTrue(CompareFiles.write(imagePath, "original-png"))
+            ArgvProcess.executorOverride = object : ProcessExecutor {
+                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
+                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                    if (argv.firstOrNull() == "/fake/ffprobe") {
+                        capturedProbeArgv = argv
+                        return 0 to "width=720\nheight=1280"
+                    }
+                    capturedFfmpegArgv = argv
+                    val vf = argv[argv.indexOf("-vf") + 1]
+                    val textFile = vf.substringAfter("textfile='").substringBefore("'")
+                    capturedTextDir = CliPlatformUtils.resolveParentDir(textFile)
+                    capturedTempOutArg = argv.last()
+                    CompareFiles.write(argv.last(), "annotated-png")
+                    return 0 to ""
+                }
+                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+                override fun await(handle: Int): Int = 0
+            }
+
+            assertTrue(CaptureAnnotationRenderer.renderOntoImage(imagePath, spec))
+
+            // Assert 1
+            val probeArgv = assertNotNull(capturedProbeArgv)
+            assertTrue(probeArgv.contains("stream=width,height"))
+            val ffmpegArgv = assertNotNull(capturedFfmpegArgv)
+            assertTrue(ffmpegArgv.contains("-vf"))
+            assertTrue(ffmpegArgv[ffmpegArgv.indexOf("-vf") + 1].contains("w=720:h=78"))
+            assertEquals(expectedTempOut, capturedTempOutArg)
+            val textDirUsed = assertNotNull(capturedTextDir)
+            assertTrue(textDirUsed.startsWith(resolvedTmpRoot))
+            assertFalse(textDirUsed.startsWith(tmpDir))
+            assertEquals("annotated-png", CompareFiles.read(imagePath))
+            assertFalse(CompareFiles.fileExists(expectedTempOut))
+            assertFalse(CompareFiles.fileExists(textDirUsed))
+
+            // Act 2: ffprobe missing/invalid fallback uses 1080x1920, and ffmpeg fails after writing partial tempOut
+            ToolLocator.ffprobeOverride = ""
+            assertTrue(CompareFiles.write(imagePath, "preserve-on-ffmpeg-fail"))
+            var failedTextDir: String? = null
+            var failedFilter = ""
+            ArgvProcess.executorOverride = object : ProcessExecutor {
+                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
+                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                    failedFilter = argv[argv.indexOf("-vf") + 1]
+                    val textFile = failedFilter.substringAfter("textfile='").substringBefore("'")
+                    failedTextDir = CliPlatformUtils.resolveParentDir(textFile)
+                    CompareFiles.write(argv.last(), "corrupt-partial")
+                    return 1 to "encode error"
+                }
+                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+                override fun await(handle: Int): Int = 0
+            }
+            assertFalse(CaptureAnnotationRenderer.renderOntoImage(imagePath, spec))
+            assertTrue(failedFilter.contains("w=1080:h=78"))
+            assertEquals("preserve-on-ffmpeg-fail", CompareFiles.read(imagePath))
+            assertFalse(CompareFiles.fileExists(expectedTempOut))
+            assertFalse(CompareFiles.fileExists(failedTextDir!!))
+
+            // Act 3: ffprobe returns bad/non-positive output + ffmpeg exits 0 without writing tempOut
+            ToolLocator.ffprobeOverride = "/fake/ffprobe"
+            var noOutTextDir: String? = null
+            ArgvProcess.executorOverride = object : ProcessExecutor {
+                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
+                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                    if (argv.firstOrNull() == "/fake/ffprobe") {
+                        return 0 to "width=0\nheight=-10\nbadline"
+                    }
+                    val vf = argv[argv.indexOf("-vf") + 1]
+                    noOutTextDir = CliPlatformUtils.resolveParentDir(vf.substringAfter("textfile='").substringBefore("'"))
+                    return 0 to ""
+                }
+                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+                override fun await(handle: Int): Int = 0
+            }
+            assertFalse(CaptureAnnotationRenderer.renderOntoImage(imagePath, spec))
+            assertEquals("preserve-on-ffmpeg-fail", CompareFiles.read(imagePath))
+            assertFalse(CompareFiles.fileExists(noOutTextDir!!))
+
+            // Act 4: filterStr == "null" (off-screen highlight only) returns true without invoking ffmpeg and cleans textDir
+            var ffmpegInvokedOnNull = false
+            ArgvProcess.executorOverride = object : ProcessExecutor {
+                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
+                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                    if (argv.firstOrNull() == "/fake/ffprobe") return 1 to "probe failed"
+                    ffmpegInvokedOnNull = true
+                    return 0 to ""
+                }
+                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+                override fun await(handle: Int): Int = 0
+            }
+            val offscreenOnly = CaptureAnnotationSpec(
+                highlights = listOf(CaptureHighlight(box = listOf(2000, 10, 2100, 50), label = "Off"))
+            )
+            assertTrue(CaptureAnnotationRenderer.renderOntoImage(imagePath, offscreenOnly))
+            assertFalse(ffmpegInvokedOnNull)
+            assertFalse(CompareFiles.fileExists("$tmpDir/.flow_debugger_text"))
+        } finally {
+            CliRuntime.removeFile(expectedTempOut)
+            CliRuntime.removeFile(imagePath)
+            CliRuntime.removeDir(tmpDir)
+        }
+    }
+
+    @Test
+    fun `CliRuntime renameFile overwrites atomically and replaceFileWithBackup supports Windows swap and rollback`() {
+        // Arrange: real filesystem rename
+        val tmpDir = PlatformFileSystem.createTempDir("cap_atomic_rename_")
+        val src = "$tmpDir/src.png"
+        val dst = "$tmpDir/dst.png"
+        try {
+            assertTrue(CompareFiles.write(src, "new-bytes"))
+            assertTrue(CompareFiles.write(dst, "old-bytes"))
+
+            // Act & Assert: real FS overwrite + missing source preservation
+            assertTrue(CliRuntime.renameFile(src, dst))
+            assertEquals("new-bytes", CompareFiles.read(dst))
+            assertFalse(CompareFiles.fileExists(src))
+            assertFalse(CliRuntime.renameFile("$tmpDir/missing.png", dst))
+            assertEquals("new-bytes", CompareFiles.read(dst))
+        } finally {
+            CliRuntime.removeFile(src)
+            CliRuntime.removeFile(dst)
+            CliRuntime.removeDir(tmpDir)
+        }
+
+        // Arrange & Act & Assert: replaceFileWithBackup state machine
+        val files = mutableMapOf("src" to "new", "dst" to "old")
+        var seq = 0L
+        assertFalse(
+            CliPlatformUtils.replaceFileWithBackup(
+                sourcePath = "missing",
+                targetPath = "dst",
+                exists = { files.containsKey(it) },
+                rename = { _, _ -> false },
+                remove = { files.remove(it) != null },
+                processId = 42,
+                nextSeq = { ++seq }
+            )
+        )
+        assertTrue(
+            CliPlatformUtils.replaceFileWithBackup(
+                sourcePath = "src",
+                targetPath = "src",
+                exists = { files.containsKey(it) },
+                rename = { _, _ -> false },
+                remove = { false },
+                processId = 42,
+                nextSeq = { ++seq }
+            )
+        )
+        assertFalse(
+            CliPlatformUtils.replaceFileWithBackup(
+                sourcePath = "src",
+                targetPath = "no_target",
+                exists = { files.containsKey(it) },
+                rename = { _, _ -> false },
+                remove = { false },
+                processId = 42,
+                nextSeq = { ++seq }
+            )
+        )
+        assertFalse(
+            CliPlatformUtils.replaceFileWithBackup(
+                sourcePath = "src",
+                targetPath = "dst",
+                exists = { files.containsKey(it) },
+                rename = { _, _ -> false },
+                remove = { false },
+                processId = 42,
+                nextSeq = { ++seq }
+            )
+        )
+        assertEquals("old", files["dst"])
+
+        // Rollback when final rename(src, dst) fails after target -> backup
+        val rollbackOk = CliPlatformUtils.replaceFileWithBackup(
+            sourcePath = "src",
+            targetPath = "dst",
+            exists = { files.containsKey(it) },
+            rename = { from, to ->
+                if (from == "src" && to == "dst") {
+                    false
+                } else {
+                    val v = files.remove(from) ?: return@replaceFileWithBackup false
+                    files[to] = v
+                    true
+                }
+            },
+            remove = { files.remove(it) != null },
+            processId = 42,
+            nextSeq = { ++seq }
+        )
+        assertFalse(rollbackOk)
+        assertEquals("old", files["dst"])
+        assertEquals("new", files["src"])
+
+        // Full Windows backup-swap success + backup cleanup
+        val swapOk = CliPlatformUtils.replaceFileWithBackup(
+            sourcePath = "src",
+            targetPath = "dst",
+            exists = { files.containsKey(it) },
+            rename = { from, to ->
+                if (to == "dst" && files.containsKey("dst")) {
+                    false // simulate Windows EEXIST when target exists
+                } else {
+                    val v = files.remove(from) ?: return@replaceFileWithBackup false
+                    files[to] = v
+                    true
+                }
+            },
+            remove = { files.remove(it) != null },
+            processId = 42,
+            nextSeq = { ++seq }
+        )
+        assertTrue(swapOk)
+        assertEquals("new", files["dst"])
+        assertFalse(files.keys.any { it.contains(".bak.") })
     }
 }
