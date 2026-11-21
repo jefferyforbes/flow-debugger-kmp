@@ -19,6 +19,7 @@ actual object PlatformDispatcher {
 
     interface ScreenOnDelegate {
         fun setKeepScreenOn(activity: Activity, enabled: Boolean)
+        fun disableAll() {}
         fun removeActivity(activity: Activity) {}
         fun clear() {}
     }
@@ -27,6 +28,9 @@ actual object PlatformDispatcher {
     internal const val APPLY_STATE_ACTION = "com.jefferyforbes.flowdebugger.APPLY_STATE"
     internal const val NAVIGATE_ROUTE_ACTION = "com.jefferyforbes.flowdebugger.NAVIGATE_ROUTE"
 
+    private val keepScreenOnLock = Any()
+
+    @Volatile
     private var currentActivityRef: WeakReference<Activity>? = null
 
     @Volatile
@@ -37,29 +41,41 @@ actual object PlatformDispatcher {
     var screenOnDelegate: ScreenOnDelegate? = null
 
     fun attachActivity(activity: Activity) {
-        currentActivityRef = WeakReference(activity)
-        if (FlowDebuggerController.isEngaged.value) {
-            screenOnDelegate?.setKeepScreenOn(activity, true)
+        synchronized(keepScreenOnLock) {
+            currentActivityRef = WeakReference(activity)
+            val engaged = FlowDebuggerController.isEngaged.value
+            isKeepScreenOn = engaged
+            screenOnDelegate?.setKeepScreenOn(activity, engaged)
         }
     }
 
     fun detachActivity(activity: Activity) {
-        if (currentActivityRef?.get() === activity) {
-            currentActivityRef = null
+        synchronized(keepScreenOnLock) {
+            if (currentActivityRef?.get() === activity) {
+                currentActivityRef = null
+            }
+            screenOnDelegate?.removeActivity(activity)
         }
-        screenOnDelegate?.removeActivity(activity)
     }
 
     internal fun clearActivityForTesting() {
-        currentActivityRef = null
-        isKeepScreenOn = false
-        screenOnDelegate?.clear()
+        synchronized(keepScreenOnLock) {
+            currentActivityRef = null
+            isKeepScreenOn = false
+            screenOnDelegate?.clear()
+        }
     }
 
     actual fun setKeepScreenOn(enabled: Boolean) {
-        isKeepScreenOn = enabled
-        val activity = currentActivityRef?.get() ?: return
-        screenOnDelegate?.setKeepScreenOn(activity, enabled)
+        synchronized(keepScreenOnLock) {
+            isKeepScreenOn = enabled
+            if (!enabled) {
+                screenOnDelegate?.disableAll()
+                return
+            }
+            val activity = currentActivityRef?.get() ?: return
+            screenOnDelegate?.setKeepScreenOn(activity, true)
+        }
     }
 
     actual fun dispatchStep(step: FlowStep) {
