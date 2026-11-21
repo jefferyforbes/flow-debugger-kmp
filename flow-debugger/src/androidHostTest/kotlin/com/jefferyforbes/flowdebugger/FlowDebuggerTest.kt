@@ -4,18 +4,26 @@ import android.app.Application
 import android.content.pm.ApplicationInfo
 import android.content.res.AssetManager
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.model.FlowDefinition
 import com.jefferyforbes.flowdebugger.ui.lifecycle.DefaultFlowDebuggerLifecycleBridge
 import com.jefferyforbes.flowdebugger.ui.lifecycle.FlowDebuggerLifecycleCallbacks
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class FlowDebuggerTest {
 
@@ -274,5 +282,275 @@ class FlowDebuggerTest {
         assertThat(rulesText).contains("*** getKey(...);")
         assertThat(rulesText).contains("*** getValue(...);")
         assertThat(rulesText).contains("com.jefferyforbes.flowdebugger.**")
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `delayed loadInitialManifestAsync applies manifest when controller epoch is unmodified`() {
+        // Arrange
+        val testDispatcher = StandardTestDispatcher()
+        FlowDebugger.ioDispatcher = testDispatcher
+        FlowDebugger.mainDispatcher = testDispatcher
+
+        val application = createDebuggableApplication()
+        val bundledJson = """{"flows":[{"id":"bundled_flow","name":"Bundled","steps":[]}]}"""
+
+        // Act
+        FlowDebugger.init(application, defaultManifestJson = bundledJson)
+
+        // Assert
+        assertThat(FlowDebugger.isInitialized).isTrue()
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("default_empty")
+
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("bundled_flow")
+    }
+
+    @Test
+    fun `init handles blank and invalid defaultManifestJson boundaryCases without altering presets`() {
+        // Arrange
+        val boundaryCases = listOf("", "   ", "{}", "{bad json")
+
+        for (rawManifest in boundaryCases) {
+            FlowDebugger.resetForTesting()
+            FlowDebuggerController.resetForTesting()
+            val application = createDebuggableApplication()
+            val assets = mockk<AssetManager>()
+            every { application.assets } returns assets
+            every { assets.open("flows.json") } throws IOException("Missing")
+
+            // Act
+            FlowDebugger.init(application, defaultManifestJson = rawManifest)
+
+            // Assert
+            assertThat(FlowDebugger.isInitialized).isTrue()
+            assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("default_empty")
+            assertThat(FlowDebuggerController.lastError.value).isNull()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `init skips asset read when explicit override already exists before init`() {
+        val testDispatcher = StandardTestDispatcher()
+        FlowDebugger.ioDispatcher = testDispatcher
+        FlowDebugger.mainDispatcher = testDispatcher
+
+        val hotReloadJson = """{"flows":[{"id":"hot_reload_flow","name":"Hot Reload","steps":[]}]}"""
+        FlowDebuggerController.loadManifestJson(hotReloadJson)
+        FlowDebuggerController.recordInlineHotReload()
+
+        val application = createDebuggableApplication()
+        val assets = mockk<AssetManager>()
+        every { application.assets } returns assets
+        every { assets.open("flows.json") } answers {
+            ByteArrayInputStream("""{"flows":[{"id":"asset_flow","name":"Asset","steps":[]}]}""".toByteArray())
+        }
+
+        FlowDebugger.init(application)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        verify(exactly = 0) { assets.open("flows.json") }
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("hot_reload_flow")
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `delayed loadInitialManifestAsync does not overwrite early loadManifestJson issued before completion`() {
+        val testDispatcher = StandardTestDispatcher()
+        FlowDebugger.ioDispatcher = testDispatcher
+        FlowDebugger.mainDispatcher = testDispatcher
+
+        val application = createDebuggableApplication()
+        val bundledJson = """{"flows":[{"id":"bundled_flow","name":"Bundled","steps":[]}]}"""
+        val earlyJson = """{"flows":[{"id":"early_flow","name":"Early","steps":[]}]}"""
+
+        FlowDebugger.init(application, defaultManifestJson = bundledJson)
+        FlowDebuggerController.loadManifestJson(earlyJson)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("early_flow")
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `delayed loadInitialManifestAsync does not overwrite early loadPreset issued before completion`() {
+        val testDispatcher = StandardTestDispatcher()
+        FlowDebugger.ioDispatcher = testDispatcher
+        FlowDebugger.mainDispatcher = testDispatcher
+
+        val application = createDebuggableApplication()
+        val bundledJson = """{"flows":[{"id":"bundled_flow","name":"Bundled","steps":[]}]}"""
+        val manualPreset = FlowDefinition(id = "manual_preset", name = "Manual", steps = emptyList())
+
+        FlowDebugger.init(application, defaultManifestJson = bundledJson)
+        FlowDebuggerController.loadPreset(manualPreset, autoExecuteFirstStep = false)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("manual_preset")
+        assertThat(FlowDebuggerController.allPresets.value).noneMatch { it.id == "bundled_flow" }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `loadInitialManifestAsync suspended at mainDispatcher does not overwrite loadManifestJson issued after asset read`() {
+        val ioTestDispatcher = StandardTestDispatcher()
+        val mainTestDispatcher = StandardTestDispatcher()
+        FlowDebugger.ioDispatcher = ioTestDispatcher
+        FlowDebugger.mainDispatcher = mainTestDispatcher
+
+        val application = createDebuggableApplication()
+        val assets = mockk<AssetManager>()
+        every { application.assets } returns assets
+        every { assets.open("flows.json") } answers {
+            ByteArrayInputStream("""{"flows":[{"id":"asset_flow","name":"Asset","steps":[]}]}""".toByteArray())
+        }
+
+        FlowDebugger.init(application)
+        ioTestDispatcher.scheduler.advanceUntilIdle()
+
+        val overrideJson = """{"flows":[{"id":"override_flow","name":"Override","steps":[]}]}"""
+        FlowDebuggerController.loadManifestJson(overrideJson)
+        mainTestDispatcher.scheduler.advanceUntilIdle()
+
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("override_flow")
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `resetForTesting between init and async completion cancels initJob and prevents stale manifest resurrection`() {
+        val queuedDispatcher = StandardTestDispatcher()
+        FlowDebugger.ioDispatcher = queuedDispatcher
+        FlowDebugger.mainDispatcher = queuedDispatcher
+
+        val application = createDebuggableApplication()
+        val bundledJson = """{"flows":[{"id":"bundled_flow","name":"Bundled","steps":[]}]}"""
+
+        FlowDebugger.init(application, defaultManifestJson = bundledJson)
+        FlowDebugger.resetForTesting()
+        queuedDispatcher.scheduler.advanceUntilIdle()
+
+        assertThat(FlowDebugger.isInitialized).isFalse()
+        assertThat(FlowDebugger.initJob).isNull()
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("default_empty")
+
+        // Stale in-flight asset read racing with resetForTesting + immediate re-init must not resurrect
+        val ioTestDispatcher = StandardTestDispatcher()
+        val mainTestDispatcher = StandardTestDispatcher()
+        FlowDebugger.ioDispatcher = ioTestDispatcher
+        FlowDebugger.mainDispatcher = mainTestDispatcher
+
+        val freshJson = """{"flows":[{"id":"fresh_flow","name":"Fresh","steps":[]}]}"""
+        val staleAssetJson = """{"flows":[{"id":"stale_asset_flow","name":"Stale","steps":[]}]}"""
+        val assets = mockk<AssetManager>()
+        every { application.assets } returns assets
+        every { assets.open("flows.json") } answers {
+            FlowDebugger.resetForTesting()
+            FlowDebugger.init(application, defaultManifestJson = freshJson)
+            ByteArrayInputStream(staleAssetJson.toByteArray())
+        }
+
+        FlowDebugger.init(application)
+        ioTestDispatcher.scheduler.advanceUntilIdle()
+        mainTestDispatcher.scheduler.advanceUntilIdle()
+
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("fresh_flow")
+    }
+
+    @Test
+    fun `FlowDebugger init ignores invalid JSON in assets without altering presets or lastError`() {
+        val application = createDebuggableApplication()
+        val assets = mockk<AssetManager>()
+        every { application.assets } returns assets
+        every { assets.open("flows.json") } answers {
+            ByteArrayInputStream("{not valid json".toByteArray())
+        }
+
+        FlowDebugger.init(application)
+
+        assertThat(FlowDebugger.isInitialized).isTrue()
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("default_empty")
+        assertThat(FlowDebuggerController.lastError.value).isNull()
+    }
+
+    @Test
+    fun `FlowDebugger init handles IOException when reading assets manifest`() {
+        val application = createDebuggableApplication()
+        val assets = mockk<AssetManager>()
+        every { application.assets } returns assets
+        every { assets.open("flows.json") } throws IOException("Corrupt asset")
+
+        FlowDebugger.init(application)
+
+        assertThat(FlowDebugger.isInitialized).isTrue()
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("default_empty")
+    }
+
+    @Test
+    fun `FlowDebugger init skips asset read on duplicate init call`() {
+        val application = createDebuggableApplication()
+        val assets = mockk<AssetManager>()
+        every { application.assets } returns assets
+        every { assets.open("flows.json") } answers {
+            ByteArrayInputStream("""{"flows":[{"id":"asset_flow","name":"Asset","steps":[]}]}""".toByteArray())
+        }
+
+        FlowDebugger.init(application)
+        FlowDebugger.init(application)
+
+        verify(exactly = 1) { assets.open("flows.json") }
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("asset_flow")
+    }
+
+    @Test
+    fun `concurrent init and resetForTesting never leave lifecycle bridge registered when uninitialized`() {
+        val originalProvider = FlowDebuggerLifecycleBridge.provider
+        val netRegistrations = AtomicInteger(0)
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            FlowDebuggerLifecycleBridge.provider = {
+                object : FlowDebuggerLifecycleBridge {
+                    override fun register(application: Application) {
+                        netRegistrations.incrementAndGet()
+                    }
+
+                    override fun resetForTesting() {
+                        netRegistrations.set(0)
+                    }
+                }
+            }
+
+            val application = createDebuggableApplication()
+            val manifestJson = """{"flows":[{"id":"race_flow","name":"Race Flow","steps":[]}]}"""
+
+            repeat(100) {
+                FlowDebugger.resetForTesting()
+                FlowDebuggerController.resetForTesting()
+                netRegistrations.set(0)
+
+                val barrier = CyclicBarrier(2)
+                val initFuture = executor.submit {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    FlowDebugger.init(application, defaultManifestJson = manifestJson)
+                }
+                val resetFuture = executor.submit {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    FlowDebugger.resetForTesting()
+                }
+                initFuture.get(5, TimeUnit.SECONDS)
+                resetFuture.get(5, TimeUnit.SECONDS)
+
+                if (FlowDebugger.isInitialized) {
+                    assertThat(netRegistrations.get()).isEqualTo(1)
+                } else {
+                    assertThat(netRegistrations.get()).isEqualTo(0)
+                }
+            }
+        } finally {
+            executor.shutdownNow()
+            FlowDebuggerLifecycleBridge.provider = originalProvider
+            FlowDebugger.resetForTesting()
+        }
     }
 }

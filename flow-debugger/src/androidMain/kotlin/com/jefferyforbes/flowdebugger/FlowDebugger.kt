@@ -4,14 +4,20 @@ import android.app.Application
 import android.content.pm.ApplicationInfo
 import android.os.Looper
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.controller.ManifestEpoch
+import com.jefferyforbes.flowdebugger.receiver.FlowDebuggerBroadcastReceiver
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /**
  * Core entry point for initializing Flow Debugger in Android applications.
@@ -38,6 +44,11 @@ object FlowDebugger {
 
     @Volatile
     internal var lifecycleBridge: FlowDebuggerLifecycleBridge = createDefaultLifecycleBridge()
+
+    private val initLock = Any()
+
+    @Volatile
+    private var initGeneration: Long = 0L
 
     private val supervisorJob = SupervisorJob()
     private val scope = CoroutineScope(supervisorJob + Dispatchers.IO)
@@ -70,15 +81,21 @@ object FlowDebugger {
         FlowDebuggerLifecycleBridge.provider()
 
     fun resetForTesting() {
-        initJob?.cancel()
-        initJob = null
-        isInitialized = false
-        isEnabledInRelease = false
-        hasRegisteredCallbacks = false
-        ioDispatcher = defaultIoDispatcher()
-        mainDispatcher = defaultMainDispatcher()
-        lifecycleBridge.resetForTesting()
-        lifecycleBridge = createDefaultLifecycleBridge()
+        val jobToCancel: Job?
+        synchronized(initLock) {
+            initGeneration++
+            jobToCancel = initJob
+            initJob = null
+            isInitialized = false
+            isEnabledInRelease = false
+            hasRegisteredCallbacks = false
+            ioDispatcher = defaultIoDispatcher()
+            mainDispatcher = defaultMainDispatcher()
+            lifecycleBridge.resetForTesting()
+            lifecycleBridge = createDefaultLifecycleBridge()
+        }
+        jobToCancel?.cancel()
+        FlowDebuggerBroadcastReceiver.resetForTesting()
         FlowDebuggerController.setTargetAppId(null)
     }
 
@@ -91,16 +108,37 @@ object FlowDebugger {
     ) {
         if (!isInitializationAllowed(application, enableInRelease)) return
 
-        isEnabledInRelease = enableInRelease
-        isInitialized = true
-        if (hasRegisteredCallbacks) return
-        hasRegisteredCallbacks = true
-
-        FlowDebuggerController.setTargetAppId(application.packageName)
-        initJob = scope.launch(ioDispatcher) {
-            loadInitialManifestAsync(application, defaultManifestJson)
+        val initEpoch: ManifestEpoch
+        val expectedGeneration: Long
+        val job: Job
+        synchronized(initLock) {
+            isEnabledInRelease = enableInRelease
+            isInitialized = true
+            if (hasRegisteredCallbacks) return
+            hasRegisteredCallbacks = true
+            expectedGeneration = ++initGeneration
+            FlowDebuggerController.setTargetAppId(application.packageName)
+            initEpoch = FlowDebuggerController.snapshotManifestEpoch()
+            job = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+                loadInitialManifestAsync(
+                    application = application,
+                    defaultManifestJson = defaultManifestJson,
+                    initEpoch = initEpoch,
+                    expectedGeneration = expectedGeneration
+                )
+            }
+            initJob = job
+            if (isInitialized && initGeneration == expectedGeneration) {
+                registerLifecycleBridgeSafely(application)
+            }
         }
-        registerLifecycleBridgeSafely(application)
+        if (!job.start()) {
+            synchronized(initLock) {
+                if (initJob === job) {
+                    initJob = null
+                }
+            }
+        }
     }
 
     private fun isInitializationAllowed(application: Application, enableInRelease: Boolean): Boolean {
@@ -109,19 +147,25 @@ object FlowDebugger {
         return (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
     }
 
-    private suspend fun loadInitialManifestAsync(application: Application, defaultManifestJson: String?) {
+    private suspend fun loadInitialManifestAsync(
+        application: Application,
+        defaultManifestJson: String?,
+        initEpoch: ManifestEpoch,
+        expectedGeneration: Long
+    ) {
+        currentCoroutineContext().ensureActive()
+        if (initEpoch.hasExplicitOverride) return
         val rawJson = readDefaultOrBundledManifest(application, defaultManifestJson) ?: return
-        
+        currentCoroutineContext().ensureActive()
+        if (!isInitialized || initGeneration != expectedGeneration) return
+
         val parsed = FlowDebuggerController.mutex.withLock {
-            if (FlowDebuggerController.hasExplicitHotReload) return@withLock null
-            
             FlowDebuggerController.parseAndValidateManifest(rawJson)
         } ?: return
-        
+
         withContext(mainDispatcher) {
-            if (!FlowDebuggerController.hasExplicitHotReload) {
-                FlowDebuggerController.applyManifest(parsed)
-            }
+            if (!isActive || !isInitialized || initGeneration != expectedGeneration) return@withContext
+            FlowDebuggerController.applyInitialManifestIfUnmodified(parsed, initEpoch)
         }
     }
 

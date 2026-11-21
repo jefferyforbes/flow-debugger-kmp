@@ -12,14 +12,19 @@ import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.StepType
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.Volatile
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
@@ -179,6 +184,37 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
             )
             return statusJsonEncoder.encodeToString(StatusPayload.serializer(), payload)
         }
+
+        private val hotReloadJobLock = Any()
+        private val hotReloadCommitLock = Any()
+
+        @Volatile
+        private var hotReloadGeneration: Long = 0L
+
+        @Volatile
+        private var hotReloadSupervisor: CompletableJob = SupervisorJob()
+
+        @Volatile
+        internal var activeHotReloadJob: Job? = null
+            private set
+
+        @Volatile
+        internal var allowedHotReloadDirectory: File = File(DEFAULT_ALLOWED_TMP_DIR)
+
+        internal fun resetForTesting() {
+            val previousJob: Job?
+            val previousSupervisor: CompletableJob
+            synchronized(hotReloadJobLock) {
+                hotReloadGeneration = 0L
+                previousJob = activeHotReloadJob
+                activeHotReloadJob = null
+                previousSupervisor = hotReloadSupervisor
+                hotReloadSupervisor = SupervisorJob()
+            }
+            previousJob?.cancel()
+            previousSupervisor.cancel()
+            allowedHotReloadDirectory = File(DEFAULT_ALLOWED_TMP_DIR)
+        }
     }
 
     private class StateMutationBuilder(
@@ -196,11 +232,6 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
         val fromJson: (String, JsonElement) -> V?,
         val fromCsv: (String, String) -> V?
     )
-
-    private val hotReloadIoScope = CoroutineScope(SupervisorJob() + ioDispatcher)
-
-    @Volatile
-    private var activeHotReloadJob: Job? = null
 
     private inline fun <T> optExtraOrDefault(default: T, read: () -> T): T = try {
         read()
@@ -270,46 +301,120 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
         }
     }
 
+    private fun cancelActiveHotReloadJob() {
+        val previous = synchronized(hotReloadJobLock) {
+            hotReloadGeneration++
+            activeHotReloadJob.also { activeHotReloadJob = null }
+        }
+        previous?.cancel()
+    }
+
     private fun applyInlineManifestIfPresent(intent: Intent) {
         val raw = intent.optString("manifest") ?: intent.optString("json") ?: return
-        if (raw.isNotBlank() && FlowDebuggerController.loadManifestJson(raw, validateAppId = true)) {
-            FlowDebuggerController.recordInlineHotReload()
+        if (raw.isBlank()) return
+        synchronized(hotReloadCommitLock) {
+            cancelActiveHotReloadJob()
+            if (FlowDebuggerController.loadManifestJson(raw, validateAppId = true)) {
+                FlowDebuggerController.recordInlineHotReload()
+            }
         }
     }
 
+    private fun launchTrackedHotReloadJob(
+        dispatcher: CoroutineDispatcher,
+        pending: PendingResult?,
+        block: suspend CoroutineScope.(currentJob: Job?, jobGeneration: Long) -> Unit
+    ): Job {
+        val pendingFinished = AtomicBoolean(false)
+        fun finishPendingOnce() {
+            if (pending != null && pendingFinished.compareAndSet(false, true)) optExtraOrDefault(Unit) { pending.finish() }
+        }
+        fun clearIfCurrent(job: Job) = synchronized(hotReloadJobLock) {
+            if (activeHotReloadJob === job) activeHotReloadJob = null
+        }
+
+        val previousJob: Job?
+        val newJob: Job
+        synchronized(hotReloadJobLock) {
+            previousJob = activeHotReloadJob
+            val jobGeneration = ++hotReloadGeneration
+            newJob = CoroutineScope(hotReloadSupervisor + dispatcher).launch(start = CoroutineStart.LAZY) {
+                val currentJob = coroutineContext[Job]
+                try {
+                    block(currentJob, jobGeneration)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Best effort
+                } finally {
+                    finishPendingOnce()
+                }
+            }
+            activeHotReloadJob = newJob
+        }
+        previousJob?.cancel()
+        newJob.invokeOnCompletion {
+            finishPendingOnce()
+            clearIfCurrent(newJob)
+        }
+        if (!newJob.start()) {
+            finishPendingOnce()
+            clearIfCurrent(newJob)
+        }
+        return newJob
+    }
+
+    private fun isCurrentHotReloadJob(currentJob: Job?, jobGeneration: Long): Boolean = synchronized(hotReloadJobLock) {
+        activeHotReloadJob === currentJob && hotReloadGeneration == jobGeneration
+    }
+
     private fun handleHotReload(context: Context, intent: Intent) {
-        if (!(intent.optString("manifest") ?: intent.optString("json")).isNullOrBlank()) {
-            applyInlineManifestIfPresent(intent)
+        val inlineRaw = intent.optString("manifest") ?: intent.optString("json")
+        if (!inlineRaw.isNullOrBlank()) {
+            val pending = optExtraOrDefault(null) { goAsync() }
+            launchTrackedHotReloadJob(mainDispatcher, pending) { currentJob, jobGeneration ->
+                FlowDebuggerController.mutex.withLock {
+                    coroutineContext.ensureActive()
+                    synchronized(hotReloadCommitLock) {
+                        coroutineContext.ensureActive()
+                        if (isCurrentHotReloadJob(currentJob, jobGeneration) &&
+                            FlowDebuggerController.loadManifestJson(inlineRaw, validateAppId = true)
+                        ) {
+                            FlowDebuggerController.recordInlineHotReload()
+                        }
+                    }
+                }
+            }
             return
         }
         val explicitFile = intent.optString("file")
         val pkgName = optExtraOrDefault(null) { context.packageName }
         val pending = optExtraOrDefault(null) { goAsync() }
-        activeHotReloadJob?.cancel()
-        activeHotReloadJob = hotReloadIoScope.launch(ioDispatcher) {
-            try {
-                withTimeout(HOT_RELOAD_TIMEOUT_MS) {
-                    val pkgFile = pkgName?.takeIf { it.isNotBlank() }?.let { File("/data/local/tmp/flows_$it.json") }
-                    val rawPath = explicitFile ?: pkgFile?.takeIf { it.exists() && it.isFile }?.path
-                        ?: FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH
-                    val file = File(rawPath).canonicalFile
-                    if (isPathWithinAllowedDirectory(file) && file.exists() && file.isFile &&
-                        file.length() in 1L..MAX_HOT_RELOAD_BYTES
-                    ) {
-                        val (modified, content) = file.lastModified() to file.readText()
-                        withContext(mainDispatcher) {
-                            if (FlowDebuggerController.loadManifestJson(content, validateAppId = true)) {
-                                FlowDebuggerController.recordHotReloadFile(file.path, modified)
+        launchTrackedHotReloadJob(ioDispatcher, pending) { currentJob, jobGeneration ->
+            withTimeout(HOT_RELOAD_TIMEOUT_MS) {
+                val pkgFile = pkgName?.takeIf { it.isNotBlank() }?.let { File("/data/local/tmp/flows_$it.json") }
+                val rawPath = explicitFile ?: pkgFile?.takeIf { it.exists() && it.isFile }?.path
+                    ?: FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH
+                val file = File(rawPath).canonicalFile
+                if (isPathWithinAllowedDirectory(file, allowedHotReloadDirectory) &&
+                    file.exists() && file.isFile &&
+                    file.length() in 1L..MAX_HOT_RELOAD_BYTES
+                ) {
+                    val (modified, content) = file.lastModified() to file.readText()
+                    withContext(mainDispatcher) {
+                        FlowDebuggerController.mutex.withLock {
+                            coroutineContext.ensureActive()
+                            synchronized(hotReloadCommitLock) {
+                                coroutineContext.ensureActive()
+                                if (isCurrentHotReloadJob(currentJob, jobGeneration) &&
+                                    FlowDebuggerController.loadManifestJson(content, validateAppId = true)
+                                ) {
+                                    FlowDebuggerController.recordHotReloadFile(file.path, modified)
+                                }
                             }
                         }
                     }
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // Best effort
-            } finally {
-                optExtraOrDefault(Unit) { pending?.finish() }
             }
         }
     }

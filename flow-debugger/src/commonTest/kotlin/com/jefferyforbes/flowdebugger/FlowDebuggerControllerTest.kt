@@ -1,22 +1,29 @@
 package com.jefferyforbes.flowdebugger
 
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.controller.PlatformLock
 import com.jefferyforbes.flowdebugger.model.FlowDefinition
+import com.jefferyforbes.flowdebugger.model.FlowManifest
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.PlaybackState
 import com.jefferyforbes.flowdebugger.model.StepType
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -201,14 +208,15 @@ class FlowDebuggerControllerTest {
         FlowDebuggerController.loadPreset(preset, autoExecuteFirstStep = false)
         FlowDebuggerController.jumpToStep(1)
         assertEquals(1, FlowDebuggerController.currentStepIndex.value)
-        assertEquals(com.jefferyforbes.flowdebugger.model.PlaybackState.PAUSED, FlowDebuggerController.playbackState.value)
+        assertEquals(PlaybackState.PAUSED, FlowDebuggerController.playbackState.value)
+        assertEquals(listOf("Step 1"), dispatchedSteps)
         dispatchedSteps.clear()
 
         FlowDebuggerController.play()
         testDispatcher.scheduler.advanceUntilIdle()
 
         assertEquals(1, FlowDebuggerController.currentStepIndex.value)
-        assertEquals(com.jefferyforbes.flowdebugger.model.PlaybackState.COMPLETED, FlowDebuggerController.playbackState.value)
+        assertEquals(PlaybackState.COMPLETED, FlowDebuggerController.playbackState.value)
         assertTrue(dispatchedSteps.isEmpty())
     }
 
@@ -482,4 +490,453 @@ class FlowDebuggerControllerTest {
         overrideDispatcher.scheduler.advanceUntilIdle()
         assertEquals(PlaybackState.PAUSED, FlowDebuggerController.playbackState.value)
     }
+
+    @Test
+    fun testPlatformLockMutualExclusionAndExceptionRelease() = runTest {
+        // Arrange
+        val lock = PlatformLock()
+        var sharedCounter = 0
+
+        // Act
+        withContext(Dispatchers.Default) {
+            (1..8).map {
+                async {
+                    repeat(500) {
+                        lock.withLock {
+                            sharedCounter++
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+
+        // Assert
+        assertEquals(4000, sharedCounter)
+
+        // Sad path: exception inside lock rolls back mutation and releases lock
+        var commitCount = 0
+        var persistedValue = 10
+        assertFailsWith<IllegalStateException> {
+            lock.withLock {
+                throw IllegalStateException("Expected test failure")
+            }
+        }
+        assertEquals(0, commitCount)
+        assertEquals(10, persistedValue)
+
+        val postFailureValue = lock.withLock {
+            persistedValue = 42
+            commitCount++
+            persistedValue
+        }
+        assertEquals(1, commitCount)
+        assertEquals(42, postFailureValue)
+    }
+
+    @Test
+    fun testInvalidManifestPreservesActivePresetAndEmitsZeroSteps() {
+        // Arrange
+        val validJson = """{"app_id":"com.example.app","flows":[{"id":"safe_flow","name":"Safe","steps":[{"name":"S1","type":"route","target":"home"}]}]}"""
+        FlowDebuggerController.setTargetAppId("com.example.app")
+        assertTrue(FlowDebuggerController.loadManifestJson(validJson))
+        FlowDebuggerController.updateScenarioState(scenarioId = "active_scene")
+
+        var dispatchedCount = 0
+        FlowDebuggerController.setOnStepDispatchedListener { dispatchedCount++ }
+
+        // Act: malformed JSON and mismatched app_id must fail cleanly without mutating state
+        val malformedAccepted = FlowDebuggerController.loadManifestJson("{not-json")
+        val mismatchedAccepted = FlowDebuggerController.loadManifestJson(
+            """{"app_id":"com.evil.other","flows":[{"id":"bad","name":"Bad","steps":[]}]}"""
+        )
+
+        // Assert
+        assertFalse(malformedAccepted)
+        assertFalse(mismatchedAccepted)
+        assertEquals(0, dispatchedCount)
+        assertEquals("safe_flow", FlowDebuggerController.activePreset.value.id)
+        assertEquals("active_scene", FlowDebuggerController.activeScenario.value)
+    }
+
+    @Test
+    fun testShouldAutoReloadFileBoundaryCases() {
+        // Arrange
+        val path = "/data/local/tmp/flows.json"
+        FlowDebuggerController.recordHotReloadFile(path, 1_000L)
+        val boundaryCases = listOf(
+            Triple(-1L, 0L, false),
+            Triple(0L, 0L, false),
+            Triple(999L, 0L, false),
+            Triple(1_000L, 0L, false),
+            Triple(1_001L, 1_001L, false),
+            Triple(1_001L, 0L, true)
+        )
+
+        // Act & Assert
+        for ((modifiedMs, rejectedMs, expected) in boundaryCases) {
+            assertEquals(
+                expected,
+                FlowDebuggerController.shouldAutoReloadFile(path, modifiedMs, rejectedMs),
+                "Expected shouldAutoReloadFile($modifiedMs, $rejectedMs) == $expected"
+            )
+        }
+    }
+
+    @Test
+    fun testApplyInitialManifestIfUnmodifiedRespectsEpochsAndExplicitOverrides() {
+        val initialEpoch = FlowDebuggerController.snapshotManifestEpoch()
+        val bundledManifest = FlowManifest(
+            version = 1,
+            flows = listOf(FlowDefinition(id = "bundled_flow", name = "Bundled Flow", steps = emptyList()))
+        )
+        assertTrue(FlowDebuggerController.applyInitialManifestIfUnmodified(bundledManifest, initialEpoch))
+        assertEquals("bundled_flow", FlowDebuggerController.activePreset.value.id)
+
+        val postInitEpoch = FlowDebuggerController.snapshotManifestEpoch()
+        assertTrue(postInitEpoch.version > initialEpoch.version)
+        assertFalse(postInitEpoch.hasExplicitOverride)
+
+        // Stale epoch is rejected even when no explicit override was recorded
+        val staleManifest = FlowManifest(
+            version = 1,
+            flows = listOf(FlowDefinition(id = "stale_flow", name = "Stale Flow", steps = emptyList()))
+        )
+        assertFalse(FlowDebuggerController.applyInitialManifestIfUnmodified(staleManifest, initialEpoch))
+        assertEquals("bundled_flow", FlowDebuggerController.activePreset.value.id)
+
+        // Explicit overrides (loadManifestJson, loadPreset, recordInlineHotReload, recordHotReloadFile) invalidate epoch
+        val overrideJson = """{"flows":[{"id":"json_override","name":"JSON Override","steps":[]}]}"""
+        assertTrue(FlowDebuggerController.loadManifestJson(overrideJson))
+        assertFalse(FlowDebuggerController.applyInitialManifestIfUnmodified(staleManifest, postInitEpoch))
+        assertEquals("json_override", FlowDebuggerController.activePreset.value.id)
+
+        val epochAfterJson = FlowDebuggerController.snapshotManifestEpoch()
+        assertTrue(epochAfterJson.hasExplicitOverride)
+        assertFalse(FlowDebuggerController.applyInitialManifestIfUnmodified(staleManifest, epochAfterJson))
+
+        FlowDebuggerController.resetForTesting()
+        val epochAfterReset = FlowDebuggerController.snapshotManifestEpoch()
+        assertTrue(epochAfterReset.version > epochAfterJson.version)
+        assertFalse(epochAfterReset.hasExplicitOverride)
+        assertFalse(FlowDebuggerController.applyInitialManifestIfUnmodified(staleManifest, epochAfterJson))
+
+        val manualPreset = FlowDefinition(id = "manual_preset", name = "Manual", steps = emptyList())
+        FlowDebuggerController.loadPreset(manualPreset, autoExecuteFirstStep = false)
+        assertFalse(FlowDebuggerController.applyInitialManifestIfUnmodified(staleManifest, epochAfterReset))
+        assertEquals("manual_preset", FlowDebuggerController.activePreset.value.id)
+
+        FlowDebuggerController.resetForTesting()
+        val epochBeforeHotReload = FlowDebuggerController.snapshotManifestEpoch()
+        FlowDebuggerController.recordInlineHotReload()
+        assertFalse(FlowDebuggerController.applyInitialManifestIfUnmodified(staleManifest, epochBeforeHotReload))
+
+        FlowDebuggerController.resetForTesting()
+        val epochBeforeFileReload = FlowDebuggerController.snapshotManifestEpoch()
+        FlowDebuggerController.recordHotReloadFile("/data/local/tmp/flows.json", 1234L)
+        assertFalse(FlowDebuggerController.applyInitialManifestIfUnmodified(staleManifest, epochBeforeFileReload))
+    }
+
+    @Test
+    fun testClearScenarioStateInternalAndReentrantSafeStepListener() {
+        FlowDebuggerController.updateScenarioState(
+            scenarioId = "checkout_promo",
+            toggles = mapOf("vip" to true),
+            extras = mapOf("tier" to "gold")
+        )
+        assertTrue(FlowDebuggerController.clearScenarioStateInternal())
+        assertNull(FlowDebuggerController.activeScenario.value)
+        assertTrue(FlowDebuggerController.stateToggles.value.isEmpty())
+        assertTrue(FlowDebuggerController.stateExtras.value.isEmpty())
+        assertFalse(FlowDebuggerController.clearScenarioStateInternal())
+
+        // Verify listener callbacks run strictly outside manifestLock (safe against NSLock reentrancy)
+        var listenerInvoked = false
+        FlowDebuggerController.setOnStepDispatchedListener {
+            listenerInvoked = true
+            FlowDebuggerController.pause()
+        }
+        val preset = FlowDefinition(
+            id = "reentrant_check",
+            name = "Reentrant Check",
+            steps = listOf(FlowStep(name = "Step 1", type = StepType.ROUTE, target = "home"))
+        )
+        FlowDebuggerController.loadPreset(preset, autoExecuteFirstStep = true)
+        assertTrue(listenerInvoked)
+        assertEquals(PlaybackState.PAUSED, FlowDebuggerController.playbackState.value)
+
+        // applyManifest clears scenario state without holding manifestLock across broadcast
+        FlowDebuggerController.updateScenarioState(scenarioId = "before_manifest")
+        FlowDebuggerController.applyManifest(FlowManifest(version = 1, flows = listOf(preset)))
+        assertNull(FlowDebuggerController.activeScenario.value)
+    }
+
+    @Test
+    fun testConcurrentControllerManifestAndPlaybackMutationsRemainConsistent() = runTest {
+        val manifestA = """{"flows":[{"id":"flow_a","name":"Flow A","steps":[{"name":"S1","type":"route","target":"a/1"}]}]}"""
+        val manifestB = FlowManifest(
+            version = 1,
+            flows = listOf(
+                FlowDefinition(
+                    id = "flow_b",
+                    name = "Flow B",
+                    steps = listOf(FlowStep(name = "S2", type = StepType.ROUTE, target = "b/2"))
+                )
+            )
+        )
+        val presetC = FlowDefinition(id = "flow_c", name = "Flow C", steps = emptyList())
+
+        withContext(Dispatchers.Default) {
+            (1..6).map { worker ->
+                async {
+                    repeat(40) { iter ->
+                        val epoch = FlowDebuggerController.snapshotManifestEpoch()
+                        when ((worker + iter) % 5) {
+                            0 -> FlowDebuggerController.loadManifestJson(manifestA)
+                            1 -> FlowDebuggerController.applyInitialManifestIfUnmodified(manifestB, epoch)
+                            2 -> FlowDebuggerController.loadPreset(presetC, autoExecuteFirstStep = false)
+                            3 -> FlowDebuggerController.updateScenarioState(scenarioId = "s_$worker")
+                            else -> FlowDebuggerController.clearScenarioState()
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+
+        assertNull(FlowDebuggerController.lastError.value)
+        assertTrue(FlowDebuggerController.allPresets.value.isNotEmpty())
+        assertTrue(FlowDebuggerController.snapshotManifestEpoch().version > 0L)
+    }
+
+    @Test
+    fun `concurrent stepping and preset replacement keep current step index within active preset bounds`() =
+        runTest {
+            val largeSteps = (0 until 10).map { idx ->
+                FlowStep(name = "large_$idx", type = StepType.BROADCAST, target = "")
+            }
+            val largePreset = FlowDefinition(id = "large", name = "Large", steps = largeSteps)
+            val smallPreset = FlowDefinition(
+                id = "small",
+                name = "Small",
+                steps = listOf(FlowStep(name = "small_0", type = StepType.BROADCAST, target = ""))
+            )
+            val smallManifest = FlowManifest(version = 1, flows = listOf(smallPreset))
+
+            val lock = PlatformLock()
+            val dispatched = mutableListOf<String>()
+            FlowDebuggerController.setOnStepDispatchedListener { step ->
+                lock.withLock { dispatched.add(step.name) }
+            }
+
+            repeat(80) { round ->
+                FlowDebuggerController.loadPreset(largePreset, autoExecuteFirstStep = false)
+                FlowDebuggerController.jumpToStep(5)
+                val barrier = CompletableDeferred<Unit>()
+
+                withContext(Dispatchers.Default) {
+                    val jobs = listOf(
+                        async {
+                            barrier.await()
+                            if (round % 2 == 0) {
+                                FlowDebuggerController.loadPreset(smallPreset, autoExecuteFirstStep = false)
+                            } else {
+                                FlowDebuggerController.applyManifest(smallManifest)
+                            }
+                        },
+                        async {
+                            barrier.await()
+                            FlowDebuggerController.stepNext()
+                        },
+                        async {
+                            barrier.await()
+                            FlowDebuggerController.stepPrevious()
+                        },
+                        async {
+                            barrier.await()
+                            FlowDebuggerController.jumpToStep(8)
+                        }
+                    )
+                    barrier.complete(Unit)
+                    jobs.awaitAll()
+                }
+
+                assertNull(FlowDebuggerController.lastError.value)
+                assertEquals("small", FlowDebuggerController.activePreset.value.id)
+                val steps = FlowDebuggerController.activePreset.value.steps
+                assertTrue(FlowDebuggerController.currentStepIndex.value in steps.indices)
+
+                lock.withLock { dispatched.clear() }
+                FlowDebuggerController.stepPrevious()
+                FlowDebuggerController.jumpToStep(8)
+                FlowDebuggerController.stepNext()
+                assertTrue(FlowDebuggerController.currentStepIndex.value in steps.indices)
+                val postReplaceDispatched = lock.withLock { dispatched.toList() }
+                assertFalse(postReplaceDispatched.any { it.startsWith("large_") })
+            }
+        }
+
+    @Test
+    fun `manifest replacement and preset load during playback stop loop and clear scenario state`() =
+        runTest(testDispatcher) {
+            FlowDebuggerController.playbackDispatcherOverride = testDispatcher
+            val steps = (0..2).map { idx ->
+                FlowStep(name = "Step $idx", type = StepType.ROUTE, target = "screen/$idx", delaySec = 1)
+            }
+            val initialPreset = FlowDefinition(id = "playing_flow", name = "Playing Flow", steps = steps)
+            val replacementPreset = FlowDefinition(
+                id = "replacement_flow",
+                name = "Replacement Flow",
+                steps = listOf(FlowStep(name = "Replaced 0", type = StepType.ROUTE, target = "replaced/0"))
+            )
+            val replacementManifest = FlowManifest(version = 1, flows = listOf(replacementPreset))
+
+            val dispatched = mutableListOf<String>()
+            FlowDebuggerController.setOnStepDispatchedListener { dispatched.add(it.name) }
+
+            FlowDebuggerController.loadPreset(initialPreset, autoExecuteFirstStep = false)
+            FlowDebuggerController.updateScenarioState(
+                scenarioId = "checkout",
+                toggles = mapOf("vip" to true),
+                extras = mapOf("tier" to "gold")
+            )
+            FlowDebuggerController.play()
+            testDispatcher.scheduler.runCurrent()
+            assertEquals(PlaybackState.PLAYING, FlowDebuggerController.playbackState.value)
+            assertTrue(FlowDebuggerController.isEngaged.value)
+
+            dispatched.clear()
+            FlowDebuggerController.applyManifest(replacementManifest)
+            assertEquals(PlaybackState.IDLE, FlowDebuggerController.playbackState.value)
+            assertFalse(FlowDebuggerController.isEngaged.value)
+            assertNull(FlowDebuggerController.activeScenario.value)
+            assertTrue(FlowDebuggerController.stateToggles.value.isEmpty())
+            assertTrue(FlowDebuggerController.stateExtras.value.isEmpty())
+            assertEquals("replacement_flow", FlowDebuggerController.activePreset.value.id)
+
+            testDispatcher.scheduler.advanceTimeBy(5_000L)
+            testDispatcher.scheduler.runCurrent()
+            assertTrue(dispatched.isEmpty())
+
+            FlowDebuggerController.loadPreset(initialPreset, autoExecuteFirstStep = false)
+            FlowDebuggerController.play()
+            testDispatcher.scheduler.runCurrent()
+            assertEquals(PlaybackState.PLAYING, FlowDebuggerController.playbackState.value)
+            assertTrue(FlowDebuggerController.isEngaged.value)
+
+            dispatched.clear()
+            FlowDebuggerController.loadPreset(replacementPreset, autoExecuteFirstStep = false)
+            assertEquals(PlaybackState.IDLE, FlowDebuggerController.playbackState.value)
+            assertFalse(FlowDebuggerController.isEngaged.value)
+
+            testDispatcher.scheduler.advanceTimeBy(5_000L)
+            testDispatcher.scheduler.runCurrent()
+            assertTrue(dispatched.isEmpty())
+        }
+
+    @Test
+    fun `pausing or replacing manifest during active countdown cancels pending countdown updates`() =
+        runTest(testDispatcher) {
+            FlowDebuggerController.playbackDispatcherOverride = testDispatcher
+            val preset = FlowDefinition(
+                id = "countdown_flow",
+                name = "Countdown Flow",
+                steps = listOf(FlowStep(name = "Step 0", type = StepType.ROUTE, target = "s0", delaySec = 5))
+            )
+            val replacementManifest = FlowManifest(
+                version = 1,
+                flows = listOf(
+                    FlowDefinition(
+                        id = "next_flow",
+                        name = "Next Flow",
+                        steps = listOf(FlowStep(name = "Next 0", type = StepType.ROUTE, target = "n0", delaySec = 5))
+                    )
+                )
+            )
+
+            FlowDebuggerController.loadPreset(preset, autoExecuteFirstStep = false)
+            FlowDebuggerController.play()
+            testDispatcher.scheduler.advanceTimeBy(100L)
+            testDispatcher.scheduler.runCurrent()
+            assertEquals(5, FlowDebuggerController.remainingCountdown.value)
+
+            FlowDebuggerController.pause()
+            assertEquals(0, FlowDebuggerController.remainingCountdown.value)
+            testDispatcher.scheduler.advanceTimeBy(1_100L)
+            testDispatcher.scheduler.runCurrent()
+            assertEquals(0, FlowDebuggerController.remainingCountdown.value)
+
+            FlowDebuggerController.loadPreset(preset, autoExecuteFirstStep = false)
+            FlowDebuggerController.play()
+            testDispatcher.scheduler.advanceTimeBy(100L)
+            testDispatcher.scheduler.runCurrent()
+            assertEquals(5, FlowDebuggerController.remainingCountdown.value)
+
+            FlowDebuggerController.applyManifest(replacementManifest)
+            assertEquals(0, FlowDebuggerController.remainingCountdown.value)
+            testDispatcher.scheduler.advanceTimeBy(1_100L)
+            testDispatcher.scheduler.runCurrent()
+            assertEquals(0, FlowDebuggerController.remainingCountdown.value)
+        }
+
+    @Test
+    fun `concurrent play against stop pause and preset load never leaves orphan playback loop or engaged state`() =
+        runTest(testDispatcher) {
+            FlowDebuggerController.playbackDispatcherOverride = testDispatcher
+            val largePreset = FlowDefinition(
+                id = "large",
+                name = "Large",
+                steps = (0..2).map { idx ->
+                    FlowStep(name = "large_$idx", type = StepType.BROADCAST, target = "", delaySec = 1)
+                }
+            )
+            val smallPreset = FlowDefinition(
+                id = "small",
+                name = "Small",
+                steps = listOf(FlowStep(name = "small_0", type = StepType.BROADCAST, target = "", delaySec = 1))
+            )
+            val lock = PlatformLock()
+            val dispatched = mutableListOf<String>()
+            FlowDebuggerController.setOnStepDispatchedListener { step ->
+                lock.withLock { dispatched.add(step.name) }
+            }
+
+            repeat(120) { round ->
+                FlowDebuggerController.loadPreset(largePreset, autoExecuteFirstStep = false)
+                val barrier = CompletableDeferred<Unit>()
+                withContext(Dispatchers.Default) {
+                    val jobs = listOf(
+                        async {
+                            barrier.await()
+                            FlowDebuggerController.play()
+                        },
+                        async {
+                            barrier.await()
+                            when (round % 3) {
+                                0 -> FlowDebuggerController.stop()
+                                1 -> FlowDebuggerController.pause()
+                                else -> FlowDebuggerController.loadPreset(smallPreset, autoExecuteFirstStep = false)
+                            }
+                        }
+                    )
+                    barrier.complete(Unit)
+                    jobs.awaitAll()
+                }
+
+                val postState = FlowDebuggerController.playbackState.value
+                if (postState != PlaybackState.PLAYING) {
+                    assertFalse(FlowDebuggerController.isEngaged.value)
+                    lock.withLock { dispatched.clear() }
+                    testDispatcher.scheduler.advanceTimeBy(5_000L)
+                    testDispatcher.scheduler.runCurrent()
+                    assertTrue(lock.withLock { dispatched.isEmpty() })
+                    assertEquals(postState, FlowDebuggerController.playbackState.value)
+                    assertFalse(FlowDebuggerController.isEngaged.value)
+                } else {
+                    assertTrue(FlowDebuggerController.isEngaged.value)
+                    FlowDebuggerController.stop()
+                    testDispatcher.scheduler.advanceTimeBy(5_000L)
+                    testDispatcher.scheduler.runCurrent()
+                    assertFalse(FlowDebuggerController.isEngaged.value)
+                }
+            }
+        }
 }
