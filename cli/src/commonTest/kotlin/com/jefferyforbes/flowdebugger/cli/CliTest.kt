@@ -293,6 +293,39 @@ class CliTest {
         val missingPackage = CliPlatformUtils.parseGlobalCliArgs(listOf("-p", "--json"))
         assertNotNull(missingPackage.error)
         assertNull(missingPackage.command)
+
+        val equalsDevice = CliPlatformUtils.parseGlobalCliArgs(listOf("--device=emu-9", "audit", "--json"))
+        assertNull(equalsDevice.error)
+        assertEquals("emu-9", equalsDevice.device)
+        assertNull(equalsDevice.targetPackage)
+        assertEquals("audit", equalsDevice.command)
+        assertEquals(listOf("--json"), equalsDevice.commandArgs)
+
+        val equalsPackage = CliPlatformUtils.parseGlobalCliArgs(listOf("--package=com.app", "play"))
+        assertNull(equalsPackage.error)
+        assertNull(equalsPackage.device)
+        assertEquals("com.app", equalsPackage.targetPackage)
+        assertEquals("play", equalsPackage.command)
+        assertEquals(emptyList(), equalsPackage.commandArgs)
+
+        for (badGlobal in listOf(
+            listOf("--device=", "audit"),
+            listOf("--device=   ", "audit"),
+            listOf("--device=-emu", "audit"),
+            listOf("--package=", "play"),
+            listOf("--package=  ", "play"),
+            listOf("--package=-com.app", "play"),
+            listOf("-s", "a", "--device=b", "audit"),
+            listOf("--device=a", "-s", "b", "audit"),
+            listOf("-s", "a", "-s", "b", "audit"),
+            listOf("-p", "com.a", "--package=com.b", "play"),
+            listOf("--package=com.a", "-p", "com.b", "play"),
+            listOf("-p", "com.a", "-p", "com.b", "play")
+        )) {
+            val res = CliPlatformUtils.parseGlobalCliArgs(badGlobal)
+            assertNotNull(res.error, "Expected error for $badGlobal")
+            assertNull(res.command, "Expected null command for $badGlobal")
+        }
     }
 
     @Test
@@ -316,10 +349,29 @@ class CliTest {
         assertNull(FlowDebuggerCli.findStrayGlobalFlag("scenario", listOf("-s", "checkout_v2")))
         assertNull(FlowDebuggerCli.findStrayGlobalFlag("compare", listOf("all", "-c", "spec.json", "-s", "emu-1")))
         assertNull(FlowDebuggerCli.findStrayGlobalFlag("state_toggle", listOf("--es", "custom_key", "-s")))
+        assertNull(FlowDebuggerCli.findStrayGlobalFlag("state_toggle", listOf("--ez", "flag", "-s")))
+        assertNull(FlowDebuggerCli.findStrayGlobalFlag("state_toggle", listOf("--ei", "num", "-p")))
+        assertNull(FlowDebuggerCli.findStrayGlobalFlag("state_toggle", listOf("--es", "key")))
+        assertEquals("-s", FlowDebuggerCli.findStrayGlobalFlag("state_toggle", listOf("--es", "-s")))
+        assertNull(FlowDebuggerCli.findStrayGlobalFlag("state_toggle", listOf("--reset", "--es", "key", "-s")))
+        assertNull(FlowDebuggerCli.findStrayGlobalFlag("state_toggle", listOf("--es", "key", "-s", "--reset")))
         assertNull(FlowDebuggerCli.findStrayGlobalFlag("dispatch_step", listOf("--es", "step", "-p")))
         assertEquals("-p", FlowDebuggerCli.findStrayGlobalFlag("state_toggle", listOf("--es", "custom_key", "val", "-p", "com.app")))
+        assertEquals("-s", FlowDebuggerCli.findStrayGlobalFlag("state_toggle", listOf("--es", "key", "-s", "emu")))
+        assertEquals("-s", FlowDebuggerCli.findStrayGlobalFlag("state_toggle", listOf("--reset", "--es", "key", "-s", "emu")))
+        assertEquals("-p", FlowDebuggerCli.findStrayGlobalFlag("state_toggle", listOf("--es", "key", "-p", "com.app")))
+        assertEquals("--device", FlowDebuggerCli.findStrayGlobalFlag("state_toggle", listOf("--es", "key", "--device", "emu")))
+        assertEquals("--package", FlowDebuggerCli.findStrayGlobalFlag("state_toggle", listOf("--es", "key", "--package", "com.app")))
+        assertEquals("--device=emu", FlowDebuggerCli.findStrayGlobalFlag("state_toggle", listOf("--es", "key", "--device=emu")))
+        assertEquals("--package=com.app", FlowDebuggerCli.findStrayGlobalFlag("state_toggle", listOf("--es", "key", "--package=com.app")))
         assertEquals("-p", FlowDebuggerCli.findStrayGlobalFlag("scenario", listOf("-s", "id", "-p", "com.app")))
+        assertEquals("--device=emu", FlowDebuggerCli.findStrayGlobalFlag("scenario", listOf("-s", "id", "--device=emu")))
+        assertEquals("--package=com.app", FlowDebuggerCli.findStrayGlobalFlag("compare", listOf("-s", "id", "--package=com.app")))
         assertEquals("--device", FlowDebuggerCli.findStrayGlobalFlag("compare", listOf("--device", "emu-1")))
+        assertEquals("--device=emu", FlowDebuggerCli.findStrayGlobalFlag("audit", listOf("--device=emu")))
+        assertEquals("--package=com.app", FlowDebuggerCli.findStrayGlobalFlag("audit", listOf("--package=com.app")))
+
+        assertEquals(1, FlowDebuggerCli.dispatchCommand("unknown_cmd", null, null, emptyList()))
 
         val nonOwningCommands = listOf(
             "play", "pause", "stop", "next", "prev", "toggle",
@@ -335,6 +387,13 @@ class CliTest {
                     "Expected $cmd with post-command $flag to fail with exit code 1"
                 )
             }
+            for (eqFlag in listOf("--device=emu", "--package=com.app")) {
+                assertEquals(
+                    1,
+                    FlowDebuggerCli.dispatchCommand(cmd, null, null, listOf(eqFlag)),
+                    "Expected $cmd with post-command $eqFlag to fail with exit code 1"
+                )
+            }
         }
         for (ownedCmd in listOf("scenario", "compare")) {
             for (flag in listOf("-p", "--package", "--device")) {
@@ -344,12 +403,20 @@ class CliTest {
                     "Expected $ownedCmd with post-command $flag to fail with exit code 1"
                 )
             }
+            for (eqFlag in listOf("--device=emu", "--package=com.app")) {
+                assertEquals(
+                    1,
+                    FlowDebuggerCli.dispatchCommand(ownedCmd, null, null, listOf(eqFlag)),
+                    "Expected $ownedCmd with post-command $eqFlag to fail with exit code 1"
+                )
+            }
         }
     }
 
     @Test
     fun `escapeAdbShellArg single-quotes mksh metacharacters independently of host OS and rejects NUL`() {
         assertEquals("AZaz09", CliPlatformUtils.escapeAdbShellArg("AZaz09"))
+        assertEquals("09azAZ_./:=,@+-", CliPlatformUtils.escapeAdbShellArg("09azAZ_./:=,@+-"))
         assertEquals("--es", CliPlatformUtils.escapeAdbShellArg("--es"))
         assertEquals("com.example.app", CliPlatformUtils.escapeAdbShellArg("com.example.app"))
         assertEquals("is_logged_in=true", CliPlatformUtils.escapeAdbShellArg("is_logged_in=true"))

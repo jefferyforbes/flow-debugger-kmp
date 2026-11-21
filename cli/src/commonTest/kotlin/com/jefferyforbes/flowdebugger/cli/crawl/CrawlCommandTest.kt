@@ -173,6 +173,16 @@ class CrawlCommandTest {
             PlatformFileSystem.deleteRecursively(tempDir)
         }
 
+        assertEquals(
+            0,
+            CrawlCommand.runWithRunner(
+                listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "--assert-touch"),
+                device = null,
+                targetPackage = "com.example.app",
+                adb = fakeAdb
+            )
+        )
+
         val violatingAdb = FakeAdbRunner(
             responses = mapOf("files/layout_audit.json" to AdbResult(0, sampleAuditJson(violations = 1)))
         )

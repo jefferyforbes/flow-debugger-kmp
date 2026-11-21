@@ -39,33 +39,78 @@ internal object CliPlatformUtils {
     }
 
     private fun consumeGlobalCliArg(rawArgs: List<String>, idx: Int, state: GlobalArgScanState): Int {
-        val arg = rawArgs[idx]
         if (state.command == null) {
-            if (arg == "-s" || arg == "--device") {
-                return consumeDeviceFlag(rawArgs, idx, arg, state)
-            }
-            if (arg == "-p" || arg == "--package") {
-                return consumePackageFlag(rawArgs, idx, arg, state)
-            }
-            if (!arg.startsWith("-")) {
-                state.command = arg
-                return idx + 1
-            }
+            consumePreCommandToken(rawArgs, idx, state)?.let { return it }
         }
-        state.commandArgs.add(arg)
+        state.commandArgs.add(rawArgs[idx])
         return idx + 1
     }
 
+    private fun consumePreCommandToken(rawArgs: List<String>, idx: Int, state: GlobalArgScanState): Int? {
+        val arg = rawArgs[idx]
+        return when {
+            arg == "-s" || arg == "--device" -> consumeDeviceFlag(rawArgs, idx, arg, state)
+            arg.startsWith("--device=") -> consumeEqualsDeviceFlag(arg, idx, state)
+            arg == "-p" || arg == "--package" -> consumePackageFlag(rawArgs, idx, arg, state)
+            arg.startsWith("--package=") -> consumeEqualsPackageFlag(arg, idx, state)
+            !arg.startsWith("-") -> {
+                state.command = arg
+                idx + 1
+            }
+            else -> null
+        }
+    }
+
     private fun consumeDeviceFlag(rawArgs: List<String>, idx: Int, arg: String, state: GlobalArgScanState): Int {
-        val value = readNextFlagValue(rawArgs, idx)
-        if (value == null) state.error = "Missing device serial after '$arg'." else state.device = value
+        if (state.device != null) {
+            state.error = "Duplicate device option '$arg'."
+        } else {
+            val value = readNextFlagValue(rawArgs, idx)
+            if (value == null || value.isBlank()) {
+                state.error = "Missing device serial after '$arg'."
+            } else {
+                state.device = value
+            }
+        }
         return idx + 2
     }
 
+    private fun consumeEqualsDeviceFlag(arg: String, idx: Int, state: GlobalArgScanState): Int {
+        val value = arg.substringAfter('=')
+        if (value.isBlank() || value.startsWith("-")) {
+            state.error = "Missing or invalid device serial in '$arg'."
+        } else if (state.device != null) {
+            state.error = "Duplicate device option '$arg'."
+        } else {
+            state.device = value
+        }
+        return idx + 1
+    }
+
     private fun consumePackageFlag(rawArgs: List<String>, idx: Int, arg: String, state: GlobalArgScanState): Int {
-        val value = readNextFlagValue(rawArgs, idx)
-        if (value == null) state.error = "Missing package name after '$arg'." else state.targetPackage = value
+        if (state.targetPackage != null) {
+            state.error = "Duplicate package option '$arg'."
+        } else {
+            val value = readNextFlagValue(rawArgs, idx)
+            if (value == null || value.isBlank()) {
+                state.error = "Missing package name after '$arg'."
+            } else {
+                state.targetPackage = value
+            }
+        }
         return idx + 2
+    }
+
+    private fun consumeEqualsPackageFlag(arg: String, idx: Int, state: GlobalArgScanState): Int {
+        val value = arg.substringAfter('=')
+        if (value.isBlank() || value.startsWith("-")) {
+            state.error = "Missing or invalid package name in '$arg'."
+        } else if (state.targetPackage != null) {
+            state.error = "Duplicate package option '$arg'."
+        } else {
+            state.targetPackage = value
+        }
+        return idx + 1
     }
 
     fun readNextFlagValue(args: List<String>, currentIdx: Int): String? {

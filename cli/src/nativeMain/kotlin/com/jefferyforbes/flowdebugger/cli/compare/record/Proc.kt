@@ -1,5 +1,6 @@
 package com.jefferyforbes.flowdebugger.cli.compare.record
 
+import com.jefferyforbes.flowdebugger.cli.compare.record.cinterop.fd_proc_spawn
 import com.orion.nativeio.fs.PlatformFileSystem
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CPointerVar
@@ -13,24 +14,10 @@ import kotlinx.cinterop.ptr
 import kotlinx.cinterop.set
 import kotlinx.cinterop.value
 import platform.posix.EINTR
-import platform.posix.F_SETFD
-import platform.posix.O_CLOEXEC
-import platform.posix.O_CREAT
-import platform.posix.O_TRUNC
-import platform.posix.O_WRONLY
 import platform.posix.SIGKILL
-import platform.posix.STDERR_FILENO
-import platform.posix.STDOUT_FILENO
 import platform.posix._SC_OPEN_MAX
-import platform.posix._exit
-import platform.posix.close
-import platform.posix.dup2
-import platform.posix.execvp
-import platform.posix.fcntl
-import platform.posix.fork
 import platform.posix.getpid
 import platform.posix.kill
-import platform.posix.open
 import platform.posix.posix_errno
 import platform.posix.remove
 import platform.posix.sysconf
@@ -52,55 +39,15 @@ internal object Proc {
         require(argv.isNotEmpty())
         val maxFd = (sysconf(_SC_OPEN_MAX).takeIf { it > 0L } ?: 1024L).coerceAtMost(65536L).toInt()
         return memScoped {
+            val argv0 = argv[0].cstr.ptr
             val arr = allocArray<CPointerVar<ByteVar>>(argv.size + 1)
-            argv.forEachIndexed { i, s -> arr[i] = s.cstr.ptr }
-            arr[argv.size] = null
-
-            val pid = fork()
-            if (pid != 0) return@memScoped pid
-
-            val outFd = openOutputFd(stdoutFile)
-            redirectFdTo(outFd, STDOUT_FILENO)
-            val errFd = redirectStderr(mergeStderr, outFd)
-
-            if (outFd > STDERR_FILENO) close(outFd)
-            if (errFd > STDERR_FILENO) close(errFd)
-            for (fd in (STDERR_FILENO + 1) until maxFd) {
-                close(fd)
+            arr[0] = argv0
+            for (i in 1 until argv.size) {
+                arr[i] = argv[i].cstr.ptr
             }
-
-            execvp(argv[0], arr)
-            _exit(127)
-            -1
-        }
-    }
-
-    private fun openOutputFd(stdoutFile: String?): Int {
-        val fd = if (stdoutFile != null) {
-            open(stdoutFile, O_WRONLY or O_CREAT or O_TRUNC or O_CLOEXEC, 0b110_100_100)
-        } else {
-            open("/dev/null", O_WRONLY or O_CLOEXEC)
-        }
-        if (fd < 0) _exit(126)
-        return fd
-    }
-
-    private fun redirectStderr(mergeStderr: Boolean, outFd: Int): Int {
-        if (mergeStderr) {
-            redirectFdTo(outFd, STDERR_FILENO)
-            return -1
-        }
-        val errFd = open("/dev/null", O_WRONLY or O_CLOEXEC)
-        if (errFd < 0) _exit(126)
-        redirectFdTo(errFd, STDERR_FILENO)
-        return errFd
-    }
-
-    private fun redirectFdTo(fd: Int, targetFd: Int) {
-        if (fd == targetFd) {
-            if (fcntl(fd, F_SETFD, 0) < 0) _exit(126)
-        } else if (dup2(fd, targetFd) < 0) {
-            _exit(126)
+            arr[argv.size] = null
+            val stdoutPtr = stdoutFile?.cstr?.ptr
+            fd_proc_spawn(argv0, arr, stdoutPtr, if (mergeStderr) 1 else 0, maxFd)
         }
     }
 

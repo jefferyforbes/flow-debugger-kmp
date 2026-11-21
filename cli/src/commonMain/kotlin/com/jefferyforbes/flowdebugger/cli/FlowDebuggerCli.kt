@@ -988,21 +988,16 @@ internal object FlowDebuggerCli {
     }
     
     private val ALL_GLOBAL_FLAGS = setOf("-s", "--device", "-p", "--package")
-    private val SCENARIO_COMPARE_DISALLOWED_GLOBAL_FLAGS = setOf("-p", "--package", "--device")
 
     internal fun findStrayGlobalFlag(route: String, commandArgs: List<String>): String? {
-        val disallowed = if (route == "scenario" || route == "compare") {
-            SCENARIO_COMPARE_DISALLOWED_GLOBAL_FLAGS
-        } else {
-            ALL_GLOBAL_FLAGS
-        }
+        val allowPostCommandShortS = route == "scenario" || route == "compare"
         val skipTriples = route == "state_toggle" || route == "dispatch_step"
         var i = 0
         while (i < commandArgs.size) {
             val arg = commandArgs[i]
-            if (skipTriples && isAdbExtraTripleStart(arg, i, commandArgs.size)) {
+            if (skipTriples && isAdbExtraTripleStart(commandArgs, i)) {
                 i += 3
-            } else if (arg in disallowed) {
+            } else if (isDisallowedGlobalFlag(allowPostCommandShortS, arg)) {
                 return arg
             } else {
                 i++
@@ -1011,8 +1006,32 @@ internal object FlowDebuggerCli {
         return null
     }
 
-    private fun isAdbExtraTripleStart(arg: String, idx: Int, size: Int): Boolean =
-        (arg == "--es" || arg == "--ez" || arg == "--ei") && idx + 2 < size
+    private fun isDisallowedGlobalFlag(allowPostCommandShortS: Boolean, arg: String): Boolean {
+        val isGlobalFlag = arg in ALL_GLOBAL_FLAGS ||
+            arg.startsWith("--device=") ||
+            arg.startsWith("--package=")
+        if (!isGlobalFlag) return false
+        return !(allowPostCommandShortS && arg == "-s")
+    }
+
+    private fun isAdbExtraTripleStart(commandArgs: List<String>, idx: Int): Boolean {
+        val arg = commandArgs[idx]
+        if (arg != "--es" && arg != "--ez" && arg != "--ei") return false
+        if (idx + 2 >= commandArgs.size) return false
+        val valueArg = commandArgs[idx + 2]
+        if (valueArg == "--device" || valueArg == "--package" ||
+            valueArg.startsWith("--device=") || valueArg.startsWith("--package=")
+        ) {
+            return false
+        }
+        if ((valueArg == "-s" || valueArg == "-p") &&
+            idx + 3 < commandArgs.size &&
+            !commandArgs[idx + 3].startsWith("-")
+        ) {
+            return false
+        }
+        return true
+    }
 
     internal fun dispatchCommand(
         command: String,

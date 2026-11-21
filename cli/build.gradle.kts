@@ -36,6 +36,15 @@ kotlin {
     }
 
     hostTarget.apply {
+        if (!org.gradle.internal.os.OperatingSystem.current().isWindows) {
+            compilations.getByName("main") {
+                cinterops {
+                    create("proc_spawn") {
+                        defFile(project.file("src/nativeInterop/cinterop/proc_spawn.def"))
+                    }
+                }
+            }
+        }
         binaries {
             executable {
                 entryPoint = "com.jefferyforbes.flowdebugger.cli.main"

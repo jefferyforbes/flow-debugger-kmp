@@ -114,10 +114,10 @@ object CrawlCommand {
             return idx to "Global option '$arg' must be placed before 'crawl' (e.g., flow_debugger $arg <value> crawl ...)."
         }
         return when (arg) {
-            "--max-depth" -> parseIntOption(args, idx, arg, 0, Int.MAX_VALUE, "an integer >= 0") { state.maxDepth = it }
-            "--max-states" -> parseIntOption(args, idx, arg, 1, Int.MAX_VALUE, "an integer >= 1") { state.maxStates = it }
-            "--t-way", "--strength" -> parseIntOption(args, idx, arg, 1, 3, "1, 2, or 3") { state.strength = it }
-            "--min-touch-target", "--target-dp" -> parseIntOption(args, idx, arg, 1, Int.MAX_VALUE, "a positive integer") { state.explicitMinTouchTarget = it }
+            "--max-depth" -> parseIntOption(args, idx, 0..Int.MAX_VALUE, "an integer >= 0") { state.maxDepth = it }
+            "--max-states" -> parseIntOption(args, idx, 1..Int.MAX_VALUE, "an integer >= 1") { state.maxStates = it }
+            "--t-way", "--strength" -> parseIntOption(args, idx, 1..3, "1, 2, or 3") { state.strength = it }
+            "--min-touch-target", "--target-dp" -> parseIntOption(args, idx, 1..Int.MAX_VALUE, "a positive integer") { state.explicitMinTouchTarget = it }
             "--delay", "--delay-ms" -> parseNonNegativeLongOption(args, idx, arg) { state.delayMs = it }
             "-P", "--platform" -> parsePlatformOption(args, idx, arg, state)
             "-o", "--output" -> parseNonBlankStringOption(args, idx, arg, "Output path") { state.outputPath = it }
@@ -132,15 +132,14 @@ object CrawlCommand {
     private fun parseIntOption(
         args: List<String>,
         idx: Int,
-        flag: String,
-        minInclusive: Int,
-        maxInclusive: Int,
+        range: IntRange,
         expectation: String,
         assign: (Int) -> Unit
     ): Pair<Int, String?> {
+        val flag = args[idx]
         val value = readFlagValue(args, idx) ?: return idx to "Missing value after '$flag'."
         val parsed = value.toIntOrNull()
-        if (parsed == null || parsed !in minInclusive..maxInclusive) {
+        if (parsed == null || parsed !in range) {
             return idx to "Invalid $flag '$value': must be $expectation."
         }
         assign(parsed)

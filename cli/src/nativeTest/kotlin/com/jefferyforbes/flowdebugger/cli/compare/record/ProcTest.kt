@@ -1,4 +1,8 @@
-@file:OptIn(ExperimentalForeignApi::class)
+@file:OptIn(
+    ExperimentalForeignApi::class,
+    ObsoleteWorkersApi::class,
+    NativeRuntimeApi::class
+)
 
 package com.jefferyforbes.flowdebugger.cli.compare.record
 
@@ -15,6 +19,12 @@ import platform.posix.getpid
 import platform.posix.open
 import platform.posix.siginterrupt
 import platform.posix.signal
+import kotlin.concurrent.AtomicInt
+import kotlin.native.concurrent.ObsoleteWorkersApi
+import kotlin.native.concurrent.TransferMode
+import kotlin.native.concurrent.Worker
+import kotlin.native.runtime.GC
+import kotlin.native.runtime.NativeRuntimeApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -130,15 +140,27 @@ class ProcTest {
 
         val prevHandler = signal(SIGUSR1, staticCFunction { _: Int -> })
         siginterrupt(SIGUSR1, 1)
+        var childPid = -1
+        var signalerPid = -1
         try {
             val myPid = getpid()
-            val childPid = Proc.spawn(listOf("sh", "-c", "sleep 0.2; exit 7"))
-            val signalerPid = Proc.spawn(listOf("sh", "-c", "sleep 0.05; kill -USR1 $myPid"))
+            childPid = Proc.spawn(listOf("sh", "-c", "sleep 0.2; exit 7"))
+            signalerPid = Proc.spawn(listOf("sh", "-c", "sleep 0.05; kill -USR1 $myPid"))
             assertTrue(childPid > 0)
             assertTrue(signalerPid > 0)
             assertEquals(7, Proc.await(childPid))
+            childPid = -1
             assertEquals(0, Proc.await(signalerPid))
+            signalerPid = -1
         } finally {
+            if (signalerPid > 0) {
+                Proc.kill(signalerPid)
+                Proc.await(signalerPid)
+            }
+            if (childPid > 0) {
+                Proc.kill(childPid)
+                Proc.await(childPid)
+            }
             siginterrupt(SIGUSR1, 0)
             signal(SIGUSR1, prevHandler)
         }
@@ -153,5 +175,39 @@ class ProcTest {
         assertTrue(pid > 0)
         Proc.kill(pid)
         assertEquals(128 + SIGKILL, Proc.await(pid))
+    }
+
+    @Test
+    fun `spawn remains deadlock-free across rapid forks under concurrent Worker allocations and GC`() {
+        val tempDir = PlatformFileSystem.createTempDir("proc_test_gc_stress_")
+        val outFile = "$tempDir/out.txt"
+        val stopFlag = AtomicInt(0)
+        val worker = Worker.start()
+        val future = worker.execute(TransferMode.SAFE, { stopFlag }) { flag ->
+            var tick = 0
+            while (flag.value == 0) {
+                val garbage = Array(32) { idx -> "worker-alloc-$tick-$idx-${"x".repeat(64)}" }
+                if (garbage.isNotEmpty() && tick % 4 == 0) {
+                    GC.collect()
+                }
+                tick++
+            }
+        }
+        try {
+            for (iter in 0 until 40) {
+                val rc = Proc.run(
+                    argv = listOf("sh", "-c", "printf 'iter-$iter'"),
+                    stdoutFile = outFile,
+                    mergeStderr = (iter % 2 == 0)
+                )
+                assertEquals(0, rc, "Expected exit code 0 at iteration $iter")
+                assertEquals("iter-$iter", Proc.readBytes(outFile)?.decodeToString())
+            }
+        } finally {
+            stopFlag.value = 1
+            future.result
+            worker.requestTermination().result
+            PlatformFileSystem.deleteRecursively(tempDir)
+        }
     }
 }
