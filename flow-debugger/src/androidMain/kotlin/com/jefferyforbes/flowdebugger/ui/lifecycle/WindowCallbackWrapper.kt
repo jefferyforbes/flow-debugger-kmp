@@ -12,6 +12,10 @@ import android.view.Window
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import java.lang.reflect.InvocationTargetException
+import java.util.Collections
+import java.util.IdentityHashMap
+import kotlinx.coroutines.CancellationException
 
 /**
  * Window.Callback decorator that intercepts hardware and emulator keyboard shortcuts
@@ -21,10 +25,75 @@ internal class WindowCallbackWrapper(
     internal val wrapped: Window.Callback
 ) : Window.Callback {
 
+    companion object {
+        internal const val MAX_WRAPPER_CHAIN_DEPTH = 16
+
+        internal fun isWrapperInChain(
+            callback: Window.Callback?,
+            target: WindowCallbackWrapper
+        ): Boolean {
+            return walkChain(callback) { candidate -> candidate === target }
+        }
+
+        internal fun hasActiveWrapperInChain(callback: Window.Callback?): Boolean {
+            return walkChain(callback) { candidate ->
+                candidate is WindowCallbackWrapper && !candidate.isDetached
+            }
+        }
+
+        internal fun detachAllInChain(callback: Window.Callback?) {
+            walkChain(callback) { candidate ->
+                if (candidate is WindowCallbackWrapper) {
+                    candidate.isDetached = true
+                }
+                false
+            }
+        }
+
+        private fun walkChain(
+            callback: Window.Callback?,
+            visitor: (Window.Callback) -> Boolean
+        ): Boolean {
+            val visited = Collections.newSetFromMap(IdentityHashMap<Window.Callback, Boolean>())
+            var current: Window.Callback? = callback
+            var depth = 0
+            while (current != null && depth < MAX_WRAPPER_CHAIN_DEPTH) {
+                if (!visited.add(current)) break
+                if (visitor(current)) return true
+                current = resolveWrappedCallback(current)
+                depth++
+            }
+            return false
+        }
+
+        private fun resolveWrappedCallback(callback: Window.Callback): Window.Callback? {
+            if (callback is WindowCallbackWrapper) {
+                return callback.wrapped
+            }
+            return try {
+                callback.javaClass.getMethod("getWrapped").invoke(callback) as? Window.Callback
+            } catch (e: InvocationTargetException) {
+                val target = e.targetException
+                if (target is VirtualMachineError || target is CancellationException) throw target
+                null
+            } catch (t: Throwable) {
+                if (t is VirtualMachineError || t is CancellationException) throw t
+                null
+            }
+        }
+    }
+
+    @Volatile
+    internal var isDetached: Boolean = false
+
     private var consumedDismissOnDown = false
     private var consumedShortcutOnDown = false
 
     override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
+        if (isDetached) {
+            resetConsumedFlags()
+            return wrapped.dispatchKeyEvent(event)
+        }
         if (event == null) return wrapped.dispatchKeyEvent(null)
 
         val isDismissKey = isDismissKeyEvent(event)
@@ -116,7 +185,7 @@ internal class WindowCallbackWrapper(
     override fun onWindowAttributesChanged(attrs: WindowManager.LayoutParams?) = wrapped.onWindowAttributesChanged(attrs)
     override fun onContentChanged() = wrapped.onContentChanged()
     override fun onWindowFocusChanged(hasFocus: Boolean) {
-        if (!hasFocus) {
+        if (isDetached || !hasFocus) {
             resetConsumedFlags()
         }
         wrapped.onWindowFocusChanged(hasFocus)
