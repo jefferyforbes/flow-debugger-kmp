@@ -43,6 +43,18 @@ kotlin {
         }
     }
 
+    jvm("jvm") {
+        testRuns["test"].executionTask.configure {
+            useJUnit()
+        }
+    }
+
+    compilerOptions {
+        freeCompilerArgs.add("-Xexpect-actual-classes")
+    }
+
+    jvmToolchain(21)
+
     sourceSets {
         commonMain {
             kotlin.srcDir(generateCliVersion)
@@ -54,6 +66,9 @@ kotlin {
         commonTest.dependencies {
             implementation(kotlin("test"))
             implementation("com.orion:orion-native-io-test-fixtures:0.1.0")
+        }
+        jvmTest.dependencies {
+            implementation(libs.junit)
         }
     }
 }

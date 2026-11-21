@@ -1,0 +1,156 @@
+package com.jefferyforbes.flowdebugger.cli
+
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.Volatile
+
+private object DefaultJvmProcessExecutor : ProcessExecutor {
+    private val nextHandle = AtomicInteger(1)
+    private val activeProcesses = ConcurrentHashMap<Int, Process>()
+
+    private fun build(
+        argv: List<String>,
+        stdoutFile: String?,
+        mergeStderr: Boolean,
+        captureStdout: Boolean
+    ): ProcessBuilder {
+        require(argv.isNotEmpty()) { "argv must not be empty" }
+        return ProcessBuilder(argv).apply {
+            when {
+                captureStdout -> redirectOutput(ProcessBuilder.Redirect.PIPE)
+                stdoutFile != null -> redirectOutput(ProcessBuilder.Redirect.to(File(stdoutFile)))
+                else -> redirectOutput(ProcessBuilder.Redirect.DISCARD)
+            }
+            if (mergeStderr) {
+                redirectErrorStream(true)
+            } else {
+                redirectErrorStream(false)
+                redirectError(ProcessBuilder.Redirect.DISCARD)
+            }
+        }
+    }
+
+    override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
+        val pb = build(argv, stdoutFile, mergeStderr, captureStdout = false)
+        return try {
+            val process = pb.start()
+            runCatching { process.outputStream.close() }
+            process.waitFor()
+        } catch (_: IOException) {
+            127
+        }
+    }
+
+    override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+        val pb = build(argv, stdoutFile = null, mergeStderr = mergeStderr, captureStdout = true)
+        return try {
+            val process = pb.start()
+            runCatching { process.outputStream.close() }
+            val out = process.inputStream.readBytes().decodeToString().trim()
+            val code = process.waitFor()
+            code to out
+        } catch (_: IOException) {
+            127 to ""
+        }
+    }
+
+    override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
+        val pb = build(argv, stdoutFile, mergeStderr, captureStdout = false)
+        return try {
+            val process = pb.start()
+            runCatching { process.outputStream.close() }
+            val handle = nextHandle.getAndIncrement()
+            activeProcesses[handle] = process
+            handle
+        } catch (_: IOException) {
+            -1
+        }
+    }
+
+    override fun await(handle: Int): Int {
+        if (handle < 0) return -1
+        val process = activeProcesses.remove(handle) ?: return -1
+        return process.waitFor()
+    }
+}
+
+internal actual object CliRuntime {
+    actual val hostOs: HostOs
+        get() = hostOsFromName(System.getProperty("os.name").orEmpty())
+
+    actual val defaultProcessExecutor: ProcessExecutor = DefaultJvmProcessExecutor
+
+    @Volatile
+    actual var sleeperOverride: ((Long) -> Unit)? = null
+
+    actual fun getenv(name: String): String? = System.getenv(name)
+
+    actual fun printStderr(message: String) {
+        System.err.println(message)
+        System.err.flush()
+    }
+
+    actual fun isExecutable(path: String): Boolean {
+        val file = File(path)
+        return file.isFile && file.canExecute()
+    }
+
+    actual fun fileExists(path: String): Boolean = File(path).exists()
+
+    actual fun readFileBytes(path: String): ByteArray? {
+        val file = File(path)
+        return if (file.isFile) file.readBytes() else null
+    }
+
+    actual fun renameFile(sourcePath: String, targetPath: String): Boolean = try {
+        Files.move(Path.of(sourcePath), Path.of(targetPath), StandardCopyOption.REPLACE_EXISTING)
+        true
+    } catch (_: IOException) {
+        false
+    }
+
+    actual fun removeFile(path: String): Boolean = try {
+        Files.deleteIfExists(Path.of(path))
+    } catch (_: IOException) {
+        false
+    }
+
+    actual fun removeDir(path: String): Boolean {
+        val target = Path.of(path)
+        if (!Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) return false
+        return try {
+            Files.deleteIfExists(target)
+        } catch (_: IOException) {
+            false
+        }
+    }
+
+    actual fun processId(): Int = ProcessHandle.current().pid().toInt()
+
+    actual fun sleepMs(ms: Long) {
+        val override = sleeperOverride
+        if (override != null) {
+            override(ms)
+        } else if (ms > 0L) {
+            Thread.sleep(ms)
+        }
+    }
+
+    actual fun runProcess(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int =
+        defaultProcessExecutor.run(argv, stdoutFile, mergeStderr)
+
+    actual fun captureProcess(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> =
+        defaultProcessExecutor.capture(argv, mergeStderr)
+
+    actual fun spawnProcess(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int =
+        defaultProcessExecutor.spawn(argv, stdoutFile, mergeStderr)
+
+    actual fun awaitProcess(handle: Int): Int =
+        defaultProcessExecutor.await(handle)
+}
