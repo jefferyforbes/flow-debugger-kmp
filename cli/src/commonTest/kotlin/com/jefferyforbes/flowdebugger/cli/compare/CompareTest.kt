@@ -2,6 +2,7 @@ package com.jefferyforbes.flowdebugger.cli.compare
 
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
+import com.jefferyforbes.flowdebugger.cli.HostOs
 import com.jefferyforbes.flowdebugger.cli.ProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.compare.compose.ComposeFilter
@@ -716,17 +717,20 @@ class CompareTest {
     }
 
     @Test
-    fun `DrawGraph escapeFilterOptionValue quotes special characters handles null font and cleans up textDir`() {
+    fun `DrawGraph escapeFilterOptionValue applies two-level escaping handles null font and executes drawtext when available`() {
         // Arrange
         val rawSpecial = "a'b:c\\d,e[f]=g h"
-        assertEquals("'a'\\''b:c\\d,e[f]=g h'", DrawGraph.escapeFilterOptionValue(rawSpecial))
+        assertEquals("'a\\'\\''b\\:c\\\\d,e[f]=g h'", DrawGraph.escapeFilterOptionValue(rawSpecial))
+        assertEquals("'triple\\'\\''\\'\\''\\'\\''quotes'", DrawGraph.escapeFilterOptionValue("triple'''quotes"))
+        assertEquals("'trailing_bs\\\\'", DrawGraph.escapeFilterOptionValue("trailing_bs\\"))
+        assertEquals("'C\\:\\\\Users\\\\it\\'\\''s\\:dir\\\\font,1[2]=3;4 café.ttf'", DrawGraph.escapeFilterOptionValue("C:\\Users\\it's:dir\\font,1[2]=3;4 café.ttf"))
 
         val parentDir = PlatformFileSystem.createTempDir("fd_cli06_root_")
         val quoteDir = "$parentDir/quote's dir"
         try {
             ToolLocator.drawtextOverride = true
             DrawGraph.fontResolverOverride = { bold ->
-                if (bold) "/tmp/My Fonts/Bold's:1,2[3]=4\\a.ttf" else null
+                if (bold) "/tmp/My Fonts/Bold's:1,2[3]=4;5\\a.ttf" else null
             }
 
             // Act
@@ -737,11 +741,17 @@ class CompareTest {
             val built = graph.build()
 
             // Assert
-            val expectedFont = "fontfile='/tmp/My Fonts/Bold'\\''s:1,2[3]=4\\a.ttf':"
-            val expectedTxt0 = "textfile='$parentDir/quote'\\''s dir/esc_0.txt'"
-            val expectedTxt1 = "textfile='$parentDir/quote'\\''s dir/esc_1.txt'"
-            assertTrue(built.contains("drawtext=$expectedFont$expectedTxt0:x=10:y=20:fontsize=16:fontcolor=0xFFFFFF@1.0"))
-            assertTrue(built.contains("drawtext=$expectedTxt1:x=10:y=50:fontsize=14:fontcolor=0xCBD5E1@1.0"))
+            val expectedFont = "fontfile='/tmp/My Fonts/Bold\\'\\''s\\:1,2[3]=4;5\\\\a.ttf':"
+            assertTrue(built.contains("drawtext=$expectedFont"))
+            assertTrue(built.contains(":x=10:y=20:fontsize=16:fontcolor=0xFFFFFF@1.0"))
+            assertTrue(built.contains(":x=10:y=50:fontsize=14:fontcolor=0xCBD5E1@1.0"))
+            assertFalse(built.contains("drawtext=fontfile=$expectedFont:textfile="))
+            if (!parentDir.contains('\'') && !parentDir.contains(':') && !parentDir.contains('\\')) {
+                val expectedTxt0 = "textfile='$parentDir/quote\\'\\''s dir/esc_0.txt'"
+                val expectedTxt1 = "textfile='$parentDir/quote\\'\\''s dir/esc_1.txt'"
+                assertTrue(built.contains("drawtext=$expectedFont$expectedTxt0:x=10:y=20:fontsize=16:fontcolor=0xFFFFFF@1.0"))
+                assertTrue(built.contains("drawtext=$expectedTxt1:x=10:y=50:fontsize=14:fontcolor=0xCBD5E1@1.0"))
+            }
             assertTrue(CompareFiles.fileExists("$quoteDir/esc_0.txt"))
 
             // Cleanup removes tracked text files and textDir
@@ -758,6 +768,70 @@ class CompareTest {
             assertFalse(CompareFiles.fileExists("$quoteDir/notext_0.txt"))
             noTextGraph.cleanup()
             assertFalse(CompareFiles.fileExists(quoteDir))
+
+            // Real FFmpeg drawtext execution check when a drawtext-capable ffmpeg binary is present
+            val drawtextFfmpeg = listOfNotNull(
+                ToolLocator.find("ffmpeg"),
+                "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg",
+                "/opt/homebrew/Cellar/ffmpeg-full/9.0.2/bin/ffmpeg"
+            ).distinct().firstOrNull { cand ->
+                CliRuntime.isExecutable(cand) &&
+                    ArgvProcess.run(listOf(cand, "-v", "quiet", "-filters")).let { it.ok && it.output.contains("drawtext") }
+            }
+            if (drawtextFfmpeg != null && CliRuntime.hostOs != HostOs.WINDOWS) {
+                ToolLocator.drawtextOverride = true
+                val baseFont = DrawGraph.resolveFont(bold = false)
+                val trickyFont = if (baseFont != null) {
+                    val ext = baseFont.substringAfterLast('.', "ttf")
+                    val fontPath = "$parentDir/my'font:test\\bold[0],a=b;c.$ext"
+                    val cpRes = ArgvProcess.run(listOf("cp", baseFont, fontPath))
+                    if (cpRes.ok) fontPath else baseFont
+                } else {
+                    null
+                }
+                DrawGraph.fontResolverOverride = { trickyFont }
+                val trickyCases = listOf(
+                    "single'quote",
+                    "triple'''quotes",
+                    "colon:colon",
+                    "back\\slash",
+                    "trailing_bs\\",
+                    "spaces,comma[0]=1;2_café"
+                )
+                for (sub in trickyCases) {
+                    val caseDir = "$parentDir/$sub"
+                    val dtGraph = DrawGraph(caseDir, "dt")
+                    try {
+                        dtGraph.text("Hello café", 10, 10, 16, "0xFFFFFF@1.0", bold = true)
+                        if (CliRuntime.fileExists("$caseDir/dt_0.txt")) {
+                            val vf = dtGraph.build()
+                            val ffRes = ArgvProcess.run(
+                                listOf(
+                                    drawtextFfmpeg,
+                                    "-v", "error",
+                                    "-f", "lavfi",
+                                    "-i", "color=c=black:s=320x180:d=1",
+                                    "-vf", vf,
+                                    "-frames:v", "1",
+                                    "-f", "null",
+                                    "-"
+                                )
+                            )
+                            assertTrue(ffRes.ok, "ffmpeg drawtext failed for '$sub' (vf=$vf): ${ffRes.output}")
+                        }
+                    } finally {
+                        dtGraph.cleanup()
+                        CliRuntime.removeFile("$parentDir/back/slash/dt_0.txt")
+                        CliRuntime.removeDir("$parentDir/back/slash")
+                        CliRuntime.removeDir("$parentDir/back")
+                        CliRuntime.removeFile("$parentDir/trailing_bs/dt_0.txt")
+                        CliRuntime.removeDir("$parentDir/trailing_bs")
+                    }
+                }
+                if (trickyFont != null && trickyFont.startsWith(parentDir)) {
+                    CliRuntime.removeFile(trickyFont)
+                }
+            }
         } finally {
             CliRuntime.removeDir(quoteDir)
             CliRuntime.removeDir(parentDir)

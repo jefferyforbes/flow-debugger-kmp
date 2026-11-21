@@ -70,8 +70,13 @@ class DrawGraph(private val textDir: String, private val prefix: String) {
 
         internal var fontResolverOverride: ((Boolean) -> String?)? = null
 
-        internal fun escapeFilterOptionValue(raw: String): String =
-            "'" + raw.replace("'", "'\\''") + "'"
+        internal fun escapeFilterOptionValue(raw: String): String {
+            val level1 = raw
+                .replace("\\", "\\\\")
+                .replace(":", "\\:")
+                .replace("'", "\\'")
+            return "'" + level1.replace("'", "'\\''") + "'"
+        }
 
         internal fun allocateTempTextDir(prefix: String = "flow_debugger_text_"): String {
             val tempRoot = CliPlatformUtils.resolveTempDir()

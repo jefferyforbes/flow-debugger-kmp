@@ -314,10 +314,10 @@ internal object CliPlatformUtils {
         if (sepIdx < 0) return "."
         if (sepIdx == 0) return path.substring(0, 1)
         val prefix = path.substring(0, sepIdx)
-        if (hostOs == HostOs.WINDOWS && prefix.length == 2 && prefix[1] == ':') {
-            return "$prefix${path[sepIdx]}"
-        }
         val normalized = prefix.trimEnd { ch -> ch == '/' || (hostOs == HostOs.WINDOWS && ch == '\\') }
+        if (hostOs == HostOs.WINDOWS && normalized.length == 2 && normalized[1] == ':') {
+            return "$normalized${path[sepIdx]}"
+        }
         return normalized.ifEmpty { path.substring(0, 1) }
     }
 

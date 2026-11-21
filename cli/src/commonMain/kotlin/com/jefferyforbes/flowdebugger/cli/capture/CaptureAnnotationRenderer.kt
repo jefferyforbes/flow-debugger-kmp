@@ -39,10 +39,12 @@ object CaptureAnnotationRenderer {
             else -> "$parentDir/"
         }
         val tempOut = "$prefix$fileName.annotated.${CliRuntime.processId()}.png"
-        val textDir = DrawGraph.allocateTempTextDir("flow_debugger_text_")
+        var textDir: String? = null
         var graph: DrawGraph? = null
         try {
-            graph = buildGraph(spec, GraphBuildContext(imgW, imgH, textDir))
+            val allocatedTextDir = DrawGraph.allocateTempTextDir("flow_debugger_text_")
+            textDir = allocatedTextDir
+            graph = buildGraph(spec, GraphBuildContext(imgW, imgH, allocatedTextDir))
             val filterStr = graph.build()
             if (filterStr == "null") return true
 
@@ -58,7 +60,7 @@ object CaptureAnnotationRenderer {
         } finally {
             graph?.cleanup()
             CliRuntime.removeFile(tempOut)
-            CliRuntime.removeDir(textDir)
+            textDir?.let { CliRuntime.removeDir(it) }
         }
     }
 

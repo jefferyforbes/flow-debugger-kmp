@@ -565,6 +565,9 @@ class CaptureAnnotationTest {
         assertEquals(".", CliPlatformUtils.resolveParentDir("", HostOs.MACOSX))
         assertEquals(".", CliPlatformUtils.resolveParentDir("C:\\foo.png", HostOs.MACOSX))
         assertEquals("C:\\", CliPlatformUtils.resolveParentDir("C:\\foo.png", HostOs.WINDOWS))
+        assertEquals("C:/", CliPlatformUtils.resolveParentDir("C:/foo.png", HostOs.WINDOWS))
+        assertEquals("C:\\", CliPlatformUtils.resolveParentDir("C:\\\\foo.png", HostOs.WINDOWS))
+        assertEquals("C:/", CliPlatformUtils.resolveParentDir("C://foo.png", HostOs.WINDOWS))
         assertEquals("C:\\a\\b", CliPlatformUtils.resolveParentDir("C:\\a\\b\\foo.png", HostOs.WINDOWS))
 
         assertEquals("/var/tmp", CliPlatformUtils.resolveTempDir(HostOs.MACOSX) { key ->
