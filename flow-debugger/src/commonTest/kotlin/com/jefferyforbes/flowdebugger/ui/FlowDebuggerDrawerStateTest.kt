@@ -238,6 +238,61 @@ class FlowDebuggerDrawerStateTest {
     }
 
     @Test
+    fun `audit report with all passing elements maps to empty failing elements`() {
+        val allPassingReport = sampleAuditReport(
+            violationsCount = 0,
+            interactiveElements = listOf(
+                TouchTargetViolation(
+                    id = "btn_primary",
+                    className = "MaterialButton",
+                    widthDp = 120,
+                    heightDp = 48,
+                    passes48dp = true,
+                    deficitDp = DeficitDp(widthDeficit = 0, heightDeficit = 0)
+                ),
+                TouchTargetViolation(
+                    id = "btn_secondary",
+                    className = "OutlinedButton",
+                    widthDp = 64,
+                    heightDp = 52,
+                    passes48dp = true,
+                    deficitDp = null
+                )
+            )
+        )
+
+        val uiState = allPassingReport.toUiState()
+
+        assertEquals(0, uiState.violationsCount)
+        assertTrue(uiState.failingElements.isEmpty())
+    }
+
+    @Test
+    fun `audit report preserves asymmetric single axis deficit`() {
+        val singleAxisReport = sampleAuditReport(
+            violationsCount = 1,
+            interactiveElements = listOf(
+                TouchTargetViolation(
+                    id = "btn_narrow",
+                    className = "TextButton",
+                    widthDp = 36,
+                    heightDp = 52,
+                    passes48dp = false,
+                    deficitDp = DeficitDp(widthDeficit = 12, heightDeficit = 0)
+                )
+            )
+        )
+
+        val uiState = singleAxisReport.toUiState()
+
+        assertEquals(1, uiState.failingElements.size)
+        val failing = uiState.failingElements.single()
+        assertEquals("btn_narrow", failing.elementId)
+        assertEquals(12, failing.widthDeficit)
+        assertEquals(0, failing.heightDeficit)
+    }
+
+    @Test
     fun `filter presets returns all presets for blank queries and matches name id or description case insensitively`() {
         val login = FlowDefinition(
             id = "auth_login",
@@ -254,13 +309,22 @@ class FlowDebuggerDrawerStateTest {
             name = "Preferences",
             description = "Toggles dark theme"
         )
-        val allPresets = listOf(login, checkout, settings)
+        val emptyDescriptionPreset = FlowDefinition(
+            id = "quick_pay",
+            name = "Quick Pay",
+            description = ""
+        )
+        val allPresets = listOf(login, checkout, settings, emptyDescriptionPreset)
 
         assertEquals(allPresets, filterPresetsByQuery(allPresets, ""))
         assertEquals(allPresets, filterPresetsByQuery(allPresets, "   "))
+        assertEquals(allPresets, filterPresetsByQuery(allPresets, "\t\n "))
         assertEquals(listOf(checkout), filterPresetsByQuery(allPresets, "CHECKOUT"))
         assertEquals(listOf(login), filterPresetsByQuery(allPresets, "AUTH_LOG"))
         assertEquals(listOf(settings), filterPresetsByQuery(allPresets, "DARK THEME"))
+        assertEquals(listOf(checkout, emptyDescriptionPreset), filterPresetsByQuery(allPresets, "pay"))
+        assertEquals(listOf(emptyDescriptionPreset), filterPresetsByQuery(listOf(emptyDescriptionPreset), "Quick"))
+        assertTrue(filterPresetsByQuery(listOf(emptyDescriptionPreset), "nonexistent_query").isEmpty())
         assertTrue(filterPresetsByQuery(allPresets, "nonexistent_query").isEmpty())
         assertTrue(filterPresetsByQuery(emptyList(), "checkout").isEmpty())
     }
@@ -269,7 +333,7 @@ class FlowDebuggerDrawerStateTest {
     fun `delay stepping clamps minimum at one second and preset selection requires user override`() {
         assertEquals(listOf(1, 2, 3, 5, 10), DELAY_PRESET_SECONDS)
 
-        val delayStepCases = listOf(
+        val delayStepBoundaryCases = listOf(
             Triple(1, -1, 1),
             Triple(0, -1, 1),
             Triple(-5, -1, 1),
@@ -281,7 +345,8 @@ class FlowDebuggerDrawerStateTest {
             Triple(10, 0, 10),
             Triple(0, 0, 1)
         )
-        delayStepCases.forEach { (current, delta, expected) ->
+        for (boundaryCase in delayStepBoundaryCases) {
+            val (current, delta, expected) = boundaryCase
             assertEquals(
                 expected,
                 stepDelaySeconds(currentDelaySeconds = current, delta = delta),
@@ -289,42 +354,44 @@ class FlowDebuggerDrawerStateTest {
             )
         }
 
-        val presetSelectionCases = listOf(
-            listOf(3, 3, true) to true,
-            listOf(3, 3, false) to false,
-            listOf(5, 3, true) to false,
-            listOf(5, 3, false) to false,
-            listOf(1, 1, true) to true
+        val presetSelectionBoundaryCases = listOf(
+            PresetSelectionBoundaryCase(presetSeconds = 3, currentDelaySeconds = 3, isUserOverride = true, expectedSelected = true),
+            PresetSelectionBoundaryCase(presetSeconds = 3, currentDelaySeconds = 3, isUserOverride = false, expectedSelected = false),
+            PresetSelectionBoundaryCase(presetSeconds = 5, currentDelaySeconds = 3, isUserOverride = true, expectedSelected = false),
+            PresetSelectionBoundaryCase(presetSeconds = 5, currentDelaySeconds = 3, isUserOverride = false, expectedSelected = false),
+            PresetSelectionBoundaryCase(presetSeconds = 1, currentDelaySeconds = 1, isUserOverride = true, expectedSelected = true)
         )
-        presetSelectionCases.forEach { (inputs, expected) ->
-            val preset = inputs[0] as Int
-            val current = inputs[1] as Int
-            val override = inputs[2] as Boolean
+        for (boundaryCase in presetSelectionBoundaryCases) {
             assertEquals(
-                expected,
-                isDelayPresetSelected(preset, current, override),
-                "isDelayPresetSelected($preset, $current, $override)"
+                boundaryCase.expectedSelected,
+                isDelayPresetSelected(
+                    presetSeconds = boundaryCase.presetSeconds,
+                    currentDelaySeconds = boundaryCase.currentDelaySeconds,
+                    isUserOverride = boundaryCase.isUserOverride
+                ),
+                "isDelayPresetSelected(${boundaryCase.presetSeconds}, ${boundaryCase.currentDelaySeconds}, ${boundaryCase.isUserOverride})"
             )
         }
 
-        DELAY_PRESET_SECONDS.forEach { sec ->
-            assertEquals("${sec}s", formatDelayPresetLabel(sec))
+        for (seconds in DELAY_PRESET_SECONDS) {
+            assertEquals("${seconds}s", formatDelayPresetLabel(seconds))
         }
     }
 
     @Test
     fun `playback predicates and label formatters cover playing paused and countdown states`() {
-        val playingCases = listOf(
+        val playingBoundaryCases = listOf(
             PlaybackState.PLAYING to true,
             PlaybackState.IDLE to false,
             PlaybackState.PAUSED to false,
             PlaybackState.COMPLETED to false
         )
-        playingCases.forEach { (state, expected) ->
+        for (boundaryCase in playingBoundaryCases) {
+            val (state, expected) = boundaryCase
             assertEquals(expected, isPlaybackPlaying(state), "isPlaybackPlaying($state)")
         }
 
-        val labelCases = listOf(
+        val labelBoundaryCases = listOf(
             Triple(PlaybackState.IDLE, 5, "Play"),
             Triple(PlaybackState.PAUSED, 0, "Play"),
             Triple(PlaybackState.COMPLETED, 3, "Play"),
@@ -333,7 +400,8 @@ class FlowDebuggerDrawerStateTest {
             Triple(PlaybackState.PLAYING, 0, "Pause"),
             Triple(PlaybackState.PLAYING, -1, "Pause")
         )
-        labelCases.forEach { (state, countdown, expected) ->
+        for (boundaryCase in labelBoundaryCases) {
+            val (state, countdown, expected) = boundaryCase
             assertEquals(
                 expected,
                 formatPlayPauseLabel(state, remainingCountdown = countdown),
@@ -344,14 +412,16 @@ class FlowDebuggerDrawerStateTest {
 
     @Test
     fun `step progress and step detail formatters handle boundaries and target formats`() {
-        val progressCases = listOf(
+        val progressBoundaryCases = listOf(
             Triple(0, 0, "No steps loaded"),
             Triple(0, -1, "No steps loaded"),
             Triple(-1, -3, "No steps loaded"),
             Triple(0, 1, "Step 1 of 1"),
+            Triple(1, 2, "Step 2 of 2"),
             Triple(2, 5, "Step 3 of 5")
         )
-        progressCases.forEach { (index, total, expected) ->
+        for (boundaryCase in progressBoundaryCases) {
+            val (index, total, expected) = boundaryCase
             assertEquals(
                 expected,
                 formatStepProgress(currentIndex = index, totalSteps = total),
@@ -369,6 +439,16 @@ class FlowDebuggerDrawerStateTest {
             type = StepType.ROUTE,
             target = "checkout/pay"
         )
+        val dotlessTargetStep = FlowStep(
+            name = "Cart",
+            type = StepType.ROUTE,
+            target = "CartActivity"
+        )
+        val trailingDotStep = FlowStep(
+            name = "TrailingDot",
+            type = StepType.ROUTE,
+            target = "com.example."
+        )
         val emptyTargetStep = FlowStep(
             name = "DeepLink",
             type = StepType.DEEPLINK,
@@ -377,12 +457,16 @@ class FlowDebuggerDrawerStateTest {
 
         assertEquals("ACTIVITY • CheckoutActivity", formatStepDetail(activityStep))
         assertEquals("ROUTE • checkout/pay", formatStepDetail(routeStep))
+        assertEquals("ROUTE • CartActivity", formatStepDetail(dotlessTargetStep))
+        assertEquals("ROUTE • ", formatStepDetail(trailingDotStep))
         assertEquals("DEEPLINK • ", formatStepDetail(emptyTargetStep))
 
         assertEquals("checkout_2_Confirm", formatPlayerStepKey("checkout", 2, "Confirm"))
         assertEquals("4_login_flow", formatPresetItemKey(4, "login_flow"))
         assertEquals("No presets found matching 'abc'", formatEmptyPresetsMessage("abc"))
+        assertEquals("No presets found matching ''", formatEmptyPresetsMessage(""))
         assertEquals("Screen: CartActivity", formatActiveScreenLabel("CartActivity"))
+        assertEquals("Screen: ", formatActiveScreenLabel(""))
     }
 
     @Test
@@ -413,19 +497,21 @@ class FlowDebuggerDrawerStateTest {
         assertEquals("Disable", formatToggleActionLabel(isEnabled = true))
         assertEquals("Enable", formatToggleActionLabel(isEnabled = false))
 
-        val violationCases = listOf(
+        val violationBoundaryCases = listOf(
             Triple(-1, false, "PASS"),
             Triple(0, false, "PASS"),
             Triple(1, true, "1 Violation"),
             Triple(2, true, "2 Violations"),
             Triple(3, true, "3 Violations")
         )
-        violationCases.forEach { (count, expectedHasViolations, expectedText) ->
+        for (boundaryCase in violationBoundaryCases) {
+            val (count, expectedHasViolations, expectedText) = boundaryCase
             assertEquals(expectedHasViolations, hasAuditViolations(count), "hasAuditViolations($count)")
             assertEquals(expectedText, formatAuditStatusText(count), "formatAuditStatusText($count)")
         }
 
         assertEquals("Audit Summary: MainActivity", formatAuditSummaryTitle("MainActivity"))
+        assertEquals("Audit Summary: ", formatAuditSummaryTitle(""))
 
         val uiState = sampleAuditReport(violationsCount = 1).toUiState()
         assertEquals(
@@ -478,4 +564,11 @@ class FlowDebuggerDrawerStateTest {
             interactiveElements = interactiveElements
         )
     }
+
+    private data class PresetSelectionBoundaryCase(
+        val presetSeconds: Int,
+        val currentDelaySeconds: Int,
+        val isUserOverride: Boolean,
+        val expectedSelected: Boolean
+    )
 }
