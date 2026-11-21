@@ -3,6 +3,7 @@ package com.jefferyforbes.flowdebugger.cli.crawl
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.compare.record.Adb
+import com.jefferyforbes.flowdebugger.cli.compare.record.AdbRunner
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -17,8 +18,20 @@ object CrawlCommand {
         commandArgs: List<String>,
         device: String?,
         targetPackage: String?
+    ): Int = runWithRunner(commandArgs, device, targetPackage, Adb(device))
+
+    @Suppress("UNUSED_PARAMETER")
+    internal fun runWithRunner(
+        commandArgs: List<String>,
+        device: String?,
+        targetPackage: String?,
+        adb: AdbRunner
     ): Int {
-        val config = parseCrawlArgs(commandArgs)
+        val (config, parseError) = parseCrawlArgs(commandArgs)
+        if (parseError != null || config == null) {
+            printError("[-] Error: ${parseError ?: "Invalid crawl options."}")
+            return 1
+        }
         val pkg = targetPackage?.takeIf { it.isNotBlank() } ?: run {
             printError("[-] Error: Could not detect target package for crawling. Please specify -p <package>.")
             return 1
@@ -26,7 +39,7 @@ object CrawlCommand {
 
         printCrawlHeader(pkg, config)
         val result = try {
-            AutonomousCrawlerEngine.crawl(pkg, config, Adb(device))
+            AutonomousCrawlerEngine.crawl(pkg, config, adb)
         } catch (e: IllegalArgumentException) {
             printError("[-] Error: ${e.message}")
             return 1
@@ -80,31 +93,138 @@ object CrawlCommand {
         }
     }
 
-    private fun parseCrawlArgs(args: List<String>): CrawlCommandConfig {
-        val platform = extractOption(args, "-P", "--platform")?.lowercase()
-        val platformDefault = when (platform) {
-            "ios" -> 44
-            "desktop", "web" -> 24
-            else -> 48
+    internal fun parseCrawlArgs(args: List<String>): Pair<CrawlCommandConfig?, String?> {
+        val state = CrawlArgParseState()
+        var idx = 0
+        while (idx < args.size) {
+            val (nextIdx, err) = consumeCrawlArg(args, idx, state)
+            if (err != null) return null to err
+            idx = nextIdx
         }
-        val minTarget = extractOption(args, "--min-touch-target", "--target-dp")?.toIntOrNull()
-            ?: (if (platform != null) platformDefault else 48)
-
-        return CrawlCommandConfig(
-            maxDepth = extractOption(args, "--max-depth")?.toIntOrNull() ?: 10,
-            maxStates = extractOption(args, "--max-states")?.toIntOrNull() ?: 30,
-            strength = extractOption(args, "--t-way", "--strength")?.toIntOrNull() ?: 3,
-            delayMs = extractOption(args, "--delay", "--delay-ms")?.toLongOrNull() ?: 250L,
-            assertTouch = args.contains("--assert-touch"),
-            minTouchTargetDp = minTarget,
-            outputPath = extractOption(args, "-o", "--output"),
-            matrixPath = extractOption(args, "--matrix")
-        )
+        return state.toConfig() to null
     }
 
-    private fun extractOption(args: List<String>, flag: String, alias: String? = null): String? {
-        val idx = args.indexOfFirst { it == flag || (alias != null && it == alias) }
-        return if (idx >= 0 && idx + 1 < args.size) args[idx + 1] else null
+    private fun consumeCrawlArg(args: List<String>, idx: Int, state: CrawlArgParseState): Pair<Int, String?> {
+        val arg = args[idx]
+        if (arg == "--assert-touch") {
+            state.assertTouch = true
+            return (idx + 1) to null
+        }
+        if (arg in GLOBAL_FLAGS) {
+            return idx to "Global option '$arg' must be placed before 'crawl' (e.g., flow_debugger $arg <value> crawl ...)."
+        }
+        return when (arg) {
+            "--max-depth" -> parseIntOption(args, idx, arg, 0, Int.MAX_VALUE, "an integer >= 0") { state.maxDepth = it }
+            "--max-states" -> parseIntOption(args, idx, arg, 1, Int.MAX_VALUE, "an integer >= 1") { state.maxStates = it }
+            "--t-way", "--strength" -> parseIntOption(args, idx, arg, 1, 3, "1, 2, or 3") { state.strength = it }
+            "--min-touch-target", "--target-dp" -> parseIntOption(args, idx, arg, 1, Int.MAX_VALUE, "a positive integer") { state.explicitMinTouchTarget = it }
+            "--delay", "--delay-ms" -> parseNonNegativeLongOption(args, idx, arg) { state.delayMs = it }
+            "-P", "--platform" -> parsePlatformOption(args, idx, arg, state)
+            "-o", "--output" -> parseNonBlankStringOption(args, idx, arg, "Output path") { state.outputPath = it }
+            "--matrix" -> parseNonBlankStringOption(args, idx, arg, "Matrix path") { state.matrixPath = it }
+            else -> {
+                val kind = if (arg.startsWith("-")) "Unknown option" else "Unexpected argument"
+                idx to "$kind '$arg' for crawl."
+            }
+        }
+    }
+
+    private fun parseIntOption(
+        args: List<String>,
+        idx: Int,
+        flag: String,
+        minInclusive: Int,
+        maxInclusive: Int,
+        expectation: String,
+        assign: (Int) -> Unit
+    ): Pair<Int, String?> {
+        val value = readFlagValue(args, idx) ?: return idx to "Missing value after '$flag'."
+        val parsed = value.toIntOrNull()
+        if (parsed == null || parsed !in minInclusive..maxInclusive) {
+            return idx to "Invalid $flag '$value': must be $expectation."
+        }
+        assign(parsed)
+        return (idx + 2) to null
+    }
+
+    private fun parseNonNegativeLongOption(
+        args: List<String>,
+        idx: Int,
+        flag: String,
+        assign: (Long) -> Unit
+    ): Pair<Int, String?> {
+        val value = readFlagValue(args, idx) ?: return idx to "Missing value after '$flag'."
+        val parsed = value.toLongOrNull()
+        if (parsed == null || parsed < 0L) {
+            return idx to "Invalid $flag '$value': must be an integer >= 0."
+        }
+        assign(parsed)
+        return (idx + 2) to null
+    }
+
+    private fun parsePlatformOption(
+        args: List<String>,
+        idx: Int,
+        flag: String,
+        state: CrawlArgParseState
+    ): Pair<Int, String?> {
+        val value = readFlagValue(args, idx) ?: return idx to "Missing value after '$flag'."
+        val target = when (value.trim().lowercase()) {
+            "android" -> 48
+            "ios" -> 44
+            "desktop", "macos", "web" -> 24
+            else -> return idx to "Unknown platform '$value'. Valid platforms are: android (48dp), ios (44dp), desktop/macos/web (24dp)."
+        }
+        state.platformDefault = target
+        return (idx + 2) to null
+    }
+
+    private fun parseNonBlankStringOption(
+        args: List<String>,
+        idx: Int,
+        flag: String,
+        label: String,
+        assign: (String) -> Unit
+    ): Pair<Int, String?> {
+        val value = readFlagValue(args, idx) ?: return idx to "Missing value after '$flag'."
+        if (value.isBlank()) {
+            return idx to "$label after '$flag' must not be blank."
+        }
+        assign(value)
+        return (idx + 2) to null
+    }
+
+    private fun readFlagValue(args: List<String>, idx: Int): String? {
+        val nextIdx = idx + 1
+        if (nextIdx >= args.size) return null
+        val candidate = args[nextIdx]
+        if (candidate.startsWith("-") && candidate.toDoubleOrNull() == null) return null
+        return candidate
+    }
+
+    private val GLOBAL_FLAGS = setOf("-s", "-p", "--device", "--package")
+
+    private class CrawlArgParseState {
+        var maxDepth: Int = 10
+        var maxStates: Int = 30
+        var strength: Int = 3
+        var delayMs: Long = 250L
+        var assertTouch: Boolean = false
+        var explicitMinTouchTarget: Int? = null
+        var platformDefault: Int? = null
+        var outputPath: String? = null
+        var matrixPath: String? = null
+
+        fun toConfig(): CrawlCommandConfig = CrawlCommandConfig(
+            maxDepth = maxDepth,
+            maxStates = maxStates,
+            strength = strength,
+            delayMs = delayMs,
+            assertTouch = assertTouch,
+            minTouchTargetDp = explicitMinTouchTarget ?: platformDefault ?: 48,
+            outputPath = outputPath,
+            matrixPath = matrixPath
+        )
     }
 
     private fun printError(message: String) {

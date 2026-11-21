@@ -3,11 +3,13 @@ package com.jefferyforbes.flowdebugger.cli
 import com.jefferyforbes.flowdebugger.cli.compare.FakeAdbRunner
 import com.jefferyforbes.flowdebugger.cli.compare.FakeProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
+import com.jefferyforbes.flowdebugger.cli.compare.record.Adb
 import com.jefferyforbes.flowdebugger.cli.compare.record.AdbAuditClient
 import com.jefferyforbes.flowdebugger.cli.compare.record.AdbResult
 import com.orion.nativeio.fs.PlatformFileSystem
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -244,5 +246,180 @@ class CliTest {
             CliRuntime.removeFile(tempRegularFile)
             CliRuntime.removeDir(tempDir)
         }
+    }
+
+    @Test
+    fun `parseGlobalCliArgs consumes -s and -p only before command`() {
+        val preCommand = CliPlatformUtils.parseGlobalCliArgs(listOf("-s", "emu-1", "-p", "com.example.app", "audit", "--json"))
+        assertNull(preCommand.error)
+        assertEquals("emu-1", preCommand.device)
+        assertEquals("com.example.app", preCommand.targetPackage)
+        assertEquals("audit", preCommand.command)
+        assertEquals(listOf("--json"), preCommand.commandArgs)
+
+        val scenarioWithS = CliPlatformUtils.parseGlobalCliArgs(listOf("scenario", "-s", "checkout_v2", "--reset"))
+        assertNull(scenarioWithS.error)
+        assertNull(scenarioWithS.device)
+        assertNull(scenarioWithS.targetPackage)
+        assertEquals("scenario", scenarioWithS.command)
+        assertEquals(listOf("-s", "checkout_v2", "--reset"), scenarioWithS.commandArgs)
+
+        val compareWithS = CliPlatformUtils.parseGlobalCliArgs(listOf("compare", "all", "-c", "spec.json", "-s", "emu-2"))
+        assertNull(compareWithS.error)
+        assertNull(compareWithS.device)
+        assertEquals("compare", compareWithS.command)
+        assertEquals(listOf("all", "-c", "spec.json", "-s", "emu-2"), compareWithS.commandArgs)
+
+        val bothGlobalAndScenarioS = CliPlatformUtils.parseGlobalCliArgs(
+            listOf("-s", "emu-1", "--package", "com.example.app", "scenario", "-s", "checkout_v2")
+        )
+        assertNull(bothGlobalAndScenarioS.error)
+        assertEquals("emu-1", bothGlobalAndScenarioS.device)
+        assertEquals("com.example.app", bothGlobalAndScenarioS.targetPackage)
+        assertEquals("scenario", bothGlobalAndScenarioS.command)
+        assertEquals(listOf("-s", "checkout_v2"), bothGlobalAndScenarioS.commandArgs)
+
+        val strayPostCommand = CliPlatformUtils.parseGlobalCliArgs(listOf("audit", "-s", "emu-1", "-p", "com.example.app"))
+        assertNull(strayPostCommand.error)
+        assertNull(strayPostCommand.device)
+        assertNull(strayPostCommand.targetPackage)
+        assertEquals("audit", strayPostCommand.command)
+        assertEquals(listOf("-s", "emu-1", "-p", "com.example.app"), strayPostCommand.commandArgs)
+
+        val missingDevice = CliPlatformUtils.parseGlobalCliArgs(listOf("-s"))
+        assertNotNull(missingDevice.error)
+        assertNull(missingDevice.command)
+
+        val missingPackage = CliPlatformUtils.parseGlobalCliArgs(listOf("-p", "--json"))
+        assertNotNull(missingPackage.error)
+        assertNull(missingPackage.command)
+    }
+
+    @Test
+    fun `buildScenarioBroadcastArgs prioritizes -s and --scenario over positional args and rejects missing flag value`() {
+        assertEquals(
+            listOf("--es", "scenario", "checkout_v2"),
+            FlowDebuggerCli.buildScenarioBroadcastArgs(listOf("--other", "ignored_pos", "--scenario", "checkout_v2"))
+        )
+        assertEquals(
+            listOf("--es", "scenario", "checkout_v2", "--ez", "reset_existing", "true"),
+            FlowDebuggerCli.buildScenarioBroadcastArgs(listOf("-s", "checkout_v2", "--reset"))
+        )
+        assertNull(FlowDebuggerCli.buildScenarioBroadcastArgs(listOf("-s")))
+        assertNull(FlowDebuggerCli.buildScenarioBroadcastArgs(listOf("-s", "--reset")))
+        assertNull(FlowDebuggerCli.buildScenarioBroadcastArgs(listOf("--scenario", "--reset")))
+        assertNull(FlowDebuggerCli.buildScenarioBroadcastArgs(listOf("ignored_pos", "-s")))
+    }
+
+    @Test
+    fun `dispatchCommand rejects stray post-command global flags while preserving valid -s ownership`() {
+        assertNull(FlowDebuggerCli.findStrayGlobalFlag("scenario", listOf("-s", "checkout_v2")))
+        assertNull(FlowDebuggerCli.findStrayGlobalFlag("compare", listOf("all", "-c", "spec.json", "-s", "emu-1")))
+        assertNull(FlowDebuggerCli.findStrayGlobalFlag("state_toggle", listOf("--es", "custom_key", "-s")))
+        assertNull(FlowDebuggerCli.findStrayGlobalFlag("dispatch_step", listOf("--es", "step", "-p")))
+        assertEquals("-p", FlowDebuggerCli.findStrayGlobalFlag("state_toggle", listOf("--es", "custom_key", "val", "-p", "com.app")))
+        assertEquals("-p", FlowDebuggerCli.findStrayGlobalFlag("scenario", listOf("-s", "id", "-p", "com.app")))
+        assertEquals("--device", FlowDebuggerCli.findStrayGlobalFlag("compare", listOf("--device", "emu-1")))
+
+        val nonOwningCommands = listOf(
+            "play", "pause", "stop", "next", "prev", "toggle",
+            "audit", "overlay", "capture", "status", "delay",
+            "preset", "push", "state-toggle", "dispatch-step",
+            "clear-toggles", "crawl", "explore"
+        )
+        for (cmd in nonOwningCommands) {
+            for (flag in listOf("-s", "--device", "-p", "--package")) {
+                assertEquals(
+                    1,
+                    FlowDebuggerCli.dispatchCommand(cmd, null, null, listOf(flag, "value")),
+                    "Expected $cmd with post-command $flag to fail with exit code 1"
+                )
+            }
+        }
+        for (ownedCmd in listOf("scenario", "compare")) {
+            for (flag in listOf("-p", "--package", "--device")) {
+                assertEquals(
+                    1,
+                    FlowDebuggerCli.dispatchCommand(ownedCmd, null, null, listOf(flag, "value")),
+                    "Expected $ownedCmd with post-command $flag to fail with exit code 1"
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `escapeAdbShellArg single-quotes mksh metacharacters independently of host OS and rejects NUL`() {
+        assertEquals("AZaz09", CliPlatformUtils.escapeAdbShellArg("AZaz09"))
+        assertEquals("--es", CliPlatformUtils.escapeAdbShellArg("--es"))
+        assertEquals("com.example.app", CliPlatformUtils.escapeAdbShellArg("com.example.app"))
+        assertEquals("is_logged_in=true", CliPlatformUtils.escapeAdbShellArg("is_logged_in=true"))
+        assertEquals("/data/local/tmp/flows.json", CliPlatformUtils.escapeAdbShellArg("/data/local/tmp/flows.json"))
+        assertEquals("abc+def/ghi=", CliPlatformUtils.escapeAdbShellArg("abc+def/ghi="))
+        assertEquals("a@b,c:d-e_f", CliPlatformUtils.escapeAdbShellArg("a@b,c:d-e_f"))
+
+        assertEquals("''", CliPlatformUtils.escapeAdbShellArg(""))
+        assertEquals("'['", CliPlatformUtils.escapeAdbShellArg("["))
+        assertEquals("'`'", CliPlatformUtils.escapeAdbShellArg("`"))
+        assertEquals("'{'", CliPlatformUtils.escapeAdbShellArg("{"))
+        assertEquals("'hello world'", CliPlatformUtils.escapeAdbShellArg("hello world"))
+        assertEquals("'it'\\''s'", CliPlatformUtils.escapeAdbShellArg("it's"))
+        assertEquals("'{\"name\":\"tap btn\"}'", CliPlatformUtils.escapeAdbShellArg("{\"name\":\"tap btn\"}"))
+        assertEquals("'\$HOME; rm -rf /'", CliPlatformUtils.escapeAdbShellArg("\$HOME; rm -rf /"))
+        assertEquals("'`id`'", CliPlatformUtils.escapeAdbShellArg("`id`"))
+        assertEquals("'a|b&c>d<e(f)*?~#{}[]!\\'", CliPlatformUtils.escapeAdbShellArg("a|b&c>d<e(f)*?~#{}[]!\\"))
+        assertEquals("'abc\n'", CliPlatformUtils.escapeAdbShellArg("abc\n"))
+
+        assertFailsWith<IllegalArgumentException> {
+            CliPlatformUtils.escapeAdbShellArg("bad\u0000arg")
+        }
+    }
+
+    @Test
+    fun `Adb broadcast builds escaped args and rejects invalid inputs before invoking executor`() {
+        val recordedCalls = mutableListOf<List<String>>()
+        var callCount = 0
+        var nextReturnCode = 0
+        val fakeExecutor = object : ProcessExecutor {
+            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
+                callCount++
+                recordedCalls += argv
+                return nextReturnCode
+            }
+            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> = 0 to ""
+            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+            override fun await(handle: Int): Int = 0
+        }
+        val adb = Adb("emulator-5554", fakeExecutor)
+
+        assertFailsWith<IllegalArgumentException> { adb.broadcast("", "com.example.app") }
+        assertFailsWith<IllegalArgumentException> { adb.broadcast("ACTION", "invalid;pkg") }
+        assertFailsWith<IllegalArgumentException> { adb.broadcast("ACTION", "com.example.app", listOf("bad\u0000val")) }
+        assertEquals(0, callCount)
+
+        nextReturnCode = 42
+        val code = adb.broadcast(
+            action = "com.jefferyforbes.flowdebugger.DISPATCH_STEP",
+            pkg = "com.example.app",
+            extraArgs = listOf("--es", "step", "{\"name\":\"tap btn\"}", "--es", "note", "it's $(id)")
+        )
+        assertEquals(42, code)
+        assertEquals(1, callCount)
+        assertEquals(
+            listOf(
+                "adb", "-s", "emulator-5554",
+                "shell", "am", "broadcast",
+                "-a", "com.jefferyforbes.flowdebugger.DISPATCH_STEP",
+                "-p", "com.example.app",
+                "--es", "step", "'{\"name\":\"tap btn\"}'",
+                "--es", "note", "'it'\\''s $(id)'"
+            ),
+            recordedCalls.single()
+        )
+
+        val untargeted = Adb.buildBroadcastArgs("ADB_INPUT_B64", pkg = null, extraArgs = listOf("--es", "msg", "aGVsbG8="))
+        assertEquals(
+            listOf("shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", "aGVsbG8="),
+            untargeted
+        )
     }
 }

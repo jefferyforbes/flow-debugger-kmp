@@ -1,0 +1,157 @@
+@file:OptIn(ExperimentalForeignApi::class)
+
+package com.jefferyforbes.flowdebugger.cli.compare.record
+
+import com.orion.nativeio.fs.PlatformFileSystem
+import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.staticCFunction
+import platform.posix.O_CREAT
+import platform.posix.O_RDONLY
+import platform.posix.SIGKILL
+import platform.posix.SIGUSR1
+import platform.posix.STDERR_FILENO
+import platform.posix.close
+import platform.posix.getpid
+import platform.posix.open
+import platform.posix.siginterrupt
+import platform.posix.signal
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class ProcTest {
+
+    @Test
+    fun `run returns child exit codes across boundaries and 127 for missing executable`() {
+        val cases = listOf(
+            listOf("sh", "-c", "exit 0") to 0,
+            listOf("sh", "-c", "exit 1") to 1,
+            listOf("sh", "-c", "exit 42") to 42,
+            listOf("sh", "-c", "exit 255") to 255,
+            listOf("/nonexistent/flow_debugger_missing_binary_xyz") to 127
+        )
+        for ((argv, expectedCode) in cases) {
+            assertEquals(expectedCode, Proc.run(argv), "Unexpected exit code for $argv")
+        }
+    }
+
+    @Test
+    fun `spawn rejects empty argv sleepMs respects sleeper override and readBytes returns null for missing file`() {
+        var callCount = 0
+        val prevSleeper = Proc.sleeper
+        var observedSleepMs = -1L
+        Proc.sleeper = { ms ->
+            callCount++
+            observedSleepMs = ms
+        }
+        try {
+            Proc.sleepMs(25L)
+            assertEquals(1, callCount)
+            assertEquals(25L, observedSleepMs)
+
+            callCount = 0
+            assertFailsWith<IllegalArgumentException> {
+                Proc.spawn(emptyList())
+                callCount++
+            }
+            assertEquals(0, callCount)
+        } finally {
+            Proc.sleeper = prevSleeper
+        }
+        assertEquals(-1, Proc.await(0))
+        assertEquals(-1, Proc.await(-1))
+        assertNull(Proc.readBytes("/nonexistent/flow_debugger_missing_probe_xyz"))
+    }
+
+    @Test
+    fun `spawn redirects stdout and optionally merges stderr`() {
+        val tempDir = PlatformFileSystem.createTempDir("proc_test_redirect_")
+        val outOnly = "$tempDir/out.txt"
+        val merged = "$tempDir/merged.txt"
+        try {
+            val rc1 = Proc.run(listOf("sh", "-c", "printf 'hello-out'; printf 'hello-err' >&2"), stdoutFile = outOnly, mergeStderr = false)
+            assertEquals(0, rc1)
+            assertEquals("hello-out", Proc.readBytes(outOnly)?.decodeToString())
+
+            val rc2 = Proc.run(listOf("sh", "-c", "printf 'hello-out'; printf 'hello-err' >&2"), stdoutFile = merged, mergeStderr = true)
+            assertEquals(0, rc2)
+            val mergedText = Proc.readBytes(merged)?.decodeToString().orEmpty()
+            assertTrue(mergedText.contains("hello-out"))
+            assertTrue(mergedText.contains("hello-err"))
+
+            val (capCode, capText) = Proc.capture(listOf("sh", "-c", "echo captured-line; echo err-line >&2"), mergeStderr = true)
+            assertEquals(0, capCode)
+            assertTrue(capText.contains("captured-line"))
+            assertTrue(capText.contains("err-line"))
+        } finally {
+            PlatformFileSystem.deleteRecursively(tempDir)
+        }
+    }
+
+    @Test
+    fun `spawn exits with 126 when stdout file cannot be opened`() {
+        val tempDir = PlatformFileSystem.createTempDir("proc_test_open_fail_")
+        try {
+            assertEquals(126, Proc.run(listOf("sh", "-c", "exit 0"), stdoutFile = tempDir))
+            assertEquals(126, Proc.run(listOf("sh", "-c", "exit 0"), stdoutFile = "$tempDir/missing_sub/out.txt"))
+        } finally {
+            PlatformFileSystem.deleteRecursively(tempDir)
+        }
+    }
+
+    @Test
+    fun `spawn closes inherited file descriptors above stderr`() {
+        val tempDir = PlatformFileSystem.createTempDir("proc_test_fd_close_")
+        val secretFile = "$tempDir/secret.txt"
+        PlatformFileSystem.writeText(secretFile, "secret-data")
+        val leakedFd = open(secretFile, O_RDONLY or O_CREAT, 0b110_100_100)
+        assertTrue(leakedFd > STDERR_FILENO, "Expected leaked FD > STDERR_FILENO, got $leakedFd")
+        try {
+            val rc = Proc.run(listOf("sh", "-c", "cat <&$leakedFd"))
+            assertNotEquals(0, rc, "Child process must not inherit leaked FD $leakedFd")
+        } finally {
+            close(leakedFd)
+            PlatformFileSystem.deleteRecursively(tempDir)
+        }
+    }
+
+    @Test
+    fun `await rejects non-positive or already-reaped pids and retries on EINTR`() {
+        assertEquals(-1, Proc.await(0))
+        assertEquals(-1, Proc.await(-1))
+
+        val shortPid = Proc.spawn(listOf("sh", "-c", "exit 0"))
+        assertTrue(shortPid > 0)
+        assertEquals(0, Proc.await(shortPid))
+        assertEquals(-1, Proc.await(shortPid))
+
+        val prevHandler = signal(SIGUSR1, staticCFunction { _: Int -> })
+        siginterrupt(SIGUSR1, 1)
+        try {
+            val myPid = getpid()
+            val childPid = Proc.spawn(listOf("sh", "-c", "sleep 0.2; exit 7"))
+            val signalerPid = Proc.spawn(listOf("sh", "-c", "sleep 0.05; kill -USR1 $myPid"))
+            assertTrue(childPid > 0)
+            assertTrue(signalerPid > 0)
+            assertEquals(7, Proc.await(childPid))
+            assertEquals(0, Proc.await(signalerPid))
+        } finally {
+            siginterrupt(SIGUSR1, 0)
+            signal(SIGUSR1, prevHandler)
+        }
+    }
+
+    @Test
+    fun `kill ignores non-positive pids and terminates active child with SIGKILL`() {
+        Proc.kill(0)
+        Proc.kill(-1)
+
+        val pid = Proc.spawn(listOf("sleep", "30"))
+        assertTrue(pid > 0)
+        Proc.kill(pid)
+        assertEquals(128 + SIGKILL, Proc.await(pid))
+    }
+}

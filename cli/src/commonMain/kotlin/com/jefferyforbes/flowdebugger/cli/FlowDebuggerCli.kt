@@ -848,10 +848,12 @@ internal object FlowDebuggerCli {
     }
     
     internal fun buildScenarioBroadcastArgs(commandArgs: List<String>): List<String>? {
-        val scenarioId = commandArgs.firstOrNull { !it.startsWith("-") }
-            ?: commandArgs.indexOfFirst { it == "--scenario" || it == "-s" }
-                .takeIf { it >= 0 && it + 1 < commandArgs.size }
-                ?.let { commandArgs[it + 1] }
+        val flagIdx = commandArgs.indexOfFirst { it == "--scenario" || it == "-s" }
+        val scenarioId = if (flagIdx >= 0) {
+            CliPlatformUtils.readNextFlagValue(commandArgs, flagIdx) ?: return null
+        } else {
+            commandArgs.firstOrNull { !it.startsWith("-") }
+        }
         if (scenarioId.isNullOrBlank()) return null
         val reset = commandArgs.contains("--reset")
         val extraArgs = mutableListOf("--es", "scenario", scenarioId)
@@ -985,6 +987,33 @@ internal object FlowDebuggerCli {
         return code
     }
     
+    private val ALL_GLOBAL_FLAGS = setOf("-s", "--device", "-p", "--package")
+    private val SCENARIO_COMPARE_DISALLOWED_GLOBAL_FLAGS = setOf("-p", "--package", "--device")
+
+    internal fun findStrayGlobalFlag(route: String, commandArgs: List<String>): String? {
+        val disallowed = if (route == "scenario" || route == "compare") {
+            SCENARIO_COMPARE_DISALLOWED_GLOBAL_FLAGS
+        } else {
+            ALL_GLOBAL_FLAGS
+        }
+        val skipTriples = route == "state_toggle" || route == "dispatch_step"
+        var i = 0
+        while (i < commandArgs.size) {
+            val arg = commandArgs[i]
+            if (skipTriples && isAdbExtraTripleStart(arg, i, commandArgs.size)) {
+                i += 3
+            } else if (arg in disallowed) {
+                return arg
+            } else {
+                i++
+            }
+        }
+        return null
+    }
+
+    private fun isAdbExtraTripleStart(arg: String, idx: Int, size: Int): Boolean =
+        (arg == "--es" || arg == "--ez" || arg == "--ei") && idx + 2 < size
+
     internal fun dispatchCommand(
         command: String,
         device: String?,
@@ -992,9 +1021,17 @@ internal object FlowDebuggerCli {
         commandArgs: List<String>
     ): Int {
         val normalized = command.lowercase()
+        val route = resolveCommandRoute(normalized)
+        if (route != null) {
+            val stray = findStrayGlobalFlag(route, commandArgs)
+            if (stray != null) {
+                printError("[-] Error: Global option '$stray' must be placed before '$command' (e.g., flow_debugger $stray <value> $command ...).")
+                return 1
+            }
+        }
         dispatchSimplePlaybackCommand(normalized, device, targetPackage)?.let { return it }
-    
-        return when (resolveCommandRoute(normalized)) {
+
+        return when (route) {
             "audit" -> dispatchAuditCommand(device, targetPackage, commandArgs)
             "overlay" -> dispatchOverlayCommand(device, targetPackage, commandArgs)
             "capture" -> dispatchCaptureCommand(device, targetPackage, commandArgs)

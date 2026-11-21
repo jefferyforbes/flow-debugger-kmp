@@ -40,17 +40,19 @@ internal object CliPlatformUtils {
 
     private fun consumeGlobalCliArg(rawArgs: List<String>, idx: Int, state: GlobalArgScanState): Int {
         val arg = rawArgs[idx]
-        if (arg == "-s" || arg == "--device") {
-            return consumeDeviceFlag(rawArgs, idx, arg, state)
+        if (state.command == null) {
+            if (arg == "-s" || arg == "--device") {
+                return consumeDeviceFlag(rawArgs, idx, arg, state)
+            }
+            if (arg == "-p" || arg == "--package") {
+                return consumePackageFlag(rawArgs, idx, arg, state)
+            }
+            if (!arg.startsWith("-")) {
+                state.command = arg
+                return idx + 1
+            }
         }
-        if (arg == "-p" || arg == "--package") {
-            return consumePackageFlag(rawArgs, idx, arg, state)
-        }
-        if (state.command == null && !arg.startsWith("-")) {
-            state.command = arg
-        } else {
-            state.commandArgs.add(arg)
-        }
+        state.commandArgs.add(arg)
         return idx + 1
     }
 
@@ -85,6 +87,26 @@ internal object CliPlatformUtils {
         } else {
             "'" + arg.replace("'", "'\\''") + "'"
         }
+    }
+
+    private fun isSafeAdbShellArgChar(ch: Char): Boolean =
+        ch in 'A'..'Z' ||
+            ch in 'a'..'z' ||
+            ch in '0'..'9' ||
+            ch == '_' || ch == '.' || ch == '/' || ch == ':' ||
+            ch == '=' || ch == ',' || ch == '@' || ch == '+' || ch == '-'
+
+    /**
+     * Escapes an argument for Android `adb shell ...` execution under `mksh`,
+     * regardless of host OS. Rejects NUL bytes and POSIX-single-quotes anything
+     * empty or containing shell metacharacters/whitespace.
+     */
+    fun escapeAdbShellArg(arg: String): String {
+        require('\u0000' !in arg) { "ADB shell argument must not contain NUL character." }
+        if (arg.isNotEmpty() && arg.all(::isSafeAdbShellArgChar)) {
+            return arg
+        }
+        return "'" + arg.replace("'", "'\\''") + "'"
     }
 
     fun extractBalancedJsonObjects(text: String): List<String> {
