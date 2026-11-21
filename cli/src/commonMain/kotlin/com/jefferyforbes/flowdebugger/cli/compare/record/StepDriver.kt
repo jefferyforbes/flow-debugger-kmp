@@ -21,13 +21,14 @@ internal class StepDriver(
         atPreparedStepZero = false
         val flow = spec.flow ?: return
         val pkg = spec.packageName ?: return
+        require(CliPlatformUtils.isValidPackageName(pkg)) { "Invalid Android package name: '$pkg'" }
         launchActivity(pkg, 0)
         val packageSpecificFlows = "/data/local/tmp/flows_${pkg}.json"
         if (adb.run("push", flow.flowsJson, packageSpecificFlows) != 0) error("Failed to push ${flow.flowsJson}")
         adb.run("push", flow.flowsJson, remoteFlows)
-        adb.run("shell", "am", "broadcast", "-a", action + "HOT_RELOAD", "-p", pkg, "--es", "file", packageSpecificFlows)
+        adb.broadcast(action + "HOT_RELOAD", pkg, listOf("--es", "file", packageSpecificFlows))
         CliRuntime.sleepMs(500)
-        adb.run("shell", "am", "broadcast", "-a", action + "ACTION", "-p", pkg, "--es", "preset", flow.id, "--es", "action", "load")
+        adb.broadcast(action + "ACTION", pkg, listOf("--es", "preset", flow.id, "--es", "action", "load"))
         if (!waitForStep(pkg, 0)) println("Warning: step-ready signal not observed for step 0")
         atPreparedStepZero = true
     }
@@ -37,8 +38,8 @@ internal class StepDriver(
         val pkg = spec.packageName
         val flow = spec.flow
         if (flow != null && pkg != null) {
-            adb.run("shell", "am", "broadcast", "-a", action + "STOP", "-p", pkg)
-            adb.run("shell", "am", "broadcast", "-a", action + "ACTION", "-p", pkg, "--es", "preset", flow.id, "--es", "action", "load")
+            adb.broadcast(action + "STOP", pkg)
+            adb.broadcast(action + "ACTION", pkg, listOf("--es", "preset", flow.id, "--es", "action", "load"))
             if (!waitForStep(pkg, 0)) println("Warning: step-ready signal not observed for step 0")
             return
         }
@@ -63,7 +64,7 @@ internal class StepDriver(
         atPreparedStepZero = false
         val pkg = spec.packageName
         if (spec.flow != null && pkg != null) {
-            adb.run("shell", "am", "broadcast", "-a", action + "STEP_NEXT", "-p", pkg)
+            adb.broadcast(action + "STEP_NEXT", pkg)
             if (!waitForStep(pkg, step)) println("Warning: step-ready signal not observed for step $step")
             return
         }
@@ -82,15 +83,21 @@ internal class StepDriver(
     }
 
     private fun launchActivity(pkg: String, step: Int) {
-        val act = spec.activity ?: return
-        check(adb.run("shell", "am", "start", "-S", "-n", "$pkg/$act", "--es", "EXTRA_MODE", mode, "--ei", "EXTRA_STEP", step.toString()) == 0) { "am start failed" }
+        val act = spec.activity?.takeIf { it.isNotBlank() } ?: return
+        check(
+            adb.startActivity(
+                pkg = pkg,
+                activity = act,
+                extraArgs = listOf("--es", "EXTRA_MODE", mode, "--ei", "EXTRA_STEP", step.toString())
+            ) == 0
+        ) { "am start failed" }
     }
 
     /** Polls the STATUS broadcast (logcat) until activePreset.currentStep == step. */
     internal fun waitForStep(pkg: String, step: Int, maxAttempts: Int = 40): Boolean {
         repeat(maxAttempts) {
             adb.run("logcat", "-c")
-            adb.run("shell", "am", "broadcast", "-a", action + "STATUS", "-p", pkg)
+            adb.broadcast(action + "STATUS", pkg)
             CliRuntime.sleepMs(150)
             val (exitCode, out) = adb.capture("logcat", "-d", "-s", "FLOW_DEBUGGER_STATUS:I")
             val statusJson = if (exitCode == 0 && out.isNotBlank()) {

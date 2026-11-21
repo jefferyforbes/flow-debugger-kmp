@@ -34,6 +34,8 @@ class CaptureAnnotationTest {
         ArgvProcess.executorOverride = null
         AtlasResolver.runnerOverride = null
         DrawGraph.fontResolverOverride = null
+        CliRuntime.processExecutorOverride = null
+        CliRuntime.sleeperOverride = null
     }
 
     @Test
@@ -861,5 +863,141 @@ class CaptureAnnotationTest {
         assertTrue(swapOk)
         assertEquals("new", files["dst"])
         assertFalse(files.keys.any { it.contains(".bak.") })
+    }
+
+    @Test
+    fun `CaptureAnnotationRenderer buildGraph clamps highlight boxes positions bottom banner and callouts and handles render errors`() {
+        val tmpDir = PlatformFileSystem.createTempDir("cap_ann_render_edges_")
+        try {
+            ToolLocator.drawtextOverride = true
+            DrawGraph.fontResolverOverride = { null }
+            val txtDir = "$tmpDir/txt"
+            val spec = CaptureAnnotationSpec(
+                banner = CaptureBanner(
+                    tag = "QA",
+                    title = "Bottom Title",
+                    subtitle = null,
+                    badge = "PASS",
+                    accentColor = "#00A859",
+                    position = "bottom"
+                ),
+                highlights = listOf(
+                    CaptureHighlight(box = listOf(-20, -10, 50, 80), label = "Clipped", color = "#EE1C2E", chipPos = "bottom"),
+                    CaptureHighlight(box = listOf(90, 80, 140, 130), label = "", color = "#003ADC", chipPos = "top")
+                ),
+                callouts = listOf(
+                    CaptureCallout("C1", "B1", "#003ADC", "Desc one"),
+                    CaptureCallout("C2", "B2", "#00A859", "Desc two")
+                )
+            )
+            // Small canvas 400x300: banner bottom topY = 300 - 78 = 222; callout 1 fits, callout 2 topY < 24 breaks!
+            val graph = CaptureAnnotationRenderer.buildGraph(
+                spec,
+                CaptureAnnotationRenderer.GraphBuildContext(width = 400, height = 300, textDir = txtDir, prefix = "edge")
+            )
+            val vf = graph.build()
+            // Clamped highlight box [-20,-10,50,80] -> (0,0,50,80), outline x=0,y=0,w=54,h=84
+            assertTrue(vf.contains("drawbox=x=0:y=0:w=50:h=80:color=0xEE1C2E@0.14:t=fill:replace=1"))
+            assertTrue(vf.contains("drawbox=x=0:y=0:w=54:h=84:color=0xEE1C2E@1.0:t=4:replace=1"))
+            // Bottom chip below box y2=80 -> y=88
+            assertTrue(vf.contains("drawbox=x=8:y=88:w=98:h=34:color=0x0F172A@0.94:t=fill:replace=1"))
+            // Bottom banner background at topY=222, height=78, accent stripe at y=222
+            assertTrue(vf.contains("drawbox=x=0:y=222:w=400:h=78:color=0x0B0F19@0.92:t=fill:replace=1"))
+            assertTrue(vf.contains("drawbox=x=0:y=222:w=400:h=4:color=0x00A859@1.0:t=fill:replace=1"))
+            // Tag width = max(2*10+24, 84) = 84 -> textX = 28+84+18 = 130; badgeW = 100 -> badgeX = max(400-100-28, 130+120) = 272
+            assertTrue(vf.contains("drawbox=x=28:y=242:w=84:h=32:color=0x1E293B@1.0:t=fill:replace=1"))
+            assertTrue(vf.contains("drawbox=x=272:y=242:w=100:h=36:color=0x00A859@1.0:t=fill:replace=1"))
+            // Only last callout (C2) fits at topY = (300 - 124) - 136 = 40; C1 topY = 40 - 16 - 136 = -112 < 24 -> omitted
+            assertTrue(vf.contains("drawbox=x=24:y=40:w=352:h=136:color=0x0F172A@0.92:t=fill:replace=1"))
+            assertFalse(vf.contains("x=24:y=-112"))
+            graph.cleanup()
+
+            // Zero-size canvas returns empty ("null") graph
+            val emptyGraph = CaptureAnnotationRenderer.buildGraph(
+                spec,
+                CaptureAnnotationRenderer.GraphBuildContext(width = 0, height = 300, textDir = txtDir)
+            )
+            assertEquals("null", emptyGraph.build())
+
+            // Wide canvas with long badge & top-edge highlight chip exercises badgeW > 100, chipY clamp, wrapCols = 64
+            val wideSpec = CaptureAnnotationSpec(
+                banner = CaptureBanner(tag = "LONG_TAG_123", title = "Wide", subtitle = "Sub", badge = "LONGER_BADGE_12345", accentColor = "#003ADC", position = "top"),
+                highlights = listOf(CaptureHighlight(box = listOf(980, 10, 1080, 50), label = "RightEdge", color = "#38BDF8", chipPos = "top")),
+                callouts = listOf(CaptureCallout("Wide Card", "WIDE_BADGE", "#00A859", "Word1 word2 word3 word4 word5 word6 word7 word8 word9 word10"))
+            )
+            val wideGraph = CaptureAnnotationRenderer.buildGraph(
+                wideSpec,
+                CaptureAnnotationRenderer.GraphBuildContext(width = 1080, height = 1920, textDir = txtDir, prefix = "wide")
+            )
+            val wideVf = wideGraph.build()
+            // tagW = 12*10+24 = 144 -> textX = 28+144+18 = 190
+            assertTrue(wideVf.contains("drawbox=x=28:y=20:w=144:h=32"))
+            assertTrue(wideVf.contains("x=190:y=18:fontsize=26"))
+            assertTrue(wideVf.contains("x=190:y=56:fontsize=17"))
+            // badgeW = 18*10+28 = 208; badgeX = 1080 - 208 - 28 = 844
+            assertTrue(wideVf.contains("drawbox=x=844:y=20:w=208:h=36"))
+            // chipW = 9*10+28 = 118; chipX = min(984, 1080-118-8) = 954; chipY = max(10-34-6, 8) = 8
+            assertTrue(wideVf.contains("drawbox=x=954:y=8:w=118:h=34"))
+            // badgeW = 10*9+22 = 112; cardX = 1080 - 680 - 24 = 376; badgeX = 376 + 680 - 112 - 18 = 926
+            assertTrue(wideVf.contains("drawbox=x=926:y=1770:w=112:h=26"))
+            // Callout description wraps at col 64 (1 line, y=1808)
+            assertTrue(wideVf.contains("x=396:y=1808:fontsize=15"))
+            assertFalse(wideVf.contains("x=396:y=1832:fontsize=15"))
+            wideGraph.cleanup()
+
+            // Probe partial 0 dimensions fall back independently
+            ToolLocator.ffmpegOverride = "/fake/ffmpeg"
+            ToolLocator.ffprobeOverride = "/fake/ffprobe"
+            val dummyImg = "$tmpDir/partial_dim.png"
+            CompareFiles.write(dummyImg, "png")
+            ArgvProcess.executorOverride = object : ProcessExecutor {
+                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
+                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                    if (argv.firstOrNull() == "/fake/ffprobe") return 0 to "width=0\nheight=500"
+                    // Verify ffmpeg filter uses DEFAULT_WIDTH=1080 and probed height=500 -> topY bottom banner = 500-78 = 422
+                    val vfArg = argv[argv.indexOf("-vf") + 1]
+                    assertTrue(vfArg.contains("w=1080:h=78"))
+                    assertTrue(vfArg.contains("y=422"))
+                    return 1 to ""
+                }
+                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+                override fun await(handle: Int): Int = 0
+            }
+            assertFalse(CaptureAnnotationRenderer.renderOntoImage(dummyImg, CaptureAnnotationSpec(banner = CaptureBanner(title = "B", position = "bottom"))))
+
+            // renderOntoImage error paths: blank path, directory-trailing path, missing ffmpeg, ffprobe fallback 0x0, ffmpeg fail
+            assertTrue(CaptureAnnotationRenderer.renderOntoImage("$tmpDir/any.png", CaptureAnnotationSpec()))
+            assertFalse(CaptureAnnotationRenderer.renderOntoImage("   ", spec))
+            assertFalse(CaptureAnnotationRenderer.renderOntoImage("$tmpDir/", spec))
+            ToolLocator.ffmpegOverride = ""
+            assertFalse(CaptureAnnotationRenderer.renderOntoImage("$tmpDir/in.png", spec))
+
+            val imgPath = "$tmpDir/in.png"
+            CompareFiles.write(imgPath, "png-bytes")
+            ToolLocator.ffmpegOverride = "/fake/ffmpeg"
+            ToolLocator.ffprobeOverride = "/fake/ffprobe"
+            var ffmpegExit = 1
+            var ffprobeOut = "width=0\nheight=0"
+            ArgvProcess.executorOverride = object : ProcessExecutor {
+                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
+                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                    if (argv.firstOrNull() == "/fake/ffprobe") return 0 to ffprobeOut
+                    if (ffmpegExit == 0) {
+                        CompareFiles.write(argv.last(), "annotated")
+                    }
+                    return ffmpegExit to ""
+                }
+                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+                override fun await(handle: Int): Int = 0
+            }
+            assertFalse(CaptureAnnotationRenderer.renderOntoImage(imgPath, spec))
+
+            ffmpegExit = 0
+            ffprobeOut = "width=600\nheight=800"
+            assertTrue(CaptureAnnotationRenderer.renderOntoImage(imgPath, spec))
+            assertEquals("annotated", PlatformFileSystem.readText(imgPath))
+        } finally {
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
     }
 }

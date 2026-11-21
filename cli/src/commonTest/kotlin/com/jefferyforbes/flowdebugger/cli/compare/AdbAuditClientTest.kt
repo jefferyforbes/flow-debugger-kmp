@@ -607,4 +607,63 @@ class AdbAuditClientTest {
         assertNull(AdbAuditClient.parseStatusJsonFromLogcat("11-21 09:00:00.000 100 100 I FLOW_DEBUGGER_STATUS: {\"broken\":"))
         assertNull(AdbAuditClient.parseStatusJsonFromLogcat("11-21 09:00:00.000 100 100 I OTHER_TAG: {\"activePreset\":{\"currentStep\":1}}"))
     }
+
+    @Test
+    fun `display baseline clearActiveField and sendUnicodeText return false when ADB steps fail`() {
+        var failStep = ""
+        val warnings = mutableListOf<String>()
+        val fakeAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                failStep.isNotEmpty() && cmd.contains(failStep) -> AdbResult(1, "err:$failStep")
+                cmd.contains("ime list -s") -> AdbResult(0, if (failStep == "NO_ADB_IME") "com.google.android.inputmethod.latin" else "com.android.adbkeyboard/.AdbIME")
+                cmd.contains("default_input_method") -> AdbResult(0, if (failStep == "INACTIVE_IME") "com.google.android.inputmethod.latin" else "com.android.adbkeyboard/.AdbIME")
+                else -> AdbResult(0, "")
+            }
+        }
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+        client.warningLogger = { warnings += it }
+
+        // clearAuditArtifacts logs warnings and returns false on logcat -c failure
+        failStep = "logcat -c"
+        assertFalse(client.clearAuditArtifacts("com.example.app"))
+        assertTrue(warnings.isNotEmpty())
+
+        // applyDisplayBaseline & restoreDisplayBaseline partial failures
+        failStep = "font_scale"
+        assertFalse(client.applyDisplayBaseline(AdbAuditClient.DisplayBaseline(1.5f, "yes")))
+        assertFalse(client.restoreDisplayBaseline("com.example.app", AdbAuditClient.DisplayBaseline()))
+
+        failStep = "uimode night"
+        assertFalse(client.applyDisplayBaseline(AdbAuditClient.DisplayBaseline(1.0f, "no")))
+
+        failStep = "clear_toggles"
+        assertFalse(client.clearStateToggles("com.example.app"))
+        assertFalse(client.restoreDisplayBaseline("com.example.app", AdbAuditClient.DisplayBaseline()))
+
+        // clearActiveField failure paths & ASCII chunk failure
+        failStep = "KEYCODE_MOVE_END"
+        assertFalse(client.sendInputText("abc", clearFirst = true))
+        failStep = "KEYCODE_DEL"
+        assertFalse(client.sendInputText("abc", clearFirst = true))
+        failStep = "input text"
+        assertFalse(client.sendInputText("abc", clearFirst = false))
+
+        // sendUnicodeText failure paths
+        failStep = "ime list"
+        assertFalse(client.sendInputText("héllo", clearFirst = false))
+        failStep = "NO_ADB_IME"
+        assertFalse(client.sendInputText("héllo", clearFirst = false))
+        failStep = "default_input_method"
+        assertFalse(client.sendInputText("héllo", clearFirst = false))
+        failStep = "INACTIVE_IME"
+        assertFalse(client.sendInputText("héllo", clearFirst = false))
+        failStep = "ADB_INPUT_B64"
+        assertFalse(client.sendInputText("héllo", clearFirst = false))
+
+        // Success path
+        failStep = ""
+        assertTrue(client.sendInputText("héllo", clearFirst = true))
+        assertTrue(client.restoreDisplayBaseline("com.example.app", AdbAuditClient.DisplayBaseline(1.0f, "no")))
+    }
 }

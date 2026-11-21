@@ -22,6 +22,13 @@ internal class Adb(
     fun broadcast(action: String, pkg: String? = null, extraArgs: List<String> = emptyList()): Int =
         run(*buildBroadcastArgs(action, pkg, extraArgs).toTypedArray())
 
+    fun startActivity(
+        pkg: String,
+        activity: String,
+        extraArgs: List<String> = emptyList(),
+        stopFirst: Boolean = true
+    ): Int = run(*buildStartActivityArgs(pkg, activity, extraArgs, stopFirst).toTypedArray())
+
     companion object {
         internal fun buildBroadcastArgs(
             action: String,
@@ -42,6 +49,27 @@ internal class Adb(
                     add("-p")
                     add(CliPlatformUtils.escapeAdbShellArg(pkg))
                 }
+                for (arg in extraArgs) {
+                    add(CliPlatformUtils.escapeAdbShellArg(arg))
+                }
+            }
+        }
+
+        internal fun buildStartActivityArgs(
+            pkg: String,
+            activity: String,
+            extraArgs: List<String> = emptyList(),
+            stopFirst: Boolean = true
+        ): List<String> {
+            require(CliPlatformUtils.isValidPackageName(pkg)) { "Invalid Android package name: '$pkg'" }
+            require(activity.isNotBlank()) { "Activity name must not be blank." }
+            return buildList {
+                add("shell")
+                add("am")
+                add("start")
+                if (stopFirst) add("-S")
+                add("-n")
+                add(CliPlatformUtils.escapeAdbShellArg("$pkg/$activity"))
                 for (arg in extraArgs) {
                     add(CliPlatformUtils.escapeAdbShellArg(arg))
                 }

@@ -8,6 +8,7 @@ import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.compare.compose.ComposeFilter
 import com.jefferyforbes.flowdebugger.cli.compare.compose.ComposeStage
 import com.jefferyforbes.flowdebugger.cli.compare.compose.FrameExtractor
+import com.jefferyforbes.flowdebugger.cli.compare.compose.StreamVerifier
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
@@ -1637,6 +1638,354 @@ class CompareTest {
             responses = listOf(0 to pngA, 0 to pngA)
             assertFalse(StableCapture.capture(adb, dirAsTarget, maxAttempts = 2))
             assertFalse(CompareFiles.fileExists("$dirAsTarget.tmp"))
+        } finally {
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `CLI-03p2 StepDriver and JourneyRecorder single-quote metacharacters once and reject invalid packages`() {
+        CliRuntime.sleeperOverride = {}
+        val tmpDir = PlatformFileSystem.createTempDir("fd_cli03p2_")
+        try {
+            val flowsFile = "$tmpDir/flows.json"
+            CompareFiles.write(flowsFile, """{"flows":[]}""")
+            val recordedArgvs = mutableListOf<List<String>>()
+            val fakeExec = object : ProcessExecutor {
+                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
+                    recordedArgvs += argv
+                    return 0
+                }
+                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                    recordedArgvs += argv
+                    return 0 to "FLOW_DEBUGGER_STATUS: {\"activePreset\":{\"currentStep\":0}}"
+                }
+                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+                override fun await(handle: Int): Int = 0
+            }
+            val adb = Adb("emu-1", fakeExec)
+
+            val badPkgSpec = CompareSpec(
+                raw = JsonObject(emptyMap()),
+                outputDir = tmpDir,
+                packageName = "com.example.app;id",
+                activity = null,
+                stepsCount = 1,
+                stepDuration = 1.0,
+                stepCommands = null,
+                serial = "emu-1",
+                startBroadcast = null,
+                setupDevice = false,
+                screenSize = null,
+                screenDensity = null,
+                flow = FlowSpec("checkout", flowsFile),
+                captureMode = "stills"
+            )
+            assertFailsWith<IllegalArgumentException> {
+                StepDriver(badPkgSpec, adb, "baseline", fakeExec).prepare()
+            }
+            assertTrue(recordedArgvs.isEmpty())
+
+            val flowSpec = badPkgSpec.copy(
+                packageName = "com.example.app",
+                activity = ".Main;id",
+                flow = FlowSpec("checkout 'v2'; rm -rf /", flowsFile)
+            )
+            val driver = StepDriver(flowSpec, adb, "after 'v2' $(id)", fakeExec)
+            driver.prepare()
+            driver.rewindToStart()
+
+            val expectedPresetQuoted = "'checkout '\\''v2'\\''; rm -rf /'"
+            val startCalls = recordedArgvs.filter { it.contains("start") }
+            assertEquals(1, startCalls.size)
+            assertTrue(startCalls.single().contains("'com.example.app/.Main;id'"))
+            assertTrue(startCalls.single().contains("'after '\\''v2'\\'' $(id)'"))
+            val actionCalls = recordedArgvs.filter { it.contains("com.jefferyforbes.flowdebugger.ACTION") }
+            assertEquals(2, actionCalls.size)
+            for (call in actionCalls) {
+                assertEquals(expectedPresetQuoted, call[call.indexOf("preset") + 1])
+            }
+
+            // Blank activity is a safe no-op
+            recordedArgvs.clear()
+            val blankActSpec = flowSpec.copy(activity = "   ", flow = null)
+            StepDriver(blankActSpec, adb, "baseline", fakeExec).goTo(1)
+            assertTrue(recordedArgvs.none { it.contains("start") })
+
+            // JourneyRecorder single-quotes non-blank startBroadcast and skips blank startBroadcast
+            recordedArgvs.clear()
+            val pngMagic = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A) + ByteArray(30_000)
+            ToolLocator.ffmpegOverride = "/fake/ffmpeg"
+            ToolLocator.ffprobeOverride = "/fake/ffprobe"
+            CliRuntime.processExecutorOverride = object : ProcessExecutor {
+                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
+                    recordedArgvs += argv
+                    if (stdoutFile != null) {
+                        val tmpBytes = pngMagic
+                        PlatformFileSystem.writeText(stdoutFile, "")
+                        writeBinaryBytes(stdoutFile, tmpBytes)
+                    }
+                    return 0
+                }
+                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                    recordedArgvs += argv
+                    return if (argv.contains("FLOW_DEBUGGER_STATUS:I")) {
+                        0 to "FLOW_DEBUGGER_STATUS: {\"activePreset\":{\"currentStep\":0}}"
+                    } else {
+                        0 to ""
+                    }
+                }
+                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
+                    recordedArgvs += argv
+                    return 9
+                }
+                override fun await(handle: Int): Int = 0
+            }
+            val srSpec = flowSpec.copy(
+                outputDir = "$tmpDir/sr_out",
+                activity = ".MainActivity",
+                stepsCount = 1,
+                startBroadcast = "com.example.START; echo pwned",
+                captureMode = "screenrecord"
+            )
+            JourneyRecorder.run(srSpec, listOf("baseline"))
+            val startBroadcastCall = recordedArgvs.last { it.contains("broadcast") && it.any { a -> a.contains("START") } }
+            assertEquals("'com.example.START; echo pwned'", startBroadcastCall[startBroadcastCall.indexOf("-a") + 1])
+
+            recordedArgvs.clear()
+            JourneyRecorder.run(srSpec.copy(outputDir = "$tmpDir/sr_blank", startBroadcast = "   "), listOf("baseline"))
+            assertFalse(recordedArgvs.any { it.contains("broadcast") && it.none { a -> a.contains("flowdebugger") } })
+        } finally {
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `BaseCanvasRenderer emits exact drawbox and drawtext filter coordinates and cleans temp text files`() {
+        val tmpDir = PlatformFileSystem.createTempDir("fd_base_canvas_")
+        ToolLocator.ffmpegOverride = "/fake/ffmpeg"
+        ToolLocator.drawtextOverride = true
+        DrawGraph.fontResolverOverride = { bold -> if (bold) "/fonts/Bold.ttf" else "/fonts/Reg.ttf" }
+        val capturedArgvs = mutableListOf<List<String>>()
+        val capturedTexts = mutableMapOf<String, String>()
+        var ffmpegExit = 0
+        ArgvProcess.executorOverride = object : ProcessExecutor {
+            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
+            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                capturedArgvs += argv
+                val vf = argv[argv.indexOf("-vf") + 1]
+                for (part in vf.split(",")) {
+                    if (part.contains("textfile='")) {
+                        val path = part.substringAfter("textfile='").substringBefore("'")
+                        capturedTexts[path] = PlatformFileSystem.readText(path).orEmpty()
+                    }
+                }
+                return ffmpegExit to ""
+            }
+            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+            override fun await(handle: Int): Int = 0
+        }
+
+        try {
+            val spec = BaseCanvasRenderer.CanvasHeaderSpec(
+                title = "Main Title",
+                subtitle = "Sub Title",
+                badgeText = "EMU-5554",
+                brandAccent = "0x003ADC@1.0",
+                beforeLabel = "BEFORE",
+                afterLabel = "AFTER"
+            )
+            assertTrue(BaseCanvasRenderer.render(tmpDir, spec))
+            val argv = capturedArgvs.single()
+            assertEquals("$tmpDir/base_canvas.png", argv.last())
+            val vf = argv[argv.indexOf("-vf") + 1]
+
+            // Exact drawbox geometry assertions killing every MathMutator and VoidMethodCallMutator
+            assertTrue(vf.contains("drawbox=x=0:y=0:w=1920:h=76:color=0x0B0F19@1.0:t=fill:replace=1"))
+            assertTrue(vf.contains("drawbox=x=0:y=74:w=1920:h=3:color=0x003ADC@1.0:t=fill:replace=1"))
+            assertTrue(vf.contains("drawbox=x=1540:y=20:w=340:h=36:color=0x1E293B@1.0:t=fill:replace=1"))
+            assertTrue(vf.contains("drawbox=x=1540:y=20:w=340:h=36:color=0x38BDF8@1.0:t=1:replace=1"))
+            assertTrue(vf.contains("drawbox=x=50:y=98:w=506:h=44:color=0x1E293B@1.0:t=fill:replace=1"))
+            assertTrue(vf.contains("drawbox=x=50:y=98:w=506:h=44:color=0x475569@1.0:t=1:replace=1"))
+            assertTrue(vf.contains("drawbox=x=47:y=149:w=512:h=906:color=0x000000@1.0:t=fill:replace=1"))
+            assertTrue(vf.contains("drawbox=x=47:y=149:w=512:h=906:color=0x334155@1.0:t=3:replace=1"))
+            assertTrue(vf.contains("drawbox=x=596:y=98:w=506:h=44:color=0x003ADC@1.0:t=fill:replace=1"))
+            assertTrue(vf.contains("drawbox=x=596:y=98:w=506:h=44:color=0x38BDF8@1.0:t=2:replace=1"))
+            assertTrue(vf.contains("drawbox=x=593:y=149:w=512:h=906:color=0x000000@1.0:t=fill:replace=1"))
+            assertTrue(vf.contains("drawbox=x=593:y=149:w=512:h=906:color=0x003ADC@1.0:t=3:replace=1"))
+            assertTrue(vf.contains("drawbox=x=1142:y=98:w=728:h=954:color=0x111827@0.96:t=fill:replace=1"))
+            assertTrue(vf.contains("drawbox=x=1142:y=98:w=728:h=954:color=0x1F2937@1.0:t=2:replace=1"))
+
+            // Exact drawtext coordinates and textfile contents
+            assertTrue(vf.contains("fontfile='/fonts/Bold.ttf':textfile='$tmpDir/.text/base_0.txt':x=40:y=22:fontsize=26:fontcolor=0xFFFFFF@1.0"))
+            assertTrue(vf.contains("fontfile='/fonts/Reg.ttf':textfile='$tmpDir/.text/base_1.txt':x=580:y=27:fontsize=18:fontcolor=0x94A3B8@1.0"))
+            assertTrue(vf.contains("textfile='$tmpDir/.text/base_2.txt':x=1556:y=28:fontsize=14:fontcolor=0x38BDF8@1.0"))
+            assertTrue(vf.contains("textfile='$tmpDir/.text/base_3.txt':x=180:y=109:fontsize=17:fontcolor=0xE2E8F0@1.0"))
+            assertTrue(vf.contains("textfile='$tmpDir/.text/base_4.txt':x=716:y=109:fontsize=17:fontcolor=0xFFFFFF@1.0"))
+            assertEquals("Main Title", capturedTexts["$tmpDir/.text/base_0.txt"])
+            assertEquals("Sub Title", capturedTexts["$tmpDir/.text/base_1.txt"])
+            assertEquals("EMU-5554", capturedTexts["$tmpDir/.text/base_2.txt"])
+            assertEquals("BEFORE", capturedTexts["$tmpDir/.text/base_3.txt"])
+            assertEquals("AFTER", capturedTexts["$tmpDir/.text/base_4.txt"])
+            assertFalse(CompareFiles.fileExists("$tmpDir/.text"))
+
+            ffmpegExit = 1
+            assertFalse(BaseCanvasRenderer.render(tmpDir, spec))
+            ToolLocator.ffmpegOverride = ""
+            assertFalse(BaseCanvasRenderer.render(tmpDir, spec))
+        } finally {
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `StreamVerifier checks ffprobe availability resolution duration tolerance and frame count boundaries`() {
+        var ffprobeOut = "width=1920\nheight=1080\nnb_read_frames=100\nduration=4.0"
+        var ffprobeCode = 0
+        ToolLocator.ffprobeOverride = "/fake/ffprobe"
+        ArgvProcess.executorOverride = object : ProcessExecutor {
+            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
+            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> = ffprobeCode to ffprobeOut
+            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+            override fun await(handle: Int): Int = 0
+        }
+
+        // Exact pass & boundary cases (expectedDuration = 4.0 -> minFrames = 100, duration in [3.5, 4.5])
+        assertTrue(StreamVerifier.verify("out.mp4", 4.0))
+        ffprobeOut = "width=1920\nheight=1080\nnb_read_frames=100\nduration=4.5"
+        assertTrue(StreamVerifier.verify("out.mp4", 4.0))
+        ffprobeOut = "width=1920\nheight=1080\nnb_read_frames=100\nduration=3.5"
+        assertTrue(StreamVerifier.verify("out.mp4", 4.0))
+
+        // Failure paths
+        ffprobeOut = "width=1920\nheight=1080\nnb_read_frames=99\nduration=4.0"
+        assertFalse(StreamVerifier.verify("out.mp4", 4.0))
+        ffprobeOut = "width=1920\nheight=1080\nnb_read_frames=100\nduration=4.51"
+        assertFalse(StreamVerifier.verify("out.mp4", 4.0))
+        ffprobeOut = "width=1280\nheight=1080\nnb_read_frames=100\nduration=4.0"
+        assertFalse(StreamVerifier.verify("out.mp4", 4.0))
+        ffprobeOut = "width=1920\nheight=720\nnb_read_frames=100\nduration=4.0"
+        assertFalse(StreamVerifier.verify("out.mp4", 4.0))
+        ffprobeOut = "width=1920\nheight=1080\nnb_read_frames=100"
+        assertFalse(StreamVerifier.verify("out.mp4", 4.0))
+        ffprobeOut = "width=1920\nheight=1080\nduration=4.0"
+        assertFalse(StreamVerifier.verify("out.mp4", 4.0))
+        ffprobeCode = 1
+        assertFalse(StreamVerifier.verify("out.mp4", 4.0))
+        ToolLocator.ffprobeOverride = ""
+        assertFalse(StreamVerifier.verify("out.mp4", 4.0))
+    }
+
+    @Test
+    fun `DrawGraph FfmpegColor StepDriver waitForStep and JourneyEncoder cover boundary conditions`() {
+        // FfmpegColor edge cases
+        assertEquals("0xFFFFFF@1.0", FfmpegColor.parseToFfmpegColor(null, "bad"))
+        assertEquals("0x112233@1.0", FfmpegColor.parseToFfmpegColor("invalid", "#112233"))
+        assertEquals("0xAABBCC@0.5", FfmpegColor.parseToFfmpegColor("#AABBCC80"))
+
+        // DrawGraph empty/no-drawtext/cleanup idempotence
+        val tmpDir = PlatformFileSystem.createTempDir("fd_drawgraph_extra_")
+        try {
+            ToolLocator.drawtextOverride = false
+            val g = DrawGraph("$tmpDir/txt", "p")
+            assertEquals("null", g.build())
+            g.text("ignored_without_drawtext", 10, 20, 14, "0xFFFFFF@1.0")
+            g.text("", 10, 20, 14, "0xFFFFFF@1.0")
+            g.fill(0, 0, 0, -5, "0x000000@1.0")
+            g.outline(0, 0, -2, 0, "0xFFFFFF@1.0", 0)
+            assertEquals(
+                "drawbox=x=0:y=0:w=1:h=1:color=0x000000@1.0:t=fill:replace=1,drawbox=x=0:y=0:w=1:h=1:color=0xFFFFFF@1.0:t=1:replace=1",
+                g.build()
+            )
+            g.cleanup()
+            g.cleanup()
+
+            // StepDriver waitForStep boundary (succeeds on attempt 2, fails when exhausted)
+            val sleeps = mutableListOf<Long>()
+            CliRuntime.sleeperOverride = { sleeps += it }
+            var pollAttempt = 0
+            val exec = object : ProcessExecutor {
+                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
+                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                    pollAttempt++
+                    val out = if (pollAttempt == 2) "FLOW_DEBUGGER_STATUS: {\"activePreset\":{\"currentStep\":3}}" else ""
+                    return 0 to out
+                }
+                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+                override fun await(handle: Int): Int = 0
+            }
+            val spec = CompareSpec(
+                raw = JsonObject(emptyMap()),
+                outputDir = tmpDir,
+                packageName = "com.example.app",
+                activity = null,
+                stepsCount = 1,
+                stepDuration = 1.0,
+                stepCommands = null,
+                serial = null,
+                startBroadcast = null,
+                setupDevice = false,
+                screenSize = null,
+                screenDensity = null,
+                flow = null,
+                captureMode = "stills"
+            )
+            val driver = StepDriver(spec, Adb(null, exec), "baseline", exec)
+            assertTrue(driver.waitForStep("com.example.app", 3, maxAttempts = 2))
+            assertEquals(listOf(150L, 100L, 150L), sleeps)
+            assertFalse(driver.waitForStep("com.example.app", 99, maxAttempts = 1))
+
+            // StepDriver.prepare sleeps 500ms; goTo(step >= stepCommands.size) skips out-of-bounds command
+            val flowJson = "$tmpDir/flows.json"
+            CompareFiles.write(flowJson, "{}")
+            sleeps.clear()
+            StepDriver(spec.copy(flow = FlowSpec("f1", flowJson)), Adb(null, exec), "baseline", exec).prepare()
+            assertTrue(sleeps.contains(500L))
+            StepDriver(spec.copy(stepCommands = listOf("echo ok")), Adb(null, exec), "baseline", exec).goTo(1)
+
+            // RenderStage creates non-existent outputDir and numbers default step tags 1-based
+            val renderOut = "$tmpDir/nested_render_out"
+            val renderTexts = mutableListOf<String>()
+            ToolLocator.ffmpegOverride = "/fake/ffmpeg"
+            ToolLocator.drawtextOverride = true
+            DrawGraph.fontResolverOverride = { null }
+            ArgvProcess.executorOverride = object : ProcessExecutor {
+                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
+                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                    val vf = argv[argv.indexOf("-vf") + 1]
+                    for (part in vf.split(",")) {
+                        if (part.contains("textfile='")) {
+                            val path = part.substringAfter("textfile='").substringBefore("'")
+                            renderTexts += PlatformFileSystem.readText(path).orEmpty()
+                        }
+                    }
+                    return 0 to ""
+                }
+                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+                override fun await(handle: Int): Int = 0
+            }
+            RenderStage.run(spec.copy(outputDir = renderOut, stepsCount = 2))
+            assertTrue(CompareFiles.fileExists(renderOut))
+            assertTrue(renderTexts.contains("STEP 1") && renderTexts.contains("Journey Step 1"))
+            assertTrue(renderTexts.contains("STEP 2") && renderTexts.contains("Journey Step 2"))
+
+            // JourneyEncoder odd anchor dimensions -> truncated even scale/pad
+            ToolLocator.ffmpegOverride = "/fake/ffmpeg"
+            ToolLocator.ffprobeOverride = "/fake/ffprobe"
+            val encCalls = mutableListOf<List<String>>()
+            CliRuntime.processExecutorOverride = object : ProcessExecutor {
+                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
+                    encCalls += argv
+                    return 0
+                }
+                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> =
+                    if (argv.contains("csv=s=x:p=0")) 0 to "1081x1921" else 0 to ""
+                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+                override fun await(handle: Int): Int = 0
+            }
+            JourneyEncoder.concatVideos(listOf("$tmpDir/a.mp4", "$tmpDir/b.mp4"), "$tmpDir/out.mp4")
+            val filterArg = encCalls.single()[encCalls.single().indexOf("-filter_complex") + 1]
+            assertTrue(filterArg.contains("scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920"))
         } finally {
             PlatformFileSystem.deleteRecursively(tmpDir)
         }

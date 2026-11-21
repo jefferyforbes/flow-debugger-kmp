@@ -253,13 +253,13 @@ internal object AutonomousCrawlerEngine {
         consecutiveRecoveryAttempts: Int
     ): Boolean {
         session.pendingTransition = null
-        if (!isExternal && session.historyStack.isEmpty() && consecutiveRecoveryAttempts == 0) {
-            ctx.sleepFn(ctx.config.delayMs)
-            return true
-        }
         if (consecutiveRecoveryAttempts >= MAX_RECOVERY_ATTEMPTS) {
             logWarn("Exhausted $MAX_RECOVERY_ATTEMPTS recovery attempts; aborting crawl.")
             return false
+        }
+        if (!isExternal && session.historyStack.isEmpty()) {
+            ctx.sleepFn(ctx.config.delayMs)
+            return true
         }
         session.stepCount++
         val backResult = ctx.adb.run(listOf("shell", "input", "keyevent", "4"))

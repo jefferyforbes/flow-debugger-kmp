@@ -504,6 +504,102 @@ class CliTest {
     }
 
     @Test
+    fun `Adb startActivity validates inputs supports stopFirst flag and single-quotes metacharacters once`() {
+        val recordedCalls = mutableListOf<List<String>>()
+        val fakeExecutor = object : ProcessExecutor {
+            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
+                recordedCalls += argv
+                return 0
+            }
+            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> = 0 to ""
+            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+            override fun await(handle: Int): Int = 0
+        }
+        val adb = Adb("emu-9", fakeExecutor)
+
+        assertFailsWith<IllegalArgumentException> { adb.startActivity("invalid;pkg", ".MainActivity") }
+        assertFailsWith<IllegalArgumentException> { adb.startActivity("com.example.app", "   ") }
+        assertFailsWith<IllegalArgumentException> {
+            adb.startActivity("com.example.app", ".MainActivity", listOf("--es", "mode", "bad\u0000x"))
+        }
+        assertEquals(0, recordedCalls.size)
+
+        val exitCode = adb.startActivity(
+            pkg = "com.example.app",
+            activity = ".Main;id",
+            extraArgs = listOf("--es", "EXTRA_MODE", "after 'v2' $(id)", "--ei", "EXTRA_STEP", "0"),
+            stopFirst = true
+        )
+        assertEquals(0, exitCode)
+        assertEquals(
+            listOf(
+                "adb", "-s", "emu-9",
+                "shell", "am", "start", "-S", "-n", "'com.example.app/.Main;id'",
+                "--es", "EXTRA_MODE", "'after '\\''v2'\\'' $(id)'",
+                "--ei", "EXTRA_STEP", "0"
+            ),
+            recordedCalls.single()
+        )
+
+        val noStopArgs = Adb.buildStartActivityArgs(
+            pkg = "com.example.app",
+            activity = ".MainActivity",
+            extraArgs = listOf("--es", "EXTRA_MODE", "baseline"),
+            stopFirst = false
+        )
+        assertEquals(
+            listOf("shell", "am", "start", "-n", "com.example.app/.MainActivity", "--es", "EXTRA_MODE", "baseline"),
+            noStopArgs
+        )
+    }
+
+    @Test
+    fun `CliPlatformUtils parses multiline logcat audit blocks device serials and parent temp paths`() {
+        val logcat = """
+            --------- beginning of main
+            01-02 03:04:05.000 100 100 I FLOW_DEBUGGER_AUDIT: {"activity":"Old"}
+            01-02 03:04:05.100 100 100 D Noise: ignore me
+            01-02 03:04:06.000 100 100 I FLOW_DEBUGGER_AUDIT: {
+              "activity": "NewScreen",
+              "touch_target_violations_count": 0
+            }
+            01-02 03:04:06.200 100 100 I OtherTag: end block
+        """.trimIndent()
+        val parsedAudit = CliPlatformUtils.parseLogcatAuditOutput(logcat)
+        assertNotNull(parsedAudit)
+        assertTrue(parsedAudit.contains("NewScreen"))
+        assertNull(CliPlatformUtils.parseLogcatAuditOutput("no audit tag here"))
+
+        val serials = CliPlatformUtils.parseDeviceSerials(
+            "List of devices attached\n\n12345\tdevice\nemulator-5554\tdevice\noffline-dev\toffline\n"
+        )
+        assertEquals(listOf("12345", "emulator-5554"), serials)
+        assertNull(CliPlatformUtils.selectPreferredDevice(emptyList()))
+        assertEquals("only-one", CliPlatformUtils.selectPreferredDevice(listOf("only-one")))
+        assertEquals("emulator-5554", CliPlatformUtils.selectPreferredDevice(serials))
+        assertEquals("dev-a", CliPlatformUtils.selectPreferredDevice(listOf("dev-a", "dev-b")))
+
+        assertEquals(".", CliPlatformUtils.resolveParentDir("", HostOs.LINUX))
+        assertEquals(".", CliPlatformUtils.resolveParentDir("file.png", HostOs.LINUX))
+        assertEquals("/", CliPlatformUtils.resolveParentDir("/file.png", HostOs.LINUX))
+        assertEquals("/tmp", CliPlatformUtils.resolveParentDir("/tmp//file.png", HostOs.LINUX))
+        assertEquals("C:\\", CliPlatformUtils.resolveParentDir("C:\\file.png", HostOs.WINDOWS))
+        assertEquals("C:\\dir", CliPlatformUtils.resolveParentDir("C:\\dir\\file.png", HostOs.WINDOWS))
+
+        assertEquals("/", CliPlatformUtils.resolveTempDir(HostOs.LINUX) { if (it == "TMPDIR") "/" else null })
+        assertEquals("/var/tmp", CliPlatformUtils.resolveTempDir(HostOs.LINUX) { if (it == "TMP") "/var/tmp/" else null })
+        assertEquals("C:\\", CliPlatformUtils.resolveTempDir(HostOs.WINDOWS) { if (it == "TEMP") "C:\\" else null })
+        assertEquals("/tmp", CliPlatformUtils.resolveTempDir(HostOs.LINUX) { null })
+
+        val recovered = CliPlatformUtils.extractBalancedJsonObjectsRecoveringPrefix(
+            "{\"broken\": 1\n{\"ok\":true}{\"also\":2}"
+        )
+        assertEquals(listOf("{\"ok\":true}", "{\"also\":2}"), recovered)
+        val truncated = CliPlatformUtils.extractBalancedJsonObjectsRecoveringPrefix("{\"unclosed\": \"val\"")
+        assertTrue(truncated.isEmpty())
+    }
+
+    @Test
     fun `formatParsedStatusLines formats StatusPayload booleans and safely skips JsonNull and wrong-type fields`() {
         // Arrange
         val statusObj = SafeJson.parseObjectOrNull(

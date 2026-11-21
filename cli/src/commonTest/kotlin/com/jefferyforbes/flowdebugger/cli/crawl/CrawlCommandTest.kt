@@ -196,4 +196,74 @@ class CrawlCommandTest {
             )
         )
     }
+
+    @Test
+    fun `CrawlCommand run creates nested output directories and handles invalid package and unwritable output paths`() {
+        val tmpDir = PlatformFileSystem.createTempDir("crawl_cmd_nested_")
+        try {
+            val nestedOut = "$tmpDir/nested/sub/graph.json"
+            val fakeAdb = FakeAdbRunner(
+                responses = mapOf("files/layout_audit.json" to AdbResult(0, sampleAuditJson(violations = 0)))
+            )
+            assertEquals(
+                0,
+                CrawlCommand.runWithRunner(
+                    listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "-o", nestedOut),
+                    device = null,
+                    targetPackage = "com.example.app",
+                    adb = fakeAdb
+                )
+            )
+            assertTrue(CliRuntime.fileExists(nestedOut))
+
+            // Output path pointing to an existing directory triggers write failure warning cleanly
+            val dirOut = "$tmpDir/occupied_dir"
+            PlatformFileSystem.mkdirs(dirOut)
+            assertEquals(
+                0,
+                CrawlCommand.runWithRunner(
+                    listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "-o", dirOut),
+                    device = null,
+                    targetPackage = "com.example.app",
+                    adb = fakeAdb
+                )
+            )
+
+            // Invalid package triggers IllegalArgumentException catch and returns 1
+            assertEquals(
+                1,
+                CrawlCommand.runWithRunner(
+                    listOf("--max-depth", "0", "--max-states", "1", "--delay", "0"),
+                    device = null,
+                    targetPackage = "bad;pkg",
+                    adb = fakeAdb
+                )
+            )
+
+            // Null/blank package returns 1 without calling ADB
+            assertEquals(
+                1,
+                CrawlCommand.runWithRunner(
+                    listOf("--max-depth", "0"),
+                    device = null,
+                    targetPackage = "   ",
+                    adb = fakeAdb
+                )
+            )
+
+            // Top-level CrawlCommand.run entry point exercises Adb(device)
+            CliRuntime.processExecutorOverride = object : com.jefferyforbes.flowdebugger.cli.ProcessExecutor {
+                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
+                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> =
+                    if (argv.joinToString(" ").contains("cat files/layout_audit.json")) 0 to sampleAuditJson(0) else 0 to ""
+                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+                override fun await(handle: Int): Int = 0
+            }
+            assertEquals(0, CrawlCommand.run(listOf("--max-depth", "0", "--max-states", "1", "--delay", "0"), "emu-1", "com.example.app"))
+            CliRuntime.processExecutorOverride = null
+        } finally {
+            CliRuntime.processExecutorOverride = null
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
 }
