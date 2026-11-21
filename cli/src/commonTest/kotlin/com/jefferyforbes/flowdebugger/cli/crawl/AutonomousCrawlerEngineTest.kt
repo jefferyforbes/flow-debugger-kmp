@@ -4,6 +4,7 @@ import com.jefferyforbes.flowdebugger.cli.compare.FakeAdbRunner
 import com.jefferyforbes.flowdebugger.cli.compare.record.AdbResult
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -1164,5 +1165,90 @@ class AutonomousCrawlerEngineTest {
 
         assertTrue(result.isSuccess)
         assertEquals(0, auditBroadcastsAfterTap)
+    }
+
+    @Test
+    fun `crawl rejects invalid package name without invoking adb and leaves graph empty`() {
+        // Arrange
+        val fakeAdb = FakeAdbRunner()
+
+        // Act & Assert
+        assertFailsWith<IllegalArgumentException> {
+            AutonomousCrawlerEngine.crawl(
+                pkg = "invalid; rm -rf /",
+                config = CrawlCommandConfig(maxDepth = 1, maxStates = 1, delayMs = 0L),
+                adb = fakeAdb
+            )
+        }
+        assertEquals(0, fakeAdb.callCount)
+    }
+
+    @Test
+    fun `parseParameterMatrixJson and parseAuditSnapshotFromJson safely handle JsonNull wrong types and non-object JSON`() {
+        // Arrange
+        val nonObjectInputs = listOf("", "null", "[]", "42", "{bad")
+        val messyMatrix = """
+            {
+              "parameters": [
+                null,
+                "bad",
+                {"name": null, "values": ["a"]},
+                {"name": "only_nulls", "values": [null, {}, []]},
+                {"name": "font_scale", "values": [1.0, true, null, {}, [], "1.5"]}
+              ]
+            }
+        """.trimIndent()
+        val messyAudit = """
+            {
+              "activity": null,
+              "density": "NaN",
+              "screen_width_dp": "bad",
+              "screen_height_dp": {},
+              "touch_target_violations_count": [],
+              "views": [
+                null,
+                "bad",
+                {"id": 123, "bounds_dp": {"left": 0, "top": 0, "width": 10, "height": 10}},
+                {"id": "v1", "bounds_dp": null},
+                {"id": "v2", "bounds_dp": {"left": 5, "top": 6, "width": 50, "height": 48}}
+              ],
+              "interactive_elements": [
+                null,
+                "bad",
+                {
+                  "id": "v2",
+                  "class": {},
+                  "passes_48dp": "not_bool",
+                  "is_editable": 1,
+                  "actions": [null, 123, "click"]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        // Act & Assert
+        for (raw in nonObjectInputs) {
+            assertTrue(AutonomousCrawlerEngine.parseParameterMatrixJson(raw).isEmpty())
+            assertNull(AutonomousCrawlerEngine.parseAuditSnapshotFromJson(raw))
+        }
+
+        val matrix = AutonomousCrawlerEngine.parseParameterMatrixJson(messyMatrix)
+        assertEquals(1, matrix.size)
+        assertEquals("font_scale", matrix[0].name)
+        assertEquals(listOf("1.0", "true", "1.5"), matrix[0].values)
+
+        val snapshot = AutonomousCrawlerEngine.parseAuditSnapshotFromJson(messyAudit)
+        assertNotNull(snapshot)
+        assertEquals("UnknownActivity", snapshot.activity)
+        assertEquals(1.0f, snapshot.density)
+        assertEquals(412, snapshot.screenWidthDp)
+        assertEquals(892, snapshot.screenHeightDp)
+        assertEquals(0, snapshot.violationsCount)
+        assertEquals(1, snapshot.elements.size)
+        assertEquals("v2", snapshot.elements[0].id)
+        assertEquals("View", snapshot.elements[0].className)
+        assertTrue(snapshot.elements[0].passes48dp)
+        assertFalse(snapshot.elements[0].isEditable)
+        assertEquals(listOf("click"), snapshot.elements[0].actions)
     }
 }

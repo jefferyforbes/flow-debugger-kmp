@@ -2,21 +2,15 @@ package com.jefferyforbes.flowdebugger.cli.compare.evidence
 
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
+import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.compare.CompareSpec
 import com.jefferyforbes.flowdebugger.cli.compare.record.Adb
 import com.jefferyforbes.flowdebugger.cli.compare.record.AdbAuditClient
 import com.orion.nativeio.fs.PlatformFileSystem
-import kotlinx.serialization.SerializationException
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 
 /** Captures layout audit JSON after a step and summarizes before/after deltas. */
 object LayoutEvidence {
-    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
     fun layoutPath(outputDir: String, mode: String, index: Int): String =
         "$outputDir/step_${mode}_$index.layout.json"
@@ -57,7 +51,7 @@ object LayoutEvidence {
 
         val payload = client.captureAuditJson(pkg, minTouchTargetDp) ?: return null
         val trimmed = payload.trim()
-        val obj = parseJsonObjectOrNull(trimmed) ?: return null
+        val obj = SafeJson.parseObjectOrNull(trimmed) ?: return null
         val parentDir = outputPath.substringBeforeLast('/', "")
         if (parentDir.isNotEmpty() && !CompareFiles.fileExists(parentDir) && !PlatformFileSystem.mkdirs(parentDir)) {
             warn("Failed to create layout output directory '$parentDir'.")
@@ -67,7 +61,7 @@ object LayoutEvidence {
             warn("Failed to write layout audit JSON to '$outputPath'.")
             return null
         }
-        return obj["touch_target_violations_count"]?.jsonPrimitive?.intOrNull ?: 0
+        return SafeJson.intOrNull(obj["touch_target_violations_count"]) ?: 0
     }
 
     fun summarize(outputDir: String, index: Int): StepEvidence {
@@ -84,15 +78,7 @@ object LayoutEvidence {
 
     private fun load(path: String): JsonObject? {
         val text = CompareFiles.read(path) ?: return null
-        return parseJsonObjectOrNull(text)
-    }
-
-    private fun parseJsonObjectOrNull(text: String): JsonObject? = try {
-        json.parseToJsonElement(text).jsonObject
-    } catch (_: SerializationException) {
-        null
-    } catch (_: IllegalArgumentException) {
-        null
+        return SafeJson.parseObjectOrNull(text)
     }
 
     private fun warn(message: String) {
@@ -100,15 +86,15 @@ object LayoutEvidence {
     }
 
     private fun violations(o: JsonObject?): Int? =
-        o?.get("touch_target_violations_count")?.jsonPrimitive?.intOrNull
+        SafeJson.intOrNull(o?.get("touch_target_violations_count"))
 
     private fun bounds(o: JsonObject?): Map<String, Pair<Int, Int>> {
         val out = mutableMapOf<String, Pair<Int, Int>>()
-        o?.get("interactive_elements")?.jsonArray?.forEach {
-            val e = it.jsonObject
-            val id = e["id"]?.jsonPrimitive?.content ?: return@forEach
-            val w = e["width_dp"]?.jsonPrimitive?.intOrNull ?: return@forEach
-            val h = e["height_dp"]?.jsonPrimitive?.intOrNull ?: return@forEach
+        SafeJson.arrayOrNull(o?.get("interactive_elements"))?.forEach { item ->
+            val e = SafeJson.objOrNull(item) ?: return@forEach
+            val id = SafeJson.strOrNull(e["id"]) ?: return@forEach
+            val w = SafeJson.intOrNull(e["width_dp"]) ?: return@forEach
+            val h = SafeJson.intOrNull(e["height_dp"]) ?: return@forEach
             out[id] = w to h
         }
         return out

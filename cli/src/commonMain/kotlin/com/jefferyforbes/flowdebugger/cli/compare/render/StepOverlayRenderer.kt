@@ -1,11 +1,7 @@
 package com.jefferyforbes.flowdebugger.cli.compare.render
 
+import com.jefferyforbes.flowdebugger.cli.SafeJson
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 
 /** Draws one step's transparent overlay: badge, titles, callout cards, highlight boxes. */
 object StepOverlayRenderer {
@@ -22,18 +18,26 @@ object StepOverlayRenderer {
         outputDir: String,
         input: StepOverlayInput
     ): Boolean {
+        val g = buildGraph(outputDir, input)
+        return FfmpegImage.render(g, "black@0.0", "$outputDir/overlay_step${input.index}.png")
+    }
+
+    internal fun buildGraph(
+        outputDir: String,
+        input: StepOverlayInput
+    ): DrawGraph {
         val index = input.index
         val step = input.step
         val g = DrawGraph("$outputDir/.text", "overlay$index")
         var y = 126
-        val tag = step["step_tag"]?.jsonPrimitive?.contentOrNull ?: "STEP ${index + 1}"
+        val tag = SafeJson.strOrNull(step["step_tag"]) ?: "STEP ${index + 1}"
         g.fill(PANEL_X + 32, y, 138, 32, "0x1E293B@1.0")
         g.outline(PANEL_X + 32, y, 138, 32, "0x64748B@1.0", 1)
         g.text(tag, PANEL_X + 44, y + 7, 14, "0x94A3B8@1.0", bold = true)
         y += 44
-        g.text(step["screen_name"]?.jsonPrimitive?.contentOrNull ?: "Journey Step ${index + 1}", PANEL_X + 32, y, 28, "0xFFFFFF@1.0", bold = true)
+        g.text(SafeJson.strOrNull(step["screen_name"]) ?: "Journey Step ${index + 1}", PANEL_X + 32, y, 28, "0xFFFFFF@1.0", bold = true)
         y += 38
-        val sub = step["screen_sub"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val sub = SafeJson.strOrNull(step["screen_sub"]).orEmpty()
         if (sub.isNotEmpty()) {
             g.text(sub, PANEL_X + 32, y, 16, "0x94A3B8@1.0")
             y += 36
@@ -42,13 +46,13 @@ object StepOverlayRenderer {
         y += 24
 
         val cards = mutableListOf<OverlayCard>()
-        step["callouts"]?.jsonArray?.forEach {
-            val c = it.jsonObject
+        SafeJson.arrayOrNull(step["callouts"])?.forEach { item ->
+            val c = SafeJson.objOrNull(item) ?: return@forEach
             cards += OverlayCard(
-                title = c["title"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                badge = c["badge"]?.jsonPrimitive?.contentOrNull ?: "POLISH",
-                badgeColor = c["badge_color"]?.jsonPrimitive?.contentOrNull ?: "#003ADC",
-                desc = c["desc"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                title = SafeJson.strOrNull(c["title"]).orEmpty(),
+                badge = SafeJson.strOrNull(c["badge"]) ?: "POLISH",
+                badgeColor = SafeJson.strOrNull(c["badge_color"]) ?: "#003ADC",
+                desc = SafeJson.strOrNull(c["desc"]).orEmpty()
             )
         }
         val evidenceDesc = listOfNotNull(input.evidenceLine, input.atlasFile?.let { "Source: $it" }).joinToString(" ")
@@ -60,8 +64,10 @@ object StepOverlayRenderer {
             y += 152
         }
 
-        step["highlights"]?.jsonArray?.forEach { drawHighlight(g, it.jsonObject) }
-        return FfmpegImage.render(g, "black@0.0", "$outputDir/overlay_step$index.png")
+        SafeJson.arrayOrNull(step["highlights"])?.forEach { item ->
+            SafeJson.objOrNull(item)?.let { drawHighlight(g, it) }
+        }
+        return g
     }
 
     private data class OverlayCard(
@@ -87,15 +93,17 @@ object StepOverlayRenderer {
     }
 
     private fun drawHighlight(g: DrawGraph, hl: JsonObject) {
-        val box = hl["box"]?.jsonArray?.mapNotNull { it.jsonPrimitive.doubleOrNull?.toInt() } ?: return
+        val boxArr = SafeJson.arrayOrNull(hl["box"]) ?: return
+        if (boxArr.size != 4) return
+        val box = boxArr.mapNotNull { SafeJson.numberToIntOrNull(it) }
         if (box.size != 4) return
         val (x1, y1, x2, y2) = box
-        val color = FfmpegColor.parseToFfmpegColor(hl["color"]?.jsonPrimitive?.contentOrNull, "#38BDF8")
+        val color = FfmpegColor.parseToFfmpegColor(SafeJson.strOrNull(hl["color"]), "#38BDF8")
         g.outline(x1 - 1, y1 - 1, x2 - x1 + 2, y2 - y1 + 2, color, 3)
-        val label = hl["label"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val label = SafeJson.strOrNull(hl["label"]).orEmpty()
         if (label.isEmpty()) return
         val lw = label.length * 9 + 22
-        val chipY = if (hl["chip_pos"]?.jsonPrimitive?.contentOrNull == "bottom") y2 + 8 else maxOf(10, y1 - 34)
+        val chipY = if (SafeJson.strOrNull(hl["chip_pos"]) == "bottom") y2 + 8 else maxOf(10, y1 - 34)
         g.fill(x1 + 12, chipY, lw, 28, "0x0F172A@0.94")
         g.outline(x1 + 12, chipY, lw, 28, color, 2)
         g.text(label, x1 + 22, chipY + 5, 13, color, bold = true)

@@ -1,7 +1,9 @@
 package com.jefferyforbes.flowdebugger.cli.compare
 
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
+import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.compare.compose.ComposeFilter
+import com.jefferyforbes.flowdebugger.cli.compare.compose.ComposeStage
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.LayoutEvidence
@@ -15,16 +17,25 @@ import kotlinx.serialization.json.JsonObject
 import com.jefferyforbes.flowdebugger.cli.compare.record.JourneyEncoder
 import com.jefferyforbes.flowdebugger.cli.compare.render.DrawGraph
 import com.jefferyforbes.flowdebugger.cli.compare.render.FfmpegColor
+import com.jefferyforbes.flowdebugger.cli.compare.render.RenderStage
+import com.jefferyforbes.flowdebugger.cli.compare.render.StepOverlayRenderer
 import com.jefferyforbes.flowdebugger.cli.compare.render.TextWrap
 import kotlin.random.Random
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class CompareTest {
+
+    @AfterTest
+    fun tearDown() {
+        ToolLocator.drawtextOverride = null
+    }
 
     @Test
     fun testDeviceSetupApplyAndReset() {
@@ -361,5 +372,329 @@ class CompareTest {
             CliRuntime.removeDir("$baseDir/nested")
             CliRuntime.removeDir(baseDir)
         }
+    }
+
+    @Test
+    fun `CompareSpec load rejects non-object or malformed JSON and tolerates JsonNull wrong-type and non-finite fields`() {
+        // Arrange
+        val tmpSpec = "/tmp/compare_spec_safejson_${Random.nextInt(100000)}.json"
+        val rejectedSpecs = listOf("{bad", "null", "[1, 2]", "\"str\"", "42")
+        try {
+            // Act & Assert: non-object roots fail predictably with IllegalStateException
+            for (badJson in rejectedSpecs) {
+                assertTrue(CompareFiles.write(tmpSpec, badJson))
+                assertFailsWith<IllegalStateException> { CompareSpec.load(tmpSpec, null) }
+            }
+
+            // Invalid capture_mode also rejects with IllegalArgumentException
+            assertTrue(CompareFiles.write(tmpSpec, """{"capture_mode": "gif"}"""))
+            assertFailsWith<IllegalArgumentException> { CompareSpec.load(tmpSpec, null) }
+
+            // JsonNull, wrong-type, and non-finite numeric fields fall back safely without "null" strings
+            val messyJson = """
+                {
+                  "capture_mode": null,
+                  "output_dir": {},
+                  "package": 123,
+                  "activity": [],
+                  "step_duration": "NaN",
+                  "step_commands": [null, {}, [], 123, "adb shell ls"],
+                  "serial": null,
+                  "start_broadcast": {},
+                  "setup_device": "not_bool",
+                  "screen_size": null,
+                  "screen_density": 180,
+                  "flow": null,
+                  "steps_count": 1e30,
+                  "steps": {}
+                }
+            """.trimIndent()
+            assertTrue(CompareFiles.write(tmpSpec, messyJson))
+            val fallbackSpec = CompareSpec.load(tmpSpec, null)
+            assertEquals("./build/reports/ui_comparison", fallbackSpec.outputDir)
+            assertNull(fallbackSpec.packageName)
+            assertNull(fallbackSpec.activity)
+            assertEquals(8.0, fallbackSpec.stepDuration)
+            assertEquals(listOf("adb shell ls"), fallbackSpec.stepCommands)
+            assertNull(fallbackSpec.serial)
+            assertNull(fallbackSpec.startBroadcast)
+            assertTrue(fallbackSpec.setupDevice)
+            assertEquals("1080x1920", fallbackSpec.screenSize)
+            assertEquals("180", fallbackSpec.screenDensity)
+            assertNull(fallbackSpec.flow)
+            assertEquals(2, fallbackSpec.stepsCount)
+            assertEquals("stills", fallbackSpec.captureMode)
+
+            // Non-finite step_duration (Infinity / -Infinity) & flow with JsonNull id
+            val nonFiniteJson = """
+                {
+                  "capture_mode": "screenrecord",
+                  "step_duration": Infinity,
+                  "steps_count": "NaN",
+                  "flow": {"id": null, "flows_json": "flows.json"}
+                }
+            """.trimIndent()
+            assertTrue(CompareFiles.write(tmpSpec, nonFiniteJson))
+            val nonFiniteSpec = CompareSpec.load(tmpSpec, null)
+            assertEquals("screenrecord", nonFiniteSpec.captureMode)
+            assertEquals(8.0, nonFiniteSpec.stepDuration)
+            assertEquals(2, nonFiniteSpec.stepsCount)
+            assertNull(nonFiniteSpec.flow)
+
+            // Valid flow + explicit steps_count + setup_device=false
+            val validFlowJson = """
+                {
+                  "setup_device": false,
+                  "steps_count": 5.0,
+                  "flow": {"id": "checkout", "flows_json": "/tmp/flows.json"}
+                }
+            """.trimIndent()
+            assertTrue(CompareFiles.write(tmpSpec, validFlowJson))
+            val flowSpec = CompareSpec.load(tmpSpec, null)
+            assertFalse(flowSpec.setupDevice)
+            assertEquals(5, flowSpec.stepsCount)
+            assertEquals(FlowSpec("checkout", "/tmp/flows.json"), flowSpec.flow)
+        } finally {
+            CliRuntime.removeFile(tmpSpec)
+        }
+    }
+
+    @Test
+    fun `LayoutEvidence captureWithClient and summarize tolerate malformed JSON null id and wrong types`() {
+        // Arrange
+        val tmpDir = "/tmp/layout_evidence_safejson_${Random.nextInt(100000)}"
+        CompareFiles.mkdirs(tmpDir)
+        val outPath = "$tmpDir/step_test_0.layout.json"
+        val baselinePath = LayoutEvidence.layoutPath(tmpDir, "baseline", 0)
+        val refreshedPath = LayoutEvidence.layoutPath(tmpDir, "refreshed", 0)
+        try {
+            var returnedAudit = "null"
+            val fakeAdb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                if (cmd.contains("cat files/layout_audit.json")) AdbResult(0, returnedAudit)
+                else AdbResult(0, "")
+            }
+            val client = AdbAuditClient(fakeAdb, sleepFn = {})
+            val spec = CompareSpec(
+                raw = JsonObject(emptyMap()),
+                outputDir = tmpDir,
+                packageName = "com.example.app",
+                activity = null,
+                stepsCount = 2,
+                stepDuration = 4.0,
+                stepCommands = null,
+                serial = "emulator-5554",
+                startBroadcast = null,
+                setupDevice = false,
+                screenSize = null,
+                screenDensity = null,
+                flow = null,
+                captureMode = "stills"
+            )
+
+            // Act & Assert: non-object/malformed payloads return null without writing output file
+            for (bad in listOf("{bad", "null", "[]")) {
+                returnedAudit = bad
+                assertNull(LayoutEvidence.captureWithClient(client, spec, outPath))
+                assertFalse(CompareFiles.fileExists(outPath))
+            }
+
+            // Wrong-type touch_target_violations_count does not crash after writing file
+            returnedAudit = """{"activity":"Home","touch_target_violations_count":{}}"""
+            assertEquals(0, LayoutEvidence.captureWithClient(client, spec, outPath))
+
+            // summarize ignores JsonNull ids, wrong-type bounds, and non-object elements
+            val beforeJson = """
+                {
+                  "touch_target_violations_count": [],
+                  "interactive_elements": [
+                    null,
+                    "bad",
+                    {"id": null, "width_dp": 10, "height_dp": 10},
+                    {"id": "a", "width_dp": {}, "height_dp": 10},
+                    {"id": "b", "width_dp": 10, "height_dp": []},
+                    {"id": "c", "width_dp": 40, "height_dp": 48}
+                  ]
+                }
+            """.trimIndent()
+            val afterJson = """
+                {
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id": null, "width_dp": 99, "height_dp": 99},
+                    {"id": "c", "width_dp": 48, "height_dp": 48}
+                  ]
+                }
+            """.trimIndent()
+            assertTrue(CompareFiles.write(baselinePath, beforeJson))
+            assertTrue(CompareFiles.write(refreshedPath, afterJson))
+
+            val summary = LayoutEvidence.summarize(tmpDir, 0)
+            assertNull(summary.beforeViolations)
+            assertEquals(0, summary.afterViolations)
+            assertEquals(1, summary.changedBounds)
+            assertEquals(1, summary.comparedElements)
+        } finally {
+            CliRuntime.removeFile(outPath)
+            CliRuntime.removeFile(baselinePath)
+            CliRuntime.removeFile(refreshedPath)
+            CliRuntime.removeDir(tmpDir)
+        }
+    }
+
+    @Test
+    fun `RenderStage ComposeStage and StepOverlayRenderer extract JSON safely with JsonNull and wrong types`() {
+        // Arrange
+        ToolLocator.drawtextOverride = true
+        val raw = SafeJson.parseObjectOrNull(
+            """
+            {
+              "title": null,
+              "subtitle": {},
+              "badge_text": [],
+              "brand_accent": 123,
+              "before_label": "BEFORE",
+              "after_label": null,
+              "before_mp4": {},
+              "after_mp4": null,
+              "output_mp4": "/tmp/out.mp4",
+              "steps": [
+                {"screen_name": "One"},
+                null,
+                "bad",
+                {"screen_name": {}},
+                {"screen_name": "Five"}
+              ]
+            }
+            """.trimIndent()
+        )
+        assertNotNull(raw)
+        val spec = CompareSpec(
+            raw = raw,
+            outputDir = "/tmp/compare_stage_dir",
+            packageName = "com.example.app",
+            activity = null,
+            stepsCount = 5,
+            stepDuration = 4.0,
+            stepCommands = null,
+            serial = null,
+            startBroadcast = null,
+            setupDevice = false,
+            screenSize = null,
+            screenDensity = null,
+            flow = null,
+            captureMode = "stills"
+        )
+
+        // Act
+        val header = RenderStage.buildHeaderSpec(spec)
+        val steps = RenderStage.resolveSteps(spec)
+        val paths = ComposeStage.resolvePaths(spec)
+
+        val stepObj = SafeJson.parseObjectOrNull(
+            """
+            {
+              "step_tag": {},
+              "screen_name": null,
+              "screen_sub": [],
+              "callouts": [null, "bad", {"title": "Card", "badge": null, "badge_color": 42, "desc": "Details"}],
+              "highlights": [
+                null,
+                "bad",
+                {"box": [10, null, 20, 30, 40]},
+                {"box": [10, "NaN", 20, 30]},
+                {"box": [10, 20, 30]},
+                {"box": [10.0, 20.0, 100.0, 200.0], "color": {}, "label": "Target", "chip_pos": "bottom"}
+              ]
+            }
+            """.trimIndent()
+        )
+        assertNotNull(stepObj)
+        val tmpTextDir = "/tmp/fd_overlay_test_${Random.nextInt(100000)}"
+        val graphBuilt = StepOverlayRenderer.buildGraph(
+            tmpTextDir,
+            StepOverlayRenderer.StepOverlayInput(index = 0, step = stepObj, evidenceLine = "0 violations", atlasFile = "Home.kt")
+        ).build()
+
+        val richStepObj = SafeJson.parseObjectOrNull(
+            """
+            {
+              "step_tag": "STEP 2",
+              "screen_name": "Checkout",
+              "screen_sub": "Review Basket",
+              "callouts": [
+                {"title": "C1", "badge": "B1", "badge_color": "#00A859", "desc": "Desc 1"},
+                {"title": "C2"},
+                {"title": "C3"},
+                {"title": "C4"},
+                {"title": "C5"},
+                {"title": "C6"}
+              ],
+              "highlights": [
+                {"box": [20, 30, 120, 90], "label": "", "chip_pos": "top"},
+                {"box": [30, 100, 150, 160], "label": "TopChip", "chip_pos": "top"}
+              ]
+            }
+            """.trimIndent()
+        )
+        assertNotNull(richStepObj)
+        val richBuilt = StepOverlayRenderer.buildGraph(
+            tmpTextDir,
+            StepOverlayRenderer.StepOverlayInput(index = 1, step = richStepObj)
+        ).build()
+
+        // Assert
+        assertEquals("UI Verification & Side-by-Side Comparison", header.title)
+        assertEquals("Automated Visual Inspection Pipeline", header.subtitle)
+        assertEquals("EMULATOR-5554 \u2022 VERIFIED", header.badgeText)
+        assertEquals("0x003ADC@1.0", header.brandAccent)
+        assertEquals("BEFORE", header.beforeLabel)
+        assertEquals("AFTER (REFRESHED)", header.afterLabel)
+        assertEquals(5, steps.size)
+        assertNotNull(steps[0])
+        assertNull(steps[1])
+        assertNull(steps[2])
+        assertNotNull(steps[4])
+        assertEquals("/tmp/compare_stage_dir/journey_baseline.mp4", paths.before)
+        assertEquals("/tmp/compare_stage_dir/journey_refreshed.mp4", paths.after)
+        assertEquals("/tmp/out.mp4", paths.output)
+
+        // Exact coordinates & text assertions to kill StepOverlayRenderer DrawGraph arithmetic/call mutants
+        assertTrue(graphBuilt.contains("drawbox=x=1174:y=126:w=138:h=32:color=0x1E293B@1.0:t=fill:replace=1"))
+        assertTrue(graphBuilt.contains("drawbox=x=1174:y=126:w=138:h=32:color=0x64748B@1.0:t=1:replace=1"))
+        assertTrue(graphBuilt.contains("drawbox=x=1174:y=208:w=696:h=1:color=0x334155@1.0:t=fill:replace=1"))
+        assertTrue(graphBuilt.contains("drawbox=x=1174:y=232:w=664:h=136:color=0x1E293B@0.70:t=fill:replace=1"))
+        assertTrue(graphBuilt.contains("drawbox=x=1744:y=246:w=74:h=24:color=0x003ADC@1.0:t=fill:replace=1"))
+        assertTrue(graphBuilt.contains("drawbox=x=1174:y=384:w=664:h=136:color=0x1E293B@0.70:t=fill:replace=1"))
+        assertTrue(graphBuilt.contains("drawbox=x=9:y=19:w=92:h=182:color=0x38BDF8@1.0:t=3:replace=1"))
+        assertTrue(graphBuilt.contains("drawbox=x=22:y=208:w=76:h=28:color=0x0F172A@0.94:t=fill:replace=1"))
+        assertTrue(graphBuilt.contains("x=1186:y=133:fontsize=14:fontcolor=0x94A3B8@1.0"))
+        assertTrue(graphBuilt.contains("x=1174:y=170:fontsize=28:fontcolor=0xFFFFFF@1.0"))
+        assertTrue(graphBuilt.contains("x=1194:y=248:fontsize=18:fontcolor=0xF1F5F9@1.0"))
+        assertTrue(graphBuilt.contains("x=1754:y=250:fontsize=12:fontcolor=0xFFFFFF@1.0"))
+        assertTrue(graphBuilt.contains("x=1194:y=280:fontsize=15:fontcolor=0xCBD5E1@1.0"))
+        assertTrue(graphBuilt.contains("x=32:y=213:fontsize=13:fontcolor=0x38BDF8@1.0"))
+        assertEquals("STEP 1", CompareFiles.read("$tmpTextDir/.text/overlay0_0.txt"))
+        assertEquals("Journey Step 1", CompareFiles.read("$tmpTextDir/.text/overlay0_1.txt"))
+        assertEquals("Details", CompareFiles.read("$tmpTextDir/.text/overlay0_4.txt"))
+        assertEquals("0 violations Source: Home.kt", CompareFiles.read("$tmpTextDir/.text/overlay0_7.txt"))
+        assertEquals("Target", CompareFiles.read("$tmpTextDir/.text/overlay0_8.txt"))
+
+        // richStepObj verifies screen_sub y-offset (+36), 5-card height cap (y + 136 > 1052), and top chip placement
+        assertTrue(richBuilt.contains("drawbox=x=1174:y=244:w=696:h=1:color=0x334155@1.0:t=fill:replace=1"))
+        assertTrue(richBuilt.contains("drawbox=x=1174:y=268:w=664:h=136:color=0x1E293B@0.70:t=fill:replace=1"))
+        assertTrue(richBuilt.contains("drawbox=x=1174:y=876:w=664:h=136:color=0x1E293B@0.70:t=fill:replace=1"))
+        assertFalse(richBuilt.contains("drawbox=x=1174:y=1028:"))
+        assertTrue(richBuilt.contains("drawbox=x=42:y=66:w=85:h=28:color=0x0F172A@0.94:t=fill:replace=1"))
+        assertEquals("Review Basket", CompareFiles.read("$tmpTextDir/.text/overlay1_2.txt"))
+        assertEquals("TopChip", CompareFiles.read("$tmpTextDir/.text/overlay1_14.txt"))
+        assertFalse(CompareFiles.fileExists("$tmpTextDir/.text/overlay1_15.txt"))
+
+        for (i in 0..16) {
+            CliRuntime.removeFile("$tmpTextDir/.text/overlay0_$i.txt")
+            CliRuntime.removeFile("$tmpTextDir/.text/overlay1_$i.txt")
+        }
+        CliRuntime.removeDir("$tmpTextDir/.text")
+        CliRuntime.removeDir(tmpTextDir)
     }
 }

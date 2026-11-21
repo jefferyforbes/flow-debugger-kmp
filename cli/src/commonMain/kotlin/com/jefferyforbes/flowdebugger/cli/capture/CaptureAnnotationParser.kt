@@ -1,12 +1,7 @@
 package com.jefferyforbes.flowdebugger.cli.capture
 
-import kotlinx.serialization.json.Json
+import com.jefferyforbes.flowdebugger.cli.SafeJson
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * Parses CLI inline annotation flags (`--banner`, `--highlight`, `--callout`) and JSON annotation
@@ -14,15 +9,18 @@ import kotlinx.serialization.json.jsonPrimitive
  */
 object CaptureAnnotationParser {
 
-    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val COORD_BOX_REGEX = Regex("""^\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*$""")
     private val HEX_COLOR_REGEX = Regex("""^#?[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$""")
 
     fun parseJsonSpec(rawJson: String): CaptureAnnotationSpec? {
-        val root = runCatching { json.parseToJsonElement(rawJson.trim()).jsonObject }.getOrNull() ?: return null
+        val root = SafeJson.parseObjectOrNull(rawJson) ?: return null
         val banner = parseBannerFromJson(root)
-        val highlights = root["highlights"]?.jsonArray?.mapNotNull { parseHighlightFromJson(it.jsonObject) }.orEmpty()
-        val callouts = root["callouts"]?.jsonArray?.mapNotNull { parseCalloutFromJson(it.jsonObject) }.orEmpty()
+        val highlights = SafeJson.arrayOrNull(root["highlights"])
+            ?.mapNotNull { item -> SafeJson.objOrNull(item)?.let { parseHighlightFromJson(it) } }
+            .orEmpty()
+        val callouts = SafeJson.arrayOrNull(root["callouts"])
+            ?.mapNotNull { item -> SafeJson.objOrNull(item)?.let { parseCalloutFromJson(it) } }
+            .orEmpty()
         return CaptureAnnotationSpec(banner = banner, highlights = highlights, callouts = callouts)
     }
 
@@ -40,21 +38,25 @@ object CaptureAnnotationParser {
     }
 
     private fun resolveBannerContainer(root: JsonObject): JsonObject? {
-        root["banner"]?.jsonObject?.let { return it }
+        SafeJson.objOrNull(root["banner"])?.let { return it }
         val hasBannerKeys = root.containsKey("screen_name") || root.containsKey("title") || root.containsKey("step_tag")
         return if (hasBannerKeys) root else null
     }
 
     private fun firstString(obj: JsonObject, vararg keys: String): String? {
         for (k in keys) {
-            val v = obj[k]?.jsonPrimitive?.contentOrNull
+            val v = SafeJson.strOrNull(obj[k])
             if (!v.isNullOrBlank()) return v
         }
         return null
     }
 
     private fun parseHighlightFromJson(obj: JsonObject): CaptureHighlight? {
-        val box = obj["box"]?.jsonArray?.mapNotNull { it.jsonPrimitive.doubleOrNull?.toInt() }?.takeIf { it.size == 4 }
+        val boxArr = SafeJson.arrayOrNull(obj["box"])
+        val box = boxArr
+            ?.takeIf { it.size == 4 }
+            ?.mapNotNull { SafeJson.numberToIntOrNull(it) }
+            ?.takeIf { it.size == 4 }
         val target = firstString(obj, "target", "id", "element")
         if (box == null && target == null) return null
 

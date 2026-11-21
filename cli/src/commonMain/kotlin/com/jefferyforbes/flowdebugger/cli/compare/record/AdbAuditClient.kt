@@ -4,10 +4,8 @@ package com.jefferyforbes.flowdebugger.cli.compare.record
 
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
-import kotlinx.serialization.SerializationException
-import kotlinx.serialization.json.Json
+import com.jefferyforbes.flowdebugger.cli.SafeJson
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonObject
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
@@ -288,13 +286,7 @@ internal class AdbAuditClient(
     private fun parseValidJsonObject(candidate: String, requireAuditRoot: Boolean): JsonObject? {
         val trimmed = candidate.trim()
         if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
-        val obj = try {
-            json.parseToJsonElement(trimmed).jsonObject
-        } catch (_: SerializationException) {
-            return null
-        } catch (_: IllegalArgumentException) {
-            return null
-        }
+        val obj = SafeJson.parseObjectOrNull(trimmed) ?: return null
         if (requireAuditRoot && !isAuditRootObject(obj)) return null
         return obj
     }
@@ -407,6 +399,5 @@ internal class AdbAuditClient(
             '\\', '"', '\'', '`', '$', ';', '&', '|', '<', '>',
             '(', ')', '*', '?', '~', '#', '{', '}', '[', ']', '!'
         )
-        val json = Json { ignoreUnknownKeys = true; isLenient = true }
     }
 }

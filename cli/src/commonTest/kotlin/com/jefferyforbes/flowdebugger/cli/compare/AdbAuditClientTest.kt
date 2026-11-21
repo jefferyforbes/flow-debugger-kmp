@@ -549,4 +549,28 @@ class AdbAuditClientTest {
             fakeAdb.calls.last()
         )
     }
+
+    @Test
+    fun `pullAuditJsonOnce and fetchStatusJson reject non-object JSON payloads`() {
+        // Arrange
+        val nonObjectPayloads = listOf("null", "[1, 2]", "123", "\"str\"", "{bad")
+        var currentPayload = "null"
+        val fakeAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("cat files/layout_audit.json") -> AdbResult(0, currentPayload)
+                cmd.contains("FLOW_DEBUGGER_STATUS:I") -> AdbResult(0, "FLOW_DEBUGGER_STATUS: $currentPayload")
+                else -> AdbResult(0, "")
+            }
+        }
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+
+        // Act & Assert
+        for (payload in nonObjectPayloads) {
+            currentPayload = payload
+            assertNull(client.pullAuditJsonOnce("com.example.app"))
+            assertNull(client.fetchStatusJson("com.example.app", maxAttempts = 1, intervalMs = 0L))
+            assertNull(client.extractLastValidJsonObject(listOf(payload), requireAuditRoot = false))
+        }
+    }
 }
