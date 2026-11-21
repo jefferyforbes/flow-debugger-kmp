@@ -19,6 +19,15 @@ class TouchTargetOverlayView(
     activity: Activity
 ) : BaseDebuggerOverlayView(context, activity) {
 
+    private companion object {
+        private const val COLOR_GREEN = 0xFF00A859.toInt()
+        private const val COLOR_GREEN_FILL = 0x2200A859
+        private const val COLOR_RED = 0xFFEE1C2E.toInt()
+        private const val COLOR_RED_FILL = 0x33EE1C2E
+        private const val COLOR_GREEN_BADGE = 0xCC007A40.toInt()
+        private const val COLOR_RED_BADGE = 0xD9B71C1C.toInt()
+    }
+
     var minTouchTargetDp: Int = 48
         set(value) {
             if (field != value && value > 0) {
@@ -27,48 +36,48 @@ class TouchTargetOverlayView(
             }
         }
 
-    private val greenPaint = Paint().apply {
-        color = Color.parseColor("#00A859")
+    private val greenPaint = paintFactory().apply {
+        color = COLOR_GREEN
         style = Paint.Style.STROKE
         strokeWidth = 2.5f * densityFactor
         isAntiAlias = true
     }
 
-    private val greenFillPaint = Paint().apply {
-        color = Color.parseColor("#2200A859")
+    private val greenFillPaint = paintFactory().apply {
+        color = COLOR_GREEN_FILL
         style = Paint.Style.FILL
     }
 
-    private val redPaint = Paint().apply {
-        color = Color.parseColor("#EE1C2E")
+    private val redPaint = paintFactory().apply {
+        color = COLOR_RED
         style = Paint.Style.STROKE
         strokeWidth = 3f * densityFactor
         isAntiAlias = true
     }
 
-    private val redFillPaint = Paint().apply {
-        color = Color.parseColor("#33EE1C2E")
+    private val redFillPaint = paintFactory().apply {
+        color = COLOR_RED_FILL
         style = Paint.Style.FILL
     }
 
-    private val textPaint = Paint().apply {
+    private val textPaint = paintFactory().apply {
         color = Color.WHITE
         textSize = 9.5f * densityFactor
         isAntiAlias = true
         setShadowLayer(3f, 0f, 0f, Color.BLACK)
     }
 
-    private val greenBadgePaint = Paint().apply {
-        color = Color.parseColor("#CC007A40")
+    private val greenBadgePaint = paintFactory().apply {
+        color = COLOR_GREEN_BADGE
         style = Paint.Style.FILL
     }
 
-    private val redBadgePaint = Paint().apply {
-        color = Color.parseColor("#D9B71C1C")
+    private val redBadgePaint = paintFactory().apply {
+        color = COLOR_RED_BADGE
         style = Paint.Style.FILL
     }
 
-    private val tempRect = RectF()
+    private val tempRect = rectFFactory()
 
     public override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)

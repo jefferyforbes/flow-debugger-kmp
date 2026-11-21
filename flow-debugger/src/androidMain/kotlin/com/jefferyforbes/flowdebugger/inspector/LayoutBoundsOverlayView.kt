@@ -20,51 +20,57 @@ class LayoutBoundsOverlayView(
     activity: Activity
 ) : BaseDebuggerOverlayView(context, activity) {
 
-    private val boundsPaint = Paint().apply {
-        color = Color.parseColor("#00BCD4")
+    private val boundsPaint = paintFactory().apply {
+        color = COLOR_BOUNDS
         style = Paint.Style.STROKE
         strokeWidth = 1.5f * densityFactor
         isAntiAlias = true
     }
 
-    private val paddingPaint = Paint().apply {
-        color = Color.parseColor("#222196F3")
+    private val paddingPaint = paintFactory().apply {
+        color = COLOR_PADDING
         style = Paint.Style.FILL
     }
 
-    private val spacingLinePaint = Paint().apply {
-        color = Color.parseColor("#FF9800")
+    private val spacingLinePaint = paintFactory().apply {
+        color = COLOR_SPACING_LINE
         style = Paint.Style.STROKE
         strokeWidth = 1.5f * densityFactor
         pathEffect = DashPathEffect(floatArrayOf(6f, 4f), 0f)
         isAntiAlias = true
     }
 
-    private val textPaint = Paint().apply {
+    private val textPaint = paintFactory().apply {
         color = Color.WHITE
         textSize = 9f * densityFactor
         isAntiAlias = true
         setShadowLayer(3f, 0f, 0f, Color.BLACK)
     }
 
-    private val badgeBackgroundPaint = Paint().apply {
-        color = Color.parseColor("#D900838F")
+    private val badgeBackgroundPaint = paintFactory().apply {
+        color = COLOR_BADGE_BG
         style = Paint.Style.FILL
     }
 
-    private val spacingBadgePaint = Paint().apply {
-        color = Color.parseColor("#E6E65100")
+    private val spacingBadgePaint = paintFactory().apply {
+        color = COLOR_SPACING_BADGE
         style = Paint.Style.FILL
     }
 
     private val siblingLocation1 = IntArray(2)
     private val siblingLocation2 = IntArray(2)
-    private val tempRect = RectF()
+    private val tempRect = rectFFactory()
     private val siblingChildrenBuffer = mutableListOf<View>()
     private val cachedComposeSiblingGroups = mutableListOf<List<LayoutAuditor.ComposeNodeSnapshot>>()
     private val hostSiblingGroupsBuffer = HashMap<Int, MutableList<LayoutAuditor.ComposeNodeSnapshot>>()
 
     companion object {
+        private const val COLOR_BOUNDS = 0xFF00BCD4.toInt()
+        private const val COLOR_PADDING = 0x222196F3
+        private const val COLOR_SPACING_LINE = 0xFFFF9800.toInt()
+        private const val COLOR_BADGE_BG = 0xD900838F.toInt()
+        private const val COLOR_SPACING_BADGE = 0xE6E65100.toInt()
+
         internal fun hasOrthogonalOverlap(start1: Float, end1: Float, start2: Float, end2: Float): Boolean {
             return minOf(end1, end2) > maxOf(start1, start2)
         }
@@ -172,7 +178,6 @@ class LayoutBoundsOverlayView(
                 cachedComposeSiblingGroups.add(group)
             }
         }
-        hostSiblingGroupsBuffer.clear()
     }
 
     private fun drawCachedComposeHierarchy(canvas: Canvas, density: Float) {

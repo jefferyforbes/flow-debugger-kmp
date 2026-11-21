@@ -15,20 +15,31 @@ import com.jefferyforbes.flowdebugger.model.SpacingInsets
 import com.jefferyforbes.flowdebugger.model.TouchTargetViolation
 import com.jefferyforbes.flowdebugger.model.ViewInspection
 import java.io.File
+import java.io.IOException
 import java.lang.reflect.Field
+import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /**
  * Inspects the active Android View and Jetpack Compose semantics hierarchy to produce structured
@@ -44,7 +55,17 @@ object LayoutAuditor {
     private const val MAX_LABEL_NODES = 32
     private const val MAX_LABEL_CHARS = 128
 
-    private val auditIoScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val auditIoSupervisor = SupervisorJob()
+    private val auditIoScope = CoroutineScope(Dispatchers.IO + auditIoSupervisor)
+
+    @Volatile
+    internal var auditIoDispatcher: CoroutineDispatcher = Dispatchers.IO
+
+    private val auditIoMutex = Mutex()
+    private val auditSeq = AtomicLong(0L)
+
+    @Volatile
+    private var lastAuditIoJob: Job? = null
 
     private val jsonSerializer = Json {
         prettyPrint = true
@@ -126,14 +147,19 @@ object LayoutAuditor {
         latch.await(5, TimeUnit.SECONDS)
         failure?.let {
             if (it is CancellationException) throw it
-            return """{"error": "Layout audit failed on main thread: ${it.message ?: it.javaClass.simpleName}"}"""
+            if (it is VirtualMachineError) throw it
+            return buildJsonObject {
+                put("error", "Layout audit failed on main thread: ${it.message ?: it.javaClass.simpleName}")
+            }.toString()
         }
-        return result ?: """{"error": "Layout audit timed out waiting for main thread"}"""
+        return result ?: buildJsonObject {
+            put("error", "Layout audit timed out waiting for main thread")
+        }.toString()
     }
 
     private fun auditInternal(activity: Activity, minTouchTargetDp: Int): String {
         val primaryDecor = activity.window.decorView as? ViewGroup
-            ?: return """{"error": "DecorView is not a ViewGroup"}"""
+            ?: return buildJsonObject { put("error", "DecorView is not a ViewGroup") }.toString()
 
         val rawDensity = activity.resources.displayMetrics.density
         val density = if (rawDensity.isFinite() && rawDensity > 0f) rawDensity else 1f
@@ -176,8 +202,7 @@ object LayoutAuditor {
 
         FlowDebuggerController.updateLastAuditReport(report)
         val jsonString = jsonSerializer.encodeToString(report)
-        logAuditJsonChunked(jsonString)
-        writeAuditReportToDiskAsync(activity, jsonString)
+        dispatchAuditOutputAsync(activity, jsonString)
         return jsonString
     }
 
@@ -391,10 +416,18 @@ object LayoutAuditor {
     private fun logAuditJsonChunked(jsonString: String) {
         try {
             val maxLineLength = 3500
-            for (line in jsonString.lines()) {
-                for (part in line.chunked(maxLineLength)) {
-                    Log.i(TAG, part)
+            var lineStart = 0
+            val len = jsonString.length
+            while (lineStart < len) {
+                val nl = jsonString.indexOf('\n', lineStart)
+                val lineEnd = if (nl >= 0) nl else len
+                var pos = lineStart
+                while (pos < lineEnd) {
+                    val end = minOf(pos + maxLineLength, lineEnd)
+                    Log.i(TAG, jsonString.substring(pos, end))
+                    pos = end
                 }
+                lineStart = if (nl >= 0) nl + 1 else len
             }
         } catch (e: CancellationException) {
             throw e
@@ -403,18 +436,28 @@ object LayoutAuditor {
         }
     }
 
-    private fun writeAuditReportToDiskAsync(activity: Activity, jsonString: String) {
+    private fun dispatchAuditOutputAsync(activity: Activity, jsonString: String) {
         val externalDir = try { activity.getExternalFilesDir(null) } catch (_: Exception) { null }
         val internalDir = try { activity.filesDir } catch (_: Exception) { null }
-        auditIoScope.launch {
-            if (externalDir != null && externalDir.path.isNotBlank()) {
-                writeAtomicallySafely(File(externalDir, "layout_audit.json"), jsonString)
+        val seq = auditSeq.incrementAndGet()
+        lastAuditIoJob = auditIoScope.launch(auditIoDispatcher) {
+            auditIoMutex.withLock {
+                if (seq != auditSeq.get()) return@withLock
+                logAuditJsonChunked(jsonString)
+                if (seq != auditSeq.get()) return@withLock
+                writeAuditReportToDisk(externalDir, internalDir, jsonString)
             }
-            if (internalDir != null && internalDir.path.isNotBlank()) {
-                writeAtomicallySafely(File(internalDir, "layout_audit.json"), jsonString)
-            }
-            writeTmpAuditFileIfPermitted(jsonString)
         }
+    }
+
+    private fun writeAuditReportToDisk(externalDir: File?, internalDir: File?, jsonString: String) {
+        if (externalDir != null && externalDir.path.isNotBlank()) {
+            writeAtomicallySafely(File(externalDir, "layout_audit.json"), jsonString)
+        }
+        if (internalDir != null && internalDir.path.isNotBlank()) {
+            writeAtomicallySafely(File(internalDir, "layout_audit.json"), jsonString)
+        }
+        writeTmpAuditFileIfPermitted(jsonString)
     }
 
     private fun writeTmpAuditFileIfPermitted(jsonString: String) {
@@ -433,29 +476,42 @@ object LayoutAuditor {
         }
     }
 
+    internal fun atomicTempPrefix(fileName: String): String {
+        return if (fileName.length >= 2) "$fileName." else "audit_$fileName."
+    }
+
     internal fun writeAtomicallySafely(targetFile: File, content: String) {
+        var tempFile: File? = null
         try {
-            val parent = targetFile.parentFile
-            val tempFile = if (parent != null) {
-                File(parent, "${targetFile.name}.tmp")
-            } else {
-                File("${targetFile.path}.tmp")
-            }
+            val parent = targetFile.parentFile ?: targetFile.absoluteFile.parentFile
+            val prefix = atomicTempPrefix(targetFile.name)
+            tempFile = File.createTempFile(prefix, ".tmp", parent)
             tempFile.writeText(content)
             if (!tempFile.renameTo(targetFile)) {
                 targetFile.writeText(content)
-                tempFile.delete()
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
-            try {
-                targetFile.writeText(content)
-            } catch (nested: CancellationException) {
-                throw nested
-            } catch (_: Exception) {
-                // Best effort
+        } catch (_: IOException) {
+            writeFallbackBestEffort(targetFile, content)
+        } catch (_: SecurityException) {
+            writeFallbackBestEffort(targetFile, content)
+        } finally {
+            if (tempFile != null && tempFile.exists()) {
+                tempFile.delete()
             }
+        }
+    }
+
+    private fun writeFallbackBestEffort(targetFile: File, content: String) {
+        try {
+            targetFile.writeText(content)
+        } catch (nested: CancellationException) {
+            throw nested
+        } catch (_: IOException) {
+            // Best effort
+        } catch (_: SecurityException) {
+            // Best effort
         }
     }
 
@@ -585,6 +641,8 @@ object LayoutAuditor {
             field?.get(view)
         } catch (e: CancellationException) {
             throw e
+        } catch (e: VirtualMachineError) {
+            throw e
         } catch (_: Throwable) {
             null
         }
@@ -628,6 +686,8 @@ object LayoutAuditor {
                 ?: (invokeNoArg(node, "getChildren") as? Iterable<*>)
                 ?: emptyList<Any>()
         } catch (e: CancellationException) {
+            throw e
+        } catch (e: VirtualMachineError) {
             throw e
         } catch (_: Throwable) {
             emptyList<Any>()
@@ -851,12 +911,16 @@ object LayoutAuditor {
             (field?.get(keyObj) as? String)?.takeIf { it.isNotBlank() }
         } catch (e: CancellationException) {
             throw e
+        } catch (e: VirtualMachineError) {
+            throw e
         } catch (_: Throwable) {
             null
         }
         val raw = nameFromField ?: try {
             keyObj.toString()
         } catch (e: CancellationException) {
+            throw e
+        } catch (e: VirtualMachineError) {
             throw e
         } catch (_: Throwable) {
             ""
@@ -899,11 +963,28 @@ object LayoutAuditor {
         return false
     }
 
+    internal fun awaitAuditIoForTesting() {
+        runBlocking {
+            lastAuditIoJob?.join()
+            for (child in auditIoSupervisor.children.toList()) {
+                child.join()
+            }
+        }
+    }
+
+    internal fun shutdown() {
+        auditIoSupervisor.cancelChildren()
+        lastAuditIoJob = null
+    }
+
     internal fun clearCacheForTesting() {
+        shutdown()
+        auditIoDispatcher = Dispatchers.IO
         activeRootViewsProvider = null
         methodCache.clear()
         fieldCache.clear()
         composeClassCache.clear()
+        WindowRootResolver.resetForTesting()
     }
 
     private fun getCachedMethod(clazz: Class<*>, methodName: String): Method? {
@@ -912,16 +993,40 @@ object LayoutAuditor {
         if (existing != null) {
             return existing as? Method
         }
-        val found = findZeroArgMethod(clazz, methodName)?.also { it.isAccessible = true }
+        val found = try {
+            findZeroArgMethod(clazz, methodName)?.also { it.isAccessible = true }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: VirtualMachineError) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
         storeInBoundedCache(methodCache, key, found ?: NO_METHOD_SENTINEL)
         return found
     }
 
     private fun findZeroArgMethod(clazz: Class<*>, methodName: String): Method? {
-        findMatchingZeroArgMethod(clazz.methods, methodName)?.let { return it }
+        try {
+            findMatchingZeroArgMethod(clazz.methods, methodName)?.let { return it }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: VirtualMachineError) {
+            throw e
+        } catch (_: Throwable) {
+            // Ignore NoClassDefFoundError / LinkageError / SecurityException on clazz.methods
+        }
         var current: Class<*>? = clazz
         while (current != null && current != Any::class.java) {
-            findMatchingZeroArgMethod(current.declaredMethods, methodName)?.let { return it }
+            try {
+                findMatchingZeroArgMethod(current.declaredMethods, methodName)?.let { return it }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: VirtualMachineError) {
+                throw e
+            } catch (_: Throwable) {
+                // Ignore NoClassDefFoundError / LinkageError / SecurityException on declaredMethods
+            }
             current = current.superclass
         }
         return null
@@ -929,7 +1034,7 @@ object LayoutAuditor {
 
     private fun findMatchingZeroArgMethod(methods: Array<Method>, methodName: String): Method? {
         for (method in methods) {
-            if (method.name == methodName && method.parameterCount == 0) return method
+            if (method.name == methodName && method.parameterTypes.isEmpty()) return method
         }
         return null
     }
@@ -941,7 +1046,15 @@ object LayoutAuditor {
         if (existing != null) {
             return existing as? Field
         }
-        val match = findDeclaredFieldInHierarchy(clazz, fieldName)?.also { it.isAccessible = true }
+        val match = try {
+            findDeclaredFieldInHierarchy(clazz, fieldName)?.also { it.isAccessible = true }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: VirtualMachineError) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
         storeInBoundedCache(fieldCache, key, match ?: NO_FIELD_SENTINEL)
         return match
     }
@@ -958,7 +1071,13 @@ object LayoutAuditor {
         while (current != null && current != Any::class.java) {
             try {
                 return current.getDeclaredField(fieldName)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: VirtualMachineError) {
+                throw e
             } catch (_: NoSuchFieldException) {
+                current = current.superclass
+            } catch (_: Throwable) {
                 current = current.superclass
             }
         }
@@ -966,10 +1085,18 @@ object LayoutAuditor {
     }
 
     private fun invokeNoArg(target: Any, methodName: String): Any? {
-        val method = getCachedMethod(target.javaClass, methodName) ?: return null
         return try {
+            val method = getCachedMethod(target.javaClass, methodName) ?: return null
             method.invoke(target)
+        } catch (e: InvocationTargetException) {
+            when (val cause = e.cause) {
+                is CancellationException -> throw cause
+                is VirtualMachineError -> throw cause
+                else -> null
+            }
         } catch (e: CancellationException) {
+            throw e
+        } catch (e: VirtualMachineError) {
             throw e
         } catch (_: Throwable) {
             null
@@ -982,6 +1109,8 @@ object LayoutAuditor {
             val field = findFieldInHierarchy(target.javaClass, fieldName)
             (field?.get(target) as? Number)?.toFloat() ?: 0f
         } catch (e: CancellationException) {
+            throw e
+        } catch (e: VirtualMachineError) {
             throw e
         } catch (_: Throwable) {
             0f

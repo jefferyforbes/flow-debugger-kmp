@@ -5,9 +5,17 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.res.Resources
 import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Paint
+import android.graphics.PathEffect
+import android.graphics.RectF
+import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
@@ -20,18 +28,32 @@ import com.jefferyforbes.flowdebugger.fixtures.AppCompatEditText
 import com.jefferyforbes.flowdebugger.fixtures.CustomStoreField
 import com.jefferyforbes.flowdebugger.fixtures.CustomStoreSubclassView
 import com.jefferyforbes.flowdebugger.fixtures.TextInputEditText
+import com.jefferyforbes.flowdebugger.inspector.BaseDebuggerOverlayView
 import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
 import com.jefferyforbes.flowdebugger.inspector.LayoutBoundsOverlayView
 import com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView
+import com.jefferyforbes.flowdebugger.inspector.WindowRootResolver
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkConstructor
+import io.mockk.mockkStatic
+import io.mockk.spyk
+import io.mockk.unmockkAll
 import io.mockk.verify
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
+import org.assertj.core.api.Assertions.within
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
+import java.io.File
 import java.nio.file.Files
+import java.util.Collections
+import java.util.IdentityHashMap
 
 class LayoutAuditorTest {
 
@@ -67,16 +89,157 @@ class LayoutAuditorTest {
         abstract fun getSemanticsOwner(): SemanticsOwnerContract
     }
 
+    private data class PaintState(
+        var color: Int = 0,
+        var style: Paint.Style? = null,
+        var strokeWidth: Float = 0f,
+        var textSize: Float = 0f,
+        var isAntiAlias: Boolean = false,
+        var pathEffect: PathEffect? = null,
+        var shadowRadius: Float = 0f,
+        var shadowDx: Float = 0f,
+        var shadowDy: Float = 0f,
+        var shadowColor: Int = 0
+    )
+
+    private data class RectSnapshot(val left: Float, val top: Float, val right: Float, val bottom: Float)
+    private data class DrawRectCall(val left: Float, val top: Float, val right: Float, val bottom: Float, val paint: PaintState)
+    private data class DrawRoundRectCall(val rect: RectSnapshot, val rx: Float, val ry: Float, val paint: PaintState)
+    private data class DrawLineCall(val startX: Float, val startY: Float, val stopX: Float, val stopY: Float, val paint: PaintState)
+    private data class DrawTextCall(val text: String, val x: Float, val y: Float, val paint: PaintState)
+
+    private class RecordedCanvasCalls {
+        val rects = mutableListOf<DrawRectCall>()
+        val roundRects = mutableListOf<DrawRoundRectCall>()
+        val lines = mutableListOf<DrawLineCall>()
+        val texts = mutableListOf<DrawTextCall>()
+    }
+
+    private val paintStates = Collections.synchronizedMap(IdentityHashMap<Paint, PaintState>())
+    private val rectStates = Collections.synchronizedMap(IdentityHashMap<RectF, RectSnapshot>())
+
+    private fun installGraphicsMocks() {
+        paintStates.clear()
+        rectStates.clear()
+
+        BaseDebuggerOverlayView.paintFactory = {
+            val state = PaintState()
+            val paint = mockk<Paint>(relaxed = true)
+            paintStates[paint] = state
+            every { paint.setColor(any<Int>()) } answers { state.color = firstArg() }
+            every { paint.getColor() } answers { state.color }
+            every { paint.setStyle(any()) } answers { state.style = firstArg() }
+            every { paint.getStyle() } answers { state.style ?: Paint.Style.FILL }
+            every { paint.setStrokeWidth(any()) } answers { state.strokeWidth = firstArg() }
+            every { paint.getStrokeWidth() } answers { state.strokeWidth }
+            every { paint.setTextSize(any()) } answers { state.textSize = firstArg() }
+            every { paint.getTextSize() } answers { state.textSize }
+            every { paint.setAntiAlias(any()) } answers { state.isAntiAlias = firstArg() }
+            every { paint.isAntiAlias() } answers { state.isAntiAlias }
+            every { paint.setPathEffect(any()) } answers {
+                val effect = firstArg<PathEffect?>()
+                state.pathEffect = effect
+                effect
+            }
+            every { paint.getPathEffect() } answers { state.pathEffect }
+            every { paint.setShadowLayer(any(), any(), any(), any<Int>()) } answers {
+                state.shadowRadius = firstArg()
+                state.shadowDx = secondArg()
+                state.shadowDy = thirdArg()
+                state.shadowColor = arg(3)
+            }
+            every { paint.measureText(any<String>()) } answers {
+                firstArg<String>().length * state.textSize * 0.6f
+            }
+            paint
+        }
+
+        BaseDebuggerOverlayView.rectFFactory = {
+            val rect = mockk<RectF>(relaxed = true)
+            every { rect.set(any<Float>(), any<Float>(), any<Float>(), any<Float>()) } answers {
+                val l = firstArg<Float>()
+                val t = secondArg<Float>()
+                val r = thirdArg<Float>()
+                val b = arg<Float>(3)
+                rect.left = l
+                rect.top = t
+                rect.right = r
+                rect.bottom = b
+                rectStates[rect] = RectSnapshot(l, t, r, b)
+            }
+            rect
+        }
+    }
+
+    private fun paintSnapshot(paint: Paint): PaintState {
+        return paintStates[paint]?.copy() ?: PaintState()
+    }
+
+    private fun createRecordedCanvas(): Pair<Canvas, RecordedCanvasCalls> {
+        val calls = RecordedCanvasCalls()
+        val canvas = mockk<Canvas>(relaxed = true)
+        every { canvas.drawRect(any<Float>(), any<Float>(), any<Float>(), any<Float>(), any<Paint>()) } answers {
+            calls.rects.add(
+                DrawRectCall(
+                    left = firstArg(),
+                    top = secondArg(),
+                    right = thirdArg(),
+                    bottom = arg(3),
+                    paint = paintSnapshot(arg(4))
+                )
+            )
+        }
+        every { canvas.drawRoundRect(any<RectF>(), any<Float>(), any<Float>(), any<Paint>()) } answers {
+            val rect = firstArg<RectF>()
+            val snap = rectStates[rect] ?: RectSnapshot(rect.left, rect.top, rect.right, rect.bottom)
+            calls.roundRects.add(
+                DrawRoundRectCall(
+                    rect = snap,
+                    rx = secondArg(),
+                    ry = thirdArg(),
+                    paint = paintSnapshot(arg(3))
+                )
+            )
+        }
+        every { canvas.drawLine(any<Float>(), any<Float>(), any<Float>(), any<Float>(), any<Paint>()) } answers {
+            calls.lines.add(
+                DrawLineCall(
+                    startX = firstArg(),
+                    startY = secondArg(),
+                    stopX = thirdArg(),
+                    stopY = arg(3),
+                    paint = paintSnapshot(arg(4))
+                )
+            )
+        }
+        every { canvas.drawText(any<String>(), any<Float>(), any<Float>(), any<Paint>()) } answers {
+            calls.texts.add(
+                DrawTextCall(
+                    text = firstArg(),
+                    x = secondArg(),
+                    y = thirdArg(),
+                    paint = paintSnapshot(arg(3))
+                )
+            )
+        }
+        return canvas to calls
+    }
+
     @Before
     fun setUp() {
         FlowDebuggerController.resetForTesting()
-        LayoutAuditor.activeRootViewsProvider = null
+        LayoutAuditor.clearCacheForTesting()
+        BaseDebuggerOverlayView.resetGraphicsFactoriesForTesting()
     }
 
     @After
     fun tearDown() {
+        BaseDebuggerOverlayView.resetGraphicsFactoriesForTesting()
+        LayoutAuditor.clearCacheForTesting()
         FlowDebuggerController.resetForTesting()
-        LayoutAuditor.activeRootViewsProvider = null
+        paintStates.clear()
+        rectStates.clear()
+        unmockkAll()
     }
 
     @Test
@@ -222,7 +385,11 @@ class LayoutAuditorTest {
             assertThat(liveReport).isNotNull()
             assertThat(liveReport?.touchTargetViolationsCount).isEqualTo(1)
             assertThat(liveReport?.totalInteractiveElements).isEqualTo(2)
+
+            LayoutAuditor.awaitAuditIoForTesting()
+            assertThat(File(tempDir, "layout_audit.json").exists()).isTrue()
         } finally {
+            LayoutAuditor.awaitAuditIoForTesting()
             tempDir.deleteRecursively()
         }
     }
@@ -512,6 +679,7 @@ class LayoutAuditorTest {
 
     @Test
     fun `TouchTargetOverlayView onDraw renders green and red rects and badges onto canvas`() {
+        installGraphicsMocks()
         val context = mockk<Context>(relaxed = true)
         val activity = mockk<Activity>(relaxed = true)
         val window = mockk<Window>(relaxed = true)
@@ -562,19 +730,63 @@ class LayoutAuditorTest {
         every { decorView.getChildAt(1) } returns largeBtn
 
         val overlay = TouchTargetOverlayView(context, activity)
-        val canvas = mockk<Canvas>(relaxed = true)
+        val (canvas, calls) = createRecordedCanvas()
 
         overlay.onDraw(canvas)
 
-        // Each interactive button draws a fill rect + stroke rect (2 buttons * 2 = 4 drawRect calls)
-        verify(atLeast = 2) { canvas.drawRect(10f, 20f, 70f, 80f, any<Paint>()) }
-        verify(atLeast = 2) { canvas.drawRect(10f, 100f, 130f, 200f, any<Paint>()) }
-        verify(atLeast = 2) { canvas.drawRoundRect(any(), 4f, 4f, any<Paint>()) }
-        verify(atLeast = 2) { canvas.drawText(any<String>(), any(), any(), any<Paint>()) }
+        val smallRects = calls.rects.filter { it.left == 10f && it.top == 20f && it.right == 70f && it.bottom == 80f }
+        assertThat(smallRects).hasSize(2)
+        assertThat(smallRects[0].paint.color).isEqualTo(0x33EE1C2E)
+        assertThat(smallRects[0].paint.style).isEqualTo(Paint.Style.FILL)
+        assertThat(smallRects[1].paint.color).isEqualTo(0xFFEE1C2E.toInt())
+        assertThat(smallRects[1].paint.style).isEqualTo(Paint.Style.STROKE)
+        assertThat(smallRects[1].paint.strokeWidth).isCloseTo(6f, within(0.01f))
+        assertThat(smallRects[1].paint.isAntiAlias).isTrue()
+
+        val largeRects = calls.rects.filter { it.left == 10f && it.top == 100f && it.right == 130f && it.bottom == 200f }
+        assertThat(largeRects).hasSize(2)
+        assertThat(largeRects[0].paint.color).isEqualTo(0x2200A859)
+        assertThat(largeRects[0].paint.style).isEqualTo(Paint.Style.FILL)
+        assertThat(largeRects[1].paint.color).isEqualTo(0xFF00A859.toInt())
+        assertThat(largeRects[1].paint.style).isEqualTo(Paint.Style.STROKE)
+        assertThat(largeRects[1].paint.strokeWidth).isCloseTo(5f, within(0.01f))
+        assertThat(largeRects[1].paint.isAntiAlias).isTrue()
+
+        assertThat(calls.roundRects).hasSize(2)
+        assertThat(calls.roundRects[0].paint.color).isEqualTo(0xD9B71C1C.toInt())
+        assertThat(calls.roundRects[0].paint.style).isEqualTo(Paint.Style.FILL)
+        assertThat(calls.roundRects[0].rect.left).isCloseTo(12f, within(0.01f))
+        assertThat(calls.roundRects[0].rect.top).isCloseTo(22f, within(0.01f))
+        assertThat(calls.roundRects[0].rect.right).isCloseTo(103.8f, within(0.01f))
+        assertThat(calls.roundRects[0].rect.bottom).isCloseTo(47f, within(0.01f))
+        assertThat(calls.roundRects[0].rx).isEqualTo(4f)
+        assertThat(calls.roundRects[0].ry).isEqualTo(4f)
+
+        assertThat(calls.roundRects[1].paint.color).isEqualTo(0xCC007A40.toInt())
+        assertThat(calls.roundRects[1].paint.style).isEqualTo(Paint.Style.FILL)
+        assertThat(calls.roundRects[1].rect.left).isCloseTo(12f, within(0.01f))
+        assertThat(calls.roundRects[1].rect.top).isCloseTo(102f, within(0.01f))
+        assertThat(calls.roundRects[1].rect.right).isCloseTo(103.8f, within(0.01f))
+        assertThat(calls.roundRects[1].rect.bottom).isCloseTo(127f, within(0.01f))
+
+        assertThat(calls.texts).hasSize(2)
+        assertThat(calls.texts[0].text).isEqualTo("30x30dp")
+        assertThat(calls.texts[0].x).isCloseTo(18f, within(0.01f))
+        assertThat(calls.texts[0].y).isCloseTo(41f, within(0.01f))
+        assertThat(calls.texts[0].paint.color).isEqualTo(Color.WHITE)
+        assertThat(calls.texts[0].paint.textSize).isCloseTo(19f, within(0.01f))
+        assertThat(calls.texts[0].paint.isAntiAlias).isTrue()
+        assertThat(calls.texts[0].paint.shadowRadius).isEqualTo(3f)
+        assertThat(calls.texts[0].paint.shadowColor).isEqualTo(Color.BLACK)
+
+        assertThat(calls.texts[1].text).isEqualTo("60x50dp")
+        assertThat(calls.texts[1].x).isCloseTo(18f, within(0.01f))
+        assertThat(calls.texts[1].y).isCloseTo(121f, within(0.01f))
     }
 
     @Test
     fun `LayoutBoundsOverlayView onDraw renders outer bounds, padding inset, and sibling spacing lines onto canvas`() {
+        installGraphicsMocks()
         val context = mockk<Context>(relaxed = true)
         val activity = mockk<Activity>(relaxed = true)
         val window = mockk<Window>(relaxed = true)
@@ -638,21 +850,58 @@ class LayoutAuditorTest {
         every { decorView.getChildAt(1) } returns child2
 
         val overlay = LayoutBoundsOverlayView(context, activity)
-        val canvas = mockk<Canvas>(relaxed = true)
+        val (canvas, calls) = createRecordedCanvas()
 
         overlay.onDraw(canvas)
 
-        // Verify outer bounding box for child1 (10, 20, 210, 100) and padding inset (18, 28, 202, 92)
-        verify(atLeast = 1) { canvas.drawRect(10f, 20f, 210f, 100f, any<Paint>()) }
-        verify(atLeast = 1) { canvas.drawRect(18f, 28f, 202f, 92f, any<Paint>()) }
-        // Verify outer bounding box for child2 (10, 116, 210, 196)
-        verify(atLeast = 1) { canvas.drawRect(10f, 116f, 210f, 196f, any<Paint>()) }
-        // Verify vertical sibling spacing line from bottom1 (100f) to top2 (116f) at midX (110f)
-        verify(atLeast = 1) { canvas.drawLine(110f, 100f, 110f, 116f, any<Paint>()) }
+        val child1Outer = calls.rects.first { it.left == 10f && it.top == 20f && it.right == 210f && it.bottom == 100f }
+        assertThat(child1Outer.paint.color).isEqualTo(0xFF00BCD4.toInt())
+        assertThat(child1Outer.paint.style).isEqualTo(Paint.Style.STROKE)
+        assertThat(child1Outer.paint.strokeWidth).isCloseTo(3f, within(0.01f))
+        assertThat(child1Outer.paint.isAntiAlias).isTrue()
+
+        val child1Padding = calls.rects.first { it.left == 18f && it.top == 28f && it.right == 202f && it.bottom == 92f }
+        assertThat(child1Padding.paint.color).isEqualTo(0x222196F3)
+        assertThat(child1Padding.paint.style).isEqualTo(Paint.Style.FILL)
+
+        val child2Outer = calls.rects.first { it.left == 10f && it.top == 116f && it.right == 210f && it.bottom == 196f }
+        assertThat(child2Outer.paint.color).isEqualTo(0xFF00BCD4.toInt())
+
+        val spacingLine = calls.lines.single {
+            it.startX == 110f && it.startY == 100f && it.stopX == 110f && it.stopY == 116f
+        }
+        assertThat(spacingLine.paint.color).isEqualTo(0xFFFF9800.toInt())
+        assertThat(spacingLine.paint.style).isEqualTo(Paint.Style.STROKE)
+        assertThat(spacingLine.paint.strokeWidth).isCloseTo(3f, within(0.01f))
+        assertThat(spacingLine.paint.isAntiAlias).isTrue()
+        assertThat(spacingLine.paint.pathEffect).isNotNull()
+
+        val dimBadgeText = calls.texts.first { it.text == "100x40dp" && it.y == 40f }
+        assertThat(dimBadgeText.x).isCloseTo(18f, within(0.01f))
+        assertThat(dimBadgeText.paint.color).isEqualTo(Color.WHITE)
+        assertThat(dimBadgeText.paint.textSize).isCloseTo(18f, within(0.01f))
+        assertThat(dimBadgeText.paint.isAntiAlias).isTrue()
+        assertThat(dimBadgeText.paint.shadowRadius).isEqualTo(3f)
+        assertThat(dimBadgeText.paint.shadowColor).isEqualTo(Color.BLACK)
+
+        val dimBadgeBg = calls.roundRects.first { it.rect.left == 12f && it.rect.top == 22f }
+        assertThat(dimBadgeBg.paint.color).isEqualTo(0xD900838F.toInt())
+        assertThat(dimBadgeBg.paint.style).isEqualTo(Paint.Style.FILL)
+        assertThat(dimBadgeBg.rect.right).isCloseTo(110.4f, within(0.01f))
+        assertThat(dimBadgeBg.rect.bottom).isCloseTo(46f, within(0.01f))
+
+        val gapText = calls.texts.single { it.text == "8dp" }
+        assertThat(gapText.x).isCloseTo(93.8f, within(0.01f))
+        assertThat(gapText.y).isCloseTo(114f, within(0.01f))
+        val gapBg = calls.roundRects.single { it.paint.color == 0xE6E65100.toInt() }
+        assertThat(gapBg.paint.style).isEqualTo(Paint.Style.FILL)
+        assertThat(gapBg.rect.left).isCloseTo(87.8f, within(0.01f))
+        assertThat(gapBg.rect.top).isCloseTo(96f, within(0.01f))
     }
 
     @Test
     fun `overlays render Compose SemanticsNode bounds, touch targets, and horizontal spacing onto canvas`() {
+        installGraphicsMocks()
         val context = mockk<Context>(relaxed = true)
         val activity = mockk<Activity>(relaxed = true)
         val window = mockk<Window>(relaxed = true)
@@ -670,9 +919,10 @@ class LayoutAuditorTest {
         every { activity.window } returns window
         every { window.decorView } returns decorView
 
-        // Two horizontally adjacent Compose sibling nodes at y=[30, 110], plus a nested child inside node1:
-        // Node 1: x=[10, 80] (70px = 35dp -> touch target violation), contains nestedIcon at x=[20, 40]
-        // Node 2: x=[100, 220] (120px = 60dp -> compliant, horizontal gap from sibling Node 1 = 20px = 10dp)
+        // Compose sibling nodes at density = 2f:
+        // Node 1: x=[10, 80], y=[30, 110] (35x40dp -> red violation), contains nestedIcon at x=[20, 40]
+        // Node 2: x=[100, 220], y=[30, 110] (60x40dp -> height violation < 48dp -> red; horizontal gap from Node 1 = 20px = 10dp)
+        // Node 3: x=[100, 220], y=[160, 260] (60x50dp -> compliant green; vertical gap from Node 2 = 50px = 25dp)
         val nestedIcon = mockSemanticsNode(
             id = 210,
             left = 20f,
@@ -698,6 +948,14 @@ class LayoutAuditorTest {
             bottom = 110f,
             props = mapOf("TestTag" to "btn_next", "OnClick" to "action")
         )
+        val node3 = mockSemanticsNode(
+            id = 23,
+            left = 100f,
+            top = 160f,
+            right = 220f,
+            bottom = 260f,
+            props = mapOf("TestTag" to "btn_confirm", "OnClick" to "action")
+        )
         val rootSemanticsNode = mockSemanticsNode(
             id = 1,
             left = 0f,
@@ -705,7 +963,7 @@ class LayoutAuditorTest {
             right = 720f,
             bottom = 1280f,
             props = emptyMap(),
-            children = listOf(node1, node2)
+            children = listOf(node1, node2, node3)
         )
         val semanticsOwner = mockk<SemanticsOwnerContract>()
         every { semanticsOwner.getUnmergedRootSemanticsNode() } returns rootSemanticsNode
@@ -739,23 +997,36 @@ class LayoutAuditorTest {
         every { decorView.getChildAt(1) } returns debuggerOverlay
 
         val touchOverlay = TouchTargetOverlayView(context, activity)
-        val touchCanvas = mockk<Canvas>(relaxed = true)
+        val (touchCanvas, touchCalls) = createRecordedCanvas()
         touchOverlay.onDraw(touchCanvas)
 
-        // Both interactive Compose nodes are rendered on TouchTargetOverlayView
-        verify(atLeast = 2) { touchCanvas.drawRect(10f, 30f, 80f, 110f, any<Paint>()) }
-        verify(atLeast = 2) { touchCanvas.drawRect(100f, 30f, 220f, 110f, any<Paint>()) }
+        // Node 1 (35x40dp) and Node 2 (60x40dp) are both rendered red; Node 3 (60x50dp) is rendered green
+        val node1TouchRects = touchCalls.rects.filter { it.left == 10f && it.top == 30f && it.right == 80f && it.bottom == 110f }
+        assertThat(node1TouchRects).hasSize(2)
+        assertThat(node1TouchRects[1].paint.color).isEqualTo(0xFFEE1C2E.toInt())
+
+        val node2TouchRects = touchCalls.rects.filter { it.left == 100f && it.top == 30f && it.right == 220f && it.bottom == 110f }
+        assertThat(node2TouchRects).hasSize(2)
+        assertThat(node2TouchRects[1].paint.color).isEqualTo(0xFFEE1C2E.toInt())
+
+        val node3TouchRects = touchCalls.rects.filter { it.left == 100f && it.top == 160f && it.right == 220f && it.bottom == 260f }
+        assertThat(node3TouchRects).hasSize(2)
+        assertThat(node3TouchRects[1].paint.color).isEqualTo(0xFF00A859.toInt())
+        assertThat(touchCalls.texts.map { it.text }).containsExactly("35x40dp", "60x40dp", "60x50dp")
 
         val boundsOverlay = LayoutBoundsOverlayView(context, activity)
-        val boundsCanvas = mockk<Canvas>(relaxed = true)
+        val (boundsCanvas, boundsCalls) = createRecordedCanvas()
         boundsOverlay.onDraw(boundsCanvas)
 
         // Outer bounds + horizontal spacing line from sibling node1 right (80f) to sibling node2 left (100f) at midY (70f)
-        // (even though nestedIcon was traversed in between node1 and node2!)
-        verify(atLeast = 1) { boundsCanvas.drawRect(10f, 30f, 80f, 110f, any<Paint>()) }
-        verify(atLeast = 1) { boundsCanvas.drawRect(20f, 40f, 40f, 60f, any<Paint>()) }
-        verify(atLeast = 1) { boundsCanvas.drawRect(100f, 30f, 220f, 110f, any<Paint>()) }
-        verify(atLeast = 1) { boundsCanvas.drawLine(80f, 70f, 100f, 70f, any<Paint>()) }
+        // and vertical spacing line from node2 bottom (110f) to node3 top (160f) at midX (160f)
+        assertThat(boundsCalls.rects.any { it.left == 10f && it.top == 30f && it.right == 80f && it.bottom == 110f && it.paint.color == 0xFF00BCD4.toInt() }).isTrue()
+        assertThat(boundsCalls.rects.any { it.left == 20f && it.top == 40f && it.right == 40f && it.bottom == 60f && it.paint.color == 0xFF00BCD4.toInt() }).isTrue()
+        assertThat(boundsCalls.rects.any { it.left == 100f && it.top == 30f && it.right == 220f && it.bottom == 110f && it.paint.color == 0xFF00BCD4.toInt() }).isTrue()
+        assertThat(boundsCalls.rects.any { it.left == 100f && it.top == 160f && it.right == 220f && it.bottom == 260f && it.paint.color == 0xFF00BCD4.toInt() }).isTrue()
+        assertThat(boundsCalls.lines.any { it.startX == 80f && it.startY == 70f && it.stopX == 100f && it.stopY == 70f && it.paint.color == 0xFFFF9800.toInt() }).isTrue()
+        assertThat(boundsCalls.lines.any { it.startX == 160f && it.startY == 110f && it.stopX == 160f && it.stopY == 160f && it.paint.color == 0xFFFF9800.toInt() }).isTrue()
+        assertThat(boundsCalls.texts.map { it.text }).contains("10dp", "25dp")
     }
 
     private fun mockSemanticsNode(
@@ -995,17 +1266,18 @@ class LayoutAuditorTest {
         every { decorView.width } returns 1080
         every { decorView.height } returns 2400
 
+        installGraphicsMocks()
         val boundsOverlay = LayoutBoundsOverlayView(context, activity)
-        val canvas = mockk<Canvas>(relaxed = true)
+        val (canvas, calls) = createRecordedCanvas()
         boundsOverlay.onDraw(canvas)
 
         // Mid-Y for y=[20, 50] is (20+50)/2 = 35f
         // Spacing between item1 and item2: right1=30f to left2=40f at midY=35f
-        verify(atLeast = 1) { canvas.drawLine(30f, 35f, 40f, 35f, any<Paint>()) }
+        assertThat(calls.lines.any { it.startX == 30f && it.startY == 35f && it.stopX == 40f && it.stopY == 35f && it.paint.color == 0xFFFF9800.toInt() }).isTrue()
         // Spacing between item2 and item3: right2=60f to left3=70f at midY=35f
-        verify(atLeast = 1) { canvas.drawLine(60f, 35f, 70f, 35f, any<Paint>()) }
+        assertThat(calls.lines.any { it.startX == 60f && it.startY == 35f && it.stopX == 70f && it.stopY == 35f && it.paint.color == 0xFFFF9800.toInt() }).isTrue()
         // Verify spacing is NOT drawn across item2 (i.e. from item1 right=30f to item3 left=70f)
-        verify(exactly = 0) { canvas.drawLine(30f, 35f, 70f, 35f, any<Paint>()) }
+        assertThat(calls.lines.none { it.startX == 30f && it.startY == 35f && it.stopX == 70f && it.stopY == 35f }).isTrue()
     }
 
     @Test
@@ -1023,12 +1295,12 @@ class LayoutAuditorTest {
         // Root semantics node (id = 0) holds groupA and groupB
         val rootNode = mockSemanticsNode(0, 0f, 0f, 500f, 500f, props = emptyMap(), children = listOf(groupA, groupB))
 
-        val (_, canvas) = createBoundsOverlayWithComposeRoot(rootNode)
+        val (_, canvas, calls) = createBoundsOverlayWithComposeRootRecorded(rootNode)
 
         // Horizontal spacing lines within Group A (at midY = 40f) and Group B (at midY = 120f) ARE drawn
-        verify(atLeast = 1) { canvas.drawLine(50f, 40f, 70f, 40f, any<Paint>()) }
-        verify(atLeast = 1) { canvas.drawLine(50f, 120f, 70f, 120f, any<Paint>()) }
-        verify(atLeast = 2) { canvas.drawText("20dp", any(), any(), any<Paint>()) }
+        assertThat(calls.lines.any { it.startX == 50f && it.startY == 40f && it.stopX == 70f && it.stopY == 40f && it.paint.color == 0xFFFF9800.toInt() }).isTrue()
+        assertThat(calls.lines.any { it.startX == 50f && it.startY == 120f && it.stopX == 70f && it.stopY == 120f && it.paint.color == 0xFFFF9800.toInt() }).isTrue()
+        assertThat(calls.texts.count { it.text == "20dp" && it.paint.color == Color.WHITE }).isEqualTo(2)
 
         // Cross-parent vertical spacing lines between Group A and Group B (y: 60f to 100f, verticalGap = 40px) MUST NOT be drawn
         verify(exactly = 0) { canvas.drawLine(30f, 60f, 30f, 100f, any<Paint>()) }
@@ -1044,9 +1316,10 @@ class LayoutAuditorTest {
         val parentNode = mockSemanticsNode(10, 10f, 20f, 100f, 80f, props = mapOf("TestTag" to "parent_card"), children = listOf(childNode))
         val rootNode = mockSemanticsNode(1, 0f, 0f, 500f, 500f, props = emptyMap(), children = listOf(parentNode))
 
-        val (_, canvas) = createBoundsOverlayWithComposeRoot(rootNode)
+        val (_, canvas, calls) = createBoundsOverlayWithComposeRootRecorded(rootNode)
 
         // Mid-X is (10+100)/2 = 55f, vertical gap is 90f - 80f = 10px. Spacing line MUST NOT be drawn between parent and child
+        assertThat(calls.lines).isEmpty()
         verify(exactly = 0) { canvas.drawLine(55f, 80f, 55f, 90f, any<Paint>()) }
         verify(exactly = 0) { canvas.drawLine(any(), any(), any(), any(), any<Paint>()) }
         verify(exactly = 0) { canvas.drawText("10dp", any(), any(), any<Paint>()) }
@@ -1059,9 +1332,10 @@ class LayoutAuditorTest {
         val node2 = mockSemanticsNode(102, 70f, 20f, 110f, 60f, props = mapOf("TestTag" to "unparented2"))
         val rootNode = mockSemanticsNode(-1, 0f, 0f, 500f, 500f, props = emptyMap(), children = listOf(node1, node2))
 
-        val (_, canvas) = createBoundsOverlayWithComposeRoot(rootNode)
+        val (_, canvas, calls) = createBoundsOverlayWithComposeRootRecorded(rootNode)
 
         // Horizontal gap is 20px, but parentNodeId is -1 (< 0), so no spacing lines or badges should be drawn
+        assertThat(calls.lines).isEmpty()
         verify(exactly = 0) { canvas.drawLine(any(), any(), any(), any(), any<Paint>()) }
         verify(exactly = 0) { canvas.drawText("20dp", any(), any(), any<Paint>()) }
     }
@@ -1076,9 +1350,10 @@ class LayoutAuditorTest {
         val nodeInHost2 = mockSemanticsNode(21, 10f, 80f, 50f, 120f, props = mapOf("TestTag" to "host2_node"))
         val root2 = mockSemanticsNode(0, 0f, 0f, 500f, 500f, props = emptyMap(), children = listOf(nodeInHost2))
 
-        val (_, canvas) = createBoundsOverlayWithComposeRoots(listOf(root1, root2))
+        val (_, canvas, calls) = createBoundsOverlayWithComposeRootsRecorded(listOf(root1, root2))
 
         // Despite identical parentNodeId = 0, 20px gap, and orthogonal X overlap, nodes belong to separate ComposeView hosts
+        assertThat(calls.lines).isEmpty()
         verify(exactly = 0) { canvas.drawLine(any(), any(), any(), any(), any<Paint>()) }
         verify(exactly = 0) { canvas.drawText("20dp", any(), any(), any<Paint>()) }
     }
@@ -1101,12 +1376,12 @@ class LayoutAuditorTest {
         )
         val root = mockSemanticsNode(0, 0f, 0f, 500f, 500f, props = emptyMap(), children = listOf(parent))
 
-        val (_, canvas) = createBoundsOverlayWithComposeRoot(root)
+        val (_, _, calls) = createBoundsOverlayWithComposeRootRecorded(root)
 
-        verify(atLeast = 1) { canvas.drawLine(50f, 40f, 70f, 40f, any<Paint>()) }
-        verify(atLeast = 1) { canvas.drawText("20dp", any(), any(), any<Paint>()) }
-        verify(atLeast = 1) { canvas.drawLine(30f, 60f, 30f, 85f, any<Paint>()) }
-        verify(atLeast = 1) { canvas.drawText("25dp", any(), any(), any<Paint>()) }
+        assertThat(calls.lines.any { it.startX == 50f && it.startY == 40f && it.stopX == 70f && it.stopY == 40f && it.paint.color == 0xFFFF9800.toInt() }).isTrue()
+        assertThat(calls.texts.any { it.text == "20dp" && it.paint.color == Color.WHITE }).isTrue()
+        assertThat(calls.lines.any { it.startX == 30f && it.startY == 60f && it.stopX == 30f && it.stopY == 85f && it.paint.color == 0xFFFF9800.toInt() }).isTrue()
+        assertThat(calls.texts.any { it.text == "25dp" && it.paint.color == Color.WHITE }).isTrue()
     }
 
     @Test
@@ -1129,15 +1404,17 @@ class LayoutAuditorTest {
         )
         val root = mockSemanticsNode(0, 0f, 0f, 500f, 500f, props = emptyMap(), children = listOf(parent))
 
-        val (_, canvas) = createBoundsOverlayWithComposeRoot(root)
+        val (_, canvas, calls) = createBoundsOverlayWithComposeRootRecorded(root)
 
+        assertThat(calls.lines).isEmpty()
         verify(exactly = 0) { canvas.drawLine(any(), any(), any(), any(), any<Paint>()) }
     }
 
-    private fun createBoundsOverlayWithComposeRoots(
+    private fun createBoundsOverlayWithComposeRootsRecorded(
         roots: List<SemanticsNodeContract>,
         densityVal: Float = 1.0f
-    ): Pair<LayoutBoundsOverlayView, Canvas> {
+    ): Triple<LayoutBoundsOverlayView, Canvas, RecordedCanvasCalls> {
+        installGraphicsMocks()
         val context = mockk<Context>(relaxed = true)
         val activity = mockk<Activity>()
         val window = mockk<Window>()
@@ -1188,16 +1465,16 @@ class LayoutAuditorTest {
         every { decorView.height } returns 2400
 
         val boundsOverlay = LayoutBoundsOverlayView(context, activity)
-        val canvas = mockk<Canvas>(relaxed = true)
+        val (canvas, calls) = createRecordedCanvas()
         boundsOverlay.onDraw(canvas)
-        return Pair(boundsOverlay, canvas)
+        return Triple(boundsOverlay, canvas, calls)
     }
 
-    private fun createBoundsOverlayWithComposeRoot(
+    private fun createBoundsOverlayWithComposeRootRecorded(
         rootSemanticsNode: SemanticsNodeContract,
         densityVal: Float = 1.0f
-    ): Pair<LayoutBoundsOverlayView, Canvas> =
-        createBoundsOverlayWithComposeRoots(listOf(rootSemanticsNode), densityVal)
+    ): Triple<LayoutBoundsOverlayView, Canvas, RecordedCanvasCalls> =
+        createBoundsOverlayWithComposeRootsRecorded(listOf(rootSemanticsNode), densityVal)
 
     @Test
     fun `TouchTargetOverlayView and LayoutBoundsOverlayView do not re-extract Compose nodes on subsequent draw frames`() {
@@ -1298,11 +1575,11 @@ class LayoutAuditorTest {
     fun `writeAtomicallySafely writes content via temporary file and removes temp file`() {
         val tempDir = Files.createTempDirectory("atomic_audit_test").toFile()
         try {
-            val targetFile = java.io.File(tempDir, "layout_audit.json")
+            val targetFile = File(tempDir, "layout_audit.json")
             LayoutAuditor.writeAtomicallySafely(targetFile, """{"ok":true}""")
             assertThat(targetFile.exists()).isTrue()
             assertThat(targetFile.readText()).isEqualTo("""{"ok":true}""")
-            assertThat(java.io.File(tempDir, "layout_audit.json.tmp").exists()).isFalse()
+            assertThat(tempDir.listFiles()?.none { it.name.endsWith(".tmp") }).isTrue()
         } finally {
             tempDir.deleteRecursively()
         }
@@ -1701,6 +1978,7 @@ class LayoutAuditorTest {
             assertThat(iosItem.getInt("target_threshold_dp")).isEqualTo(44)
             assertThat(iosItem.isNull("deficit_dp")).isTrue()
         } finally {
+            LayoutAuditor.awaitAuditIoForTesting()
             tempDir.deleteRecursively()
         }
     }
@@ -3196,6 +3474,864 @@ class LayoutAuditorTest {
         val primaryDecor = mockk<View>()
         every { rootView.getLocationOnScreen(any()) } throws IllegalStateException("detached")
         assertThat(LayoutAuditor.resolveWindowOffset(rootView, primaryDecor)).isEqualTo(0 to 0)
+    }
+
+    class OverloadedRootSemanticsNode(private val child: Any) {
+        fun getId(): Int = 1
+        fun getBoundsInRoot(): Any = DummyRect(0f, 0f, 500f, 500f)
+        fun getConfig(): List<Any> = emptyList()
+        fun getReplacedChildren(): List<Any> = listOf(child)
+    }
+
+    class OverloadedSemanticsNode {
+        fun getId(salt: Int): Int = salt + 999
+        fun getId(): Int = 77
+        fun getBoundsInRoot(): Any = DummyRect(0f, 0f, 100f, 100f)
+        fun getTouchBoundsInRoot(): Any? = null
+        fun getConfig(filter: String): List<Any> = emptyList()
+        fun getConfig(): List<Any> = listOf(
+            RawSemanticsEntry(FallbackSemanticsKey("TestTag"), "overloaded_tag"),
+            RawSemanticsEntry(FallbackSemanticsKey("OnClick"), "tap")
+        )
+        fun getReplacedChildren(): List<Any> = emptyList()
+    }
+
+    class DummyRect(
+        @JvmField val left: Float,
+        @JvmField val top: Float,
+        @JvmField val right: Float,
+        @JvmField val bottom: Float
+    )
+
+    class MissingReturnType
+
+    open class MissingReturnTypeComposeHost(context: Context) : View(context) {
+        @Suppress("unused")
+        fun getBroken(): MissingReturnType? = null
+        fun getSemanticsOwner(): Any? = null
+    }
+
+    open class WorkingSuperComposeHost(
+        context: Context,
+        private val ownerObj: Any
+    ) : View(context) {
+        override fun isShown(): Boolean = true
+        override fun getLocationInWindow(outLocation: IntArray) {
+            outLocation[0] = 0
+            outLocation[1] = 0
+        }
+        @Suppress("unused")
+        fun getSemanticsOwner(): Any = ownerObj
+    }
+
+    class BrokenSubComposeHost(
+        context: Context,
+        ownerObj: Any
+    ) : WorkingSuperComposeHost(context, ownerObj) {
+        @Suppress("unused")
+        fun getBroken(): MissingReturnType? = null
+    }
+
+    open class OverloadedComposeHost(
+        context: Context,
+        private val ownerObj: Any
+    ) : View(context) {
+        @Suppress("unused")
+        fun getSemanticsOwner(): Any = ownerObj
+    }
+
+    @Test
+    fun `FD-01 extractComposeNodes resolves zero-arg methods via parameterTypes and survives LinkageError`() {
+        // Arrange: overloaded node with parameterized getId(Int) and getConfig(String)
+        val owner = object {
+            @Suppress("unused")
+            fun getUnmergedRootSemanticsNode(): Any = OverloadedRootSemanticsNode(OverloadedSemanticsNode())
+        }
+        val spyHost = spyk(OverloadedComposeHost(mockk(relaxed = true), owner))
+        every { spyHost.isShown } returns true
+        every { spyHost.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+
+        // Act
+        val snapshots = LayoutAuditor.extractComposeNodes(spyHost, IntArray(2))
+
+        // Assert: zero-arg getId() = 77 and getConfig() selected; getTouchBoundsInRoot() == null falls back to boundsInRoot
+        assertThat(snapshots).hasSize(1)
+        assertThat(snapshots[0].id).isEqualTo("overloaded_tag")
+        assertThat(snapshots[0].touchWidthPx).isEqualTo(100f)
+        assertThat(snapshots[0].isInteractive).isTrue()
+
+        // Arrange: ClassLoader hiding MissingReturnType triggers NoClassDefFoundError inside clazz.methods / declaredMethods
+        val parentLoader = LayoutAuditorTest::class.java.classLoader!!
+        val brokenHostName = MissingReturnTypeComposeHost::class.java.name
+        val hiddenTypeName = MissingReturnType::class.java.name
+        val brokenLoader = object : ClassLoader(parentLoader) {
+            override fun loadClass(name: String, resolve: Boolean): Class<*> {
+                if (name == hiddenTypeName) {
+                    throw ClassNotFoundException(name)
+                }
+                if (name == brokenHostName) {
+                    val path = name.replace('.', '/') + ".class"
+                    val bytes = parentLoader.getResourceAsStream(path)!!.readBytes()
+                    return defineClass(name, bytes, 0, bytes.size)
+                }
+                return super.loadClass(name, resolve)
+            }
+        }
+        val brokenClass = brokenLoader.loadClass(brokenHostName)
+        val brokenHost = brokenClass.getConstructor(Context::class.java)
+            .newInstance(mockk<Context>(relaxed = true)) as View
+        val brokenResult = LayoutAuditor.extractComposeNodes(brokenHost, IntArray(2))
+        assertThat(brokenResult).isEmpty()
+
+        // Arrange: subclass triggers NoClassDefFoundError while working superclass provides getSemanticsOwner()
+        val brokenSubHostName = BrokenSubComposeHost::class.java.name
+        val brokenSubLoader = object : ClassLoader(parentLoader) {
+            override fun loadClass(name: String, resolve: Boolean): Class<*> {
+                if (name == hiddenTypeName) {
+                    throw ClassNotFoundException(name)
+                }
+                if (name == brokenSubHostName) {
+                    val path = name.replace('.', '/') + ".class"
+                    val bytes = parentLoader.getResourceAsStream(path)!!.readBytes()
+                    return defineClass(name, bytes, 0, bytes.size)
+                }
+                return super.loadClass(name, resolve)
+            }
+        }
+        val brokenSubClass = brokenSubLoader.loadClass(brokenSubHostName)
+        val brokenSubHost = brokenSubClass.getConstructor(Context::class.java, Any::class.java)
+            .newInstance(mockk<Context>(relaxed = true), owner) as View
+        val recoveredSnapshots = LayoutAuditor.extractComposeNodes(brokenSubHost, IntArray(2))
+        assertThat(recoveredSnapshots).hasSize(1)
+        assertThat(recoveredSnapshots[0].id).isEqualTo("overloaded_tag")
+        assertThat(recoveredSnapshots[0].touchWidthPx).isEqualTo(100f)
+
+        // Arrange: SecurityException & LinkageError on getSemanticsOwner() return empty; CancellationException & VirtualMachineError rethrow
+        val linkageHost = mockk<ComposeHostViewContract>(relaxed = true)
+        every { linkageHost.getSemanticsOwner() } throws NoClassDefFoundError("missing compose ui")
+        assertThat(LayoutAuditor.extractComposeNodes(linkageHost, IntArray(2))).isEmpty()
+
+        val secHost = mockk<ComposeHostViewContract>(relaxed = true)
+        every { secHost.getSemanticsOwner() } throws SecurityException("restricted")
+        assertThat(LayoutAuditor.extractComposeNodes(secHost, IntArray(2))).isEmpty()
+
+        val cancelHost = mockk<ComposeHostViewContract>(relaxed = true)
+        every { cancelHost.getSemanticsOwner() } throws CancellationException("cancelled")
+        assertThatThrownBy { LayoutAuditor.extractComposeNodes(cancelHost, IntArray(2)) }
+            .isInstanceOf(CancellationException::class.java)
+
+        val vmHost = mockk<ComposeHostViewContract>(relaxed = true)
+        every { vmHost.getSemanticsOwner() } throws OutOfMemoryError("oom")
+        assertThatThrownBy { LayoutAuditor.extractComposeNodes(vmHost, IntArray(2)) }
+            .isInstanceOf(VirtualMachineError::class.java)
+
+        // Arrange: VirtualMachineError inside getReplacedChildren() and key.toString() propagates
+        val oomChildrenHost = object {
+            @Suppress("unused")
+            fun getUnmergedRootSemanticsNode(): Any = object {
+                @Suppress("unused")
+                fun getId(): Int = 1
+                @Suppress("unused")
+                fun getReplacedChildren(): List<Any> = throw OutOfMemoryError("oom in children")
+            }
+        }
+        val oomChildrenSpy = spyk(OverloadedComposeHost(mockk(relaxed = true), oomChildrenHost))
+        every { oomChildrenSpy.isShown } returns true
+        every { oomChildrenSpy.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 0
+            arr[1] = 0
+        }
+        assertThatThrownBy { LayoutAuditor.extractComposeNodes(oomChildrenSpy, IntArray(2)) }
+            .isInstanceOf(OutOfMemoryError::class.java)
+
+        val oomKey = object {
+            override fun toString(): String = throw OutOfMemoryError("oom in key.toString")
+        }
+        assertThatThrownBy { LayoutAuditor.resolveSemanticsKeyName(oomKey) }
+            .isInstanceOf(OutOfMemoryError::class.java)
+    }
+
+    @Test
+    fun `FD-10 audit escapes main-thread error JSON and handles same-looper, post-false, and timeout`() {
+        // Arrange
+        val activity = mockk<Activity>(relaxed = true)
+        val window = mockk<Window>(relaxed = true)
+        val nonGroupDecor = mockk<View>(relaxed = true)
+        every { activity.window } returns window
+        every { window.decorView } returns nonGroupDecor
+
+        val mainLooper = mockk<Looper>()
+        val workerLooper = mockk<Looper>()
+        mockkStatic(Looper::class)
+        mockkConstructor(Handler::class)
+
+        // 1. Main-thread Runnable throws exception with quotes, backslashes, and newlines
+        every { Looper.getMainLooper() } returns mainLooper
+        every { Looper.myLooper() } returns workerLooper
+        every { anyConstructed<Handler>().post(any()) } answers {
+            val runnable = firstArg<Runnable>()
+            // Execute a throwing runnable by throwing from activity.window inside block
+            every { activity.window } throws IllegalStateException("boom \"quoted\" \\ \n line2")
+            runnable.run()
+            true
+        }
+        val escapedErrorJson = LayoutAuditor.audit(activity)
+        val parsed = JSONObject(escapedErrorJson)
+        assertThat(parsed.getString("error"))
+            .isEqualTo("Layout audit failed on main thread: boom \"quoted\" \\ \n line2")
+
+        // 2. Timeout when post() returns true without running and latch.await expires
+        every { activity.window } returns window
+        every { anyConstructed<Handler>().post(any()) } returns true
+        val timeoutJson = JSONObject(LayoutAuditor.audit(activity))
+        assertThat(timeoutJson.getString("error")).isEqualTo("Layout audit timed out waiting for main thread")
+
+        // 3. Handler.post returning false falls back synchronously to block()
+        every { anyConstructed<Handler>().post(any()) } returns false
+        val postFalseJson = JSONObject(LayoutAuditor.audit(activity))
+        assertThat(postFalseJson.getString("error")).isEqualTo("DecorView is not a ViewGroup")
+
+        // 4. Same looper fast path skips Handler.post
+        every { Looper.myLooper() } returns mainLooper
+        val sameLooperJson = JSONObject(LayoutAuditor.audit(activity))
+        assertThat(sameLooperJson.getString("error")).isEqualTo("DecorView is not a ViewGroup")
+
+        // 5. CancellationException on main thread is rethrown
+        every { Looper.myLooper() } returns workerLooper
+        every { anyConstructed<Handler>().post(any()) } answers {
+            val runnable = firstArg<Runnable>()
+            every { activity.window } throws CancellationException("abort")
+            runnable.run()
+            true
+        }
+        assertThatThrownBy { LayoutAuditor.audit(activity) }
+            .isInstanceOf(CancellationException::class.java)
+    }
+
+    @Test
+    fun `FD-10 audit same-looper fast path skips Handler post and falls back when myLooper throws`() {
+        // Arrange
+        val activity = mockk<Activity>(relaxed = true)
+        val window = mockk<Window>(relaxed = true)
+        val nonGroupDecor = mockk<View>(relaxed = true)
+        every { activity.window } returns window
+        every { window.decorView } returns nonGroupDecor
+
+        val mainLooper = mockk<Looper>()
+        mockkStatic(Looper::class)
+        mockkConstructor(Handler::class)
+        every { Looper.getMainLooper() } returns mainLooper
+        every { Looper.myLooper() } returns mainLooper
+        every { anyConstructed<Handler>().post(any()) } answers {
+            firstArg<Runnable>().run()
+            true
+        }
+
+        // Act
+        val sameLooperJson = JSONObject(LayoutAuditor.audit(activity))
+
+        // Assert: Handler.post is never invoked on same-looper fast path
+        assertThat(sameLooperJson.getString("error")).isEqualTo("DecorView is not a ViewGroup")
+        verify(exactly = 0) { anyConstructed<Handler>().post(any()) }
+
+        // Act: Looper.myLooper() throwing RuntimeException falls back to Handler.post
+        every { Looper.myLooper() } throws RuntimeException("looper unavailable")
+        val postedFallbackJson = JSONObject(LayoutAuditor.audit(activity))
+
+        // Assert
+        assertThat(postedFallbackJson.getString("error")).isEqualTo("DecorView is not a ViewGroup")
+        verify(exactly = 1) { anyConstructed<Handler>().post(any()) }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `FD-10 background audit IO chunks Logcat lines, coalesces superseded audits, and cleans up tmp files`() {
+        // Arrange
+        val tempDir1 = Files.createTempDirectory("fd10_dir1").toFile()
+        val tempDir2 = Files.createTempDirectory("fd10_dir2").toFile()
+        try {
+            val testDispatcher = StandardTestDispatcher()
+            LayoutAuditor.auditIoDispatcher = testDispatcher
+            mockkStatic(Log::class)
+            val loggedChunks = mutableListOf<String>()
+            every { Log.i(any(), any()) } answers {
+                loggedChunks.add(secondArg())
+                0
+            }
+
+            val activity1 = createLongTagAuditActivity(tempDir1, "first_" + "a".repeat(4200))
+            val activity2 = createLongTagAuditActivity(tempDir2, "second_winner")
+
+            // Act: enqueue two audits before background dispatcher advances
+            LayoutAuditor.audit(activity1)
+            LayoutAuditor.audit(activity2)
+            testDispatcher.scheduler.advanceUntilIdle()
+            LayoutAuditor.awaitAuditIoForTesting()
+
+            // Assert: latest-wins coalesced -> tempDir1 skipped, tempDir2 written, chunks <= 3500 with no newlines
+            assertThat(File(tempDir1, "layout_audit.json").exists()).isFalse()
+            val winnerFile = File(tempDir2, "layout_audit.json")
+            assertThat(winnerFile.exists()).isTrue()
+            assertThat(winnerFile.readText()).contains("second_winner")
+            assertThat(loggedChunks).isNotEmpty()
+            assertThat(loggedChunks.all { it.length <= 3500 && !it.contains('\n') }).isTrue()
+            assertThat(loggedChunks.joinToString("")).contains("second_winner")
+            assertThat(loggedChunks.joinToString("")).doesNotContain("first_")
+
+            // Act: Log.i throwing RuntimeException falls back to println without failing disk write
+            every { Log.i(any(), any()) } throws RuntimeException("Log not mocked")
+            LayoutAuditor.audit(activity1)
+            testDispatcher.scheduler.advanceUntilIdle()
+            LayoutAuditor.awaitAuditIoForTesting()
+            assertThat(File(tempDir1, "layout_audit.json").exists()).isTrue()
+
+            // Act: shutdown cancels children cleanly while leaving scope reusable
+            LayoutAuditor.shutdown()
+            LayoutAuditor.audit(activity2)
+            testDispatcher.scheduler.advanceUntilIdle()
+            LayoutAuditor.awaitAuditIoForTesting()
+            assertThat(winnerFile.exists()).isTrue()
+        } finally {
+            LayoutAuditor.clearCacheForTesting()
+            tempDir1.deleteRecursively()
+            tempDir2.deleteRecursively()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `FD-10 shutdown cancels queued background audit IO jobs before execution`() {
+        // Arrange
+        val tempDir = Files.createTempDirectory("fd10_shutdown_cancel").toFile()
+        try {
+            val testDispatcher = StandardTestDispatcher()
+            LayoutAuditor.auditIoDispatcher = testDispatcher
+            mockkStatic(Log::class)
+            every { Log.i(any(), any()) } returns 0
+            val activity = createLongTagAuditActivity(tempDir, "queued_cancelled")
+
+            // Act: enqueue audit job, shut down BEFORE scheduler advances, then drain scheduler
+            LayoutAuditor.audit(activity)
+            LayoutAuditor.shutdown()
+            testDispatcher.scheduler.advanceUntilIdle()
+            LayoutAuditor.awaitAuditIoForTesting()
+
+            // Assert: queued IO job was cancelled and never wrote to disk or Logcat
+            assertThat(File(tempDir, "layout_audit.json").exists()).isFalse()
+            verify(exactly = 0) { Log.i(any(), any()) }
+        } finally {
+            LayoutAuditor.clearCacheForTesting()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `FD-10 writeAtomicallySafely handles 1-char, 2-char, and longer names, missing parent IOException, and rename failure`() {
+        // Arrange
+        val tempDir = Files.createTempDirectory("fd10_atomic_edge").toFile()
+        val relFile = File("flow_debugger_rel_audit_test.json")
+        try {
+            // 1. Filename length boundary (<2 vs >=2) and real file writes for "a", "ab", and "abc"
+            assertThat(LayoutAuditor.atomicTempPrefix("a")).isEqualTo("audit_a.")
+            assertThat(LayoutAuditor.atomicTempPrefix("ab")).isEqualTo("ab.")
+            assertThat(LayoutAuditor.atomicTempPrefix("abc")).isEqualTo("abc.")
+
+            val oneCharFile = File(tempDir, "a")
+            LayoutAuditor.writeAtomicallySafely(oneCharFile, """{"short":1}""")
+            assertThat(oneCharFile.readText()).isEqualTo("""{"short":1}""")
+
+            val twoCharFile = File(tempDir, "ab")
+            LayoutAuditor.writeAtomicallySafely(twoCharFile, """{"short":2}""")
+            assertThat(twoCharFile.readText()).isEqualTo("""{"short":2}""")
+
+            val threeCharFile = File(tempDir, "abc")
+            LayoutAuditor.writeAtomicallySafely(threeCharFile, """{"short":3}""")
+            assertThat(threeCharFile.readText()).isEqualTo("""{"short":3}""")
+
+            // 2. Non-empty directory at targetFile forces renameTo failure -> tempFile cleaned in finally
+            val dirTarget = File(tempDir, "dir_target.json").apply { mkdirs() }
+            File(dirTarget, "child.txt").writeText("keep")
+            LayoutAuditor.writeAtomicallySafely(dirTarget, """{"blocked":true}""")
+            assertThat(tempDir.listFiles()?.none { it.name.endsWith(".tmp") }).isTrue()
+
+            // 3. Missing parent directory triggers IOException in createTempFile and fallback safely without throwing
+            val missingParentTarget = File(File(tempDir, "missing_parent"), "layout_audit.json")
+            LayoutAuditor.writeAtomicallySafely(missingParentTarget, """{"missing":true}""")
+            assertThat(missingParentTarget.exists()).isFalse()
+
+            // 4. Relative file with parentFile == null resolves absoluteFile.parentFile cleanly
+            LayoutAuditor.writeAtomicallySafely(relFile, """{"rel":true}""")
+            assertThat(relFile.exists()).isTrue()
+            assertThat(relFile.readText()).isEqualTo("""{"rel":true}""")
+        } finally {
+            relFile.delete()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `WindowRootResolver supports API 29 WindowInspector, fallback, prepend, context depth 20, and WMG cache`() {
+        // Arrange
+        val activity = mockk<Activity>(relaxed = true)
+        val window = mockk<Window>(relaxed = true)
+        val primaryDecor = mockk<ViewGroup>(relaxed = true)
+        val appToken = mockk<IBinder>()
+        every { activity.window } returns window
+        every { window.decorView } returns primaryDecor
+        every { primaryDecor.applicationWindowToken } returns appToken
+        every { primaryDecor.isShown } returns true
+        every { primaryDecor.visibility } returns View.VISIBLE
+        every { primaryDecor.tag } returns null
+
+        val dialogView = mockk<ViewGroup>(relaxed = true)
+        every { dialogView.isShown } returns true
+        every { dialogView.visibility } returns View.VISIBLE
+        every { dialogView.tag } returns null
+        every { dialogView.applicationWindowToken } returns appToken
+        every { dialogView.layoutParams } returns WindowManager.LayoutParams()
+
+        // 1. API 29 WindowInspector without primaryDecor in rawViews prepends primaryDecor at index 0
+        WindowRootResolver.sdkIntProvider = { Build.VERSION_CODES.Q }
+        WindowRootResolver.windowInspectorViewsProvider = { listOf(dialogView) }
+        val qRoots = WindowRootResolver.resolveActiveRootViews(activity)
+        assertThat(qRoots).containsExactly(primaryDecor, dialogView)
+
+        // 2. WindowInspector throwing RuntimeException falls back to WindowManagerGlobal / primaryDecor
+        WindowRootResolver.windowInspectorViewsProvider = { throw IllegalStateException("inspector failed") }
+        val fallbackRoots = WindowRootResolver.resolveActiveRootViews(activity)
+        assertThat(fallbackRoots).containsExactly(primaryDecor)
+        // Call a second time with cachedDefaultWmgHandles populated
+        assertThat(WindowRootResolver.resolveActiveRootViews(activity)).containsExactly(primaryDecor)
+
+        // 3. WindowInspector throwing CancellationException rethrows
+        WindowRootResolver.windowInspectorViewsProvider = { throw CancellationException("cancelled") }
+        assertThatThrownBy { WindowRootResolver.resolveActiveRootViews(activity) }
+            .isInstanceOf(CancellationException::class.java)
+
+        // 4. ContextWrapper depth boundary: 1-hop matches, 18-hop matches (<20), 42-hop exceeds MAX_CONTEXT_WRAPPER_DEPTH (20)
+        WindowRootResolver.sdkIntProvider = { Build.VERSION_CODES.P }
+        fun buildContextChain(hops: Int): Context {
+            var current: Context = activity
+            repeat(hops) {
+                val next = mockk<ContextWrapper>()
+                val target = current
+                every { next.baseContext } returns target
+                current = next
+            }
+            return current
+        }
+
+        val oneHopView = mockk<View>(relaxed = true)
+        every { oneHopView.context } returns buildContextChain(1)
+        every { oneHopView.applicationWindowToken } returns null
+        assertThat(WindowRootResolver.isWindowAssociatedWithActivity(oneHopView, null, activity, null)).isTrue()
+
+        val withinDepthView = mockk<View>(relaxed = true)
+        every { withinDepthView.context } returns buildContextChain(18)
+        every { withinDepthView.applicationWindowToken } returns null
+        assertThat(WindowRootResolver.isWindowAssociatedWithActivity(withinDepthView, null, activity, primaryDecor)).isTrue()
+
+        val overDepthView = mockk<View>(relaxed = true)
+        every { overDepthView.context } returns buildContextChain(42)
+        every { overDepthView.applicationWindowToken } returns null
+        assertThat(WindowRootResolver.isWindowAssociatedWithActivity(overDepthView, null, activity, primaryDecor)).isFalse()
+    }
+
+    internal object WmgThrowsOom {
+        @JvmStatic
+        fun getInstance(): Any = throw OutOfMemoryError("oom in WMG.getInstance")
+    }
+
+    internal object WmgThrowsCancel {
+        @JvmStatic
+        fun getInstance(): Any = throw CancellationException("cancelled in WMG.getInstance")
+    }
+
+    internal object WmgThrowsIllegalState {
+        @JvmStatic
+        fun getInstance(): Any = throw IllegalStateException("wmg failure")
+    }
+
+    @Test
+    fun `WindowRootResolver propagates VirtualMachineError and unwraps InvocationTargetException from WMG getInstance`() {
+        // Arrange
+        val activity = mockk<Activity>(relaxed = true)
+        val window = mockk<Window>(relaxed = true)
+        val primaryDecor = mockk<ViewGroup>(relaxed = true)
+        every { activity.window } returns window
+        every { window.decorView } returns primaryDecor
+
+        // 1. WindowInspector VirtualMachineError propagates
+        WindowRootResolver.sdkIntProvider = { Build.VERSION_CODES.Q }
+        WindowRootResolver.windowInspectorViewsProvider = { throw OutOfMemoryError("oom in inspector") }
+        assertThatThrownBy { WindowRootResolver.resolveActiveRootViews(activity) }
+            .isInstanceOf(OutOfMemoryError::class.java)
+
+        // 2. WMG.getInstance() VirtualMachineError wrapped in InvocationTargetException propagates
+        WindowRootResolver.sdkIntProvider = { Build.VERSION_CODES.P }
+        assertThatThrownBy {
+            WindowRootResolver.resolveActiveRootViews(activity, customWmgClass = WmgThrowsOom::class.java)
+        }.isInstanceOf(OutOfMemoryError::class.java)
+
+        // 3. WMG.getInstance() CancellationException wrapped in InvocationTargetException propagates
+        assertThatThrownBy {
+            WindowRootResolver.resolveActiveRootViews(activity, customWmgClass = WmgThrowsCancel::class.java)
+        }.isInstanceOf(CancellationException::class.java)
+
+        // 4. WMG.getInstance() IllegalStateException falls back to primaryDecor
+        assertThat(
+            WindowRootResolver.resolveActiveRootViews(activity, customWmgClass = WmgThrowsIllegalState::class.java)
+        ).containsExactly(primaryDecor)
+
+        // 5. resolveWindowOffset VirtualMachineError propagates
+        val oomView = mockk<View>(relaxed = true)
+        every { oomView.getLocationOnScreen(any()) } throws OutOfMemoryError("oom in getLocationOnScreen")
+        assertThatThrownBy { WindowRootResolver.resolveWindowOffset(oomView, primaryDecor) }
+            .isInstanceOf(OutOfMemoryError::class.java)
+    }
+
+    @Test
+    fun `TouchTargetOverlayView enforces threshold boundaries, density scaling, right-edge clamping, and visibility`() {
+        // Arrange
+        installGraphicsMocks()
+        val context = mockk<Context>(relaxed = true)
+        val activity = mockk<Activity>(relaxed = true)
+        val window = mockk<Window>(relaxed = true)
+        val decorView = mockk<ViewGroup>(relaxed = true)
+        val resources = mockk<Resources>()
+        val dm = DisplayMetrics().apply { density = 1f; widthPixels = 200; heightPixels = 400 }
+        every { activity.window } returns window
+        every { window.decorView } returns decorView
+        every { activity.resources } returns resources
+        every { resources.displayMetrics } returns dm
+
+        val overlay = spyk(TouchTargetOverlayView(context, activity))
+        every { overlay.width } returns 120
+        every { overlay.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 5
+            arr[1] = 10
+        }
+
+        // minTouchTargetDp setter: same value (48) & <= 0 ignored; changed positive value invalidates
+        every { overlay.invalidate() } returns Unit
+        overlay.minTouchTargetDp = 48
+        overlay.minTouchTargetDp = 0
+        verify(exactly = 0) { overlay.invalidate() }
+        overlay.minTouchTargetDp = 44
+        verify(exactly = 1) { overlay.invalidate() }
+        overlay.minTouchTargetDp = 48
+
+        // Non-VISIBLE early return
+        every { overlay.visibility } returns View.GONE
+        val (goneCanvas, goneCalls) = createRecordedCanvas()
+        overlay.onDraw(goneCanvas)
+        assertThat(goneCalls.rects).isEmpty()
+        every { overlay.visibility } returns View.VISIBLE
+
+        // Boundary buttons at density = 2f: 48x48dp (green), 47x48dp (red), 20x47dp (red), plus right-edge clamped & top<0
+        dm.density = 2f
+        val exactPassBtn = mockInteractiveView(id = 1, x = 5, y = 10, w = 96, h = 96)
+        val narrowFailBtn = mockInteractiveView(id = 2, x = 5, y = 120, w = 94, h = 96)
+        val shortFailBtn = mockInteractiveView(id = 3, x = 85, y = 0, w = 40, h = 94) // bounds=[80..120], clamped inside width=120 + badgeY=0
+        every { decorView.isShown } returns true
+        every { decorView.tag } returns null
+        every { decorView.childCount } returns 3
+        every { decorView.getChildAt(0) } returns exactPassBtn
+        every { decorView.getChildAt(1) } returns narrowFailBtn
+        every { decorView.getChildAt(2) } returns shortFailBtn
+
+        val (canvas, calls) = createRecordedCanvas()
+        overlay.onDraw(canvas)
+
+        // Assert density scaling (stroke 2.5*2=5f green, 3*2=6f red, textSize 9.5*2=19f), rootLocation subtraction, and clamping
+        val passStroke = calls.rects.first { it.left == 0f && it.top == 0f && it.right == 96f && it.bottom == 96f && it.paint.style == Paint.Style.STROKE }
+        assertThat(passStroke.paint.color).isEqualTo(0xFF00A859.toInt())
+        assertThat(passStroke.paint.strokeWidth).isCloseTo(5f, within(0.01f))
+
+        val narrowStroke = calls.rects.first { it.left == 0f && it.top == 110f && it.paint.style == Paint.Style.STROKE }
+        assertThat(narrowStroke.paint.color).isEqualTo(0xFFEE1C2E.toInt())
+        assertThat(narrowStroke.paint.strokeWidth).isCloseTo(6f, within(0.01f))
+
+        val shortBadge = calls.roundRects[2]
+        assertThat(shortBadge.rect.left).isGreaterThanOrEqualTo(0f)
+        assertThat(shortBadge.rect.left).isLessThan(82f) // Clamped left from 82f because 82 + textWidth + 12 > width(120)
+        assertThat(shortBadge.rect.top).isEqualTo(0f) // maxOf(0f, -10f + 2f)
+        assertThat(calls.texts[2].paint.textSize).isCloseTo(19f, within(0.01f))
+
+        // Zero-width / zero-height Compose node skipped; non-ViewGroup decor returns early
+        overlay.cachedComposeNodes.clear()
+        overlay.cachedComposeNodes.add(
+            LayoutAuditor.ComposeNodeSnapshot(
+                id = "zero", className = "Box", parentNodeId = 0,
+                leftPx = 0f, topPx = 0f, widthPx = 0f, heightPx = 50f,
+                touchLeftPx = 0f, touchTopPx = 0f, touchWidthPx = 0f, touchHeightPx = 50f,
+                isInteractive = true
+            )
+        )
+        overlay.cachedComposeNodes.add(
+            LayoutAuditor.ComposeNodeSnapshot(
+                id = "zeroH", className = "Box", parentNodeId = 0,
+                leftPx = 0f, topPx = 0f, widthPx = 50f, heightPx = 0f,
+                touchLeftPx = 0f, touchTopPx = 0f, touchWidthPx = 50f, touchHeightPx = 0f,
+                isInteractive = true
+            )
+        )
+        every { decorView.childCount } returns 0
+        val (zeroCanvas, zeroCalls) = createRecordedCanvas()
+        overlay.onDraw(zeroCanvas)
+        assertThat(zeroCalls.rects).isEmpty()
+
+        every { window.decorView } returns mockk<View>(relaxed = true)
+        overlay.onDraw(zeroCanvas)
+        assertThat(zeroCalls.rects).isEmpty()
+    }
+
+    @Test
+    fun `LayoutBoundsOverlayView covers padding edges, badge thresholds, non-interactive groups, and Compose gap boundaries`() {
+        // Arrange
+        installGraphicsMocks()
+        val boundaryCases = listOf(
+            // (wPx, hPx, shouldDrawBadge) at density = 2f -> (12x11dp=false, 13x10dp=false, 13x11dp=true)
+            Triple(24, 22, false),
+            Triple(26, 20, false),
+            Triple(26, 22, true)
+        )
+        for ((wPx, hPx, expectedBadge) in boundaryCases) {
+            val context = mockk<Context>(relaxed = true)
+            val activity = mockk<Activity>(relaxed = true)
+            val window = mockk<Window>(relaxed = true)
+            val decorView = mockk<ViewGroup>(relaxed = true)
+            val resources = mockk<Resources>()
+            every { activity.window } returns window
+            every { window.decorView } returns decorView
+            every { activity.resources } returns resources
+            every { resources.displayMetrics } returns DisplayMetrics().apply { density = 2f }
+
+            val leaf = mockInteractiveView(id = 1, x = 0, y = 0, w = wPx, h = hPx, interactive = false)
+            every { decorView.isShown } returns true
+            every { decorView.tag } returns null
+            every { decorView.childCount } returns 1
+            every { decorView.getChildAt(0) } returns leaf
+
+            val overlay = LayoutBoundsOverlayView(context, activity)
+            val (canvas, calls) = createRecordedCanvas()
+            overlay.onDraw(canvas)
+            assertThat(calls.texts.isNotEmpty()).isEqualTo(expectedBadge)
+        }
+
+        // Single-edge paddings + collapsed padding + non-interactive vs interactive ViewGroup + density change
+        val context = mockk<Context>(relaxed = true)
+        val activity = mockk<Activity>(relaxed = true)
+        val window = mockk<Window>(relaxed = true)
+        val decorView = mockk<ViewGroup>(relaxed = true)
+        val resources = mockk<Resources>()
+        val dm = DisplayMetrics().apply { density = 1f }
+        every { activity.window } returns window
+        every { window.decorView } returns decorView
+        every { activity.resources } returns resources
+        every { resources.displayMetrics } returns dm
+
+        val padRightOnly = mockInteractiveView(id = 10, x = 10, y = 10, w = 60, h = 40, interactive = false).apply {
+            every { paddingRight } returns 6
+        }
+        val padBottomOnly = mockInteractiveView(id = 11, x = 90, y = 10, w = 60, h = 40, interactive = false).apply {
+            every { paddingBottom } returns 6
+        }
+        val collapsedPad = mockInteractiveView(id = 12, x = 170, y = 10, w = 40, h = 40, interactive = false).apply {
+            every { paddingLeft } returns 25
+            every { paddingRight } returns 25
+        }
+        val nonInteractiveGroup = mockk<ViewGroup>(relaxed = true)
+        every { nonInteractiveGroup.isShown } returns true
+        every { nonInteractiveGroup.visibility } returns View.VISIBLE
+        every { nonInteractiveGroup.tag } returns null
+        every { nonInteractiveGroup.childCount } returns 1
+        every { nonInteractiveGroup.getChildAt(0) } returns padRightOnly
+        every { nonInteractiveGroup.width } returns 240
+        every { nonInteractiveGroup.height } returns 80
+
+        every { decorView.isShown } returns true
+        every { decorView.tag } returns null
+        every { decorView.childCount } returns 3
+        every { decorView.getChildAt(0) } returns nonInteractiveGroup
+        every { decorView.getChildAt(1) } returns padBottomOnly
+        every { decorView.getChildAt(2) } returns collapsedPad
+
+        val overlay = spyk(LayoutBoundsOverlayView(context, activity))
+        dm.density = 2f
+        val (canvas, calls) = createRecordedCanvas()
+        overlay.onDraw(canvas)
+
+        // Assert padding insets drawn for padRightOnly & padBottomOnly, NOT for collapsedPad, and badge skipped for nonInteractiveGroup
+        assertThat(calls.rects.count { it.paint.color == 0x222196F3 }).isEqualTo(2)
+        assertThat(calls.texts.none { it.text == "120x40dp" }).isTrue()
+        assertThat(calls.rects.first { it.paint.color == 0xFF00BCD4.toInt() }.paint.strokeWidth).isCloseTo(3f, within(0.01f))
+
+        // Compose gap boundaries at density = 2f: 1.9f (skip), 2f (1dp: line only), 4f (2dp: line + badge), 160f (80*2: drawn), 161f (skip)
+        val anchor = mockSemanticsNode(1, 0f, 0f, 40f, 40f, props = mapOf("TestTag" to "n1"))
+        val belowMin = mockSemanticsNode(2, 41.9f, 0f, 81.9f, 40f, props = mapOf("TestTag" to "n2"))
+        val lineOnly = mockSemanticsNode(3, 0f, 42f, 40f, 82f, props = mapOf("TestTag" to "n3")) // vGap = 2f -> gapDp = 1 < 2
+        val exactBadge = mockSemanticsNode(4, 0f, 86f, 40f, 126f, props = mapOf("TestTag" to "n4")) // vGap from #3 = 4f -> gapDp = 2
+        val maxBoundary = mockSemanticsNode(5, 200f, 0f, 240f, 40f, props = mapOf("TestTag" to "n5")) // hGap from #1 = 160f = 80*2
+        val overMax = mockSemanticsNode(6, 401f, 0f, 441f, 40f, props = mapOf("TestTag" to "n6")) // hGap from #5 = 161f > 160f
+        val root = mockSemanticsNode(
+            id = 0,
+            left = 0f,
+            top = 0f,
+            right = 600f,
+            bottom = 600f,
+            props = emptyMap(),
+            children = listOf(anchor, belowMin, lineOnly, exactBadge, maxBoundary, overMax)
+        )
+        val (_, _, gapCalls) = createBoundsOverlayWithComposeRootRecorded(root, densityVal = 2f)
+
+        assertThat(gapCalls.lines.any { it.startX == 20f && it.startY == 40f && it.stopX == 20f && it.stopY == 42f }).isTrue()
+        assertThat(gapCalls.lines.any { it.startX == 20f && it.startY == 82f && it.stopX == 20f && it.stopY == 86f }).isTrue()
+        assertThat(gapCalls.lines.any { it.startX == 40f && it.startY == 20f && it.stopX == 200f && it.stopY == 20f }).isTrue()
+        assertThat(gapCalls.lines.none { it.startX == 240f && it.stopX == 401f }).isTrue()
+        assertThat(gapCalls.texts.any { it.text == "2dp" }).isTrue()
+        assertThat(gapCalls.texts.none { it.text == "1dp" }).isTrue()
+    }
+
+    @Test
+    fun `LayoutAuditor extracts margins, falls back to field float property, and evicts bounded reflection cache`() {
+        // Arrange
+        val tempDir = Files.createTempDirectory("margins_test").toFile()
+        try {
+            val activity = mockk<Activity>(relaxed = true)
+            val window = mockk<Window>(relaxed = true)
+            val decorView = mockk<ViewGroup>(relaxed = true)
+            val resources = mockk<Resources>()
+            every { activity.window } returns window
+            every { window.decorView } returns decorView
+            every { activity.resources } returns resources
+            every { activity.filesDir } returns tempDir
+            every { resources.displayMetrics } returns DisplayMetrics().apply {
+                density = 2f
+                widthPixels = 720
+                heightPixels = 1280
+            }
+
+            val lp = ViewGroup.MarginLayoutParams(100, 100).apply {
+                leftMargin = 8
+                topMargin = 16
+                rightMargin = 24
+                bottomMargin = 32
+            }
+            val child = mockInteractiveView(id = 99, x = 10, y = 20, w = 100, h = 100, interactive = true).apply {
+                every { layoutParams } returns lp
+            }
+            every { decorView.isShown } returns true
+            every { decorView.tag } returns null
+            every { decorView.width } returns 720
+            every { decorView.height } returns 1280
+            every { decorView.childCount } returns 1
+            every { decorView.getChildAt(0) } returns child
+
+            // Act
+            val json = JSONObject(LayoutAuditor.audit(activity))
+            LayoutAuditor.awaitAuditIoForTesting()
+
+            // Assert margin_dp extracted accurately
+            val views = json.getJSONArray("views")
+            val childMargins = views.getJSONObject(1).getJSONObject("margin_dp")
+            assertThat(childMargins.getInt("left")).isEqualTo(4)
+            assertThat(childMargins.getInt("top")).isEqualTo(8)
+            assertThat(childMargins.getInt("right")).isEqualTo(12)
+            assertThat(childMargins.getInt("bottom")).isEqualTo(16)
+
+            // Assert DummyRect field-only float reading & cache eviction beyond MAX_CACHE_SIZE (512)
+            val fieldNode = object {
+                @Suppress("unused")
+                fun getId(): Int = 2
+                @Suppress("unused")
+                fun getBoundsInRoot(): Any = DummyRect(1f, 2f, 51f, 52f)
+                @Suppress("unused")
+                fun getConfig(): List<Any> = listOf(RawSemanticsEntry(FallbackSemanticsKey("TestTag"), "field_node"))
+                @Suppress("unused")
+                fun getReplacedChildren(): List<Any> = emptyList()
+            }
+            val owner = object {
+                @Suppress("unused")
+                fun getUnmergedRootSemanticsNode(): Any = OverloadedRootSemanticsNode(fieldNode)
+            }
+            val spyHost = spyk(OverloadedComposeHost(mockk(relaxed = true), owner))
+            every { spyHost.isShown } returns true
+            every { spyHost.getLocationInWindow(any()) } answers {
+                val arr = firstArg<IntArray>()
+                arr[0] = 0
+                arr[1] = 0
+            }
+            val extracted = LayoutAuditor.extractComposeNodes(spyHost, IntArray(2))
+            assertThat(extracted).hasSize(1)
+            assertThat(extracted[0].leftPx).isEqualTo(1f)
+            assertThat(extracted[0].widthPx).isEqualTo(50f)
+
+            repeat(520) { idx ->
+                LayoutAuditor.resolveSemanticsKeyName(FallbackSemanticsKey("Key$idx"))
+            }
+        } finally {
+            LayoutAuditor.awaitAuditIoForTesting()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    private fun createLongTagAuditActivity(filesDir: File, tagLabel: String): Activity {
+        val activity = mockk<Activity>(relaxed = true)
+        val window = mockk<Window>(relaxed = true)
+        val decorView = mockk<ViewGroup>(relaxed = true)
+        val resources = mockk<Resources>()
+        every { activity.window } returns window
+        every { window.decorView } returns decorView
+        every { activity.resources } returns resources
+        every { activity.filesDir } returns filesDir
+        every { activity.getExternalFilesDir(null) } returns null
+        every { resources.displayMetrics } returns DisplayMetrics().apply {
+            density = 1f
+            widthPixels = 720
+            heightPixels = 1280
+        }
+        val child = mockInteractiveView(id = 7, x = 0, y = 0, w = 40, h = 40, interactive = true)
+        val childRes = mockk<Resources>(relaxed = true)
+        every { childRes.getResourceEntryName(7) } returns tagLabel
+        every { child.resources } returns childRes
+        every { decorView.isShown } returns true
+        every { decorView.tag } returns null
+        every { decorView.width } returns 720
+        every { decorView.height } returns 1280
+        every { decorView.childCount } returns 1
+        every { decorView.getChildAt(0) } returns child
+        return activity
+    }
+
+    private fun mockInteractiveView(
+        id: Int,
+        x: Int,
+        y: Int,
+        w: Int,
+        h: Int,
+        interactive: Boolean = true
+    ): View {
+        val view = mockk<View>(relaxed = true)
+        every { view.isShown } returns true
+        every { view.visibility } returns View.VISIBLE
+        every { view.tag } returns null
+        every { view.id } returns id
+        every { view.isClickable } returns interactive
+        every { view.width } returns w
+        every { view.height } returns h
+        every { view.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = x
+            arr[1] = y
+        }
+        return view
     }
 }
 

@@ -8,6 +8,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.inspector.WindowInspector
 import java.lang.reflect.Field
+import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import kotlinx.coroutines.CancellationException
 
@@ -31,13 +32,25 @@ internal object WindowRootResolver {
     @Volatile
     private var cachedDefaultWmgHandles: WmgReflectionHandles? = null
 
+    @Volatile
+    internal var sdkIntProvider: () -> Int = { Build.VERSION.SDK_INT }
+
+    @Volatile
+    internal var windowInspectorViewsProvider: () -> List<View> = { WindowInspector.getGlobalWindowViews() }
+
+    internal fun resetForTesting() {
+        cachedDefaultWmgHandles = null
+        sdkIntProvider = { Build.VERSION.SDK_INT }
+        windowInspectorViewsProvider = { WindowInspector.getGlobalWindowViews() }
+    }
+
     fun resolveActiveRootViews(
         activity: Activity,
         customWmgClass: Class<*>? = null,
         customWmgInstance: Any? = null
     ): List<View> {
         val primaryDecor = activity.window?.decorView
-        if (customWmgClass == null && customWmgInstance == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (customWmgClass == null && customWmgInstance == null && sdkIntProvider() >= Build.VERSION_CODES.Q) {
             resolveViaWindowInspector(activity, primaryDecor)?.let { return it }
         }
         return resolveViaWindowManagerGlobal(activity, primaryDecor, customWmgClass, customWmgInstance)
@@ -45,11 +58,13 @@ internal object WindowRootResolver {
 
     private fun resolveViaWindowInspector(activity: Activity, primaryDecor: View?): List<View>? {
         return try {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
-            val rawViews = WindowInspector.getGlobalWindowViews()
+            if (sdkIntProvider() < Build.VERSION_CODES.Q) return null
+            val rawViews = windowInspectorViewsProvider()
             val rawParams = rawViews.map { it.layoutParams as? WindowManager.LayoutParams }
             filterAndOrderRoots(rawViews, rawParams, activity, primaryDecor)
         } catch (e: CancellationException) {
+            throw e
+        } catch (e: VirtualMachineError) {
             throw e
         } catch (_: Throwable) {
             null
@@ -76,7 +91,15 @@ internal object WindowRootResolver {
             if (rawViews != null) {
                 return filterAndOrderRoots(rawViews, rawParams, activity, primaryDecor)
             }
+        } catch (e: InvocationTargetException) {
+            when (val cause = e.cause) {
+                is CancellationException -> throw cause
+                is VirtualMachineError -> throw cause
+                else -> Unit
+            }
         } catch (e: CancellationException) {
+            throw e
+        } catch (e: VirtualMachineError) {
             throw e
         } catch (_: Throwable) {
             // Fallback gracefully to primary decor view
@@ -183,6 +206,8 @@ internal object WindowRootResolver {
             activityDecor.getLocationOnScreen(primaryLoc)
             (rootLoc[0] - primaryLoc[0]) to (rootLoc[1] - primaryLoc[1])
         } catch (e: CancellationException) {
+            throw e
+        } catch (e: VirtualMachineError) {
             throw e
         } catch (_: Throwable) {
             0 to 0

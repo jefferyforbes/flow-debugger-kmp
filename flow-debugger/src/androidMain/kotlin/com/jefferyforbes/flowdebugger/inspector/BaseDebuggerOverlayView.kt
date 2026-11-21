@@ -2,6 +2,8 @@ package com.jefferyforbes.flowdebugger.inspector
 
 import android.app.Activity
 import android.content.Context
+import android.graphics.Paint
+import android.graphics.RectF
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
@@ -25,17 +27,44 @@ abstract class BaseDebuggerOverlayView(
         get() = activityRef.get()
 
     protected val densityFactor: Float
-        get() = resources?.displayMetrics?.density?.takeIf { it > 0f } ?: 1f
+        get() = resources?.displayMetrics?.density?.takeIf { it > 0f }
+            ?: hostActivity?.resources?.displayMetrics?.density?.takeIf { it > 0f }
+            ?: 1f
 
     protected val rootLocation = IntArray(2)
     protected val viewLocation = IntArray(2)
     protected val visibleViewsBuffer = mutableListOf<View>()
     internal val cachedComposeNodes = mutableListOf<LayoutAuditor.ComposeNodeSnapshot>()
 
+    internal var clockMsProvider: () -> Long = { System.nanoTime() / 1_000_000L }
+
     private val composeViewsBuffer = mutableListOf<View>()
     protected var isCacheValid = false
     private var isTreeObserverAttached = false
     private var lastCacheUpdateMs = 0L
+    private var hasCacheTimestamp = false
+    private var hasTrailingRefreshPending = false
+    private val trailingRefreshRunnable = Runnable {
+        hasTrailingRefreshPending = false
+        if (visibility != VISIBLE) return@Runnable
+        updateComposeNodeCache()
+        postInvalidate()
+    }
+
+    internal companion object {
+        internal const val CACHE_THROTTLE_MS = 100L
+
+        @Volatile
+        internal var paintFactory: () -> Paint = { Paint() }
+
+        @Volatile
+        internal var rectFFactory: () -> RectF = { RectF() }
+
+        internal fun resetGraphicsFactoriesForTesting() {
+            paintFactory = { Paint() }
+            rectFFactory = { RectF() }
+        }
+    }
 
     init {
         isClickable = false
@@ -51,7 +80,9 @@ abstract class BaseDebuggerOverlayView(
     }
 
     override fun onDetachedFromWindow() {
+        cancelTrailingRefresh()
         detachTreeObserver()
+        hasCacheTimestamp = false
         isCacheValid = false
         super.onDetachedFromWindow()
     }
@@ -64,9 +95,16 @@ abstract class BaseDebuggerOverlayView(
             updateComposeNodeCache()
             postInvalidate()
         } else {
+            cancelTrailingRefresh()
             detachTreeObserver()
+            hasCacheTimestamp = false
             isCacheValid = false
         }
+    }
+
+    private fun cancelTrailingRefresh() {
+        removeCallbacks(trailingRefreshRunnable)
+        hasTrailingRefreshPending = false
     }
 
     private fun attachTreeObserver() {
@@ -95,6 +133,9 @@ abstract class BaseDebuggerOverlayView(
 
     internal fun updateComposeNodeCache() {
         val decorView = hostActivity?.window?.decorView as? ViewGroup ?: return
+        cancelTrailingRefresh()
+        lastCacheUpdateMs = clockMsProvider()
+        hasCacheTimestamp = true
         getLocationInWindow(rootLocation)
         composeViewsBuffer.clear()
         collectVisibleViews(decorView, composeViewsBuffer)
@@ -121,12 +162,20 @@ abstract class BaseDebuggerOverlayView(
 
     private fun refreshCacheThrottledAndInvalidate() {
         if (visibility != VISIBLE) return
-        val now = System.currentTimeMillis()
-        if (now - lastCacheUpdateMs > 100L) {
-            lastCacheUpdateMs = now
+        val now = clockMsProvider()
+        val elapsed = now - lastCacheUpdateMs
+        if (!hasCacheTimestamp || elapsed >= CACHE_THROTTLE_MS) {
             updateComposeNodeCache()
+            postInvalidate()
+            return
         }
         postInvalidate()
+        if (!hasTrailingRefreshPending) {
+            val delayMs = (CACHE_THROTTLE_MS - elapsed).coerceIn(1L, CACHE_THROTTLE_MS)
+            if (postDelayed(trailingRefreshRunnable, delayMs)) {
+                hasTrailingRefreshPending = true
+            }
+        }
     }
 
     protected fun resolveActiveDensity(): Float {
