@@ -7,6 +7,7 @@ import com.jefferyforbes.flowdebugger.cli.ProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.compare.compose.ComposeFilter
 import com.jefferyforbes.flowdebugger.cli.compare.compose.ComposeStage
+import com.jefferyforbes.flowdebugger.cli.compare.compose.FrameExtractor
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
@@ -14,11 +15,16 @@ import com.jefferyforbes.flowdebugger.cli.compare.evidence.LayoutEvidence
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.ProcessResult
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.StepEvidence
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
+import com.jefferyforbes.flowdebugger.cli.compare.record.Adb
 import com.jefferyforbes.flowdebugger.cli.compare.record.AdbAuditClient
 import com.jefferyforbes.flowdebugger.cli.compare.record.AdbResult
 import com.jefferyforbes.flowdebugger.cli.compare.record.DeviceSetup
-import kotlinx.serialization.json.JsonObject
 import com.jefferyforbes.flowdebugger.cli.compare.record.JourneyEncoder
+import com.jefferyforbes.flowdebugger.cli.compare.record.JourneyRecorder
+import com.jefferyforbes.flowdebugger.cli.compare.record.ScreenRecorder
+import com.jefferyforbes.flowdebugger.cli.compare.record.StableCapture
+import com.jefferyforbes.flowdebugger.cli.compare.record.StepDriver
+import kotlinx.serialization.json.JsonObject
 import com.jefferyforbes.flowdebugger.cli.compare.render.BaseCanvasRenderer
 import com.jefferyforbes.flowdebugger.cli.compare.render.DrawGraph
 import com.jefferyforbes.flowdebugger.cli.compare.render.FfmpegColor
@@ -47,6 +53,8 @@ class CompareTest {
         ArgvProcess.executorOverride = null
         AtlasResolver.runnerOverride = null
         DrawGraph.fontResolverOverride = null
+        CliRuntime.sleeperOverride = null
+        CliRuntime.processExecutorOverride = null
     }
 
     @Test
@@ -1017,6 +1025,620 @@ class CompareTest {
             CliRuntime.removeDir("$outDir/.text")
             CliRuntime.removeDir(allocatedTextDir)
             CliRuntime.removeDir(outDir)
+        }
+    }
+
+    private fun writeBinaryBytes(path: String, bytes: ByteArray) {
+        check(PlatformFileSystem.writeBytes(path, bytes)) { "Failed to write binary bytes to $path" }
+    }
+
+    @Test
+    fun `CompareSpec validates stepsCount and stepDuration boundaries while keeping omitted coercion`() {
+        // Arrange
+        val tmpDir = PlatformFileSystem.createTempDir("fd_cli08_spec_")
+        val specPath = "$tmpDir/spec.json"
+        val rawObj = SafeJson.parseObjectOrNull("{}")!!
+        try {
+            // Act & Assert: missing file throws IllegalStateException
+            assertFailsWith<IllegalStateException> { CompareSpec.load("$tmpDir/missing.json", null) }
+
+            // Minimum valid boundary (steps_count = 1, step_duration = 0.2) + explicit optional overrides
+            val minSpecJson = """
+                {
+                  "output_dir": "$tmpDir/out",
+                  "screen_size": "720x1280",
+                  "screen_density": "320",
+                  "steps_count": 1,
+                  "step_duration": 0.2,
+                  "flow": {"id": "checkout"}
+                }
+            """.trimIndent()
+            assertTrue(CompareFiles.write(specPath, minSpecJson))
+            val minSpec = CompareSpec.load(specPath, null)
+            assertEquals(1, minSpec.stepsCount)
+            assertEquals(0.2, minSpec.stepDuration)
+            assertEquals("$tmpDir/out", minSpec.outputDir)
+            assertEquals("720x1280", minSpec.screenSize)
+            assertEquals("320", minSpec.screenDensity)
+            assertNull(minSpec.flow)
+
+            // Invalid JSON steps_count and step_duration values fail with IllegalArgumentException & CompareCommand exits 1
+            for (badStepsCount in listOf("0", "-1", "-5", "0.5")) {
+                assertTrue(CompareFiles.write(specPath, """{"steps_count": $badStepsCount}"""))
+                assertFailsWith<IllegalArgumentException>("steps_count=$badStepsCount") {
+                    CompareSpec.load(specPath, null)
+                }
+                assertEquals(1, CompareCommand.run(listOf("render", "--config", specPath), null))
+            }
+            for (badDuration in listOf("0.19", "0.0", "-0.5")) {
+                assertTrue(CompareFiles.write(specPath, """{"step_duration": $badDuration}"""))
+                assertFailsWith<IllegalArgumentException>("step_duration=$badDuration") {
+                    CompareSpec.load(specPath, null)
+                }
+            }
+
+            // Direct constructor validation
+            assertFailsWith<IllegalArgumentException> {
+                CompareSpec(rawObj, tmpDir, null, null, 0, 1.0, null, null, null, false, null, null, null, "stills")
+            }
+            assertFailsWith<IllegalArgumentException> {
+                CompareSpec(rawObj, tmpDir, null, null, -1, 1.0, null, null, null, false, null, null, null, "stills")
+            }
+            for (badDuration in listOf(0.19, 0.0, -1.0, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
+                assertFailsWith<IllegalArgumentException>("duration=$badDuration") {
+                    CompareSpec(rawObj, tmpDir, null, null, 1, badDuration, null, null, null, false, null, null, null, "stills")
+                }
+            }
+        } finally {
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `ComposeFilter build validates bounds and wires single and multi-step overlay pads`() {
+        // Arrange & Act
+        val singleStep = ComposeFilter.build(stepCount = 1, stepDuration = 0.2)
+        val threeStep = ComposeFilter.build(stepCount = 3, stepDuration = 2.0)
+
+        // Assert: exact pad wiring for 1 step and 3 steps
+        assertTrue(singleStep.contains("[0:v]loop=loop=-1:size=1:start=0,trim=duration=0.2,fps=30[bg]"))
+        assertTrue(singleStep.endsWith("[tmp2][3:v]overlay=0:0:enable='between(t,0.0,0.2)'[outv]"))
+        assertFalse(singleStep.contains("[tmp_3]"))
+
+        assertTrue(threeStep.contains("[tmp2][3:v]overlay=0:0:enable='between(t,0.0,2.0)'[tmp_3]"))
+        assertTrue(threeStep.contains("[tmp_3][4:v]overlay=0:0:enable='between(t,2.0,4.0)'[tmp_4]"))
+        assertTrue(threeStep.endsWith("[tmp_4][5:v]overlay=0:0:enable='between(t,4.0,6.0)'[outv]"))
+
+        // Boundary rejections
+        assertFailsWith<IllegalArgumentException> { ComposeFilter.build(0, 1.0) }
+        assertFailsWith<IllegalArgumentException> { ComposeFilter.build(-1, 1.0) }
+        assertFailsWith<IllegalArgumentException> { ComposeFilter.build(1, 0.19) }
+        assertFailsWith<IllegalArgumentException> { ComposeFilter.build(1, Double.NaN) }
+        assertFailsWith<IllegalArgumentException> { ComposeFilter.build(1, Double.POSITIVE_INFINITY) }
+        assertFailsWith<IllegalArgumentException> { ComposeFilter.build(1, Double.NEGATIVE_INFINITY) }
+        assertFailsWith<IllegalArgumentException> { ComposeFilter.build(2, Double.MAX_VALUE) }
+    }
+
+    @Test
+    fun `FrameExtractor extractAll clamps boundary deltas for short durations and handles missing or failing ffmpeg`() {
+        // Arrange
+        val recordedCalls = mutableListOf<List<String>>()
+        var exitToReturn = 0
+        ToolLocator.ffmpegOverride = "/fake/ffmpeg"
+        ArgvProcess.executorOverride = object : ProcessExecutor {
+            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = exitToReturn
+            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                recordedCalls += argv
+                return exitToReturn to if (exitToReturn == 0) "" else "ffmpeg err"
+            }
+            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+            override fun await(handle: Int): Int = 0
+        }
+
+        // Act & Assert 1: 1 step @ 0.2s -> 1 midpoint at 0.1s, 0 boundary frames
+        FrameExtractor.extractAll("video.mp4", "/tmp/frames", stepCount = 1, stepDuration = 0.2)
+        assertEquals(1, recordedCalls.size)
+        assertEquals("0.1", recordedCalls[0][recordedCalls[0].indexOf("-ss") + 1])
+        assertEquals("/tmp/frames/frame_step_0_midpoint.png", recordedCalls[0].last())
+
+        // Act & Assert 2: 2 steps @ 0.4s -> delta = min(0.2, 0.1) = 0.1 -> midpoints 0.2, 0.6; pre=0.3, post=0.5
+        recordedCalls.clear()
+        FrameExtractor.extractAll("video.mp4", "/tmp/frames", stepCount = 2, stepDuration = 0.4)
+        assertEquals(4, recordedCalls.size)
+        val timestampsShort = recordedCalls.map { it[it.indexOf("-ss") + 1] }
+        assertEquals(listOf("0.2", "0.6", "0.3", "0.5"), timestampsShort)
+        assertEquals("/tmp/frames/boundary_step_1_pre.png", recordedCalls[2].last())
+        assertEquals("/tmp/frames/boundary_step_1_post.png", recordedCalls[3].last())
+
+        // Act & Assert 3: 2 steps @ 4.0s -> delta = 0.2 -> midpoints 2.0, 6.0; pre=3.8, post=4.2 + non-zero exit tolerated
+        recordedCalls.clear()
+        exitToReturn = 1
+        FrameExtractor.extractAll("video.mp4", "/tmp/frames", stepCount = 2, stepDuration = 4.0)
+        assertEquals(listOf("2.0", "6.0", "3.8", "4.2"), recordedCalls.map { it[it.indexOf("-ss") + 1] })
+
+        // Act & Assert 4: missing ffmpeg executes 0 process calls
+        recordedCalls.clear()
+        ToolLocator.ffmpegOverride = ""
+        FrameExtractor.extractAll("video.mp4", "/tmp/frames", stepCount = 1, stepDuration = 1.0)
+        assertEquals(0, recordedCalls.size)
+
+        // Act & Assert 5: invalid bounds reject before invoking ffmpeg
+        assertFailsWith<IllegalArgumentException> { FrameExtractor.extractAll("v.mp4", "/tmp", 0, 1.0) }
+        assertFailsWith<IllegalArgumentException> { FrameExtractor.extractAll("v.mp4", "/tmp", 1, 0.19) }
+        assertFailsWith<IllegalArgumentException> { FrameExtractor.extractAll("v.mp4", "/tmp", 1, Double.NaN) }
+        assertFailsWith<IllegalArgumentException> { FrameExtractor.extractAll("v.mp4", "/tmp", 1, Double.POSITIVE_INFINITY) }
+        assertFailsWith<IllegalArgumentException> { FrameExtractor.extractAll("v.mp4", "/tmp", 2, Double.MAX_VALUE) }
+    }
+
+    @Test
+    fun `StepDriver rewindToStart resets flow mode via STOP and ACTION load and skips duplicate step zero`() {
+        // Arrange
+        CliRuntime.sleeperOverride = {}
+        val rawObj = SafeJson.parseObjectOrNull("{}")!!
+        val spec = CompareSpec(
+            raw = rawObj,
+            outputDir = "/tmp/out",
+            packageName = "com.example.app",
+            activity = ".MainActivity",
+            stepsCount = 3,
+            stepDuration = 2.0,
+            stepCommands = null,
+            serial = "emu-1",
+            startBroadcast = null,
+            setupDevice = false,
+            screenSize = null,
+            screenDensity = null,
+            flow = FlowSpec("checkout", "/tmp/flows.json"),
+            captureMode = "stills"
+        )
+        val recordedCalls = mutableListOf<List<String>>()
+        var reportedStep = 0
+        var pushFail = false
+        var failStatus = false
+        val fakeExecutor = object : ProcessExecutor {
+            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
+                recordedCalls += argv
+                return if (pushFail && argv.contains("push")) 1 else 0
+            }
+
+            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                recordedCalls += argv
+                val cmd = argv.joinToString(" ")
+                return when {
+                    pushFail && argv.contains("push") -> 1 to "push error"
+                    cmd.contains("FLOW_DEBUGGER_STATUS:I") -> {
+                        if (failStatus) 0 to ""
+                        else 0 to "11-21 09:00:00.000 100 100 I FLOW_DEBUGGER_STATUS: {\"activePreset\":{\"currentStep\":$reportedStep}}"
+                    }
+                    else -> 0 to ""
+                }
+            }
+
+            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+            override fun await(handle: Int): Int = 0
+        }
+        val driver = StepDriver(spec, Adb("emu-1", fakeExecutor), "baseline", fakeExecutor)
+
+        // Act & Assert 1: prepare leaves device at prepared step 0, so immediate goTo(0) does NOT duplicate STOP/ACTION
+        driver.prepare()
+        val callsAfterPrepare = recordedCalls.size
+        driver.goTo(0)
+        assertEquals(callsAfterPrepare, recordedCalls.size)
+
+        // Act & Assert 2: goTo(1), goTo(2) advance via STEP_NEXT; goTo(0) afterwards rewinds via STOP + ACTION load
+        reportedStep = 1
+        driver.goTo(1)
+        assertTrue(recordedCalls.any { it.contains("com.jefferyforbes.flowdebugger.STEP_NEXT") })
+
+        recordedCalls.clear()
+        reportedStep = 0
+        driver.goTo(0)
+        val stopIdx = recordedCalls.indexOfFirst { it.contains("com.jefferyforbes.flowdebugger.STOP") }
+        val loadIdx = recordedCalls.indexOfFirst {
+            it.contains("com.jefferyforbes.flowdebugger.ACTION") && it.contains("checkout") && it.contains("load")
+        }
+        val statusIdx = recordedCalls.indexOfFirst { it.contains("com.jefferyforbes.flowdebugger.STATUS") }
+        assertTrue(stopIdx >= 0, "Expected STOP broadcast")
+        assertTrue(loadIdx > stopIdx, "Expected ACTION load after STOP")
+        assertTrue(statusIdx > loadIdx, "Expected STATUS poll after ACTION load")
+
+        // Act & Assert 3: explicit rewindToStart() resets even immediately after prepare()
+        recordedCalls.clear()
+        driver.prepare()
+        val preRewindCount = recordedCalls.size
+        driver.rewindToStart()
+        val rewindSlice = recordedCalls.drop(preRewindCount)
+        assertTrue(rewindSlice.any { it.contains("com.jefferyforbes.flowdebugger.STOP") })
+        assertTrue(rewindSlice.any { it.contains("com.jefferyforbes.flowdebugger.ACTION") })
+
+        // Act & Assert 4: negative step throws; failing push throws; waitForStep timeout warns gracefully
+        assertFailsWith<IllegalArgumentException> { driver.goTo(-1) }
+        pushFail = true
+        assertFailsWith<IllegalStateException> { driver.prepare() }
+        pushFail = false
+        failStatus = true
+        assertFalse(driver.waitForStep("com.example.app", 0, maxAttempts = 1))
+        driver.prepare()
+        driver.goTo(1)
+        driver.rewindToStart()
+    }
+
+    @Test
+    fun `StepDriver rewindToStart supports step_commands quoting activity fallback and failure handling`() {
+        // Arrange
+        CliRuntime.sleeperOverride = {}
+        val rawObj = SafeJson.parseObjectOrNull("{}")!!
+        val runCommands = mutableListOf<List<String>>()
+        var runExit = 0
+        val fakeExecutor = object : ProcessExecutor {
+            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
+                runCommands += argv
+                return runExit
+            }
+
+            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                runCommands += argv
+                return runExit to ""
+            }
+
+            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+            override fun await(handle: Int): Int = 0
+        }
+
+        // Act & Assert 1: step_commands mode preserves POSIX quotes and rewinds via stepCommands[0]
+        val cmdSpec = CompareSpec(
+            raw = rawObj,
+            outputDir = "/tmp/out",
+            packageName = "com.example.app",
+            activity = ".MainActivity",
+            stepsCount = 2,
+            stepDuration = 2.0,
+            stepCommands = listOf("""adb shell "am broadcast -a com.example.ACT --es msg 'hello world'" """, "echo step1"),
+            serial = "emu-1",
+            startBroadcast = null,
+            setupDevice = false,
+            screenSize = null,
+            screenDensity = null,
+            flow = null,
+            captureMode = "stills"
+        )
+        val cmdDriver = StepDriver(cmdSpec, Adb("emu-1", fakeExecutor), "baseline", fakeExecutor)
+        cmdDriver.prepare()
+        cmdDriver.goTo(0)
+        cmdDriver.goTo(1)
+        cmdDriver.rewindToStart()
+        assertEquals(
+            listOf("adb", "shell", "am broadcast -a com.example.ACT --es msg 'hello world'"),
+            runCommands[0]
+        )
+        assertEquals(listOf("echo", "step1"), runCommands[1])
+        assertEquals(
+            listOf("adb", "shell", "am broadcast -a com.example.ACT --es msg 'hello world'"),
+            runCommands[2]
+        )
+
+        // Failing step command throws IllegalStateException
+        runExit = 1
+        assertFailsWith<IllegalStateException> { cmdDriver.rewindToStart() }
+        runExit = 0
+
+        // Empty/blank step command throws IllegalStateException
+        val blankCmdSpec = cmdSpec.copy(stepCommands = listOf("\"\""))
+        val blankCmdDriver = StepDriver(blankCmdSpec, Adb("emu-1", fakeExecutor), "baseline", fakeExecutor)
+        assertFailsWith<IllegalStateException> { blankCmdDriver.rewindToStart() }
+
+        // Empty stepCommands list falls through safely to activity launch
+        runCommands.clear()
+        val emptyListSpec = cmdSpec.copy(stepCommands = emptyList())
+        val emptyListDriver = StepDriver(emptyListSpec, Adb("emu-1", fakeExecutor), "refreshed", fakeExecutor)
+        emptyListDriver.rewindToStart()
+        assertTrue(runCommands.single().contains("com.example.app/.MainActivity"))
+        assertTrue(runCommands.single().contains("0"))
+
+        // Act & Assert 2: activity-only mode launches activity for step > 0 and rewindToStart
+        runCommands.clear()
+        val activitySpec = cmdSpec.copy(stepCommands = null)
+        val activityDriver = StepDriver(activitySpec, Adb("emu-1", fakeExecutor), "refreshed", fakeExecutor)
+        activityDriver.goTo(1)
+        activityDriver.rewindToStart()
+        assertEquals(2, runCommands.size)
+        assertEquals("1", runCommands[0].last())
+        assertEquals("0", runCommands[1].last())
+        runExit = 1
+        assertFailsWith<IllegalStateException> { activityDriver.rewindToStart() }
+        runExit = 0
+
+        // Act & Assert 3: null mode (no flow, no stepCommands, no activity) is a safe no-op
+        runCommands.clear()
+        val noopSpec = cmdSpec.copy(packageName = null, activity = null, stepCommands = null)
+        val noopDriver = StepDriver(noopSpec, Adb("emu-1", fakeExecutor), "baseline", fakeExecutor)
+        noopDriver.prepare()
+        noopDriver.goTo(0)
+        noopDriver.goTo(1)
+        noopDriver.rewindToStart()
+        assertTrue(runCommands.isEmpty())
+    }
+
+    @Test
+    fun `StepDriver waitForStep parses multiline and split logcat status via SafeJson and tolerates malformed payloads`() {
+        // Arrange
+        CliRuntime.sleeperOverride = {}
+        val rawObj = SafeJson.parseObjectOrNull("{}")!!
+        val spec = CompareSpec(rawObj, "/tmp/out", "com.example.app", null, 2, 2.0, null, "emu-1", null, false, null, null, null, "stills")
+        var logcatResponse: Pair<Int, String> = 0 to ""
+        val fakeExecutor = object : ProcessExecutor {
+            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
+            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                return if (argv.contains("FLOW_DEBUGGER_STATUS:I")) logcatResponse else 0 to ""
+            }
+            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+            override fun await(handle: Int): Int = 0
+        }
+        val driver = StepDriver(spec, Adb("emu-1", fakeExecutor), "baseline", fakeExecutor)
+
+        // Act & Assert 1: pretty-printed multi-line status JSON preceded by older step 0 resolves step 2
+        logcatResponse = 0 to """
+            11-21 09:00:00.000 100 100 I FLOW_DEBUGGER_STATUS: {"activePreset":{"currentStep":0}}
+            11-21 09:00:01.000 100 100 I FLOW_DEBUGGER_STATUS: {
+              "activePreset": {
+                "currentStep": 2
+              }
+            }
+        """.trimIndent()
+        assertTrue(driver.waitForStep("com.example.app", 2, maxAttempts = 2))
+
+        // Act & Assert 2: non-zero exit, blank, malformed, or wrong-type JSON payloads return false without throwing
+        val badPayloads = listOf(
+            1 to "FLOW_DEBUGGER_STATUS: {\"activePreset\":{\"currentStep\":2}}",
+            0 to "",
+            0 to "FLOW_DEBUGGER_STATUS: {not-json",
+            0 to "FLOW_DEBUGGER_STATUS: {\"activePreset\":null}",
+            0 to "FLOW_DEBUGGER_STATUS: {\"activePreset\":[]}",
+            0 to "FLOW_DEBUGGER_STATUS: {\"activePreset\":{\"currentStep\":\"2\"}}",
+            0 to "FLOW_DEBUGGER_STATUS: {\"activePreset\":{\"currentStep\":null}}"
+        )
+        for (payload in badPayloads) {
+            logcatResponse = payload
+            assertFalse(driver.waitForStep("com.example.app", 2, maxAttempts = 1), "payload=$payload")
+        }
+    }
+
+    @Test
+    fun `JourneyRecorder run rewinds to step zero before screenrecord and resets setup on touch failure`() {
+        // Arrange
+        CliRuntime.sleeperOverride = {}
+        val tmpDir = PlatformFileSystem.createTempDir("fd_cli05_journey_")
+        val validPng = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4)
+        try {
+            ToolLocator.ffmpegOverride = "/fake/ffmpeg"
+            ToolLocator.ffprobeOverride = "/fake/ffprobe"
+            val events = mutableListOf<String>()
+            var currentStep = 0
+            var auditViolations = 0
+            var pullShouldSucceed = true
+
+            CliRuntime.processExecutorOverride = object : ProcessExecutor {
+                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
+                    events += argv.joinToString(" ")
+                    if (argv.contains("screencap") && stdoutFile != null) {
+                        writeBinaryBytes(stdoutFile, validPng)
+                    }
+                    if (argv.contains("pull")) {
+                        if (!pullShouldSucceed) return 1
+                        val localPath = argv.last()
+                        CompareFiles.write(localPath, "mp4-chunk")
+                    }
+                    return 0
+                }
+
+                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                    events += argv.joinToString(" ")
+                    val cmd = argv.joinToString(" ")
+                    return when {
+                        cmd.contains("STEP_NEXT") -> {
+                            currentStep++
+                            0 to ""
+                        }
+                        cmd.contains("ACTION") && cmd.contains("load") -> {
+                            currentStep = 0
+                            0 to ""
+                        }
+                        cmd.contains("FLOW_DEBUGGER_STATUS:I") ->
+                            0 to "11-21 09:00:00.000 100 100 I FLOW_DEBUGGER_STATUS: {\"activePreset\":{\"currentStep\":$currentStep}}"
+                        cmd.contains("cat files/layout_audit.json") ->
+                            0 to """{"activity":"HomeActivity","touch_target_violations_count":$auditViolations}"""
+                        cmd.contains("-show_entries stream=width,height") ->
+                            0 to "1080x1920"
+                        else -> 0 to ""
+                    }
+                }
+
+                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
+                    events += "SPAWN:" + argv.joinToString(" ")
+                    return 77
+                }
+
+                override fun await(handle: Int): Int {
+                    events += "AWAIT:$handle"
+                    return 0
+                }
+            }
+
+            val rawObj = SafeJson.parseObjectOrNull("{}")!!
+            val screenrecordSpec = CompareSpec(
+                raw = rawObj,
+                outputDir = "$tmpDir/out_sr",
+                packageName = "com.example.app",
+                activity = ".MainActivity",
+                stepsCount = 2,
+                stepDuration = 2.0,
+                stepCommands = null,
+                serial = "emu-1",
+                startBroadcast = "com.example.START_RECORD",
+                setupDevice = true,
+                screenSize = "1080x1920",
+                screenDensity = "420",
+                flow = FlowSpec("checkout", "$tmpDir/flows.json"),
+                captureMode = "screenrecord"
+            )
+
+            // Act 1: screenrecord mode with successful pull -> rewindToStart runs strictly before screenrecord + startBroadcast
+            JourneyRecorder.run(screenrecordSpec, listOf("baseline"), assertTouch = true, minTouchTargetDp = 48)
+
+            // Assert 1
+            val stopIdx = events.indexOfFirst { it.contains("com.jefferyforbes.flowdebugger.STOP") }
+            val actionLoadIdx = events.withIndex().indexOfFirst { (idx, it) ->
+                idx > stopIdx && it.contains("com.jefferyforbes.flowdebugger.ACTION") && it.contains("load")
+            }
+            val spawnIdx = events.indexOfFirst { it.startsWith("SPAWN:") && it.contains("screenrecord") }
+            val startBroadcastIdx = events.indexOfFirst { it.contains("com.example.START_RECORD") }
+            val awaitIdx = events.indexOfFirst { it == "AWAIT:77" }
+            val resetIdx = events.indexOfFirst { it.contains("wm size reset") }
+            assertTrue(events.first().contains("dumpsys power"))
+            assertTrue(stopIdx > 0, "Expected STOP rewind broadcast")
+            assertTrue(actionLoadIdx > stopIdx, "Expected ACTION load after STOP")
+            assertTrue(spawnIdx > actionLoadIdx, "Expected screenrecord strictly after rewindToStart")
+            assertTrue(startBroadcastIdx > spawnIdx, "Expected startBroadcast after screenrecord start")
+            assertTrue(awaitIdx > spawnIdx, "Expected adb.await(77)")
+            assertTrue(resetIdx > awaitIdx, "Expected DeviceSetup.reset in finally")
+            assertTrue(events.any { it.contains("/fake/ffmpeg") && it.contains("concat=n=1") })
+
+            // Act 2: screenrecord pull failure falls back to JourneyEncoder.encode(frames)
+            events.clear()
+            currentStep = 0
+            pullShouldSucceed = false
+            JourneyRecorder.run(
+                screenrecordSpec.copy(outputDir = "$tmpDir/out_fallback", setupDevice = false),
+                listOf("baseline")
+            )
+            assertTrue(events.any { it.contains("Failed to pull") || it.contains("-loop 1") })
+            assertTrue(events.any { it.contains("/fake/ffmpeg") && it.contains("-loop 1") })
+
+            // Act 3: stills mode (assertTouch = false) encodes stills via JourneyEncoder; assertTouch violation throws & resets
+            events.clear()
+            currentStep = 0
+            auditViolations = 0
+            val stillsSpec = screenrecordSpec.copy(outputDir = "$tmpDir/out_touch", captureMode = "stills", setupDevice = true)
+            JourneyRecorder.run(stillsSpec, listOf("baseline"), assertTouch = false, minTouchTargetDp = 48)
+            assertTrue(events.any { it.contains("/fake/ffmpeg") && it.contains("-loop 1") })
+
+            events.clear()
+            currentStep = 0
+            auditViolations = 2
+            assertFailsWith<IllegalStateException> {
+                JourneyRecorder.run(stillsSpec, listOf("baseline"), assertTouch = true, minTouchTargetDp = 48)
+            }
+            assertTrue(events.any { it.contains("wm size reset") })
+
+            // Act 4: ScreenRecorder multi-chunk (>170s) and JourneyEncoder empty guards
+            events.clear()
+            pullShouldSucceed = true
+            val longSpec = screenrecordSpec.copy(outputDir = "$tmpDir/out_chunks", stepsCount = 40, stepDuration = 5.0)
+            val chunks = ScreenRecorder.record(Adb("emu-1"), longSpec, "baseline") {}
+            assertEquals(2, chunks.size)
+            JourneyEncoder.encode(emptyList(), 2.0, "$tmpDir/empty.mp4")
+            JourneyEncoder.concatVideos(emptyList(), "$tmpDir/empty_concat.mp4")
+        } finally {
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `StableCapture capture verifies PNG magic bytes promotes atomically and rejects zero-byte or corrupt captures`() {
+        // Arrange
+        CliRuntime.sleeperOverride = {}
+        val tmpDir = PlatformFileSystem.createTempDir("fd_cli11_capture_")
+        val pngMagic = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        val pngA = pngMagic + byteArrayOf(1, 2, 3)
+        val pngB = pngMagic + byteArrayOf(4, 5, 6)
+        var responses: List<Pair<Int, ByteArray?>> = emptyList()
+        var callIdx = 0
+        val fakeExecutor = object : ProcessExecutor {
+            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
+                val (code, bytes) = responses[callIdx.coerceAtMost(responses.lastIndex)]
+                callIdx++
+                if (stdoutFile != null && bytes != null) {
+                    writeBinaryBytes(stdoutFile, bytes)
+                }
+                return code
+            }
+            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> = 0 to ""
+            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+            override fun await(handle: Int): Int = 0
+        }
+        val adb = Adb("emu-1", fakeExecutor)
+
+        try {
+            // Act & Assert 1: blank output path & non-positive maxAttempts reject immediately
+            assertFalse(StableCapture.capture(adb, "   ", maxAttempts = 2))
+            assertFalse(StableCapture.capture(adb, "$tmpDir/noop.png", maxAttempts = 0))
+            assertEquals(0, callIdx)
+
+            // Act & Assert 2: 0-byte screencap exit 0 returns false and creates neither outPng nor .tmp
+            val zeroOut = "$tmpDir/zero.png"
+            callIdx = 0
+            responses = listOf(0 to ByteArray(0), 0 to ByteArray(0))
+            assertFalse(StableCapture.capture(adb, zeroOut, maxAttempts = 2))
+            assertFalse(CompareFiles.fileExists(zeroOut))
+            assertFalse(CompareFiles.fileExists("$zeroOut.tmp"))
+
+            // Act & Assert 3: pre-existing outPng stays intact on repeated non-PNG, corrupted magic byte, truncated PNG, and non-zero exit
+            val preservedOut = "$tmpDir/preserved.png"
+            writeBinaryBytes(preservedOut, pngA)
+            val badMagicByte = pngMagic.copyOf().apply { this[7] = 0 }
+            callIdx = 0
+            responses = listOf(
+                0 to "error: offline".encodeToByteArray(),
+                0 to "error: offline".encodeToByteArray(),
+                0 to badMagicByte,
+                0 to pngMagic.copyOfRange(0, 7),
+                1 to pngB
+            )
+            assertFalse(StableCapture.capture(adb, preservedOut, maxAttempts = 5))
+            assertEquals(pngA.toList(), CliRuntime.readFileBytes(preservedOut)?.toList())
+            assertFalse(CompareFiles.fileExists("$preservedOut.tmp"))
+            assertTrue(StableCapture.isValidPng(pngMagic))
+
+            // Act & Assert 4: failed middle attempt resets prev so non-consecutive identical PNGs do not early-return
+            val resetOut = "$tmpDir/reset_prev.png"
+            callIdx = 0
+            responses = listOf(
+                0 to pngA,
+                0 to ByteArray(0),
+                0 to pngA,
+                0 to pngB
+            )
+            assertTrue(StableCapture.capture(adb, resetOut, maxAttempts = 4))
+            assertEquals(4, callIdx)
+            assertEquals(pngB.toList(), CliRuntime.readFileBytes(resetOut)?.toList())
+            assertFalse(CompareFiles.fileExists("$resetOut.tmp"))
+
+            // Act & Assert 5: final attempt failure returns false even after earlier valid frame
+            val finalFailOut = "$tmpDir/final_fail.png"
+            callIdx = 0
+            responses = listOf(0 to pngA, 1 to pngA)
+            assertFalse(StableCapture.capture(adb, finalFailOut, maxAttempts = 2))
+            assertFalse(CompareFiles.fileExists(finalFailOut))
+            assertFalse(CompareFiles.fileExists("$finalFailOut.tmp"))
+
+            // Act & Assert 6: two consecutive identical valid PNGs promote atomically on early match
+            val stableOut = "$tmpDir/stable.png"
+            callIdx = 0
+            responses = listOf(0 to pngA, 0 to pngB, 0 to pngB, 0 to pngA)
+            assertTrue(StableCapture.capture(adb, stableOut, maxAttempts = 4))
+            assertEquals(3, callIdx)
+            assertEquals(pngB.toList(), CliRuntime.readFileBytes(stableOut)?.toList())
+            assertFalse(CompareFiles.fileExists("$stableOut.tmp"))
+
+            // Act & Assert 7: renameFile failure (target is existing directory) returns false and cleans .tmp
+            val dirAsTarget = "$tmpDir/occupied_dir"
+            CompareFiles.mkdirs(dirAsTarget)
+            callIdx = 0
+            responses = listOf(0 to pngA, 0 to pngA)
+            assertFalse(StableCapture.capture(adb, dirAsTarget, maxAttempts = 2))
+            assertFalse(CompareFiles.fileExists("$dirAsTarget.tmp"))
+        } finally {
+            PlatformFileSystem.deleteRecursively(tmpDir)
         }
     }
 }

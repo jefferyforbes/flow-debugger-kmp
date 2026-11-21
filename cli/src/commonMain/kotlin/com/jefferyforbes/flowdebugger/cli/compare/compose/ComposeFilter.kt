@@ -9,7 +9,12 @@ object ComposeFilter {
     private const val PHONE_Y = 152
 
     fun build(stepCount: Int, stepDuration: Double): String {
+        require(stepCount >= 1) { "stepCount must be >= 1 (was $stepCount)" }
+        require(stepDuration.isFinite() && stepDuration >= 0.2) {
+            "stepDuration must be finite and >= 0.2 (was $stepDuration)"
+        }
         val total = stepCount * stepDuration
+        require(total.isFinite()) { "total duration must be finite (was $total)" }
         val parts = mutableListOf(
             "[0:v]loop=loop=-1:size=1:start=0,trim=duration=$total,fps=30[bg]",
             "[1:v]scale=$PHONE_W:$PHONE_H,fps=30,trim=duration=$total,setpts=PTS-STARTPTS[vbase]",

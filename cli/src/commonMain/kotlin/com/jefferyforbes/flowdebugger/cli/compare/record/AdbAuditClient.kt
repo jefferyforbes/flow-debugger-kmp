@@ -213,87 +213,14 @@ internal class AdbAuditClient(
     private fun pullStatusJsonOnce(): String? {
         val logcat = adb.run(listOf("logcat", "-d", "-s", "FLOW_DEBUGGER_STATUS:I"))
         if (logcat.exitCode != 0 || logcat.stdout.isBlank()) return null
-        val lines = collectTaggedLines(logcat.stdout, "FLOW_DEBUGGER_STATUS")
-        return extractLastValidJsonObject(lines, requireAuditRoot = false)
+        return parseStatusJsonFromLogcat(logcat.stdout)
     }
 
-    private fun collectTaggedLines(logcatOutput: String, tag: String): List<String> {
-        val lines = mutableListOf<String>()
-        val marker = "$tag:"
-        var inTaggedBlock = false
-        for (rawLine in logcatOutput.lines()) {
-            if (rawLine.startsWith("---------")) {
-                inTaggedBlock = false
-                continue
-            }
-            val markerIdx = rawLine.indexOf(marker)
-            if (markerIdx >= 0) {
-                val after = rawLine.substring(markerIdx + marker.length)
-                lines.add(if (after.startsWith(" ")) after.substring(1) else after)
-                inTaggedBlock = true
-            } else if (inTaggedBlock && LOGCAT_HEADER_REGEX.matches(rawLine)) {
-                inTaggedBlock = false
-            } else if (inTaggedBlock && rawLine.isNotBlank()) {
-                lines.add(rawLine)
-            }
-        }
-        return lines
-    }
-
-    internal fun extractLastValidJsonObject(lines: List<String>, requireAuditRoot: Boolean): String? {
-        if (lines.isEmpty()) return null
-        val joinedWithNewlines = joinLogcatLines(lines)
-        findLastValidCandidate(joinedWithNewlines, requireAuditRoot)?.let { return it }
-        if (lines.size > 1) {
-            val joinedCompact = lines.joinToString("") { stripOptionalLogcatHeader(it) }
-            findLastValidCandidate(joinedCompact, requireAuditRoot)?.let { return it }
-        }
-        return null
-    }
-
-    private fun findLastValidCandidate(text: String, requireAuditRoot: Boolean): String? {
-        for (candidate in CliPlatformUtils.extractBalancedJsonObjectsRecoveringPrefix(text).asReversed()) {
-            if (parseValidJsonObject(candidate, requireAuditRoot) != null) return candidate
-        }
-        return null
-    }
-
-    private fun stripOptionalLogcatHeader(line: String): String {
-        val headerMatch = LOGCAT_HEADER_REGEX.find(line) ?: return line
-        val colonIdx = line.indexOf(':', startIndex = headerMatch.range.first)
-        if (colonIdx < 0) return line
-        val after = line.substring(colonIdx + 1)
-        return if (after.startsWith(" ")) after.substring(1) else after
-    }
-
-    private fun joinLogcatLines(lines: List<String>): String {
-        val sb = StringBuilder()
-        var prevLen = -1
-        for (rawPart in lines) {
-            val part = stripOptionalLogcatHeader(rawPart)
-            if (prevLen in 0 until LOGCAT_CHUNK_LEN) {
-                sb.append('\n')
-            }
-            sb.append(part)
-            prevLen = part.length
-        }
-        return sb.toString()
-    }
+    internal fun extractLastValidJsonObject(lines: List<String>, requireAuditRoot: Boolean): String? =
+        Companion.extractLastValidJsonObject(lines, requireAuditRoot)
 
     internal fun extractFirstBalancedJsonObject(text: String): String? =
         CliPlatformUtils.extractBalancedJsonObjects(text).firstOrNull()
-
-    private fun parseValidJsonObject(candidate: String, requireAuditRoot: Boolean): JsonObject? {
-        val trimmed = candidate.trim()
-        if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
-        val obj = SafeJson.parseObjectOrNull(trimmed) ?: return null
-        if (requireAuditRoot && !isAuditRootObject(obj)) return null
-        return obj
-    }
-
-    private fun isAuditRootObject(obj: JsonObject): Boolean =
-        "activity" in obj || "touch_target_violations_count" in obj ||
-            "interactive_elements" in obj || "views" in obj
 
     private fun parseFontScale(result: AdbResult): Float =
         if (result.exitCode != 0 || result.stdout.isBlank()) DEFAULT_FONT_SCALE
@@ -373,8 +300,89 @@ internal class AdbAuditClient(
         return adb.run(listOf("shell", "input", "text", payload)).exitCode == 0
     }
 
-    private companion object {
-        const val ACTION_PREFIX = "com.jefferyforbes.flowdebugger."
+    companion object {
+        internal fun parseStatusJsonFromLogcat(logcatOutput: String): String? {
+            if (logcatOutput.isBlank()) return null
+            val lines = collectTaggedLines(logcatOutput, "FLOW_DEBUGGER_STATUS")
+            return extractLastValidJsonObject(lines, requireAuditRoot = false)
+        }
+
+        private fun collectTaggedLines(logcatOutput: String, tag: String): List<String> {
+            val lines = mutableListOf<String>()
+            val marker = "$tag:"
+            var inTaggedBlock = false
+            for (rawLine in logcatOutput.lines()) {
+                if (rawLine.startsWith("---------")) {
+                    inTaggedBlock = false
+                    continue
+                }
+                val markerIdx = rawLine.indexOf(marker)
+                if (markerIdx >= 0) {
+                    val after = rawLine.substring(markerIdx + marker.length)
+                    lines.add(if (after.startsWith(" ")) after.substring(1) else after)
+                    inTaggedBlock = true
+                } else if (inTaggedBlock && LOGCAT_HEADER_REGEX.matches(rawLine)) {
+                    inTaggedBlock = false
+                } else if (inTaggedBlock && rawLine.isNotBlank()) {
+                    lines.add(rawLine)
+                }
+            }
+            return lines
+        }
+
+        internal fun extractLastValidJsonObject(lines: List<String>, requireAuditRoot: Boolean): String? {
+            if (lines.isEmpty()) return null
+            val joinedWithNewlines = joinLogcatLines(lines)
+            findLastValidCandidate(joinedWithNewlines, requireAuditRoot)?.let { return it }
+            if (lines.size > 1) {
+                val joinedCompact = lines.joinToString("") { stripOptionalLogcatHeader(it) }
+                findLastValidCandidate(joinedCompact, requireAuditRoot)?.let { return it }
+            }
+            return null
+        }
+
+        private fun findLastValidCandidate(text: String, requireAuditRoot: Boolean): String? {
+            for (candidate in CliPlatformUtils.extractBalancedJsonObjectsRecoveringPrefix(text).asReversed()) {
+                if (parseValidJsonObject(candidate, requireAuditRoot) != null) return candidate
+            }
+            return null
+        }
+
+        private fun stripOptionalLogcatHeader(line: String): String {
+            val headerMatch = LOGCAT_HEADER_REGEX.find(line) ?: return line
+            val colonIdx = line.indexOf(':', startIndex = headerMatch.range.first)
+            if (colonIdx < 0) return line
+            val after = line.substring(colonIdx + 1)
+            return if (after.startsWith(" ")) after.substring(1) else after
+        }
+
+        private fun joinLogcatLines(lines: List<String>): String {
+            val sb = StringBuilder()
+            var prevLen = -1
+            for (rawPart in lines) {
+                val part = stripOptionalLogcatHeader(rawPart)
+                if (prevLen in 0 until LOGCAT_CHUNK_LEN) {
+                    sb.append('\n')
+                }
+                sb.append(part)
+                prevLen = part.length
+            }
+            return sb.toString()
+        }
+
+        private fun parseValidJsonObject(candidate: String, requireAuditRoot: Boolean): JsonObject? {
+            val trimmed = candidate.trim()
+            if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
+            val obj = SafeJson.parseObjectOrNull(trimmed) ?: return null
+            if (requireAuditRoot && !isAuditRootObject(obj)) return null
+            return obj
+        }
+
+        private fun isAuditRootObject(obj: JsonObject): Boolean =
+            "activity" in obj || "touch_target_violations_count" in obj ||
+                "interactive_elements" in obj || "views" in obj
+
+        private const val ACTION_PREFIX = "com.jefferyforbes.flowdebugger."
         const val AUDIT_LAYOUT_ACTION = "${ACTION_PREFIX}AUDIT_LAYOUT"
         const val STATUS_ACTION = "${ACTION_PREFIX}STATUS"
         const val COMPOSITE_ACTION = "${ACTION_PREFIX}ACTION"

@@ -26,7 +26,7 @@ internal object ScreenRecorder {
             adb.run("shell", "rm", "-f", remote)
             val pid = adb.spawn("shell", "screenrecord", "--time-limit", chunk.toString(), "--bit-rate", "8000000", remote)
             if (!started) { CliRuntime.sleepMs(2000); onStart(); started = true }
-            CliRuntime.awaitProcess(pid)
+            adb.await(pid)
             val local = "$outDir/${mode}_raw_$n.mp4"
             val pullOk = adb.run("pull", remote, local) == 0 && CompareFiles.fileExists(local)
             adb.run("shell", "rm", "-f", remote)

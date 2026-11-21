@@ -6,13 +6,23 @@ import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
 /** Extracts midpoint and transition-boundary diagnostic frames from the composite video. */
 object FrameExtractor {
     fun extractAll(mp4: String, dir: String, stepCount: Int, stepDuration: Double) {
+        require(stepCount >= 1) { "stepCount must be >= 1 (was $stepCount)" }
+        require(stepDuration.isFinite() && stepDuration >= 0.2) {
+            "stepDuration must be finite and >= 0.2 (was $stepDuration)"
+        }
+        val totalDuration = stepCount * stepDuration
+        require(totalDuration.isFinite()) { "total duration must be finite (was $totalDuration)" }
+        val delta = minOf(0.2, stepDuration * 0.25)
         for (step in 0 until stepCount) {
-            extract(mp4, (step + 0.5) * stepDuration, "$dir/frame_step_${step}_midpoint.png")
+            val t = ((step + 0.5) * stepDuration).coerceIn(0.0, totalDuration)
+            extract(mp4, t, "$dir/frame_step_${step}_midpoint.png")
         }
         for (step in 1 until stepCount) {
             val boundary = step * stepDuration
-            extract(mp4, boundary - 0.2, "$dir/boundary_step_${step}_pre.png")
-            extract(mp4, boundary + 0.2, "$dir/boundary_step_${step}_post.png")
+            val pre = (boundary - delta).coerceIn(0.0, totalDuration)
+            val post = (boundary + delta).coerceIn(0.0, totalDuration)
+            extract(mp4, pre, "$dir/boundary_step_${step}_pre.png")
+            extract(mp4, post, "$dir/boundary_step_${step}_post.png")
         }
     }
 
