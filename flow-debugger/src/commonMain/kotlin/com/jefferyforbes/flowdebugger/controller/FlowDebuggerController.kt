@@ -41,6 +41,7 @@ object FlowDebuggerController {
 
     internal val mutex = Mutex()
     private val manifestLock = PlatformLock()
+    private val keepScreenOnDispatchLock = PlatformLock()
     private var manifestEpoch = ManifestEpoch()
 
     private data class ApplyManifestEffects(val detachedJob: Job?, val stateBroadcastStep: FlowStep?, val engagedChange: Boolean?)
@@ -49,7 +50,6 @@ object FlowDebuggerController {
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
-        prettyPrint = true
     }
 
     private val _lastError = MutableStateFlow<String?>(null)
@@ -188,25 +188,32 @@ object FlowDebuggerController {
             }
         }
 
+    private fun onEngagedChanged() {
+        keepScreenOnDispatchLock.withLock {
+            val latestEngaged = manifestLock.withLock { _isEngaged.value }
+            PlatformDispatcher.setKeepScreenOn(latestEngaged)
+        }
+    }
+
     fun open() {
         manifestLock.withLock {
             _isOpen.value = true
             updateEngagedStateLocked()
-        }?.let { PlatformDispatcher.setKeepScreenOn(_isEngaged.value) }
+        }?.let { onEngagedChanged() }
     }
 
     fun close() {
         manifestLock.withLock {
             _isOpen.value = false
             updateEngagedStateLocked()
-        }?.let { PlatformDispatcher.setKeepScreenOn(_isEngaged.value) }
+        }?.let { onEngagedChanged() }
     }
 
     fun toggle() {
         manifestLock.withLock {
             _isOpen.value = !_isOpen.value
             updateEngagedStateLocked()
-        }?.let { PlatformDispatcher.setKeepScreenOn(_isEngaged.value) }
+        }?.let { onEngagedChanged() }
     }
 
     fun setOnStepDispatchedListener(listener: ((FlowStep) -> Unit)?) {
@@ -282,7 +289,7 @@ object FlowDebuggerController {
             jobToCancel
         }
         detachedJob?.cancel()
-        PlatformDispatcher.setKeepScreenOn(false)
+        onEngagedChanged()
     }
 
     private fun mergeScenarioMetadataLocked(
@@ -422,12 +429,22 @@ object FlowDebuggerController {
         return resultJson
     }
 
-    internal fun parseAndValidateManifest(manifestJson: String, validateAppId: Boolean = true): FlowManifest? {
+    private fun parseAndValidateManifestInternal(
+        manifestJson: String,
+        validateAppId: Boolean,
+        requireExplicitAppId: Boolean
+    ): FlowManifest? {
         return try {
             val manifest = json.decodeFromString<FlowManifest>(manifestJson)
             val expected = manifestLock.withLock { _targetAppId.value }
-            if (validateAppId && !expected.isNullOrBlank() && manifest.appId.isNotBlank() && manifest.appId != expected) {
-                return null
+            if (validateAppId) {
+                if (requireExplicitAppId) {
+                    if (expected.isNullOrBlank() || manifest.appId.isBlank() || manifest.appId != expected) {
+                        return null
+                    }
+                } else if (!expected.isNullOrBlank() && manifest.appId.isNotBlank() && manifest.appId != expected) {
+                    return null
+                }
             }
             if (manifest.flows.isNotEmpty()) manifest else null
         } catch (_: SerializationException) {
@@ -436,6 +453,9 @@ object FlowDebuggerController {
             null
         }
     }
+
+    internal fun parseAndValidateManifest(manifestJson: String, validateAppId: Boolean = true): FlowManifest? =
+        parseAndValidateManifestInternal(manifestJson, validateAppId, requireExplicitAppId = false)
 
     private fun applyManifestLocked(
         manifest: FlowManifest,
@@ -457,7 +477,7 @@ object FlowDebuggerController {
     private fun runApplyEffects(effects: ApplyManifestEffects) {
         effects.detachedJob?.cancel()
         effects.stateBroadcastStep?.let { dispatchStateUpdateBroadcast(it) }
-        effects.engagedChange?.let { PlatformDispatcher.setKeepScreenOn(_isEngaged.value) }
+        effects.engagedChange?.let { onEngagedChanged() }
     }
 
     internal fun applyManifest(manifest: FlowManifest) {
@@ -479,9 +499,19 @@ object FlowDebuggerController {
         return true
     }
 
+    internal fun loadExternalManifestJson(manifestJson: String, requireExplicitAppId: Boolean): Boolean {
+        val manifest = parseAndValidateManifestInternal(
+            manifestJson = manifestJson,
+            validateAppId = true,
+            requireExplicitAppId = requireExplicitAppId
+        ) ?: return false
+        applyManifest(manifest)
+        return true
+    }
+
     private fun runPlaybackStepEffects(effects: PlaybackStepEffects) {
         effects.detachedJob?.cancel()
-        effects.engagedChange?.let { PlatformDispatcher.setKeepScreenOn(_isEngaged.value) }
+        effects.engagedChange?.let { onEngagedChanged() }
         effects.stepToDispatch?.let { executeStep(it) }
     }
 
@@ -514,7 +544,7 @@ object FlowDebuggerController {
             Triple(detachedJob, updateEngagedStateLocked(), newJob)
         } ?: return
         launchData.first?.cancel()
-        launchData.second?.let { PlatformDispatcher.setKeepScreenOn(_isEngaged.value) }
+        launchData.second?.let { onEngagedChanged() }
         if (!launchData.third.start()) {
             manifestLock.withLock { if (playbackJob === launchData.third) playbackJob = null }
         }
@@ -670,7 +700,7 @@ object FlowDebuggerController {
                 Triple(false, null as FlowStep?, updateEngagedStateLocked())
             }
         } ?: return false
-        outcome.third?.let { PlatformDispatcher.setKeepScreenOn(_isEngaged.value) }
+        outcome.third?.let { onEngagedChanged() }
         outcome.second?.let { executeStep(it) }
         return outcome.first
     }

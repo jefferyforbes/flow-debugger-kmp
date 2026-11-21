@@ -2,6 +2,7 @@ package com.jefferyforbes.flowdebugger
 
 import android.app.Activity
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.content.res.Configuration
 import android.content.res.Resources
 import android.graphics.drawable.Drawable
@@ -23,6 +24,7 @@ import android.view.WindowManager
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
@@ -34,6 +36,7 @@ import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.findViewTreeSavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.jefferyforbes.flowdebugger.FlowDebugger
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.inspector.LayoutBoundsOverlayView
@@ -41,19 +44,25 @@ import com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView
 import com.jefferyforbes.flowdebugger.model.FlowDefinition
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.StepType
+import com.jefferyforbes.flowdebugger.receiver.FlowDebuggerBroadcastReceiver
 import com.jefferyforbes.flowdebugger.ui.lifecycle.FlowDebuggerLifecycleCallbacks
 import com.jefferyforbes.flowdebugger.ui.lifecycle.WindowCallbackWrapper
 import com.jefferyforbes.flowdebugger.ui.window.ActivityWindowKeepScreenOnHelper
+import io.mockk.Runs
 import io.mockk.clearMocks
 import io.mockk.every
+import io.mockk.just
 import io.mockk.mockk
+import io.mockk.mockkConstructor
 import io.mockk.mockkStatic
 import io.mockk.slot
 import io.mockk.spyk
 import io.mockk.unmockkAll
 import io.mockk.unmockkStatic
 import io.mockk.verify
+import java.io.File
 import java.lang.ref.WeakReference
+import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
@@ -2461,5 +2470,392 @@ class FlowDebuggerLifecycleCallbacksTest {
         assertThat(extraWrapper.isDetached).isTrue()
         assertThat(sessionWrapper.isDetached).isTrue()
         assertThat(currentCallback).isSameAs(outerThirdParty)
+    }
+
+    @Test
+    fun `companion state accessors and resetCompanionStateForTesting restore default metadata`() {
+        FlowDebuggerLifecycleCallbacks.lastResumedActivityClass = "TestScreen"
+        FlowDebuggerLifecycleCallbacks.sdkIntOverride = 33
+        FlowDebuggerLifecycleCallbacks.lastRejectedModifiedMs = 4242L
+
+        assertThat(FlowDebuggerLifecycleCallbacks.lastResumedActivityClass).isEqualTo("TestScreen")
+        assertThat(FlowDebuggerLifecycleCallbacks.sdkIntOverride).isEqualTo(33)
+        assertThat(FlowDebuggerLifecycleCallbacks.lastRejectedModifiedMs).isEqualTo(4242L)
+
+        FlowDebuggerLifecycleCallbacks.resetCompanionStateForTesting()
+
+        assertThat(FlowDebuggerLifecycleCallbacks.lastResumedActivityClass).isNull()
+        assertThat(FlowDebuggerLifecycleCallbacks.sdkIntOverride).isNull()
+        assertThat(FlowDebuggerLifecycleCallbacks.lastRejectedModifiedMs).isEqualTo(-1L)
+    }
+
+    @Test
+    fun `overlay creation configures properties and visibility, reuses existing overlays, and updates visibility safely`() {
+        mockkConstructor(TouchTargetOverlayView::class, LayoutBoundsOverlayView::class)
+        every { anyConstructed<TouchTargetOverlayView>().tag } returns null
+        every { anyConstructed<TouchTargetOverlayView>().tag = any() } just Runs
+        every { anyConstructed<TouchTargetOverlayView>().elevation = any() } just Runs
+        every { anyConstructed<TouchTargetOverlayView>().translationZ = any() } just Runs
+        every { anyConstructed<TouchTargetOverlayView>().minTouchTargetDp = any() } just Runs
+        every { anyConstructed<TouchTargetOverlayView>().layoutParams = any() } just Runs
+        every { anyConstructed<TouchTargetOverlayView>().visibility = any() } just Runs
+        every { anyConstructed<TouchTargetOverlayView>().invalidate() } just Runs
+
+        every { anyConstructed<LayoutBoundsOverlayView>().tag } returns null
+        every { anyConstructed<LayoutBoundsOverlayView>().tag = any() } just Runs
+        every { anyConstructed<LayoutBoundsOverlayView>().elevation = any() } just Runs
+        every { anyConstructed<LayoutBoundsOverlayView>().translationZ = any() } just Runs
+        every { anyConstructed<LayoutBoundsOverlayView>().layoutParams = any() } just Runs
+        every { anyConstructed<LayoutBoundsOverlayView>().visibility = any() } just Runs
+        every { anyConstructed<LayoutBoundsOverlayView>().invalidate() } just Runs
+
+        FlowDebuggerController.setMinTouchTargetDp(36)
+        FlowDebuggerController.setTouchTargetOverlayEnabled(false)
+        FlowDebuggerController.setLayoutBoundsEnabled(false)
+
+        val decorA = FakeDecorView.createSpy().apply { attachedToWindow = true }
+        val activityA = createDecorActivity<TestActivityA>(decorA)
+        val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
+
+        callbacks.onActivityResumed(activityA)
+        verify(exactly = 1) {
+            anyConstructed<TouchTargetOverlayView>().tag = "TAG_TOUCH_TARGET_OVERLAY"
+            anyConstructed<TouchTargetOverlayView>().elevation = 999f
+            anyConstructed<TouchTargetOverlayView>().translationZ = 999f
+            anyConstructed<TouchTargetOverlayView>().minTouchTargetDp = 36
+            anyConstructed<TouchTargetOverlayView>().layoutParams = any()
+            anyConstructed<TouchTargetOverlayView>().visibility = View.GONE
+
+            anyConstructed<LayoutBoundsOverlayView>().tag = "TAG_LAYOUT_BOUNDS_OVERLAY"
+            anyConstructed<LayoutBoundsOverlayView>().elevation = 999f
+            anyConstructed<LayoutBoundsOverlayView>().translationZ = 999f
+            anyConstructed<LayoutBoundsOverlayView>().layoutParams = any()
+            anyConstructed<LayoutBoundsOverlayView>().visibility = View.GONE
+        }
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        // Toggle visibility on and off while observer job is active
+        FlowDebuggerController.setTouchTargetOverlayEnabled(true)
+        FlowDebuggerController.setLayoutBoundsEnabled(true)
+        testDispatcher.scheduler.advanceUntilIdle()
+        verify(atLeast = 1) {
+            anyConstructed<TouchTargetOverlayView>().visibility = View.VISIBLE
+            anyConstructed<TouchTargetOverlayView>().invalidate()
+            anyConstructed<LayoutBoundsOverlayView>().visibility = View.VISIBLE
+            anyConstructed<LayoutBoundsOverlayView>().invalidate()
+        }
+
+        // Re-resuming same activity cancels previous observer job and reuses existing overlays
+        callbacks.onActivityResumed(activityA)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertThat(decorA.addedViews.count { it is TouchTargetOverlayView }).isEqualTo(1)
+        assertThat(decorA.addedViews.count { it is LayoutBoundsOverlayView }).isEqualTo(1)
+        FlowDebuggerController.setMinTouchTargetDp(42)
+        testDispatcher.scheduler.advanceUntilIdle()
+        verify(exactly = 1) {
+            anyConstructed<TouchTargetOverlayView>().minTouchTargetDp = 42
+        }
+
+        // New activity while overlays are enabled starts with View.VISIBLE immediately before observer ticks
+        val decorB = FakeDecorView.createSpy().apply { attachedToWindow = true }
+        val activityB = createDecorActivity<TestActivityB>(decorB)
+        callbacks.onActivityResumed(activityB)
+        verify(exactly = 3) {
+            anyConstructed<TouchTargetOverlayView>().visibility = View.VISIBLE
+            anyConstructed<LayoutBoundsOverlayView>().visibility = View.VISIBLE
+        }
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertThat(decorB.addedViews.count { it is TouchTargetOverlayView }).isEqualTo(1)
+        assertThat(decorB.addedViews.count { it is LayoutBoundsOverlayView }).isEqualTo(1)
+    }
+
+    @Test
+    fun `onActivityCreated, onActivityPaused, onActivityStopped, and onActivityDestroyed manage session cleanup once`() {
+        FlowDebuggerLifecycleCallbacks.sdkIntOverride = Build.VERSION_CODES.TIRAMISU
+        val decorView = FakeDecorView.createSpy().apply { attachedToWindow = false }
+        val activity = createDecorActivity<TestActivityA>(decorView)
+        val backDispatcher = mockk<OnBackInvokedDispatcher>(relaxed = true)
+        every { activity.onBackInvokedDispatcher } returns backDispatcher
+
+        val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
+        callbacks.onActivityCreated(activity, null)
+
+        FlowDebuggerController.open()
+        callbacks.onActivityResumed(activity)
+        testDispatcher.scheduler.advanceUntilIdle()
+        verify(exactly = 1) {
+            backDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, any())
+        }
+        assertThat(decorView.activeAttachListeners).hasSize(1)
+
+        // When window becomes attached on re-resume, clearPendingAttachListener detaches listener once
+        decorView.attachedToWindow = true
+        callbacks.onActivityResumed(activity)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertThat(decorView.activeAttachListeners).isEmpty()
+        verify(exactly = 1) { decorView.removeOnAttachStateChangeListener(any()) }
+
+        // Pause unregisters back callback once and does not re-detach already-cleared attach listener
+        callbacks.onActivityPaused(activity)
+        verify(exactly = 2) { backDispatcher.unregisterOnBackInvokedCallback(any()) }
+        verify(exactly = 1) { decorView.removeOnAttachStateChangeListener(any()) }
+
+        // Second pause must not double-unregister
+        callbacks.onActivityPaused(activity)
+        verify(exactly = 2) { backDispatcher.unregisterOnBackInvokedCallback(any()) }
+
+        // Resume again, open, stop, and destroy -> cleanup runs once and marks session destroyed
+        callbacks.onActivityResumed(activity)
+        testDispatcher.scheduler.advanceUntilIdle()
+        verify(exactly = 3) {
+            backDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, any())
+        }
+        callbacks.onActivityStopped(activity)
+        callbacks.onActivityDestroyed(activity)
+        verify(exactly = 3) { backDispatcher.unregisterOnBackInvokedCallback(any()) }
+
+        // Post-destroy pause/stop/destroy are no-ops
+        callbacks.onActivityPaused(activity)
+        callbacks.onActivityStopped(activity)
+        callbacks.onActivityDestroyed(activity)
+        verify(exactly = 3) { backDispatcher.unregisterOnBackInvokedCallback(any()) }
+
+        // cancelScopeForTesting runs session cleanups and cancels active coroutine jobs
+        val decorC = FakeDecorView.createSpy().apply { attachedToWindow = false }
+        val activityC = createDecorActivity<TestActivityB>(decorC)
+        every { activityC.onBackInvokedDispatcher } returns backDispatcher
+        callbacks.onActivityResumed(activityC)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertThat(decorC.activeAttachListeners).hasSize(1)
+        val touchOverlayC = decorC.addedViews.filterIsInstance<TouchTargetOverlayView>().single()
+        assertThat(touchOverlayC.minTouchTargetDp).isEqualTo(48)
+        callbacks.cancelScopeForTesting()
+        assertThat(decorC.activeAttachListeners).isEmpty()
+        verify(exactly = 4) { backDispatcher.unregisterOnBackInvokedCallback(any()) }
+        FlowDebuggerController.setMinTouchTargetDp(52)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertThat(touchOverlayC.minTouchTargetDp).isEqualTo(48)
+    }
+
+    @Test
+    fun `default ComposeView creation configures elevation, tags, strategy, and handles attach listener and back errors`() {
+        mockkConstructor(ComposeView::class)
+        every { anyConstructed<ComposeView>().tag } returns null
+        every { anyConstructed<ComposeView>().tag = any() } just Runs
+        every { anyConstructed<ComposeView>().setTag(any(), any()) } just Runs
+        every { anyConstructed<ComposeView>().elevation = any() } just Runs
+        every { anyConstructed<ComposeView>().translationZ = any() } just Runs
+        every { anyConstructed<ComposeView>().layoutParams = any() } just Runs
+        every { anyConstructed<ComposeView>().setViewCompositionStrategy(any()) } just Runs
+        every { anyConstructed<ComposeView>().setContent(any()) } just Runs
+
+        val decorA = FakeDecorView.createSpy().apply { attachedToWindow = true }
+        val activityA = createDecorActivity<TestActivityA>(decorA)
+        val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
+
+        callbacks.onActivityResumed(activityA)
+        verify(exactly = 1) {
+            anyConstructed<ComposeView>().tag = "TAG_FLOW_DEBUGGER_COMPOSE_OVERLAY"
+            anyConstructed<ComposeView>().elevation = 1000f
+            anyConstructed<ComposeView>().translationZ = 1000f
+            anyConstructed<ComposeView>().layoutParams = any()
+            anyConstructed<ComposeView>().setViewCompositionStrategy(
+                ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool
+            )
+            anyConstructed<ComposeView>().setContent(any())
+        }
+
+        // addOnAttachStateChangeListener throwing clears pendingAttachListener so retry succeeds
+        val decorB = FakeDecorView.createSpy().apply {
+            attachedToWindow = false
+            addAttachListenerThrows = RuntimeException("attach failed")
+        }
+        val activityB = createDecorActivity<TestActivityB>(decorB)
+        callbacks.onActivityResumed(activityB)
+        assertThat(decorB.activeAttachListeners).isEmpty()
+
+        decorB.addAttachListenerThrows = null
+        callbacks.onActivityResumed(activityB)
+        assertThat(decorB.activeAttachListeners).hasSize(1)
+
+        // Api33BackCallbackHelper swallows non-fatal RuntimeExceptions on register and unregister
+        FlowDebuggerLifecycleCallbacks.sdkIntOverride = Build.VERSION_CODES.TIRAMISU
+        val failRegDispatcher = mockk<OnBackInvokedDispatcher>(relaxed = true)
+        every { failRegDispatcher.registerOnBackInvokedCallback(any(), any()) } throws RuntimeException("reg fail")
+        every { activityA.onBackInvokedDispatcher } returns failRegDispatcher
+        callbacks.onActivityResumed(activityA)
+        FlowDebuggerController.open()
+        testDispatcher.scheduler.advanceUntilIdle()
+        FlowDebuggerController.close()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        val failUnregDispatcher = mockk<OnBackInvokedDispatcher>(relaxed = true)
+        every { failUnregDispatcher.unregisterOnBackInvokedCallback(any()) } throws RuntimeException("unreg fail")
+        every { activityA.onBackInvokedDispatcher } returns failUnregDispatcher
+        callbacks.onActivityResumed(activityA)
+        FlowDebuggerController.open()
+        testDispatcher.scheduler.advanceUntilIdle()
+        FlowDebuggerController.close()
+        testDispatcher.scheduler.advanceUntilIdle()
+        verify(exactly = 1) { failUnregDispatcher.unregisterOnBackInvokedCallback(any()) }
+    }
+
+    @Test
+    fun `device manifest auto-reload enforces release flags, auth token, app_id, canonical bounds, and size limits`() {
+        val tempRoot = Files.createTempDirectory("fd_lifecycle_reload").toFile()
+        val allowedDir = File(tempRoot, "allowed").apply { mkdirs() }
+        val outsideDir = File(tempRoot, "outside").apply { mkdirs() }
+        val callbacks = FlowDebuggerLifecycleCallbacks().also {
+            it.ioDispatcher = testDispatcher
+            currentCallbacks = it
+        }
+
+        fun createResumableActivity(pkgName: String?, flagsValue: Int?): Activity {
+            val decor = FakeDecorView.createSpy().apply { attachedToWindow = true }
+            return createDecorActivity<TestActivityA>(decor).apply {
+                every { packageName } returns pkgName
+                every { applicationInfo } returns flagsValue?.let { v -> ApplicationInfo().apply { flags = v } }
+            }
+        }
+
+        try {
+            val noIdJson = """{"flows":[{"id":"no_id_flow","name":"NoId","steps":[]}]}"""
+            val matchingJson = """{"app_id":"com.example.lc","flows":[{"id":"matched_flow","name":"Matched","steps":[]}]}"""
+            val wrongIdJson = """{"app_id":"com.other.app","flows":[{"id":"wrong_flow","name":"Wrong","steps":[]}]}"""
+
+            FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory = allowedDir
+            val sharedDefault = File(allowedDir, "flows.json")
+            FlowDebuggerBroadcastReceiver.defaultHotReloadPath = sharedDefault.absolutePath
+
+            // 1. Non-debuggable release with !isEnabledInRelease or !allowExternalBroadcastsInRelease is blocked
+            sharedDefault.writeText(matchingJson)
+            sharedDefault.setLastModified(10_000L)
+            FlowDebuggerController.setTargetAppId("com.example.lc")
+            FlowDebugger.isEnabledInRelease = false
+            FlowDebugger.allowExternalBroadcastsInRelease = false
+            FlowDebugger.broadcastAuthToken = null
+            callbacks.onActivityResumed(createResumableActivity("com.example.lc", 0))
+            testDispatcher.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("default_empty")
+
+            FlowDebugger.isEnabledInRelease = true
+            FlowDebugger.allowExternalBroadcastsInRelease = false
+            callbacks.onActivityResumed(createResumableActivity("com.example.lc", 0))
+            testDispatcher.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("default_empty")
+
+            // Missing applicationInfo defaults to non-debuggable and stays blocked
+            callbacks.onActivityResumed(createResumableActivity("com.example.lc", null))
+            testDispatcher.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("default_empty")
+
+            // 2. Any non-null broadcastAuthToken (non-blank or blank) blocks auto-reload in release & debuggable
+            FlowDebugger.allowExternalBroadcastsInRelease = true
+            for (token in listOf("secret-token", "   ", "")) {
+                FlowDebugger.broadcastAuthToken = token
+                callbacks.onActivityResumed(createResumableActivity("com.example.lc", 0))
+                testDispatcher.scheduler.advanceUntilIdle()
+                assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("default_empty")
+
+                callbacks.onActivityResumed(createResumableActivity("com.example.lc", ApplicationInfo.FLAG_DEBUGGABLE))
+                testDispatcher.scheduler.advanceUntilIdle()
+                assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("default_empty")
+            }
+
+            // 3. Shared default flows.json without app_id is rejected even in debuggable; matching app_id is accepted
+            FlowDebugger.broadcastAuthToken = null
+            sharedDefault.writeText(noIdJson)
+            sharedDefault.setLastModified(20_000L)
+            callbacks.onActivityResumed(createResumableActivity("com.example.lc", ApplicationInfo.FLAG_DEBUGGABLE))
+            testDispatcher.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("default_empty")
+            assertThat(FlowDebuggerLifecycleCallbacks.lastRejectedModifiedMs).isEqualTo(20_000L)
+
+            sharedDefault.writeText(matchingJson)
+            sharedDefault.setLastModified(30_000L)
+            callbacks.onActivityResumed(createResumableActivity("com.example.lc", 0))
+            testDispatcher.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("matched_flow")
+
+            // 4. Package-specific file in release mode requires explicit matching app_id; in debuggable allows omitted app_id
+            FlowDebuggerController.resetForTesting()
+            FlowDebuggerLifecycleCallbacks.resetCompanionStateForTesting()
+            FlowDebuggerController.setTargetAppId("com.example.lc")
+            sharedDefault.delete()
+            val pkgFile = File(allowedDir, "flows_com.example.lc.json")
+            pkgFile.writeText(noIdJson)
+            pkgFile.setLastModified(40_000L)
+            callbacks.onActivityResumed(createResumableActivity("com.example.lc", 0))
+            testDispatcher.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("default_empty")
+            assertThat(FlowDebuggerLifecycleCallbacks.lastRejectedModifiedMs).isEqualTo(40_000L)
+
+            // Same timestamp is not re-attempted; newer timestamp in debuggable succeeds without app_id
+            pkgFile.setLastModified(50_000L)
+            callbacks.onActivityResumed(createResumableActivity("com.example.lc", ApplicationInfo.FLAG_DEBUGGABLE))
+            testDispatcher.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("no_id_flow")
+
+            // Package-specific file in release with matching app_id succeeds, wrong app_id rejected
+            FlowDebuggerController.resetForTesting()
+            FlowDebuggerLifecycleCallbacks.resetCompanionStateForTesting()
+            FlowDebuggerController.setTargetAppId("com.example.lc")
+            pkgFile.writeText(wrongIdJson)
+            pkgFile.setLastModified(60_000L)
+            callbacks.onActivityResumed(createResumableActivity("com.example.lc", 0))
+            testDispatcher.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("default_empty")
+
+            pkgFile.writeText(matchingJson)
+            pkgFile.setLastModified(70_000L)
+            callbacks.onActivityResumed(createResumableActivity("com.example.lc", 0))
+            testDispatcher.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("matched_flow")
+
+            // 5. Size boundary: 1_048_577 bytes rejected, 1_048_576 bytes accepted
+            FlowDebuggerController.resetForTesting()
+            FlowDebuggerLifecycleCallbacks.resetCompanionStateForTesting()
+            FlowDebuggerController.setTargetAppId("com.example.lc")
+            pkgFile.writeBytes(ByteArray(1_048_577) { ' '.code.toByte() })
+            pkgFile.setLastModified(80_000L)
+            callbacks.onActivityResumed(createResumableActivity("com.example.lc", ApplicationInfo.FLAG_DEBUGGABLE))
+            testDispatcher.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("default_empty")
+
+            val exactMaxPayload = """{"app_id":"com.example.lc","flows":[{"id":"exact_max_lc","name":"Max","steps":[]}]}"""
+                .padEnd(1_048_576, ' ')
+            pkgFile.writeText(exactMaxPayload)
+            pkgFile.setLastModified(90_000L)
+            callbacks.onActivityResumed(createResumableActivity("com.example.lc", ApplicationInfo.FLAG_DEBUGGABLE))
+            testDispatcher.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("exact_max_lc")
+
+            // 6. Symlink outside allowedHotReloadDirectory is blocked; symlink to shared flows.json enforces app_id
+            FlowDebuggerController.resetForTesting()
+            FlowDebuggerLifecycleCallbacks.resetCompanionStateForTesting()
+            FlowDebuggerController.setTargetAppId("com.example.lc")
+            pkgFile.delete()
+            val outsideFile = File(outsideDir, "evil.json").apply {
+                writeText("""{"app_id":"com.example.lc","flows":[{"id":"escaped_symlink","name":"Evil","steps":[]}]}""")
+                setLastModified(100_000L)
+            }
+            Files.createSymbolicLink(pkgFile.toPath(), outsideFile.toPath())
+            callbacks.onActivityResumed(createResumableActivity("com.example.lc", ApplicationInfo.FLAG_DEBUGGABLE))
+            testDispatcher.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("default_empty")
+
+            pkgFile.delete()
+            sharedDefault.writeText(noIdJson)
+            sharedDefault.setLastModified(110_000L)
+            Files.createSymbolicLink(pkgFile.toPath(), sharedDefault.toPath())
+            callbacks.onActivityResumed(createResumableActivity("com.example.lc", ApplicationInfo.FLAG_DEBUGGABLE))
+            testDispatcher.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("default_empty")
+        } finally {
+            FlowDebugger.resetForTesting()
+            FlowDebuggerBroadcastReceiver.resetForTesting()
+            FlowDebuggerLifecycleCallbacks.resetCompanionStateForTesting()
+            tempRoot.deleteRecursively()
+        }
     }
 }

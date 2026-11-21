@@ -5,18 +5,25 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.os.Looper
+import android.os.Process
+import android.util.Log
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.model.FlowDefinition
 import com.jefferyforbes.flowdebugger.model.FlowStep
+import com.jefferyforbes.flowdebugger.model.PlaybackState
 import com.jefferyforbes.flowdebugger.model.StepType
 import com.jefferyforbes.flowdebugger.receiver.FlowDebuggerBroadcastReceiver
+import com.jefferyforbes.flowdebugger.receiver.toWireName
 import com.jefferyforbes.flowdebugger.ui.lifecycle.FlowDebuggerLifecycleCallbacks
+import kotlinx.serialization.json.Json
 import io.mockk.Ordering
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkConstructor
 import io.mockk.mockkObject
+import io.mockk.mockkStatic
 import io.mockk.slot
 import io.mockk.spyk
 import io.mockk.unmockkAll
@@ -35,7 +42,9 @@ import org.assertj.core.api.Assertions.assertThat
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.PrintStream
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -903,18 +912,25 @@ class FlowDebuggerBroadcastReceiverTest {
     }
 
     @Test
-    fun `AndroidManifest registers STATE_TOGGLE, SCENARIO, DISPATCH_STEP and excludes APPLY_STATE`() {
+    fun `AndroidManifest removes static receiver and SUPPORTED_ACTIONS exposes all 21 actions without APPLY_STATE`() {
         val manifestFile = listOf(
             File("src/androidMain/AndroidManifest.xml"),
             File("flow-debugger/src/androidMain/AndroidManifest.xml")
         ).first { it.isFile }
         val manifestXml = manifestFile.readText()
 
-        assertThat(manifestXml).contains("com.jefferyforbes.flowdebugger.STATE_TOGGLE")
-        assertThat(manifestXml).contains("com.jefferyforbes.flowdebugger.SCENARIO")
-        assertThat(manifestXml).contains("com.jefferyforbes.flowdebugger.DISPATCH_STEP")
-        assertThat(manifestXml).contains("com.jefferyforbes.flowdebugger.CLEAR_TOGGLES")
-        assertThat(manifestXml).doesNotContain("com.jefferyforbes.flowdebugger.APPLY_STATE")
+        assertThat(manifestXml).doesNotContain("<receiver")
+        assertThat(manifestXml).doesNotContain("android:exported")
+        assertThat(manifestXml).doesNotContain("FlowDebuggerBroadcastReceiver")
+        assertThat(FlowDebuggerBroadcastReceiver.SUPPORTED_ACTIONS).hasSize(21)
+        assertThat(FlowDebuggerBroadcastReceiver.SUPPORTED_ACTIONS).contains(
+            "com.jefferyforbes.flowdebugger.STATE_TOGGLE",
+            "com.jefferyforbes.flowdebugger.SCENARIO",
+            "com.jefferyforbes.flowdebugger.DISPATCH_STEP",
+            "com.jefferyforbes.flowdebugger.CLEAR_TOGGLES"
+        )
+        assertThat(FlowDebuggerBroadcastReceiver.SUPPORTED_ACTIONS)
+            .doesNotContain("com.jefferyforbes.flowdebugger.APPLY_STATE")
     }
 
     @Test
@@ -1583,4 +1599,768 @@ class FlowDebuggerBroadcastReceiverTest {
                 tempDir.deleteRecursively()
             }
         }
+
+    @Test
+    fun `buildStatusJson emits all PlaybackState wire names and STATUS broadcast logs payload`() {
+        unmockkAll()
+        FlowDebuggerController.resetForTesting()
+        FlowDebugger.isInitialized = true
+        val preset = FlowDefinition(id = "st_id", name = "St", steps = listOf(
+            FlowStep("S0", StepType.ROUTE, "r0", delaySec = 2),
+            FlowStep("S1", StepType.ROUTE, "r1", delaySec = 2)
+        ))
+        FlowDebuggerController.loadPreset(preset, autoExecuteFirstStep = false)
+        FlowDebuggerController.setDelaySeconds(4)
+        FlowDebuggerController.updateActiveScreen("Home")
+        FlowDebuggerController.updateScenarioState("sc", mapOf("vip" to true), mapOf("env" to "qa"))
+
+        val observed = mutableListOf<String>()
+        FlowDebuggerController.play()
+        observed += FlowDebuggerBroadcastReceiver.buildStatusJson()
+        FlowDebuggerController.open()
+        FlowDebuggerController.setTouchTargetOverlayEnabled(true)
+        FlowDebuggerController.setLayoutBoundsEnabled(true)
+        FlowDebuggerController.stepNext()
+        FlowDebuggerController.close()
+        observed += FlowDebuggerBroadcastReceiver.buildStatusJson()
+        FlowDebuggerController.stepNext()
+        FlowDebuggerController.stepNext()
+        observed += FlowDebuggerBroadcastReceiver.buildStatusJson()
+        FlowDebuggerController.stop()
+        observed += FlowDebuggerBroadcastReceiver.buildStatusJson()
+
+        val decoded = observed.map { Json.decodeFromString(FlowDebuggerBroadcastReceiver.Companion.StatusPayload.serializer(), it) }
+        assertThat(decoded.map { it.playbackState }).containsExactly("PLAYING", "PAUSED", "COMPLETED", "IDLE")
+        assertThat(PlaybackState.entries.map { it.toWireName() }).containsExactly("IDLE", "PLAYING", "PAUSED", "COMPLETED")
+        with(decoded.first()) {
+            assertThat(isOpen).isFalse()
+            assertThat(delaySeconds).isEqualTo(4)
+            assertThat(activeScreen).isEqualTo("Home")
+            assertThat(touchBoundsOverlay).isFalse()
+            assertThat(layoutBoundsOverlay).isFalse()
+            assertThat(lastAuditViolations).isEqualTo(-1)
+            assertThat(lastError).isNull()
+            assertThat(isKeepScreenOn).isTrue()
+            assertThat(activeScenario).isEqualTo("sc")
+            assertThat(activeStateToggles).containsEntry("vip", true)
+            assertThat(activeStateExtras).containsEntry("env", "qa")
+            assertThat(minTouchTargetDp).isEqualTo(48)
+            assertThat(activePreset.id).isEqualTo("st_id")
+            assertThat(activePreset.name).isEqualTo("St")
+            assertThat(activePreset.currentStep).isEqualTo(0)
+            assertThat(activePreset.totalSteps).isEqualTo(2)
+        }
+        with(decoded[1]) {
+            assertThat(isKeepScreenOn).isFalse()
+            assertThat(touchBoundsOverlay).isTrue()
+            assertThat(layoutBoundsOverlay).isTrue()
+            assertThat(activePreset.currentStep).isEqualTo(1)
+        }
+        FlowDebuggerController.open()
+        val openJson = FlowDebuggerBroadcastReceiver.buildStatusJson()
+        assertThat(Json.decodeFromString(FlowDebuggerBroadcastReceiver.Companion.StatusPayload.serializer(), openJson).isOpen).isTrue()
+        FlowDebuggerController.resetForTesting()
+        val defaultJson = FlowDebuggerBroadcastReceiver.buildStatusJson()
+        assertThat(defaultJson).contains("\"isKeepScreenOn\":false")
+        assertThat(defaultJson).contains("\"activeStateToggles\":{}")
+        assertThat(defaultJson).contains("\"minTouchTargetDp\":48")
+        mockkStatic(Log::class)
+        every { Log.i(any(), any()) } returns 0
+        val ctx = mockk<Context>().apply { every { applicationInfo } returns ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE } }
+        val statusIntent = mockk<Intent>().apply { every { action } returns "com.jefferyforbes.flowdebugger.STATUS" }
+        receiver.onReceive(ctx, statusIntent)
+        verify(exactly = 1) { Log.i("FLOW_DEBUGGER_STATUS", match { it.contains("\"default_empty\"") }) }
+
+        every { Log.i(any(), any()) } throws RuntimeException("no android log")
+        val baos = ByteArrayOutputStream()
+        val prevOut = System.out
+        System.setOut(PrintStream(baos))
+        try {
+            receiver.onReceive(ctx, statusIntent)
+        } finally {
+            System.setOut(prevOut)
+        }
+        assertThat(baos.toString()).contains("\"default_empty\"")
+    }
+
+    @Test
+    fun `FD-07 enforces API 34 sentFromUid, release flags, auth token, and external manifest app_id`() {
+        unmockkAll()
+        FlowDebuggerController.resetForTesting()
+        FlowDebuggerBroadcastReceiver.resetForTesting()
+        FlowDebugger.isInitialized = true
+        FlowDebuggerController.setTargetAppId("com.example.sec")
+
+        fun ctx(debuggable: Boolean, nullInfo: Boolean = false): Context = mockk<Context>(relaxed = true).apply {
+            every { applicationInfo } returns if (nullInfo) null else ApplicationInfo().apply { flags = if (debuggable) ApplicationInfo.FLAG_DEBUGGABLE else 0 }
+            every { packageName } returns "com.example.sec"
+        }
+        fun toggleIntent(token: String? = null) = mockk<Intent>(relaxed = true).apply {
+            every { action } returns "com.jefferyforbes.flowdebugger.TOGGLE"
+            every { getStringExtra("auth_token") } returns token
+        }
+
+        receiver.onReceive(ctx(true, nullInfo = true), toggleIntent())
+        assertThat(FlowDebuggerController.isOpen.value).isFalse()
+
+        FlowDebuggerBroadcastReceiver.sdkIntOverride = 34
+        FlowDebuggerBroadcastReceiver.sentFromUidProvider = { Process.myUid() }
+        FlowDebuggerBroadcastReceiver.defaultHotReloadPath = "/tmp/custom.json"
+        FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory = File("/tmp")
+        FlowDebuggerBroadcastReceiver.resetForTesting()
+        assertThat(FlowDebuggerBroadcastReceiver.sdkIntOverride).isNull()
+        assertThat(FlowDebuggerBroadcastReceiver.sentFromUidProvider).isNull()
+        assertThat(FlowDebuggerBroadcastReceiver.defaultHotReloadPath).isEqualTo(FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH)
+        assertThat(FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory).isEqualTo(File("/data/local/tmp"))
+
+        FlowDebuggerBroadcastReceiver.sdkIntOverride = 34
+        FlowDebuggerBroadcastReceiver.sentFromUidProvider = { Process.myUid() }
+        FlowDebuggerController.close()
+        receiver.onReceive(ctx(true), toggleIntent())
+        assertThat(FlowDebuggerController.isOpen.value).isTrue()
+
+        FlowDebuggerBroadcastReceiver.myUidProvider = { 1000 }
+        for ((uid, expectedOpen) in listOf(-1 to false, 10123 to false, Process.SHELL_UID to true, Process.ROOT_UID to true, 1000 to true)) {
+            FlowDebuggerController.close()
+            FlowDebuggerBroadcastReceiver.sentFromUidProvider = { uid }
+            receiver.onReceive(ctx(true), toggleIntent())
+            assertThat(FlowDebuggerController.isOpen.value).isEqualTo(expectedOpen)
+        }
+
+        FlowDebugger.isEnabledInRelease = true
+        FlowDebugger.allowExternalBroadcastsInRelease = false
+        FlowDebuggerBroadcastReceiver.sentFromUidProvider = { Process.SHELL_UID }
+        FlowDebuggerController.close()
+        receiver.onReceive(ctx(false), toggleIntent())
+        assertThat(FlowDebuggerController.isOpen.value).isFalse()
+
+        FlowDebuggerBroadcastReceiver.sentFromUidProvider = { 1000 }
+        FlowDebugger.broadcastAuthToken = "sec-123"
+        for (tok in listOf(null, "short", "sec-999")) {
+            receiver.onReceive(ctx(false), toggleIntent(tok))
+            assertThat(FlowDebuggerController.isOpen.value).isFalse()
+        }
+        FlowDebugger.allowExternalBroadcastsInRelease = true
+        FlowDebuggerBroadcastReceiver.sentFromUidProvider = { Process.SHELL_UID }
+        receiver.onReceive(ctx(false), toggleIntent("sec-123"))
+        assertThat(FlowDebuggerController.isOpen.value).isTrue()
+
+        FlowDebuggerBroadcastReceiver.resetForTesting()
+        FlowDebugger.broadcastAuthToken = null
+        val noIdJson = """{"flows":[{"id":"no_id","name":"NoId","steps":[]}]}"""
+        val matchJson = """{"app_id":"com.example.sec","flows":[{"id":"ext_ok","name":"ExtOk","steps":[]}]}"""
+        val relCtx = ctx(false)
+        receiver.onReceive(relCtx, mockk<Intent>(relaxed = true).apply {
+            every { action } returns "com.jefferyforbes.flowdebugger.ACTION"
+            every { getStringExtra("manifest") } returns noIdJson
+            every { getStringExtra("action") } returns "load"
+        })
+        assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("default_empty")
+
+        val tempDir = Files.createTempDirectory("fd_sec_reload").toFile()
+        try {
+            FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory = tempDir
+            val sharedDefault = File(tempDir, "flows.json").apply { writeText(noIdJson) }
+            val pkgFile = File(tempDir, "flows_com.example.sec.json").apply { writeText(matchJson) }
+            val oversized = File(tempDir, "big.json").apply { writeBytes(ByteArray(1_048_577) { ' '.code.toByte() }) }
+            val exactMax = File(tempDir, "exact_max.json").apply {
+                val base = """{"app_id":"com.example.sec","flows":[{"id":"max_ok","name":"MaxOk","steps":[]}]}"""
+                writeText(base.padEnd(1_048_576, ' '))
+            }
+            FlowDebuggerBroadcastReceiver.defaultHotReloadPath = sharedDefault.absolutePath
+            val disp = StandardTestDispatcher()
+            val secReceiver = FlowDebuggerBroadcastReceiver(disp, disp)
+
+            secReceiver.onReceive(ctx(true), mockk<Intent>(relaxed = true).apply {
+                every { action } returns "com.jefferyforbes.flowdebugger.HOT_RELOAD"
+                every { getStringExtra("file") } returns exactMax.absolutePath
+            })
+            disp.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("max_ok")
+
+            FlowDebuggerController.resetForTesting()
+            FlowDebuggerController.setTargetAppId("com.example.sec")
+            secReceiver.onReceive(ctx(true), mockk<Intent>(relaxed = true).apply {
+                every { action } returns "com.jefferyforbes.flowdebugger.HOT_RELOAD"
+                every { getStringExtra("file") } returns oversized.absolutePath
+            })
+            disp.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("default_empty")
+
+            secReceiver.onReceive(ctx(true), mockk<Intent>(relaxed = true).apply {
+                every { action } returns "com.jefferyforbes.flowdebugger.HOT_RELOAD"
+                every { getStringExtra("file") } returns sharedDefault.absolutePath
+            })
+            disp.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("default_empty")
+
+            sharedDefault.delete()
+            secReceiver.onReceive(ctx(true), mockk<Intent>(relaxed = true).apply {
+                every { action } returns "com.jefferyforbes.flowdebugger.HOT_RELOAD"
+                every { getStringExtra("file") } returns null
+            })
+            disp.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("ext_ok")
+            assertThat(pkgFile.exists()).isTrue()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `FD-08 target_platform resolves thresholds and preserves custom minTouchTargetDp across actions`() {
+        unmockkAll()
+        FlowDebuggerController.resetForTesting()
+        FlowDebugger.isInitialized = true
+        val ctx = mockk<Context>().apply { every { applicationInfo } returns ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE } }
+        fun intent(action: String, extras: Map<String, Any?> = emptyMap()) = mockk<Intent>(relaxed = true).apply {
+            every { this@apply.action } returns action
+            every { getStringExtra(any()) } answers { extras[firstArg()] as? String }
+            every { getIntExtra(any(), any()) } answers { (extras[firstArg()] as? Int) ?: secondArg() }
+            every { getBooleanExtra(any(), any()) } answers { (extras[firstArg()] as? Boolean) ?: secondArg() }
+            every { hasExtra(any()) } answers { extras.containsKey(firstArg()) }
+        }
+
+        FlowDebuggerController.setMinTouchTargetDp(44)
+        for ((i, expectTouchOn, expectAuditErr) in listOf(
+            Triple(intent("com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_ON"), true, false),
+            Triple(intent("com.jefferyforbes.flowdebugger.AUDIT_LAYOUT"), false, true),
+            Triple(intent("com.jefferyforbes.flowdebugger.ACTION", mapOf("action" to "toggle", "touch_bounds" to true)), true, false),
+            Triple(intent("com.jefferyforbes.flowdebugger.ACTION", mapOf("action" to "touch_bounds_on")), true, false),
+            Triple(intent("com.jefferyforbes.flowdebugger.ACTION", mapOf("action" to "audit_layout")), false, true)
+        )) {
+            FlowDebuggerController.setTouchTargetOverlayEnabled(false)
+            FlowDebuggerController.clearError()
+            receiver.onReceive(ctx, i)
+            assertThat(FlowDebuggerController.minTouchTargetDp.value).isEqualTo(44)
+            if (expectTouchOn) assertThat(FlowDebuggerController.isTouchTargetOverlayEnabled.value).isTrue()
+            if (expectAuditErr) assertThat(FlowDebuggerController.lastError.value).contains("No active activity")
+        }
+
+        receiver.onReceive(ctx, intent("com.jefferyforbes.flowdebugger.ACTION", mapOf("action" to "toggle", "target_platform" to "desktop")))
+        assertThat(FlowDebuggerController.minTouchTargetDp.value).isEqualTo(24)
+
+        val matrix = listOf("  iOS  " to 44, "desktop" to 24, "macos" to 24, "web" to 24, "android" to 48, "other" to null)
+        for ((plat, expected) in matrix) {
+            assertThat(receiver.resolveMinTouchTargetOrNull(intent("A", mapOf("target_platform" to plat)))).isEqualTo(expected)
+        }
+        assertThat(receiver.resolveMinTouchTargetOrNull(intent("A", mapOf("min_touch_target" to 0, "target_dp" to 36)))).isEqualTo(36)
+        assertThat(receiver.resolveMinTouchTargetOrNull(intent("A", mapOf("target_dp" to 0)))).isNull()
+    }
+
+    @Test
+    fun `command maps and parser validation cover remaining action and boundary branches`() {
+        unmockkAll()
+        FlowDebuggerController.resetForTesting()
+        FlowDebugger.isInitialized = true
+        FlowDebuggerController.loadPreset(
+            FlowDefinition("p", "P", steps = listOf(FlowStep("S0", StepType.ROUTE, "r0"), FlowStep("S1", StepType.ROUTE, "r1"))),
+            autoExecuteFirstStep = false
+        )
+        val ctx = mockk<Context>().apply { every { applicationInfo } returns ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE } }
+        fun send(action: String, extras: Map<String, Any?> = emptyMap()) {
+            val i = mockk<Intent>(relaxed = true).apply {
+                every { this@apply.action } returns action
+                every { getStringExtra(any()) } answers { extras[firstArg()] as? String }
+                every { getIntExtra(any(), any()) } answers { (extras[firstArg()] as? Int) ?: secondArg() }
+                every { getBooleanExtra(any(), any()) } answers { (extras[firstArg()] as? Boolean) ?: secondArg() }
+                every { hasExtra(any()) } answers { extras.containsKey(firstArg()) }
+            }
+            receiver.onReceive(ctx, i)
+        }
+
+        for (cmd in listOf("TOGGLE_TOUCH_BOUNDS", "TOGGLE_LAYOUT_BOUNDS", "STEP_NEXT", "STEP_PREV")) {
+            send("com.jefferyforbes.flowdebugger.$cmd")
+        }
+        send("com.jefferyforbes.flowdebugger.SET_DELAY", mapOf("delay" to 0))
+        assertThat(FlowDebuggerController.delaySeconds.value).isEqualTo(3)
+        send("com.jefferyforbes.flowdebugger.SET_DELAY", mapOf("delay" to 5))
+        assertThat(FlowDebuggerController.delaySeconds.value).isEqualTo(5)
+
+        for (sub in listOf("open_drawer", "close_drawer", "touch_bounds_off", "toggle_touch_bounds", "layout_bounds_on", "layout_bounds_off", "toggle_layout_bounds", "unknown_cmd")) {
+            send("com.jefferyforbes.flowdebugger.ACTION", mapOf("action" to sub))
+        }
+        val openBeforeSub = FlowDebuggerController.isOpen.value
+        for (sub in listOf("state_toggle", "state-toggle", "scenario")) {
+            send("com.jefferyforbes.flowdebugger.ACTION", mapOf("action" to sub, "toggle_key" to "sub_$sub", "toggle_value" to "true"))
+            assertThat(FlowDebuggerController.stateToggles.value).containsEntry("sub_$sub", true)
+            assertThat(FlowDebuggerController.isOpen.value).isEqualTo(openBeforeSub)
+        }
+        for (clr in listOf("clear_toggles", "reset_toggles")) {
+            send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("toggle_key" to "pre_clr", "toggle_value" to "true"))
+            assertThat(FlowDebuggerController.stateToggles.value).containsEntry("pre_clr", true)
+            send("com.jefferyforbes.flowdebugger.ACTION", mapOf("action" to clr))
+            assertThat(FlowDebuggerController.stateToggles.value).isEmpty()
+            assertThat(FlowDebuggerController.isOpen.value).isEqualTo(openBeforeSub)
+        }
+        send("com.jefferyforbes.flowdebugger.ACTION", mapOf("action" to "load", "state_toggles" to "k_load=true"))
+        assertThat(FlowDebuggerController.stateToggles.value).containsEntry("k_load", true)
+        assertThat(FlowDebuggerController.isOpen.value).isEqualTo(openBeforeSub)
+        FlowDebuggerController.clearError()
+        send("com.jefferyforbes.flowdebugger.ACTION", mapOf("action" to "load", "state_toggles" to "k=bad"))
+        assertThat(FlowDebuggerController.lastError.value).isNotNull()
+
+        send("com.jefferyforbes.flowdebugger.ACTION", mapOf("touch_bounds" to "bad", "layout_bounds" to "bad"))
+        assertThat(FlowDebuggerController.isOpen.value).isTrue()
+        assertThat(FlowDebuggerController.isTouchTargetOverlayEnabled.value).isFalse()
+        assertThat(FlowDebuggerController.isLayoutBoundsEnabled.value).isFalse()
+
+        send("com.jefferyforbes.flowdebugger.ACTION", mapOf("action" to "set_delay", "delay" to 7, "touch_bounds" to false, "layout_bounds" to true, "state_toggles" to "k=true"))
+        assertThat(FlowDebuggerController.delaySeconds.value).isEqualTo(7)
+        assertThat(FlowDebuggerController.isLayoutBoundsEnabled.value).isTrue()
+
+        FlowDebuggerController.clearError()
+        val openPreToggle = FlowDebuggerController.isOpen.value
+        send("com.jefferyforbes.flowdebugger.ACTION", mapOf("action" to "toggle", "state_toggles" to "k=bad_bool"))
+        assertThat(FlowDebuggerController.isOpen.value).isEqualTo(openPreToggle)
+        assertThat(FlowDebuggerController.lastError.value).isNotNull()
+        send("com.jefferyforbes.flowdebugger.ACTION", mapOf("action" to "toggle", "state_toggles" to "k_ok_tog=true"))
+        assertThat(FlowDebuggerController.isOpen.value).isEqualTo(!openPreToggle)
+        assertThat(FlowDebuggerController.stateToggles.value).containsEntry("k_ok_tog", true)
+
+        // Test boolean extra fallback paths (true, false, ambiguous int 1/0/2)
+        val boolIntent = mockk<Intent>(relaxed = true).apply {
+            every { action } returns "com.jefferyforbes.flowdebugger.ACTION"
+            every { getStringExtra(any()) } returns null
+            every { hasExtra("touch_bounds") } returns true
+            every { hasExtra("layout_bounds") } returns true
+            every { getBooleanExtra("touch_bounds", false) } returns false
+            every { getBooleanExtra("touch_bounds", true) } returns true
+            every { getIntExtra("touch_bounds", Int.MIN_VALUE) } returns 1
+            every { getBooleanExtra("layout_bounds", any()) } returns true
+        }
+        receiver.onReceive(ctx, boolIntent)
+        assertThat(FlowDebuggerController.isTouchTargetOverlayEnabled.value).isTrue()
+        every { boolIntent.getIntExtra("touch_bounds", Int.MIN_VALUE) } returns 0
+        receiver.onReceive(ctx, boolIntent)
+        assertThat(FlowDebuggerController.isTouchTargetOverlayEnabled.value).isFalse()
+        every { boolIntent.getIntExtra("touch_bounds", Int.MIN_VALUE) } returns 2
+        every { boolIntent.hasExtra("reset_existing") } returns true
+        every { boolIntent.getBooleanExtra("reset_existing", any()) } returns true
+        val openBeforeResetToggle = FlowDebuggerController.isOpen.value
+        receiver.onReceive(ctx, boolIntent)
+        assertThat(FlowDebuggerController.isOpen.value).isEqualTo(!openBeforeResetToggle)
+        assertThat(FlowDebuggerController.stateToggles.value).isEmpty()
+
+        FlowDebuggerController.clearError()
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE")
+        assertThat(FlowDebuggerController.lastError.value).contains("No valid scenario")
+
+        val sixtyFourToggles = (1..64).joinToString(",") { "f_$it=true" }
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("state_toggles" to sixtyFourToggles))
+        assertThat(FlowDebuggerController.stateToggles.value).hasSize(64)
+        FlowDebuggerController.clearError()
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("toggle_key" to "f_65", "toggle_value" to "true"))
+        assertThat(FlowDebuggerController.lastError.value).contains("Combined state exceeds")
+        FlowDebuggerController.clearScenarioState()
+
+        val sixtyFourJson = (1..64).joinToString(",", "{", "}") { "\"j$it\":true" }
+        val sixtyFiveJson = (1..65).joinToString(",", "{", "}") { "\"k$it\":true" }
+        val sixtyFiveExtrasJson = (1..65).joinToString(",", "{", "}") { "\"e$it\":\"v\"" }
+        val maxVal = "a".repeat(256)
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("scenario_id" to "sc_ok", "scenario" to "  sp_k  =  $maxVal  "))
+        assertThat(FlowDebuggerController.activeScenario.value).isEqualTo("sc_ok")
+        assertThat(FlowDebuggerController.stateExtras.value["sp_k"]).hasSize(256)
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("scenario" to "sc_only"))
+        assertThat(FlowDebuggerController.activeScenario.value).isEqualTo("sc_only")
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("scenario_id" to "sc_win", "scenario" to "sc_lose"))
+        assertThat(FlowDebuggerController.activeScenario.value).isEqualTo("sc_win")
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("toggle_key" to "  tk_sp  ", "toggle_value" to "true"))
+        assertThat(FlowDebuggerController.stateToggles.value).containsEntry("tk_sp", true)
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("state_key" to "sk_bool", "state_value" to "true"))
+        assertThat(FlowDebuggerController.stateToggles.value).containsEntry("sk_bool", true)
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("state_key" to "sk_ok", "state_value" to "  $maxVal  "))
+        assertThat(FlowDebuggerController.stateExtras.value["sk_ok"]).hasSize(256)
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("state_toggles" to "  {\"jb\":\"true\", \"jf\":false}  ", "state_extras" to "{\"ex\":\"$maxVal\"}"))
+        assertThat(FlowDebuggerController.stateToggles.value).containsEntry("jb", true).containsEntry("jf", false)
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("state_toggles" to "{k_len:true}"))
+        assertThat(FlowDebuggerController.stateToggles.value).containsEntry("k_len", true)
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("state_toggles" to " ca = true , cb = false ", "state_extras" to "  ea  =  1  , eb = 2 "))
+        assertThat(FlowDebuggerController.stateToggles.value).containsEntry("ca", true).containsEntry("cb", false)
+        assertThat(FlowDebuggerController.stateExtras.value).containsEntry("ea", "1").containsEntry("eb", "2")
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("reset_existing" to true, "scenario_id" to "sc_reset"))
+        assertThat(FlowDebuggerController.activeScenario.value).isEqualTo("sc_reset")
+        assertThat(FlowDebuggerController.stateToggles.value).isEmpty()
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("reset_existing" to true, "toggle_key" to "t_r", "toggle_value" to "true"))
+        assertThat(FlowDebuggerController.stateToggles.value).containsExactlyEntriesOf(mapOf("t_r" to true))
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("reset_existing" to true, "state_key" to "e_r", "state_value" to "v_r"))
+        assertThat(FlowDebuggerController.stateExtras.value).containsExactlyEntriesOf(mapOf("e_r" to "v_r"))
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("reset_existing" to true, "state_toggles" to sixtyFourJson))
+        assertThat(FlowDebuggerController.stateToggles.value).hasSize(64)
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("reset_existing" to true, "state_toggles" to "{\"jb\":\"true\"}".padEnd(16_384, ' ')))
+        assertThat(FlowDebuggerController.stateToggles.value).hasSize(1)
+
+        val snapshotToggles = FlowDebuggerController.stateToggles.value
+        val snapshotExtras = FlowDebuggerController.stateExtras.value
+        val snapshotScenario = FlowDebuggerController.activeScenario.value
+        for (badExtras in listOf(
+            mapOf("scenario_id" to "should_not_apply", "reset_existing" to "1"),
+            mapOf("scenario_id" to "should_not_apply", "reset_existing" to "false", "toggle_key" to "bad key", "toggle_value" to "true"),
+            mapOf("scenario_id" to "should_not_apply", "reset" to "2"),
+            mapOf("scenario_id" to "should_not_apply", "clear_toggles" to "a\nb"),
+            mapOf("toggle_key" to "should_not_apply", "toggle_value" to "true", "scenario_id" to "a\nb"),
+            mapOf("toggle_key" to "should_not_apply", "toggle_value" to "true", "scenario_id" to null),
+            mapOf("scenario_id" to "should_not_apply", "scenario" to "=val"),
+            mapOf("scenario_id" to "should_not_apply", "scenario" to "bad key=1"),
+            mapOf("scenario_id" to "should_not_apply", "scenario" to "k="),
+            mapOf("scenario_id" to "should_not_apply", "scenario" to "k=${"a".repeat(257)}"),
+            mapOf("scenario_id" to "should_not_apply", "toggle_key" to "bad key", "toggle_value" to "true"),
+            mapOf("scenario_id" to "should_not_apply", "toggle_key" to "tk", "toggle_value" to "a\nb"),
+            mapOf("scenario_id" to "should_not_apply", "toggle_key" to "tk", "toggle_value" to "bad"),
+            mapOf("scenario_id" to "should_not_apply", "toggle_key" to "tk", "value" to "not_bool"),
+            mapOf("scenario_id" to "should_not_apply", "state_key" to "sk", "state_value" to "a\nb"),
+            mapOf("scenario_id" to "should_not_apply", "state_key" to "sk", "state_value" to "x".repeat(257)),
+            mapOf("scenario_id" to "should_not_apply", "state_key" to "sk"),
+            mapOf("scenario_id" to "should_not_apply", "state_toggles" to ""),
+            mapOf("state_toggles" to "{}"),
+            mapOf("scenario_id" to "should_not_apply", "state_toggles" to " ".repeat(16_385)),
+            mapOf("scenario_id" to "should_not_apply", "state_toggles" to """{"bad key":true}"""),
+            mapOf("scenario_id" to "should_not_apply", "state_toggles" to """{"a":[1]}"""),
+            mapOf("scenario_id" to "should_not_apply", "state_toggles" to sixtyFiveJson),
+            mapOf("scenario_id" to "should_not_apply", "state_extras" to sixtyFiveExtrasJson),
+            mapOf("scenario_id" to "should_not_apply", "state_toggles" to "[1,2]"),
+            mapOf("scenario_id" to "should_not_apply", "state_toggles" to "=1"),
+            mapOf("scenario_id" to "should_not_apply", "state_toggles" to "a=true,"),
+            mapOf("scenario_id" to "should_not_apply", "state_toggles" to ",a=true"),
+            mapOf("scenario_id" to "should_not_apply", "state_toggles" to "a=true,$sixtyFourToggles"),
+            mapOf("scenario_id" to "should_not_apply", "state_extras" to """{"k":123}"""),
+            mapOf("scenario_id" to "should_not_apply", "state_extras" to """{"k":"${"x".repeat(257)}"}"""),
+            mapOf("scenario_id" to "should_not_apply", "state_extras" to "k=a\nb"),
+            mapOf("scenario_id" to "should_not_apply", "state_extras" to "k=")
+        )) {
+            FlowDebuggerController.clearError()
+            send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", badExtras)
+            assertThat(FlowDebuggerController.lastError.value).isNotNull()
+            if (badExtras["state_toggles"] == "=1" || badExtras["state_toggles"] == ",a=true") {
+                assertThat(FlowDebuggerController.lastError.value).contains("Malformed entry")
+            }
+            if (badExtras["state_toggles"] == "a=true,$sixtyFourToggles") {
+                assertThat(FlowDebuggerController.lastError.value).contains("'state_toggles' exceeds 64 entries")
+            }
+            if (badExtras["scenario"] == "=val") assertThat(FlowDebuggerController.lastError.value).contains("Invalid toggle key")
+            assertThat(FlowDebuggerController.activeScenario.value).isEqualTo(snapshotScenario)
+            assertThat(FlowDebuggerController.stateToggles.value).isEqualTo(snapshotToggles)
+            assertThat(FlowDebuggerController.stateExtras.value).isEqualTo(snapshotExtras)
+        }
+
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("reset_existing" to true))
+        assertThat(FlowDebuggerController.stateExtras.value).isEmpty()
+
+        val dispatched = mutableListOf<FlowStep>()
+        FlowDebuggerController.setOnStepDispatchedListener { dispatched.add(it) }
+        val validStepJson = """{"name":"StepJ","type":"ROUTE","target":"home","unknown_field":123}"""
+        val maxLenStepJson = validStepJson.padEnd(16_384, ' ')
+        val maxNameStep = """{"name":"$maxVal","type":"ROUTE","target":"$maxVal"}"""
+        val validDispatchCases = listOf(
+            mapOf("step" to maxLenStepJson) to Triple("StepJ", StepType.ROUTE, "home"),
+            mapOf("step" to maxNameStep) to Triple(maxVal, StepType.ROUTE, maxVal),
+            mapOf("type" to "route", "name" to "   ", "target" to "home") to Triple("dispatch_step", StepType.ROUTE, "home"),
+            mapOf("step_type" to "activity", "name" to "  ActStep  ", "target" to "  com.example.MainActivity  ") to Triple("ActStep", StepType.ACTIVITY, "com.example.MainActivity"),
+            mapOf("step_type" to "deeplink", "target" to "app://home") to Triple("dispatch_step", StepType.DEEPLINK, "app://home"),
+            mapOf("step_type" to "deep_link", "target" to "app://home2") to Triple("dispatch_step", StepType.DEEPLINK, "app://home2"),
+            mapOf("step_type" to "deep-link", "target" to "app://home3") to Triple("dispatch_step", StepType.DEEPLINK, "app://home3"),
+            mapOf("step_type" to "broadcast", "target" to "com.other.ACTION") to Triple("dispatch_step", StepType.BROADCAST, "com.other.ACTION"),
+            mapOf("step_type" to "broadcast", "target" to PlatformDispatcher.APPLY_STATE_ACTION) to Triple("dispatch_step", StepType.BROADCAST, PlatformDispatcher.APPLY_STATE_ACTION),
+            mapOf("step_type" to "action", "target" to "") to Triple("dispatch_step", StepType.BROADCAST, ""),
+            mapOf("step_type" to "scenario", "target" to "") to Triple("dispatch_step", StepType.BROADCAST, ""),
+            mapOf("step_type" to "state_toggle", "target" to "") to Triple("dispatch_step", StepType.BROADCAST, ""),
+            mapOf("step_type" to "state-toggle", "target" to "") to Triple("dispatch_step", StepType.BROADCAST, "")
+        )
+        for ((extras, expected) in validDispatchCases) {
+            val countBefore = dispatched.size
+            send("com.jefferyforbes.flowdebugger.DISPATCH_STEP", extras)
+            assertThat(dispatched).hasSize(countBefore + 1)
+            val last = dispatched.last()
+            assertThat(Triple(last.name, last.type, last.target)).isEqualTo(expected)
+        }
+        send("com.jefferyforbes.flowdebugger.ACTION", mapOf("action" to "dispatch_step", "step" to validStepJson))
+        assertThat(dispatched.last().name).isEqualTo("StepJ")
+
+        val badDispatchCases = listOf(
+            mapOf("step" to " ".repeat(16_385)),
+            mapOf("target" to "home"),
+            mapOf("step_type" to "a\nb", "target" to "home"),
+            mapOf("step_type" to "route", "target" to "a\nb"),
+            mapOf("step_type" to "route", "target" to "home", "name" to "a\nb"),
+            mapOf("step_type" to "activity", "target" to ""),
+            mapOf("step_type" to "broadcast", "target" to "com.jefferyforbes.flowdebugger.TOGGLE"),
+            mapOf("step" to """{"name":" ","type":"ROUTE","target":"home"}"""),
+            mapOf("step" to """{"name":"${"n".repeat(257)}","type":"ROUTE","target":"home"}"""),
+            mapOf("step" to """{"name":"ok","type":"ROUTE","target":"${"t".repeat(257)}"}"""),
+            mapOf("step" to """{"name":"ok","type":"ROUTE","target":"home","scenario_id":"bad scenario!"}"""),
+            mapOf("step" to """{"name":"ok","type":"ROUTE","target":"home","state_toggles":{"bad key":true}}"""),
+            mapOf("step" to """{"name":"ok","type":"ROUTE","target":"home","extras":{"bad key":"v"}}"""),
+            mapOf("step" to """{"name":"ok","type":"ROUTE","target":"home","state_toggles":$sixtyFiveJson}"""),
+            mapOf("step" to """{"name":"ok","type":"ROUTE","target":"home","extras":$sixtyFiveExtrasJson}"""),
+            mapOf("step_type" to "route", "target" to "home", "scenario_id" to "bad scenario!")
+        )
+        for (badStep in badDispatchCases) {
+            val countBefore = dispatched.size
+            FlowDebuggerController.clearError()
+            send("com.jefferyforbes.flowdebugger.DISPATCH_STEP", badStep)
+            assertThat(dispatched).hasSize(countBefore)
+            assertThat(FlowDebuggerController.lastError.value).isNotNull()
+        }
+        assertThat(FlowDebuggerController.lastError.value).contains("scenario_id")
+    }
+
+    @Test
+    fun `default main dispatcher defers inline hot reload when main looper exists and reset cancels active job`() {
+        unmockkAll()
+        FlowDebuggerController.resetForTesting()
+        FlowDebugger.isInitialized = true
+        mockkStatic(Looper::class)
+        every { Looper.getMainLooper() } returns mockk<Looper>()
+
+        val defaultReceiver = FlowDebuggerBroadcastReceiver()
+        val ctx = mockk<Context>().apply {
+            every { applicationInfo } returns ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+        }
+        val inlineIntent = mockk<Intent>(relaxed = true).apply {
+            every { action } returns "com.jefferyforbes.flowdebugger.HOT_RELOAD"
+            every { getStringExtra(any()) } returns null
+            every { getStringExtra("manifest") } returns """{"flows":[{"id":"looper_flow","name":"Looper","steps":[]}]}"""
+        }
+
+        defaultReceiver.onReceive(ctx, inlineIntent)
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("default_empty")
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("looper_flow")
+
+        FlowDebuggerController.resetForTesting()
+        val pausedDisp = StandardTestDispatcher()
+        val pausedReceiver = FlowDebuggerBroadcastReceiver(ioDispatcher = pausedDisp, mainDispatcher = pausedDisp)
+        pausedReceiver.onReceive(ctx, inlineIntent)
+        val pendingJob = FlowDebuggerBroadcastReceiver.activeHotReloadJob
+        assertThat(pendingJob).isNotNull()
+        FlowDebuggerBroadcastReceiver.sentFromUidProvider = { 1000 }
+        assertThat(FlowDebuggerBroadcastReceiver.sentFromUidProvider).isNotNull()
+        FlowDebuggerBroadcastReceiver.myUidProvider = { 9999 }
+
+        FlowDebuggerBroadcastReceiver.resetForTesting()
+        assertThat(pendingJob?.isCancelled).isTrue()
+        assertThat(FlowDebuggerBroadcastReceiver.myUidProvider()).isNotEqualTo(9999)
+    }
+
+    @Test
+    fun `hot reload file enforces exact 1MiB boundary and records file metadata only on valid manifest`() {
+        unmockkAll()
+        FlowDebuggerController.resetForTesting()
+        FlowDebugger.isInitialized = true
+        val disp = StandardTestDispatcher()
+        val testReceiver = FlowDebuggerBroadcastReceiver(ioDispatcher = disp, mainDispatcher = disp)
+        val tempDir = Files.createTempDirectory("fd_hot_reload_exact").toFile()
+        try {
+            FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory = tempDir
+            val ctx = mockk<Context>().apply {
+                every { packageName } returns "com.example.hr"
+                every { applicationInfo } returns ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+            }
+
+            val badFile = File(tempDir, "bad.json").apply { writeText("{not-json") }
+            val badIntent = mockk<Intent>(relaxed = true).apply {
+                every { action } returns "com.jefferyforbes.flowdebugger.HOT_RELOAD"
+                every { getStringExtra(any()) } returns null
+                every { getStringExtra("file") } returns badFile.absolutePath
+            }
+            testReceiver.onReceive(ctx, badIntent)
+            disp.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.hasExplicitHotReload).isFalse()
+            assertThat(FlowDebuggerController.lastHotReloadModifiedMs).isEqualTo(-1L)
+
+            val baseJson = """{"flows":[{"id":"max_1mb","name":"Max1MB","steps":[]}]}"""
+            val exactOneMiB = baseJson + " ".repeat(1_048_576 - baseJson.toByteArray().size)
+            val maxFile = File(tempDir, "exact_1mb.json").apply { writeText(exactOneMiB) }
+            assertThat(maxFile.length()).isEqualTo(1_048_576L)
+            val okIntent = mockk<Intent>(relaxed = true).apply {
+                every { action } returns "com.jefferyforbes.flowdebugger.HOT_RELOAD"
+                every { getStringExtra(any()) } returns null
+                every { getStringExtra("file") } returns maxFile.absolutePath
+            }
+            testReceiver.onReceive(ctx, okIntent)
+            disp.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("max_1mb")
+            assertThat(FlowDebuggerController.hasExplicitHotReload).isTrue()
+            assertThat(FlowDebuggerController.lastHotReloadModifiedMs).isEqualTo(maxFile.lastModified())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `rejects null applicationInfo and covers composite thresholds, state mutation edge cases, and dispatch errors`() {
+        unmockkAll()
+        FlowDebuggerController.resetForTesting()
+        FlowDebugger.isInitialized = true
+        FlowDebugger.isEnabledInRelease = true
+
+        val nullAppInfoCtx = mockk<Context>().apply {
+            every { applicationInfo } returns null
+        }
+        val toggleIntent = mockk<Intent>(relaxed = true).apply {
+            every { action } returns "com.jefferyforbes.flowdebugger.TOGGLE"
+        }
+        receiver.onReceive(nullAppInfoCtx, toggleIntent)
+        assertThat(FlowDebuggerController.isOpen.value).isFalse()
+
+        val ctx = mockk<Context>().apply {
+            every { applicationInfo } returns ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+        }
+        fun send(action: String, extras: Map<String, Any?> = emptyMap()) {
+            val i = mockk<Intent>(relaxed = true).apply {
+                every { this@apply.action } returns action
+                every { getStringExtra(any()) } answers { extras[firstArg()] as? String }
+                every { getIntExtra(any(), any()) } answers { (extras[firstArg()] as? Int) ?: secondArg() }
+                every { getBooleanExtra(any(), any()) } answers { (extras[firstArg()] as? Boolean) ?: secondArg() }
+                every { hasExtra(any()) } answers { extras.containsKey(firstArg()) }
+            }
+            receiver.onReceive(ctx, i)
+        }
+
+        send("com.jefferyforbes.flowdebugger.AUDIT_LAYOUT", mapOf("min_touch_target" to 32))
+        assertThat(FlowDebuggerController.minTouchTargetDp.value).isEqualTo(32)
+        send("com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_ON", mapOf("min_touch_target" to 40))
+        assertThat(FlowDebuggerController.minTouchTargetDp.value).isEqualTo(40)
+        send("com.jefferyforbes.flowdebugger.ACTION", mapOf("action" to "audit_layout", "min_touch_target" to 28))
+        assertThat(FlowDebuggerController.minTouchTargetDp.value).isEqualTo(28)
+        send("com.jefferyforbes.flowdebugger.ACTION", mapOf("action" to "touch_bounds_on", "min_touch_target" to 36))
+        assertThat(FlowDebuggerController.minTouchTargetDp.value).isEqualTo(36)
+
+        for (subAction in listOf("state_toggle", "state-toggle", "scenario")) {
+            FlowDebuggerController.clearError()
+            send("com.jefferyforbes.flowdebugger.ACTION", mapOf("action" to subAction))
+            assertThat(FlowDebuggerController.lastError.value).contains("No valid scenario")
+        }
+
+        FlowDebuggerController.clearError()
+        send("com.jefferyforbes.flowdebugger.ACTION", mapOf("action" to "toggle", "clear_toggles" to "false"))
+        assertThat(FlowDebuggerController.isOpen.value).isFalse()
+        assertThat(FlowDebuggerController.lastError.value).contains("No valid scenario")
+
+        FlowDebuggerController.clearError()
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("reset_existing" to "true\n"))
+        assertThat(FlowDebuggerController.lastError.value).contains("Invalid control characters in 'reset_existing'")
+
+        FlowDebuggerController.clearError()
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("scenario_id" to "promo_only"))
+        assertThat(FlowDebuggerController.activeScenario.value).isEqualTo("promo_only")
+        assertThat(FlowDebuggerController.lastError.value).isNull()
+
+        FlowDebuggerController.clearScenarioState()
+        FlowDebuggerController.clearError()
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("scenario" to "bad scenario!", "toggle_key" to "k", "toggle_value" to "true"))
+        assertThat(FlowDebuggerController.stateToggles.value).isEmpty()
+        assertThat(FlowDebuggerController.lastError.value).isNotNull()
+
+        FlowDebuggerController.clearError()
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("toggle_key" to "bad key!"))
+        assertThat(FlowDebuggerController.lastError.value).contains("Invalid toggle key 'bad key!'")
+
+        FlowDebuggerController.clearError()
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("toggle_key" to 123))
+        assertThat(FlowDebuggerController.lastError.value).contains("Invalid toggle key ''")
+
+        FlowDebuggerController.clearError()
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("state_key" to "k", "state_value" to "v\u0007"))
+        assertThat(FlowDebuggerController.lastError.value).contains("Invalid control characters in 'state_value'")
+        assertThat(FlowDebuggerController.stateExtras.value).isEmpty()
+
+        FlowDebuggerController.clearError()
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("state_toggles" to "[1,2,3]"))
+        assertThat(FlowDebuggerController.lastError.value).contains("Malformed entry '[1'")
+
+        FlowDebuggerController.clearError()
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("state_toggles" to "a=true\n"))
+        assertThat(FlowDebuggerController.lastError.value).contains("Invalid control characters in 'state_toggles'")
+        assertThat(FlowDebuggerController.stateToggles.value).isEmpty()
+
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("state_toggles" to """{"spaced_flag":" true "}"""))
+        assertThat(FlowDebuggerController.stateToggles.value["spaced_flag"]).isTrue()
+
+        FlowDebuggerController.clearScenarioState()
+        val sixtyFourExtrasJson = (1..64).joinToString(",", "{", "}") { "\"ex_$it\":\"v_$it\"" }
+        FlowDebuggerController.clearError()
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("state_extras" to sixtyFourExtrasJson))
+        assertThat(FlowDebuggerController.lastError.value).isNull()
+        assertThat(FlowDebuggerController.stateExtras.value).hasSize(64)
+
+        FlowDebuggerController.clearScenarioState()
+        val fortyToggles = (1..40).joinToString(",") { "t_$it=true" }
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("state_toggles" to fortyToggles))
+        assertThat(FlowDebuggerController.stateToggles.value).hasSize(40)
+        val thirtyMoreToggles = (41..70).joinToString(",") { "t_$it=true" }
+        FlowDebuggerController.clearError()
+        send("com.jefferyforbes.flowdebugger.STATE_TOGGLE", mapOf("state_toggles" to thirtyMoreToggles))
+        assertThat(FlowDebuggerController.stateToggles.value).hasSize(40)
+        assertThat(FlowDebuggerController.lastError.value).contains("Combined state exceeds 64 entries")
+
+        FlowDebuggerController.clearError()
+        send("com.jefferyforbes.flowdebugger.DISPATCH_STEP", mapOf("step_type" to "route", "target" to "/home\n"))
+        assertThat(FlowDebuggerController.lastError.value).contains("Invalid control characters in 'target'")
+        FlowDebuggerController.clearError()
+        send("com.jefferyforbes.flowdebugger.DISPATCH_STEP", mapOf("step_type" to "route", "target" to "/home", "name" to "bad\nname"))
+        assertThat(FlowDebuggerController.lastError.value).contains("Invalid control characters in 'name'")
+    }
+
+    @Test
+    fun `blank non-null broadcastAuthToken fails closed even with matching auth_token and resetForTesting cancels active job`() {
+        val releaseCtx = mockk<Context>().apply {
+            every { applicationInfo } returns ApplicationInfo().apply { flags = 0 }
+        }
+        val debugCtx = mockk<Context>().apply {
+            every { applicationInfo } returns ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+        }
+        fun toggleIntentWithToken(token: String?): Intent = mockk<Intent>(relaxed = true).apply {
+            every { action } returns "com.jefferyforbes.flowdebugger.TOGGLE"
+            every { getStringExtra("auth_token") } returns token
+        }
+
+        FlowDebuggerBroadcastReceiver.sdkIntOverride = 34
+        FlowDebuggerBroadcastReceiver.myUidProvider = { 1000 }
+        FlowDebuggerBroadcastReceiver.sentFromUidProvider = { 1000 }
+        FlowDebugger.isEnabledInRelease = true
+        FlowDebugger.allowExternalBroadcastsInRelease = true
+
+        for (blankToken in listOf("", "   ")) {
+            FlowDebugger.broadcastAuthToken = blankToken
+            FlowDebuggerController.close()
+            receiver.onReceive(releaseCtx, toggleIntentWithToken(blankToken))
+            assertThat(FlowDebuggerController.isOpen.value).isFalse()
+            receiver.onReceive(debugCtx, toggleIntentWithToken(blankToken))
+            assertThat(FlowDebuggerController.isOpen.value).isFalse()
+            receiver.onReceive(releaseCtx, toggleIntentWithToken(null))
+            assertThat(FlowDebuggerController.isOpen.value).isFalse()
+        }
+
+        FlowDebugger.broadcastAuthToken = null
+        receiver.onReceive(releaseCtx, toggleIntentWithToken(null))
+        assertThat(FlowDebuggerController.isOpen.value).isTrue()
+
+        val tempDir = Files.createTempDirectory("fd_reset_job").toFile()
+        try {
+            val delayedDispatcher = StandardTestDispatcher()
+            val delayedReceiver = FlowDebuggerBroadcastReceiver(delayedDispatcher, delayedDispatcher)
+            FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory = tempDir
+            FlowDebuggerBroadcastReceiver.defaultHotReloadPath = File(tempDir, "flows.json").absolutePath
+            val pkgFile = File(tempDir, "flows_com.example.reset.json").apply {
+                writeText("""{"app_id":"com.example.reset","flows":[{"id":"should_cancel","name":"Cancel","steps":[]}]}""")
+            }
+            val hotReloadIntent = mockk<Intent>(relaxed = true).apply {
+                every { action } returns "com.jefferyforbes.flowdebugger.HOT_RELOAD"
+                every { getStringExtra("file") } returns pkgFile.absolutePath
+            }
+            delayedReceiver.onReceive(debugCtx, hotReloadIntent)
+            val scheduledJob = FlowDebuggerBroadcastReceiver.activeHotReloadJob
+            assertThat(scheduledJob).isNotNull()
+            FlowDebuggerBroadcastReceiver.resetForTesting()
+            assertThat(scheduledJob?.isCancelled).isTrue()
+            assertThat(FlowDebuggerBroadcastReceiver.activeHotReloadJob).isNull()
+            assertThat(FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory).isEqualTo(File("/data/local/tmp"))
+            assertThat(FlowDebuggerBroadcastReceiver.defaultHotReloadPath).isEqualTo(FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH)
+            delayedDispatcher.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("default_empty")
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

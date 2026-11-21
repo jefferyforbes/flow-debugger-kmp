@@ -1,18 +1,26 @@
 package com.jefferyforbes.flowdebugger
 
 import android.app.Application
+import android.content.Context
+import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.res.AssetManager
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.model.FlowDefinition
+import com.jefferyforbes.flowdebugger.model.PlaybackState
+import com.jefferyforbes.flowdebugger.receiver.FlowDebuggerBroadcastReceiver
+import com.jefferyforbes.flowdebugger.receiver.toWireName
 import com.jefferyforbes.flowdebugger.ui.lifecycle.DefaultFlowDebuggerLifecycleBridge
 import com.jefferyforbes.flowdebugger.ui.lifecycle.FlowDebuggerLifecycleCallbacks
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkConstructor
 import io.mockk.slot
+import io.mockk.unmockkAll
 import io.mockk.verify
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.After
 import org.junit.Before
@@ -23,6 +31,7 @@ import java.io.IOException
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class FlowDebuggerTest {
@@ -35,6 +44,7 @@ class FlowDebuggerTest {
 
     @After
     fun tearDown() {
+        unmockkAll()
         FlowDebugger.resetForTesting()
         FlowDebuggerController.resetForTesting()
     }
@@ -282,6 +292,10 @@ class FlowDebuggerTest {
         assertThat(rulesText).contains("*** getKey(...);")
         assertThat(rulesText).contains("*** getValue(...);")
         assertThat(rulesText).contains("com.jefferyforbes.flowdebugger.**")
+        assertThat(rulesText).contains("-keep,allowshrinking enum com.jefferyforbes.flowdebugger.model.** { *; }")
+        assertThat(rulesText).doesNotContain("-keep,allowobfuscation,allowshrinking enum com.jefferyforbes.flowdebugger.model.**")
+        assertThat(PlaybackState.entries.map { it.toWireName() })
+            .containsExactly("IDLE", "PLAYING", "PAUSED", "COMPLETED")
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -551,6 +565,195 @@ class FlowDebuggerTest {
             executor.shutdownNow()
             FlowDebuggerLifecycleBridge.provider = originalProvider
             FlowDebugger.resetForTesting()
+        }
+    }
+
+    @Test
+    fun `init preserves JvmOverloads, registers dynamic receiver by SDK and release flags, and resetForTesting unregisters`() {
+        val initParamCounts = FlowDebugger::class.java.methods
+            .filter { it.name == "init" }
+            .map { it.parameterCount }
+            .toSet()
+        assertThat(initParamCounts).contains(1, 2, 3, 4, 5)
+
+        val nullAppInfoApp = mockk<Application>(relaxed = true)
+        every { nullAppInfoApp.applicationInfo } returns null
+        FlowDebugger.init(nullAppInfoApp, enableInRelease = false)
+        assertThat(FlowDebugger.isInitialized).isFalse()
+
+        mockkConstructor(IntentFilter::class)
+        val addedActions = mutableListOf<String>()
+        every { anyConstructed<IntentFilter>().addAction(capture(addedActions)) } returns Unit
+
+        val debugApp = createDebuggableApplication()
+        every { debugApp.packageName } returns "com.example.dbg"
+        FlowDebugger.ioDispatcher = StandardTestDispatcher()
+        FlowDebugger.sdkIntOverride = 32
+        FlowDebugger.init(debugApp)
+        val jobBeforeReset = FlowDebugger.initJob
+        assertThat(FlowDebuggerController.targetAppId.value).isEqualTo("com.example.dbg")
+        assertThat(addedActions).containsExactlyInAnyOrderElementsOf(FlowDebuggerBroadcastReceiver.SUPPORTED_ACTIONS)
+        val registered32 = FlowDebugger.registeredReceiver!!
+        verify(exactly = 1) { debugApp.registerReceiver(registered32, any()) }
+        every { debugApp.unregisterReceiver(registered32) } throws IllegalArgumentException("Already unregistered")
+        FlowDebugger.resetForTesting()
+        assertThat(jobBeforeReset?.isCancelled).isTrue()
+        assertThat(FlowDebuggerController.targetAppId.value).isNull()
+        verify(exactly = 1) { debugApp.unregisterReceiver(registered32) }
+        assertThat(FlowDebugger.registeredReceiver).isNull()
+
+        val releaseApp = mockk<Application>(relaxed = true)
+        every { releaseApp.applicationInfo } returns ApplicationInfo().apply { flags = 0 }
+        FlowDebugger.sdkIntOverride = 33
+        FlowDebugger.init(releaseApp, enableInRelease = true, allowExternalBroadcastsInRelease = false, broadcastAuthToken = "  ")
+        verify(exactly = 1) { releaseApp.registerReceiver(any(), any(), Context.RECEIVER_NOT_EXPORTED) }
+        assertThat(FlowDebugger.broadcastAuthToken).isEqualTo("  ")
+        FlowDebugger.resetForTesting()
+
+        FlowDebugger.init(releaseApp, enableInRelease = true, allowExternalBroadcastsInRelease = true, broadcastAuthToken = "")
+        assertThat(FlowDebugger.broadcastAuthToken).isEqualTo("")
+        FlowDebugger.resetForTesting()
+
+        FlowDebugger.sdkIntOverride = 33
+        FlowDebugger.init(releaseApp, enableInRelease = true, allowExternalBroadcastsInRelease = true, broadcastAuthToken = "tok-1")
+        verify(exactly = 1) { releaseApp.registerReceiver(any(), any(), Context.RECEIVER_EXPORTED) }
+        assertThat(FlowDebugger.allowExternalBroadcastsInRelease).isTrue()
+        assertThat(FlowDebugger.broadcastAuthToken).isEqualTo("tok-1")
+        FlowDebugger.resetForTesting()
+        assertThat(FlowDebugger.allowExternalBroadcastsInRelease).isFalse()
+        assertThat(FlowDebugger.sdkIntOverride).isNull()
+
+        val failingApp = createDebuggableApplication()
+        every { failingApp.registerReceiver(any(), any(), any()) } throws SecurityException("Denied")
+        FlowDebugger.sdkIntOverride = 33
+        FlowDebugger.init(failingApp)
+        assertThat(FlowDebugger.registeredReceiver).isNull()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `resetForTesting invokes lifecycle bridge reset, closes asset stream, and honours cancelled initJob`() {
+        val originalProvider = FlowDebuggerLifecycleBridge.provider
+        val resetCalls = AtomicInteger(0)
+        var streamClosed = false
+        try {
+            FlowDebuggerLifecycleBridge.provider = {
+                object : FlowDebuggerLifecycleBridge {
+                    override fun register(application: Application) {
+                        FlowDebugger.initJob?.cancel()
+                    }
+                    override fun resetForTesting() {
+                        resetCalls.incrementAndGet()
+                    }
+                }
+            }
+            FlowDebugger.resetForTesting()
+            val app = createDebuggableApplication()
+            FlowDebugger.init(app)
+            assertThat(FlowDebugger.initJob).isNull()
+            FlowDebugger.resetForTesting()
+            assertThat(resetCalls.get()).isEqualTo(1)
+
+            val dispatcher = StandardTestDispatcher()
+            FlowDebugger.ioDispatcher = dispatcher
+            FlowDebugger.mainDispatcher = dispatcher
+            val assets = mockk<AssetManager>()
+            every { app.assets } returns assets
+            every { app.registerActivityLifecycleCallbacks(any()) } returns Unit
+            val payload = """{"flows":[{"id":"closed_flow","name":"Closed","steps":[]}]}""".toByteArray()
+            every { assets.open("flows.json") } answers {
+                object : ByteArrayInputStream(payload) {
+                    override fun close() {
+                        streamClosed = true
+                        super.close()
+                    }
+                }
+            }
+            FlowDebuggerLifecycleBridge.provider = originalProvider
+            FlowDebugger.init(app)
+            FlowDebugger.initJob?.cancel()
+            dispatcher.scheduler.advanceUntilIdle()
+            verify(exactly = 0) { assets.open("flows.json") }
+
+            FlowDebugger.resetForTesting()
+            FlowDebugger.ioDispatcher = dispatcher
+            FlowDebugger.mainDispatcher = dispatcher
+            FlowDebugger.init(app)
+            dispatcher.scheduler.advanceUntilIdle()
+            assertThat(streamClosed).isTrue()
+            assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("closed_flow")
+        } finally {
+            FlowDebuggerLifecycleBridge.provider = originalProvider
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `initializes manifest asynchronously across distinct io and main dispatchers`() = runTest {
+        val ioDisp = StandardTestDispatcher(testScheduler)
+        val mainDisp = StandardTestDispatcher(testScheduler)
+        FlowDebugger.ioDispatcher = ioDisp
+        FlowDebugger.mainDispatcher = mainDisp
+
+        val app = createDebuggableApplication()
+        every { app.packageName } returns "com.example.async"
+        val json = """{"flows":[{"id":"async_flow","name":"Async Flow","steps":[]}]}"""
+
+        FlowDebugger.init(app, defaultManifestJson = json)
+        assertThat(FlowDebugger.initJob).isNotNull()
+        testScheduler.advanceUntilIdle()
+        FlowDebugger.initJob?.join()
+
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("async_flow")
+    }
+
+    @Test
+    fun `concurrent initialization and reset never leave an initialized debugger without target application identity`() {
+        val assets = mockk<AssetManager>()
+        every { assets.open("flows.json") } throws IOException("No asset")
+        val app = createDebuggableApplication().apply {
+            every { packageName } returns "com.example.concurrent"
+            every { this@apply.assets } returns assets
+            every { unregisterReceiver(any()) } answers {
+                Thread.yield()
+                Unit
+            }
+        }
+        val validManifest = """{"app_id":"com.example.concurrent","flows":[{"id":"conc_flow","name":"Conc","steps":[]}]}"""
+        val executor = Executors.newFixedThreadPool(2)
+        val lostTargetWhileInitialized = AtomicBoolean(false)
+        try {
+            repeat(150) { iter ->
+                FlowDebugger.resetForTesting()
+                FlowDebugger.ioDispatcher = StandardTestDispatcher()
+                FlowDebugger.mainDispatcher = StandardTestDispatcher()
+                if (iter % 2 == 0) {
+                    FlowDebugger.init(app, defaultManifestJson = validManifest)
+                }
+                val barrier = CyclicBarrier(2)
+                val initFuture = executor.submit {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    FlowDebugger.init(app, defaultManifestJson = validManifest)
+                }
+                val resetFuture = executor.submit {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    FlowDebugger.resetForTesting()
+                }
+                initFuture.get(5, TimeUnit.SECONDS)
+                resetFuture.get(5, TimeUnit.SECONDS)
+                if (FlowDebugger.isInitialized && FlowDebuggerController.targetAppId.value != "com.example.concurrent") {
+                    lostTargetWhileInitialized.set(true)
+                }
+                if (FlowDebugger.isInitialized) {
+                    assertThat(FlowDebuggerController.loadExternalManifestJson(validManifest, requireExplicitAppId = true)).isTrue()
+                }
+            }
+            assertThat(lostTargetWhileInitialized.get()).isFalse()
+            FlowDebugger.resetForTesting()
+            assertThat(FlowDebugger.isInitialized).isFalse()
+            assertThat(FlowDebuggerController.targetAppId.value).isNull()
+        } finally {
+            executor.shutdownNow()
         }
     }
 }

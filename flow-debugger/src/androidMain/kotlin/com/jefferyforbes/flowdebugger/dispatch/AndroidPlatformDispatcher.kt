@@ -40,6 +40,11 @@ actual object PlatformDispatcher {
     @Volatile
     var screenOnDelegate: ScreenOnDelegate? = null
 
+    @Volatile
+    internal var activityIntentFactory: (Activity, Class<*>) -> Intent = { activity, clazz ->
+        Intent(activity, clazz)
+    }
+
     fun attachActivity(activity: Activity) {
         synchronized(keepScreenOnLock) {
             currentActivityRef = WeakReference(activity)
@@ -62,6 +67,7 @@ actual object PlatformDispatcher {
         synchronized(keepScreenOnLock) {
             currentActivityRef = null
             isKeepScreenOn = false
+            activityIntentFactory = { activity, clazz -> Intent(activity, clazz) }
             screenOnDelegate?.clear()
         }
     }
@@ -107,8 +113,22 @@ actual object PlatformDispatcher {
 
     private fun dispatchActivityStep(activity: Activity, step: FlowStep) {
         try {
-            val targetClass = Class.forName(step.target)
-            val intent = Intent(activity, targetClass)
+            val classLoader = activity.classLoader ?: PlatformDispatcher::class.java.classLoader
+            val targetClass = Class.forName(step.target, false, classLoader)
+            if (!Activity::class.java.isAssignableFrom(targetClass)) {
+                throw IllegalArgumentException("Target '${step.target}' is not an Activity")
+            }
+            val intent = activityIntentFactory(activity, targetClass)
+            val packageName = activity.packageName
+            intent.setPackage(packageName)
+            val resolvedPackage = activity.packageManager?.let { pm ->
+                intent.resolveActivity(pm)?.packageName
+            }
+            if (packageName.isNullOrBlank() || resolvedPackage != packageName) {
+                throw SecurityException(
+                    "Activity '${step.target}' resolved to package '$resolvedPackage' instead of '$packageName'"
+                )
+            }
             putStepExtras(intent, step)
             activity.startActivity(intent)
         } catch (e: Exception) {

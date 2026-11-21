@@ -2,9 +2,11 @@ package com.jefferyforbes.flowdebugger
 
 import android.app.Activity
 import android.app.Application
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.content.res.AssetManager
 import android.content.res.Resources
 import android.util.DisplayMetrics
@@ -39,6 +41,10 @@ import org.junit.Before
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.nio.file.Files
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * End-to-end integration tests validating runtime interaction between FlowDebuggerBroadcastReceiver,
@@ -767,5 +773,252 @@ class FlowDebuggerIntegrationTest {
         assertThat(PlatformDispatcher.isKeepScreenOn).isFalse()
         assertThat(FlowDebuggerController.playbackState.value).isEqualTo(PlaybackState.PAUSED)
         verify(exactly = 1) { PlatformDispatcher.dispatchStep(match { it.name == "Step 1" }) }
+    }
+
+    @Test
+    fun `dispatchActivityStep validates Activity subclass, resolved package, and falls back to activeScenario`() {
+        class ValidTargetActivity : Activity()
+
+        FlowDebuggerController.resetForTesting()
+        PlatformDispatcher.clearActivityForTesting()
+        val pm = mockk<PackageManager>()
+        val hostActivity = mockk<Activity>(relaxed = true)
+        every { hostActivity.classLoader } returns ValidTargetActivity::class.java.classLoader
+        every { hostActivity.packageName } returns "com.example.host"
+        every { hostActivity.packageManager } returns pm
+        every { hostActivity.isFinishing } returns false
+        every { hostActivity.isDestroyed } returns false
+        PlatformDispatcher.attachActivity(hostActivity)
+        FlowDebuggerController.updateScenarioState(scenarioId = "fallback_sc")
+
+        val builtIntent = mockk<Intent>(relaxed = true)
+        val samePkgComponent = mockk<ComponentName> { every { packageName } returns "com.example.host" }
+        val otherPkgComponent = mockk<ComponentName> { every { packageName } returns "com.evil.other" }
+        PlatformDispatcher.activityIntentFactory = { _, _ -> builtIntent }
+        every { builtIntent.resolveActivity(pm) } returns samePkgComponent
+
+        PlatformDispatcher.dispatchStep(FlowStep("Go", StepType.ACTIVITY, ValidTargetActivity::class.java.name))
+        verify(exactly = 1) { builtIntent.setPackage("com.example.host") }
+        verify(exactly = 1) { builtIntent.putExtra("scenario_id", "fallback_sc") }
+        verify(exactly = 1) { hostActivity.startActivity(builtIntent) }
+        assertThat(FlowDebuggerController.lastError.value).isNull()
+
+        every { builtIntent.resolveActivity(pm) } returns otherPkgComponent
+        for (target in listOf(ValidTargetActivity::class.java.name, "java.lang.String", "com.example.Missing")) {
+            FlowDebuggerController.clearError()
+            PlatformDispatcher.dispatchStep(FlowStep("Bad", StepType.ACTIVITY, target))
+            assertThat(FlowDebuggerController.lastError.value).isNotNull()
+        }
+        every { hostActivity.packageManager } returns null
+        FlowDebuggerController.clearError()
+        PlatformDispatcher.dispatchStep(FlowStep("NullPm", StepType.ACTIVITY, ValidTargetActivity::class.java.name))
+        assertThat(FlowDebuggerController.lastError.value).contains("resolved to package 'null'")
+
+        every { hostActivity.classLoader } returns null
+        every { hostActivity.packageManager } returns pm
+        every { builtIntent.resolveActivity(pm) } returns samePkgComponent
+        PlatformDispatcher.dispatchStep(FlowStep("NullCl", StepType.ACTIVITY, "android.app.Activity"))
+        verify(exactly = 2) { hostActivity.startActivity(any()) }
+    }
+
+    @Test
+    fun `dispatchStep errors, ScreenOnDelegate defaults, and controller auditLayout JSON branches work cleanly`() {
+        val delegate = object : PlatformDispatcher.ScreenOnDelegate {
+            override fun setKeepScreenOn(activity: Activity, enabled: Boolean) = Unit
+        }
+        val activity = mockk<Activity>(relaxed = true).apply {
+            every { packageName } returns "com.example.host"
+            every { isFinishing } returns false
+            every { isDestroyed } returns false
+        }
+        delegate.disableAll()
+        delegate.removeActivity(activity)
+        delegate.clear()
+        PlatformDispatcher.screenOnDelegate = delegate
+        PlatformDispatcher.attachActivity(activity)
+        FlowDebuggerController.updateScenarioState(scenarioId = "dl_sc")
+        mockkConstructor(Intent::class)
+        every { anyConstructed<Intent>().putExtra(any<String>(), any<String>()) } returns mockk(relaxed = true)
+        PlatformDispatcher.dispatchStep(FlowStep("DL_OK", StepType.DEEPLINK, "app://ok"))
+        verify(exactly = 1) { activity.startActivity(any()) }
+        verify(exactly = 1) { anyConstructed<Intent>().putExtra("scenario_id", "dl_sc") }
+        every { activity.startActivity(any()) } throws RuntimeException()
+        every { activity.sendBroadcast(any()) } throws IllegalStateException("bcast fail")
+
+        PlatformDispatcher.dispatchStep(FlowStep("DL", StepType.DEEPLINK, "app://test"))
+        assertThat(FlowDebuggerController.lastError.value).contains("RuntimeException")
+        PlatformDispatcher.dispatchStep(FlowStep("BC", StepType.BROADCAST, "com.example.BCAST"))
+        assertThat(FlowDebuggerController.lastError.value).contains("bcast fail")
+
+        mockkObject(PlatformDispatcher)
+        every { PlatformDispatcher.auditLayout(any()) } returnsMany listOf(
+            """{"activity":"Main","density":2.0,"screen_width_dp":400,"screen_height_dp":800,"touch_target_violations_count":0,"total_interactive_elements":1,"total_views_inspected":1}""",
+            """{"activity":"","density":2.0,"screen_width_dp":400,"screen_height_dp":800,"touch_target_violations_count":0,"total_interactive_elements":0,"total_views_inspected":0}""",
+            """{"status":"stubbed"}""",
+            """{"error":"boom"}""",
+            "{bad json"
+        )
+        FlowDebuggerController.auditLayout(48)
+        assertThat(FlowDebuggerController.lastAuditReport.value?.activityName).isEqualTo("Main")
+        FlowDebuggerController.auditLayout(48)
+        FlowDebuggerController.auditLayout(48)
+        assertThat(FlowDebuggerController.lastError.value).contains("not yet supported")
+        FlowDebuggerController.auditLayout(48)
+        assertThat(FlowDebuggerController.lastError.value).contains("boom")
+        FlowDebuggerController.clearError()
+        FlowDebuggerController.auditLayout(48)
+        assertThat(FlowDebuggerController.lastError.value).isNull()
+
+        unmockkAll()
+        FlowDebuggerController.resetForTesting()
+        mockkObject(PlatformDispatcher)
+        every { PlatformDispatcher.setKeepScreenOn(any()) } answers { callOriginal() }
+        every { PlatformDispatcher.dispatchStep(any()) } just Runs
+        assertThat(PlatformDispatcher.isKeepScreenOn).isFalse()
+        FlowDebuggerController.open()
+        FlowDebuggerController.open()
+        assertThat(PlatformDispatcher.isKeepScreenOn).isTrue()
+        verify(exactly = 1) { PlatformDispatcher.setKeepScreenOn(true) }
+        FlowDebuggerController.close()
+        FlowDebuggerController.close()
+        assertThat(PlatformDispatcher.isKeepScreenOn).isFalse()
+        verify(exactly = 1) { PlatformDispatcher.setKeepScreenOn(false) }
+        FlowDebuggerController.loadPreset(
+            FlowDefinition("p_tog", "PT", steps = listOf(FlowStep("S", StepType.ROUTE, "r", delaySec = 2))),
+            autoExecuteFirstStep = false
+        )
+        FlowDebuggerController.play()
+        FlowDebuggerController.toggle()
+        verify(exactly = 2) { PlatformDispatcher.setKeepScreenOn(true) }
+        FlowDebuggerController.resetForTesting()
+        assertThat(PlatformDispatcher.isKeepScreenOn).isFalse()
+
+        every { PlatformDispatcher.dispatchStep(any()) } throws IllegalStateException("dispatch boom")
+        FlowDebuggerController.clearScenarioState()
+        assertThat(FlowDebuggerController.lastError.value).contains("dispatch boom")
+    }
+
+    @Test
+    fun `keeps screen-on state accurate across manifest loads, toggle, pause, playback completion, and intent factories`() {
+        var disableAllCalls = 0
+        val delegate = object : PlatformDispatcher.ScreenOnDelegate {
+            override fun setKeepScreenOn(activity: Activity, enabled: Boolean) = Unit
+            override fun disableAll() {
+                disableAllCalls++
+            }
+        }
+        val activity = mockk<Activity>(relaxed = true).apply {
+            every { packageName } returns "com.example.host"
+            every { isFinishing } returns false
+            every { isDestroyed } returns false
+        }
+        PlatformDispatcher.screenOnDelegate = delegate
+        assertThat(PlatformDispatcher.screenOnDelegate).isSameAs(delegate)
+        assertThat(PlatformDispatcher.activityIntentFactory(activity, Activity::class.java)).isNotNull()
+
+        PlatformDispatcher.attachActivity(activity)
+        assertThat(FlowDebuggerController.loadManifestJson("""{"flows":[{"id":"e","name":"E","steps":[]}]}""")).isTrue()
+        assertThat(PlatformDispatcher.isKeepScreenOn).isFalse()
+        assertThat(disableAllCalls).isEqualTo(0)
+
+        FlowDebuggerController.open()
+        assertThat(PlatformDispatcher.isKeepScreenOn).isTrue()
+        FlowDebuggerController.pause()
+        assertThat(PlatformDispatcher.isKeepScreenOn).isTrue()
+        assertThat(disableAllCalls).isEqualTo(0)
+        FlowDebuggerController.close()
+        assertThat(PlatformDispatcher.isKeepScreenOn).isFalse()
+
+        FlowDebuggerController.toggle()
+        assertThat(PlatformDispatcher.isKeepScreenOn).isTrue()
+        FlowDebuggerController.toggle()
+        assertThat(PlatformDispatcher.isKeepScreenOn).isFalse()
+
+        val oneStepPreset = FlowDefinition(
+            id = "one_step",
+            name = "One Step",
+            steps = listOf(FlowStep("Only", StepType.ROUTE, "route_only", delaySec = 1))
+        )
+        FlowDebuggerController.loadPreset(oneStepPreset, autoExecuteFirstStep = false)
+        val disableBeforeComplete = disableAllCalls
+        FlowDebuggerController.play()
+        assertThat(PlatformDispatcher.isKeepScreenOn).isTrue()
+        testDispatcher.scheduler.advanceTimeBy(1_500L)
+        testDispatcher.scheduler.runCurrent()
+        assertThat(FlowDebuggerController.playbackState.value).isEqualTo(PlaybackState.COMPLETED)
+        assertThat(PlatformDispatcher.isKeepScreenOn).isFalse()
+        assertThat(disableAllCalls).isGreaterThan(disableBeforeComplete)
+
+        mockkObject(PlatformDispatcher)
+        every { PlatformDispatcher.dispatchStep(any()) } throws RuntimeException("boom")
+        FlowDebuggerController.updateScenarioState(scenarioId = "sc_err")
+        FlowDebuggerController.clearError()
+        FlowDebuggerController.loadManifestJson("""{"flows":[{"id":"e2","name":"E2","steps":[]}]}""")
+        assertThat(FlowDebuggerController.lastError.value).isEqualTo("boom")
+        unmockkAll()
+
+        PlatformDispatcher.clearActivityForTesting()
+        assertThat(FlowDebuggerController.auditLayout()).isEqualTo("""{"error": "No active activity"}""")
+        assertThat(PlatformDispatcher.activityIntentFactory(activity, Activity::class.java)).isNotNull()
+    }
+
+    @Test
+    fun `keeps screen-on state synchronized with engagement under concurrent transitions`() {
+        val lastDelegateState = AtomicReference<Boolean?>(null)
+        PlatformDispatcher.screenOnDelegate = object : PlatformDispatcher.ScreenOnDelegate {
+            override fun setKeepScreenOn(activity: Activity, enabled: Boolean) {
+                Thread.yield()
+                lastDelegateState.set(enabled)
+            }
+
+            override fun disableAll() {
+                Thread.yield()
+                lastDelegateState.set(false)
+            }
+        }
+        val activity = mockk<Activity>(relaxed = true).apply {
+            every { isFinishing } returns false
+            every { isDestroyed } returns false
+        }
+        PlatformDispatcher.attachActivity(activity)
+        val preset = FlowDefinition(
+            id = "concurrent_keep_screen",
+            name = "Concurrent Keep Screen",
+            steps = listOf(FlowStep("Step 1", StepType.ROUTE, "r1", delaySec = 1))
+        )
+        val executor = Executors.newFixedThreadPool(4)
+        try {
+            FlowDebuggerController.playbackDispatcherOverride = Dispatchers.Default
+            FlowDebuggerController.loadPreset(preset, autoExecuteFirstStep = false)
+            repeat(100) { iter ->
+                val barrier = CyclicBarrier(4)
+                val f1 = executor.submit {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    FlowDebuggerController.open()
+                }
+                val f2 = executor.submit {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    FlowDebuggerController.close()
+                }
+                val f3 = executor.submit {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    FlowDebuggerController.toggle()
+                }
+                val f4 = executor.submit {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    if (iter % 2 == 0) FlowDebuggerController.play() else FlowDebuggerController.stop()
+                }
+                f1.get(5, TimeUnit.SECONDS)
+                f2.get(5, TimeUnit.SECONDS)
+                f3.get(5, TimeUnit.SECONDS)
+                f4.get(5, TimeUnit.SECONDS)
+                assertThat(PlatformDispatcher.isKeepScreenOn).isEqualTo(FlowDebuggerController.isEngaged.value)
+                assertThat(lastDelegateState.get()).isEqualTo(FlowDebuggerController.isEngaged.value)
+            }
+        } finally {
+            executor.shutdownNow()
+            FlowDebuggerController.resetForTesting()
+            PlatformDispatcher.clearActivityForTesting()
+        }
     }
 }
