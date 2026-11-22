@@ -1,5 +1,9 @@
 package com.jefferyforbes.flowdebugger.ui
 
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import com.jefferyforbes.flowdebugger.model.DeficitDp
 import com.jefferyforbes.flowdebugger.model.FlowDefinition
 import com.jefferyforbes.flowdebugger.model.FlowStep
@@ -539,6 +543,70 @@ class FlowDebuggerDrawerStateTest {
         assertEquals("flow_debugger_audit_summary", TAG_AUDIT_SUMMARY_CARD)
     }
 
+    @Test
+    fun `drawer palette tokens match expected hex values`() {
+        assertEquals(Color(0xFF00539F), FlowDebuggerDrawerState.BrandBlue)
+        assertEquals(Color(0xFFEE1C2E), FlowDebuggerDrawerState.BrandRed)
+        assertEquals(Color(0xFF00A859), FlowDebuggerDrawerState.BrandGreen)
+        assertEquals(Color(0xFF1E293B), FlowDebuggerDrawerState.DarkText)
+        assertEquals(Color(0xFF64748B), FlowDebuggerDrawerState.SubtitleText)
+        assertEquals(Color(0xFFF8FAFC), FlowDebuggerDrawerState.GrayBg)
+        assertEquals(Color(0xFFE2E8F0), FlowDebuggerDrawerState.BorderColor)
+        assertEquals(Color(0x52000000), FlowDebuggerDrawerState.ScrimColor)
+    }
+
+    @Test
+    fun `styling helpers resolve distinct tokens for true and false boundary states`() {
+        val boundaryCases = listOf(
+            DrawerStyleBoundaryCase(
+                flag = true,
+                expectedFontWeight = FontWeight.Bold,
+                expectedTextColor = FlowDebuggerDrawerState.BrandBlue,
+                expectedBorderColor = FlowDebuggerDrawerState.BrandBlue,
+                expectedActiveColor = FlowDebuggerDrawerState.BrandRed,
+                expectedDelayBgColor = FlowDebuggerDrawerState.BrandBlue,
+                expectedDelayTextColor = Color.White,
+                expectedStepRowBgColor = FlowDebuggerDrawerState.BrandBlue.copy(alpha = 0.1f),
+                expectedStepDotColor = FlowDebuggerDrawerState.BrandBlue,
+                expectedToggleTintColor = FlowDebuggerDrawerState.BrandGreen,
+                expectedPresetBorderWidth = 1.5.dp,
+                expectedPresetBgColor = FlowDebuggerDrawerState.BrandBlue.copy(alpha = 0.05f),
+                expectedAuditStatusColor = FlowDebuggerDrawerState.BrandRed
+            ),
+            DrawerStyleBoundaryCase(
+                flag = false,
+                expectedFontWeight = FontWeight.Normal,
+                expectedTextColor = FlowDebuggerDrawerState.DarkText,
+                expectedBorderColor = FlowDebuggerDrawerState.BorderColor,
+                expectedActiveColor = FlowDebuggerDrawerState.BrandBlue,
+                expectedDelayBgColor = Color.White,
+                expectedDelayTextColor = FlowDebuggerDrawerState.DarkText,
+                expectedStepRowBgColor = Color.Transparent,
+                expectedStepDotColor = FlowDebuggerDrawerState.BorderColor,
+                expectedToggleTintColor = FlowDebuggerDrawerState.SubtitleText,
+                expectedPresetBorderWidth = 1.dp,
+                expectedPresetBgColor = Color.White,
+                expectedAuditStatusColor = FlowDebuggerDrawerState.BrandGreen
+            )
+        )
+
+        for (boundaryCase in boundaryCases) {
+            val flag = boundaryCase.flag
+            assertEquals(boundaryCase.expectedFontWeight, drawerSelectionFontWeight(flag))
+            assertEquals(boundaryCase.expectedTextColor, drawerSelectionTextColor(flag))
+            assertEquals(boundaryCase.expectedBorderColor, drawerSelectionBorderColor(flag))
+            assertEquals(boundaryCase.expectedActiveColor, activeRedOrBlueColor(flag))
+            assertEquals(boundaryCase.expectedDelayBgColor, delayChipBackgroundColor(flag))
+            assertEquals(boundaryCase.expectedDelayTextColor, delayChipTextColor(flag))
+            assertEquals(boundaryCase.expectedStepRowBgColor, playerStepRowBackgroundColor(flag))
+            assertEquals(boundaryCase.expectedStepDotColor, playerStepDotColor(flag))
+            assertEquals(boundaryCase.expectedToggleTintColor, stateToggleBadgeTintColor(flag))
+            assertEquals(boundaryCase.expectedPresetBorderWidth, presetCardBorderWidth(flag))
+            assertEquals(boundaryCase.expectedPresetBgColor, presetCardBackgroundColor(flag))
+            assertEquals(boundaryCase.expectedAuditStatusColor, auditStatusColor(flag))
+        }
+    }
+
     private fun sampleAuditReport(
         violationsCount: Int = 1,
         interactiveElements: List<TouchTargetViolation> = listOf(
@@ -570,5 +638,21 @@ class FlowDebuggerDrawerStateTest {
         val currentDelaySeconds: Int,
         val isUserOverride: Boolean,
         val expectedSelected: Boolean
+    )
+
+    internal data class DrawerStyleBoundaryCase(
+        val flag: Boolean,
+        val expectedFontWeight: FontWeight,
+        val expectedTextColor: Color,
+        val expectedBorderColor: Color,
+        val expectedActiveColor: Color,
+        val expectedDelayBgColor: Color,
+        val expectedDelayTextColor: Color,
+        val expectedStepRowBgColor: Color,
+        val expectedStepDotColor: Color,
+        val expectedToggleTintColor: Color,
+        val expectedPresetBorderWidth: Dp,
+        val expectedPresetBgColor: Color,
+        val expectedAuditStatusColor: Color
     )
 }

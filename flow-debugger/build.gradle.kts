@@ -170,7 +170,8 @@ tasks.register<JavaExec>("pitestDesktop") {
         "--excludedClasses", "*Test,*Test\$*,*TestKt,*TestKt\$*,com.jefferyforbes.flowdebugger.fixtures.*,*.ComposableSingletons*,*\$\$serializer,*\$\$inlined\$*",
         "--sourceDirs", "${projectDir}/src/commonMain/kotlin,${projectDir}/src/desktopMain/kotlin",
         "--jvmArgs", "-Djava.awt.headless=true",
-        "--avoidCallsTo", "java.util.logging,org.apache.log4j,org.apache.logging.log4j,org.slf4j,org.apache.commons.logging,org.jboss.logging,androidx.compose.runtime.ComposerKt,androidx.compose.runtime.Composer",
+        "--avoidCallsTo", "java.util.logging,org.apache.log4j,org.apache.logging.log4j,org.slf4j,org.apache.commons.logging,org.jboss.logging,androidx.compose.runtime.ComposerKt,androidx.compose.runtime.Composer,androidx.compose.runtime.Updater",
+        "--mutators", "CONDITIONALS_BOUNDARY,INCREMENTS,INVERT_NEGS,NEGATE_CONDITIONALS,VOID_METHOD_CALLS,EMPTY_RETURNS,FALSE_RETURNS,TRUE_RETURNS,PRIMITIVE_RETURNS",
         "--outputFormats", "HTML,XML,CSV",
         "--timestampedReports=false"
     )

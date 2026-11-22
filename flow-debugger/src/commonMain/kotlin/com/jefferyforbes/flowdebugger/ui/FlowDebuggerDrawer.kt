@@ -66,21 +66,20 @@ import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.model.FlowDefinition
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.PlaybackState
+import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.BorderColor
+import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.BrandBlue
+import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.BrandGreen
+import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.BrandRed
 import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.DELAY_PRESET_SECONDS
+import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.DarkText
 import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.DebuggerTab
 import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.DrawerActions
 import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.DrawerInspectorState
 import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.DrawerPlayerState
 import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.FailingElementUiState
-
-private val BrandBlue = Color(0xFF00539F)
-private val BrandRed = Color(0xFFEE1C2E)
-private val BrandGreen = Color(0xFF00A859)
-private val DarkText = Color(0xFF1E293B)
-private val SubtitleText = Color(0xFF64748B)
-private val GrayBg = Color(0xFFF8FAFC)
-private val BorderColor = Color(0xFFE2E8F0)
-private val ScrimColor = Color(0x52000000)
+import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.GrayBg
+import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.ScrimColor
+import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.SubtitleText
 
 internal const val TAG_DEBUGGER_PULL_TAB = "flow_debugger_pull_tab"
 internal const val TAG_DEBUGGER_SCRIM = "flow_debugger_scrim"
@@ -368,8 +367,8 @@ private fun DrawerTabBar(
                     Text(
                         text = tab.label,
                         fontSize = 13.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                        color = if (isSelected) BrandBlue else DarkText
+                        fontWeight = drawerSelectionFontWeight(isSelected),
+                        color = drawerSelectionTextColor(isSelected)
                     )
                 }
             )
@@ -549,7 +548,7 @@ private fun TransportControlsRow(
             onClick = { if (isPlaying) onPause() else onPlay() },
             modifier = Modifier.weight(1.3f).defaultMinSize(minHeight = 48.dp),
             colors = ButtonDefaults.buttonColors(
-                backgroundColor = if (isPlaying) BrandRed else BrandBlue
+                backgroundColor = activeRedOrBlueColor(isPlaying)
             )
         ) {
             Text(text = playPauseLabel, color = Color.White, fontSize = 11.sp)
@@ -637,12 +636,12 @@ private fun DelayPresetChip(
         modifier = Modifier
             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             .background(
-                color = if (isSelected) BrandBlue else Color.White,
+                color = delayChipBackgroundColor(isSelected),
                 shape = RoundedCornerShape(4.dp)
             )
             .border(
                 width = 1.dp,
-                color = if (isSelected) BrandBlue else BorderColor,
+                color = drawerSelectionBorderColor(isSelected),
                 shape = RoundedCornerShape(4.dp)
             )
             .clickable(onClick = onClick),
@@ -651,8 +650,8 @@ private fun DelayPresetChip(
         Text(
             text = label,
             fontSize = 11.sp,
-            color = if (isSelected) Color.White else DarkText,
-            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+            color = delayChipTextColor(isSelected),
+            fontWeight = drawerSelectionFontWeight(isSelected)
         )
     }
 }
@@ -671,7 +670,7 @@ private fun PlayerStepRow(
             .fillMaxWidth()
             .defaultMinSize(minHeight = 48.dp)
             .background(
-                color = if (isCurrent) BrandBlue.copy(alpha = 0.1f) else Color.Transparent,
+                color = playerStepRowBackgroundColor(isCurrent),
                 shape = RoundedCornerShape(6.dp)
             )
             .clickable(onClick = onClick)
@@ -682,7 +681,7 @@ private fun PlayerStepRow(
             modifier = Modifier
                 .size(8.dp)
                 .background(
-                    color = if (isCurrent) BrandBlue else BorderColor,
+                    color = playerStepDotColor(isCurrent),
                     shape = CircleShape
                 )
         )
@@ -691,8 +690,8 @@ private fun PlayerStepRow(
             Text(
                 text = name,
                 fontSize = 13.sp,
-                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
-                color = if (isCurrent) BrandBlue else DarkText
+                fontWeight = drawerSelectionFontWeight(isCurrent),
+                color = drawerSelectionTextColor(isCurrent)
             )
             Text(
                 text = stepDetail,
@@ -721,7 +720,7 @@ private fun StepMetadataBadges(
             MetadataBadgePill(text = scenarioBadge, tintColor = BrandBlue)
         }
         stateToggles.forEach { (key, enabled) ->
-            val tint = if (enabled) BrandGreen else SubtitleText
+            val tint = stateToggleBadgeTintColor(enabled)
             MetadataBadgePill(text = formatStateToggleBadge(key, enabled), tintColor = tint)
         }
     }
@@ -835,12 +834,12 @@ private fun PresetItemCard(
             .fillMaxWidth()
             .defaultMinSize(minHeight = 48.dp)
             .border(
-                width = if (isSelected) 1.5.dp else 1.dp,
-                color = if (isSelected) BrandBlue else BorderColor,
+                width = presetCardBorderWidth(isSelected),
+                color = drawerSelectionBorderColor(isSelected),
                 shape = RoundedCornerShape(8.dp)
             )
             .clickable(onClick = onClick),
-        backgroundColor = if (isSelected) BrandBlue.copy(alpha = 0.05f) else Color.White,
+        backgroundColor = presetCardBackgroundColor(isSelected),
         elevation = 0.dp
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
@@ -848,7 +847,7 @@ private fun PresetItemCard(
                 text = name,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
-                color = if (isSelected) BrandBlue else DarkText
+                color = drawerSelectionTextColor(isSelected)
             )
             if (description.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(2.dp))
@@ -886,7 +885,7 @@ private fun InspectorTabContent(
             title = TEXT_TOUCH_TARGETS,
             subtitle = TEXT_TOUCH_TARGETS_SUBTITLE,
             buttonLabel = formatToggleActionLabel(state.isTouchEnabled),
-            buttonColor = if (state.isTouchEnabled) BrandRed else BrandBlue,
+            buttonColor = activeRedOrBlueColor(state.isTouchEnabled),
             onClick = actions.onToggleTouchTarget
         )
 
@@ -894,7 +893,7 @@ private fun InspectorTabContent(
             title = TEXT_LAYOUT_BOUNDS,
             subtitle = TEXT_LAYOUT_BOUNDS_SUBTITLE,
             buttonLabel = formatToggleActionLabel(state.isLayoutBoundsEnabled),
-            buttonColor = if (state.isLayoutBoundsEnabled) BrandRed else BrandBlue,
+            buttonColor = activeRedOrBlueColor(state.isLayoutBoundsEnabled),
             onClick = actions.onToggleLayoutBounds
         )
 
@@ -961,7 +960,7 @@ private fun InspectorToggleCard(
 private fun AuditSummaryReportCard(report: LayoutAuditReport) {
     val uiState = remember(report) { report.toUiState() }
     val hasViolations = hasAuditViolations(uiState.violationsCount)
-    val statusColor = if (hasViolations) BrandRed else BrandGreen
+    val statusColor = auditStatusColor(hasViolations)
     val statusText = formatAuditStatusText(uiState.violationsCount)
 
     Card(

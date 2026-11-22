@@ -6,38 +6,58 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextClearance
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.model.DeficitDp
+import com.jefferyforbes.flowdebugger.model.FlowDefinition
+import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
+import com.jefferyforbes.flowdebugger.model.PlaybackState
+import com.jefferyforbes.flowdebugger.model.StepType
 import com.jefferyforbes.flowdebugger.model.TouchTargetViolation
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-@OptIn(ExperimentalTestApi::class)
+@OptIn(ExperimentalTestApi::class, ExperimentalCoroutinesApi::class)
 class FlowDebuggerOverlayTest {
 
     @BeforeTest
     fun setUp() {
         FlowDebuggerController.resetForTesting()
+        PlatformDispatcher.resetForTesting()
     }
 
     @AfterTest
     fun tearDown() {
         FlowDebuggerController.resetForTesting()
+        PlatformDispatcher.resetForTesting()
     }
 
     @Test
@@ -245,4 +265,408 @@ class FlowDebuggerOverlayTest {
         onNodeWithText("First Preset").assertIsDisplayed()
         onNodeWithText("Second Preset With Same ID").assertIsDisplayed()
     }
+
+    @Test
+    fun errorBannerOmitsBlankErrorsAndDisplaysThenDismissesThrowingDispatchErrors() = runComposeUiTest {
+        FlowDebuggerController.open()
+        setContent {
+            FlowDebuggerOverlay(modifier = Modifier.size(width = 800.dp, height = 600.dp))
+        }
+
+        val blankErrorCases = listOf(null, "", "   ")
+        for (boundaryError in blankErrorCases) {
+            if (boundaryError == null) {
+                FlowDebuggerController.clearError()
+            } else {
+                FlowDebuggerController.reportError(boundaryError)
+            }
+            waitForIdle()
+            onNodeWithTag("flow_debugger_error_banner").assertDoesNotExist()
+        }
+
+        FlowDebuggerController.setOnStepDispatchedListener {
+            throw IllegalStateException("Injected dispatch failure")
+        }
+        FlowDebuggerController.loadPreset(
+            FlowDefinition(
+                id = "err_flow",
+                name = "Error Flow",
+                steps = listOf(FlowStep(name = "Boom", type = StepType.ACTIVITY, target = "com.example.FailActivity"))
+            )
+        )
+        waitForIdle()
+
+        assertEquals(0, FlowDebuggerController.currentStepIndex.value)
+        assertEquals(PlaybackState.IDLE, FlowDebuggerController.playbackState.value)
+        assertEquals("Injected dispatch failure", FlowDebuggerController.lastError.value)
+        onNodeWithTag("flow_debugger_error_banner").assertIsDisplayed()
+        onNodeWithText("Flow Execution Error").assertIsDisplayed()
+        onNodeWithText("Injected dispatch failure").assertIsDisplayed()
+
+        onNodeWithText("Dismiss").performClick()
+        waitForIdle()
+        assertNull(FlowDebuggerController.lastError.value)
+        onNodeWithTag("flow_debugger_error_banner").assertDoesNotExist()
+
+        FlowDebuggerController.reportError("Direct controller failure")
+        waitForIdle()
+        onNodeWithText("Direct controller failure").assertIsDisplayed()
+        FlowDebuggerController.clearError()
+        waitForIdle()
+        onNodeWithTag("flow_debugger_error_banner").assertDoesNotExist()
+    }
+
+    @Test
+    fun playerTransportControlsDriveVirtualClockCountdownStepsAndHeaderScreen() = runComposeUiTest {
+        val testDispatcher = StandardTestDispatcher()
+        FlowDebuggerController.playbackDispatcherOverride = testDispatcher
+        val dispatched = mutableListOf<String>()
+        FlowDebuggerController.setOnStepDispatchedListener { step -> dispatched.add(step.name) }
+
+        FlowDebuggerController.loadPreset(
+            FlowDefinition(
+                id = "checkout",
+                name = "Checkout Flow",
+                steps = listOf(
+                    FlowStep(
+                        name = "Cart Step",
+                        type = StepType.ACTIVITY,
+                        target = "com.example.CartActivity",
+                        delaySec = 2,
+                        stateToggles = mapOf("guest" to true)
+                    ),
+                    FlowStep(
+                        name = "Pay Step",
+                        type = StepType.ROUTE,
+                        target = "checkout/pay",
+                        delaySec = 2
+                    )
+                )
+            ),
+            autoExecuteFirstStep = false
+        )
+        FlowDebuggerController.open()
+
+        setContent {
+            FlowDebuggerOverlay(modifier = Modifier.size(width = 800.dp, height = 600.dp))
+        }
+        waitForIdle()
+
+        onNodeWithText("Screen: Unknown").assertIsDisplayed()
+        onNodeWithText("Step 1 of 2").assertIsDisplayed()
+        onNodeWithText("guest=true").assertIsDisplayed()
+        onNodeWithText("ACTIVITY • CartActivity").assertIsDisplayed()
+
+        // Verify layout spacers between card title/progress, step dot/title, and step detail/metadata badges
+        val cardTitleBounds = onNodeWithText("Checkout Flow", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val progressBounds = onNodeWithText("Step 1 of 2", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertTrue(progressBounds.top > cardTitleBounds.bottom)
+        val stepTitleBounds = onNodeWithText("Cart Step", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertTrue(stepTitleBounds.left - cardTitleBounds.left >= 10.dp)
+        val stepDetailBounds = onNodeWithText("ACTIVITY • CartActivity", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val badgeBounds = onNodeWithText("guest=true", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertTrue(badgeBounds.top > stepDetailBounds.bottom)
+
+        // Prev at index 0 in IDLE is a no-op
+        onNodeWithText("Prev").performClick()
+        waitForIdle()
+        assertEquals(0, FlowDebuggerController.currentStepIndex.value)
+        assertEquals(0, dispatched.size)
+
+        // Start playback -> countdown ticks and transitions
+        onNodeWithText("Play").performClick()
+        testDispatcher.scheduler.runCurrent()
+        waitForIdle()
+        assertEquals(PlaybackState.PLAYING, FlowDebuggerController.playbackState.value)
+        assertTrue(PlatformDispatcher.isKeepScreenOn)
+        onNodeWithText("Screen: CartActivity").assertIsDisplayed()
+        onNodeWithText("Pause (2s)").assertIsDisplayed()
+
+        testDispatcher.scheduler.advanceTimeBy(1000L)
+        testDispatcher.scheduler.runCurrent()
+        waitForIdle()
+        onNodeWithText("Pause (1s)").assertIsDisplayed()
+
+        // Pause mid-countdown
+        onNodeWithText("Pause (1s)").performClick()
+        waitForIdle()
+        assertEquals(PlaybackState.PAUSED, FlowDebuggerController.playbackState.value)
+        onNodeWithText("Play").assertIsDisplayed()
+
+        // Next moves to Step 2 of 2, then Next at last step -> COMPLETED
+        onNodeWithText("Next").performClick()
+        waitForIdle()
+        onNodeWithText("Step 2 of 2").assertIsDisplayed()
+        onNodeWithText("Screen: checkout/pay").assertIsDisplayed()
+
+        onNodeWithText("Prev").performClick()
+        waitForIdle()
+        onNodeWithText("Step 1 of 2").assertIsDisplayed()
+
+        onNodeWithText("Pay Step").performClick()
+        waitForIdle()
+        onNodeWithText("Step 2 of 2").assertIsDisplayed()
+
+        onNodeWithText("Next").performClick()
+        waitForIdle()
+        assertEquals(PlaybackState.COMPLETED, FlowDebuggerController.playbackState.value)
+        onNodeWithText("Play").assertIsDisplayed()
+
+        // Stop resets back to index 0
+        onNodeWithText("Stop").performClick()
+        waitForIdle()
+        assertEquals(PlaybackState.IDLE, FlowDebuggerController.playbackState.value)
+        onNodeWithText("Step 1 of 2").assertIsDisplayed()
+
+        // Play through to natural COMPLETED via virtual clock
+        onNodeWithText("Play").performClick()
+        testDispatcher.scheduler.advanceTimeBy(4500L)
+        testDispatcher.scheduler.runCurrent()
+        waitForIdle()
+        assertEquals(PlaybackState.COMPLETED, FlowDebuggerController.playbackState.value)
+        onNodeWithText("Play").assertIsDisplayed()
+        assertEquals(listOf("Cart Step", "Pay Step", "Cart Step", "Pay Step", "Cart Step", "Pay Step"), dispatched)
+    }
+
+    @Test
+    fun delaySelectorChipsUpdateClampedIncrementPresetAndDefaultReset() = runComposeUiTest {
+        FlowDebuggerController.loadPreset(
+            FlowDefinition(
+                id = "delay_flow",
+                name = "Delay Flow",
+                steps = listOf(FlowStep(name = "Init", target = "com.example.InitActivity"))
+            )
+        )
+        FlowDebuggerController.open()
+        setContent {
+            FlowDebuggerOverlay(modifier = Modifier.size(width = 800.dp, height = 600.dp))
+        }
+        waitForIdle()
+
+        // Default chip starts selected (blue background), then turns unselected (white) on override
+        val initialChipImage = onNodeWithText("Default").captureToImage()
+        val initialPixel = initialChipImage.toPixelMap()[initialChipImage.width / 2, 4]
+        assertTrue(initialPixel.blue > 0.5f && initialPixel.red < 0.1f)
+
+        val chipSequence = listOf(
+            DelayChipBoundaryCase("1s", 1, true),
+            DelayChipBoundaryCase("−", 1, true),
+            DelayChipBoundaryCase("+", 2, true),
+            DelayChipBoundaryCase("2s", 2, true),
+            DelayChipBoundaryCase("3s", 3, true),
+            DelayChipBoundaryCase("5s", 5, true),
+            DelayChipBoundaryCase("+", 6, true),
+            DelayChipBoundaryCase("10s", 10, true),
+            DelayChipBoundaryCase("Default", 3, false)
+        )
+        for (boundaryCase in chipSequence) {
+            onNodeWithText(boundaryCase.label).performClick()
+            waitForIdle()
+            assertEquals(boundaryCase.expectedDelaySeconds, FlowDebuggerController.delaySeconds.value)
+            assertEquals(boundaryCase.expectedOverride, FlowDebuggerController.isUserDelayOverride.value)
+            val chipImage = onNodeWithText("Default").captureToImage()
+            val pixel = chipImage.toPixelMap()[chipImage.width / 2, 4]
+            val isWhiteBackground = pixel.red > 0.9f && pixel.green > 0.9f && pixel.blue > 0.9f
+            assertEquals(boundaryCase.expectedOverride, isWhiteBackground)
+        }
+    }
+
+    @Test
+    fun presetsTabFiltersByQueryHandlesEmptySearchClearsAndSelectsPreset() = runComposeUiTest {
+        FlowDebuggerController.loadManifestJson(
+            """
+            {
+              "flows": [
+                {
+                  "id": "auth_login",
+                  "name": "Login Journey",
+                  "description": "Sign in flow",
+                  "steps": [
+                    { "name": "Login Screen", "type": "activity", "target": "com.example.LoginActivity" }
+                  ]
+                },
+                {
+                  "id": "basket_id",
+                  "name": "Basket Review",
+                  "description": "Verify cart items and totals",
+                  "steps": [
+                    { "name": "Basket Screen", "type": "activity", "target": "com.example.BasketActivity" }
+                  ]
+                },
+                {
+                  "id": "no_desc_id",
+                  "name": "Minimal Flow",
+                  "description": "",
+                  "steps": []
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        FlowDebuggerController.open()
+        setContent {
+            FlowDebuggerOverlay(modifier = Modifier.size(width = 800.dp, height = 600.dp))
+        }
+        waitForIdle()
+
+        onNodeWithText("Player").assertIsSelected()
+        onNodeWithText("Presets").assertIsNotSelected().performClick()
+        waitForIdle()
+        onNodeWithText("Presets").assertIsSelected()
+
+        onNodeWithText("Sign in flow").assertIsDisplayed()
+        onNodeWithText("Verify cart items and totals").assertIsDisplayed()
+        onNodeWithText("Minimal Flow").assertIsDisplayed()
+        assertTrue(
+            onNodeWithText("Sign in flow", useUnmergedTree = true).getUnclippedBoundsInRoot().top >
+                onNodeWithText("Login Journey", useUnmergedTree = true).getUnclippedBoundsInRoot().bottom
+        )
+
+        // Search by description
+        onNodeWithTag("flow_debugger_presets_search").performTextInput("totals")
+        waitForIdle()
+        onNodeWithText("Basket Review").assertIsDisplayed()
+        onNodeWithText("Login Journey").assertDoesNotExist()
+
+        // Search by id
+        onNodeWithTag("flow_debugger_presets_search").performTextReplacement("auth_login")
+        waitForIdle()
+        onNodeWithText("Login Journey").assertIsDisplayed()
+        onNodeWithText("Basket Review").assertDoesNotExist()
+
+        // Empty search state
+        onNodeWithTag("flow_debugger_presets_search").performTextReplacement("zzz_missing")
+        waitForIdle()
+        onNodeWithText("No presets found matching 'zzz_missing'").assertIsDisplayed()
+
+        // Clear and select preset
+        onNodeWithTag("flow_debugger_presets_search").performTextClearance()
+        waitForIdle()
+        onNodeWithText("Basket Review").performClick()
+        waitForIdle()
+        assertEquals("basket_id", FlowDebuggerController.activePreset.value.id)
+
+        onNodeWithText("Player").performClick()
+        waitForIdle()
+        onNodeWithText("Basket Screen").assertIsDisplayed()
+        onNodeWithText("Screen: BasketActivity").assertIsDisplayed()
+    }
+
+    @Test
+    fun inspectorTabTogglesOverlaysRunsDesktopAuditAndReactsToLiveReportUpdates() = runComposeUiTest {
+        FlowDebuggerController.open()
+        setContent {
+            FlowDebuggerOverlay(modifier = Modifier.size(width = 800.dp, height = 600.dp))
+        }
+        waitForIdle()
+
+        // Tap drawer header title via pointerInput to exercise detectTapGestures without closing
+        onNodeWithText("Flow Debugger").performTouchInput { click() }
+        waitForIdle()
+        assertTrue(FlowDebuggerController.isOpen.value)
+
+        onNodeWithText("Inspector").performClick()
+        waitForIdle()
+        onNodeWithText("Inspector").assertIsSelected()
+        onNodeWithText("Design & Accessibility Audit").assertIsDisplayed()
+        onNodeWithText("Green: >=48dp | Red: <48dp").assertIsDisplayed()
+        onNodeWithText("Cyan bounds, blue padding, orange spacing").assertIsDisplayed()
+        onNodeWithTag(TAG_AUDIT_SUMMARY_CARD).assertDoesNotExist()
+
+        // Toggle Touch Target Bounds (first Enable button) and Layout Bounds (second)
+        onAllNodesWithText("Enable")[0].performClick()
+        waitForIdle()
+        assertTrue(FlowDebuggerController.isTouchTargetOverlayEnabled.value)
+        onAllNodesWithText("Disable")[0].assertIsDisplayed()
+
+        onAllNodesWithText("Enable")[0].performClick()
+        waitForIdle()
+        assertTrue(FlowDebuggerController.isLayoutBoundsEnabled.value)
+        assertEquals(2, onAllNodesWithText("Disable").fetchSemanticsNodes().size)
+
+        onAllNodesWithText("Disable")[0].performClick()
+        onAllNodesWithText("Disable")[0].performClick()
+        waitForIdle()
+        assertFalse(FlowDebuggerController.isTouchTargetOverlayEnabled.value)
+        assertFalse(FlowDebuggerController.isLayoutBoundsEnabled.value)
+
+        // Run Audit on desktop triggers stubbed error banner -> Dismiss
+        onNodeWithText("Run Audit").performClick()
+        waitForIdle()
+        onNodeWithTag("flow_debugger_error_banner").assertIsDisplayed()
+        onNodeWithText("Layout auditing is not yet supported on this platform").assertIsDisplayed()
+        onNodeWithText("Dismiss").performClick()
+        waitForIdle()
+        onNodeWithTag("flow_debugger_error_banner").assertDoesNotExist()
+
+        // Live recomposition: PASS (0 violations) -> 2 Violations (including null deficitDp) -> screen change
+        FlowDebuggerController.updateLastAuditReport(
+            LayoutAuditReport(
+                activityName = "HomeActivity",
+                density = 2f,
+                screenWidthDp = 400,
+                screenHeightDp = 800,
+                touchTargetViolationsCount = 0,
+                totalInteractiveElements = 2,
+                totalViewsInspected = 10
+            )
+        )
+        FlowDebuggerController.updateActiveScreen("HomeActivity")
+        waitForIdle()
+        onNodeWithText("Screen: HomeActivity").assertIsDisplayed()
+        onNodeWithTag(TAG_AUDIT_SUMMARY_CARD).assertIsDisplayed()
+        onNodeWithText("PASS").assertIsDisplayed()
+
+        FlowDebuggerController.updateLastAuditReport(
+            LayoutAuditReport(
+                activityName = "CartActivity",
+                density = 2f,
+                screenWidthDp = 400,
+                screenHeightDp = 800,
+                touchTargetViolationsCount = 2,
+                totalInteractiveElements = 4,
+                totalViewsInspected = 20,
+                interactiveElements = listOf(
+                    TouchTargetViolation("btn_a", "Button", 40, 40, false, deficitDp = DeficitDp(8, 8)),
+                    TouchTargetViolation("btn_b", "ImageButton", 30, 30, false, deficitDp = null)
+                )
+            )
+        )
+        waitForIdle()
+        onNodeWithText("2 Violations").assertIsDisplayed()
+        onNodeWithText("Views: 20 | Interactive: 4 | Target: 48dp | Screen: 400x800dp").assertIsDisplayed()
+        onNodeWithText("btn_a (Button)").assertIsDisplayed()
+        onNodeWithText("btn_b (ImageButton)").assertIsDisplayed()
+        onNodeWithText("30x30dp (deficit: W=0dp, H=0dp)").assertIsDisplayed()
+    }
+
+    @Test
+    fun desktopPlatformDispatcherTracksKeepScreenOnAndReturnsStubbedAuditPayloads() {
+        assertFalse(PlatformDispatcher.isKeepScreenOn)
+        PlatformDispatcher.setKeepScreenOn(true)
+        assertTrue(PlatformDispatcher.isKeepScreenOn)
+
+        FlowDebuggerController.open()
+        assertTrue(PlatformDispatcher.isKeepScreenOn)
+        FlowDebuggerController.close()
+        assertFalse(PlatformDispatcher.isKeepScreenOn)
+
+        val defaultAudit = PlatformDispatcher.auditLayout()
+        assertTrue(defaultAudit.contains("\"platform\": \"desktop\""))
+        assertTrue(defaultAudit.contains("\"target_threshold_dp\": 24"))
+
+        val customAudit = PlatformDispatcher.auditLayout(48)
+        assertTrue(customAudit.contains("\"target_threshold_dp\": 48"))
+
+        PlatformDispatcher.dispatchStep(FlowStep(name = "Noop", target = "com.example.Main"))
+        PlatformDispatcher.setKeepScreenOn(true)
+        PlatformDispatcher.resetForTesting()
+        assertFalse(PlatformDispatcher.isKeepScreenOn)
+    }
+
+    internal data class DelayChipBoundaryCase(
+        val label: String,
+        val expectedDelaySeconds: Int,
+        val expectedOverride: Boolean
+    )
 }
