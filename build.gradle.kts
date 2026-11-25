@@ -1,5 +1,7 @@
 import kotlinx.kover.gradle.plugin.dsl.AggregationType
 import kotlinx.kover.gradle.plugin.dsl.CoverageUnit
+import javax.xml.XMLConstants
+import javax.xml.parsers.DocumentBuilderFactory
 
 plugins {
     alias(libs.plugins.androidLibrary) apply false
@@ -63,30 +65,43 @@ tasks.register("pitestVerify") {
     dependsOn(":flow-debugger:pitestAndroid", ":flow-debugger:pitestDesktop")
     doLast {
         val reportFiles = listOf(
-            project(":flow-debugger").layout.buildDirectory.file("reports/pitest-android/mutations.csv").get().asFile,
-            project(":flow-debugger").layout.buildDirectory.file("reports/pitest-desktop/mutations.csv").get().asFile
+            project(":flow-debugger").layout.buildDirectory.file("reports/pitest-android/mutations.xml").get().asFile,
+            project(":flow-debugger").layout.buildDirectory.file("reports/pitest-desktop/mutations.xml").get().asFile
         )
         var killed = 0
         var survived = 0
-        for (csv in reportFiles) {
-            if (!csv.exists()) {
-                throw GradleException("Missing Pitest CSV report: ${csv.absolutePath}")
+        var noCoverage = 0
+        val docBuilder = DocumentBuilderFactory.newInstance().apply {
+            setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+            isXIncludeAware = false
+        }.newDocumentBuilder()
+        for (xml in reportFiles) {
+            if (!xml.exists()) {
+                throw GradleException("Missing Pitest XML report: ${xml.absolutePath}")
             }
-            csv.forEachLine { line ->
-                if (line.isBlank()) return@forEachLine
-                val cols = line.split(",")
-                if (cols.size < 6) return@forEachLine
-                when (cols[5].trim()) {
+            val doc = docBuilder.parse(xml)
+            val mutations = doc.getElementsByTagName("mutation")
+            for (i in 0 until mutations.length) {
+                val status = mutations.item(i).attributes?.getNamedItem("status")?.nodeValue?.trim()
+                when (status) {
                     "KILLED", "TIMED_OUT" -> killed++
                     "SURVIVED" -> survived++
+                    "NO_COVERAGE" -> noCoverage++
                 }
             }
         }
         val covered = killed + survived
         val strength = if (covered > 0) (killed * 100.0) / covered else 0.0
-        logger.lifecycle("Pitest summary: killed=$killed, survived=$survived, covered=$covered, testStrength=${"%.2f".format(strength)}%")
+        logger.lifecycle(
+            "Pitest summary: killed=$killed, survived=$survived, covered=$covered, " +
+                "testStrength=${"%.2f".format(strength)}%, noCoverage=$noCoverage"
+        )
         if (killed < 4000 || strength < 85.0) {
-            throw GradleException("Pitest gate failed: killed=$killed (min 4000), testStrength=${"%.2f".format(strength)}% (min 85.0%)")
+            throw GradleException(
+                "Pitest gate failed: killed=$killed (min 4000), " +
+                    "testStrength=${"%.2f".format(strength)}% (min 85.0%)"
+            )
         }
     }
 }

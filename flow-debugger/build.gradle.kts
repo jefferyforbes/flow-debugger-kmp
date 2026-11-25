@@ -22,6 +22,13 @@ kover {
             add("desktop")
         }
     }
+    reports {
+        filters {
+            excludes {
+                classes("*.ComposableSingletons*", "*$\$serializer")
+            }
+        }
+    }
 }
 
 kotlin {
