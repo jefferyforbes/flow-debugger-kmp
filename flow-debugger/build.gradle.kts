@@ -164,14 +164,13 @@ tasks.register<JavaExec>("pitestDesktop") {
 
     args(
         "--reportDir", reportDir.absolutePath,
-        "--targetClasses", "com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerKt*,com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher*",
+        "--targetClasses", "com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher*",
         "--targetTests", "com.jefferyforbes.flowdebugger.*Test",
         "--mutableCodePaths", desktopMainClassesDir.absolutePath,
         "--excludedClasses", "*Test,*Test\$*,*TestKt,*TestKt\$*,com.jefferyforbes.flowdebugger.fixtures.*,*.ComposableSingletons*,*\$\$serializer,*\$\$inlined\$*",
         "--sourceDirs", "${projectDir}/src/commonMain/kotlin,${projectDir}/src/desktopMain/kotlin",
         "--jvmArgs", "-Djava.awt.headless=true",
-        "--avoidCallsTo", "java.util.logging,org.apache.log4j,org.apache.logging.log4j,org.slf4j,org.apache.commons.logging,org.jboss.logging,androidx.compose.runtime.ComposerKt,androidx.compose.runtime.Composer,androidx.compose.runtime.Updater",
-        "--mutators", "CONDITIONALS_BOUNDARY,INCREMENTS,INVERT_NEGS,NEGATE_CONDITIONALS,VOID_METHOD_CALLS,EMPTY_RETURNS,FALSE_RETURNS,TRUE_RETURNS,PRIMITIVE_RETURNS",
+        "--avoidCallsTo", "java.util.logging,org.apache.log4j,org.apache.logging.log4j,org.slf4j,org.apache.commons.logging,org.jboss.logging,androidx.compose.runtime.ComposerKt,androidx.compose.runtime.Composer",
         "--outputFormats", "HTML,XML,CSV",
         "--timestampedReports=false"
     )

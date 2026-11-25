@@ -445,7 +445,8 @@ class FlowDebuggerOverlayTest {
 
         // Default chip starts selected (blue background), then turns unselected (white) on override
         val initialChipImage = onNodeWithText("Default").captureToImage()
-        val initialPixel = initialChipImage.toPixelMap()[initialChipImage.width / 2, 4]
+        val initialProbeY = (initialChipImage.height * 0.15f).toInt().coerceAtLeast(2)
+        val initialPixel = initialChipImage.toPixelMap()[initialChipImage.width / 2, initialProbeY]
         assertTrue(initialPixel.blue > 0.5f && initialPixel.red < 0.1f)
 
         val chipSequence = listOf(
@@ -465,7 +466,8 @@ class FlowDebuggerOverlayTest {
             assertEquals(boundaryCase.expectedDelaySeconds, FlowDebuggerController.delaySeconds.value)
             assertEquals(boundaryCase.expectedOverride, FlowDebuggerController.isUserDelayOverride.value)
             val chipImage = onNodeWithText("Default").captureToImage()
-            val pixel = chipImage.toPixelMap()[chipImage.width / 2, 4]
+            val probeY = (chipImage.height * 0.15f).toInt().coerceAtLeast(2)
+            val pixel = chipImage.toPixelMap()[chipImage.width / 2, probeY]
             val isWhiteBackground = pixel.red > 0.9f && pixel.green > 0.9f && pixel.blue > 0.9f
             assertEquals(boundaryCase.expectedOverride, isWhiteBackground)
         }
