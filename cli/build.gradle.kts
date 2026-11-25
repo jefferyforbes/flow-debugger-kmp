@@ -27,15 +27,25 @@ val generateCliVersion by tasks.registering {
 
 kotlin {
     val isAarch64 = System.getProperty("os.arch") in listOf("aarch64", "arm64")
+    val osName = System.getProperty("os.name").lowercase()
     val hostTarget = when {
-        org.gradle.internal.os.OperatingSystem.current().isMacOsX -> macosArm64("host")
-        org.gradle.internal.os.OperatingSystem.current().isLinux -> {
+        osName.contains("mac") || osName.contains("darwin") -> macosArm64("host")
+        osName.contains("linux") -> {
             if (isAarch64) linuxArm64("host") else linuxX64("host")
         }
         else -> mingwX64("host")
     }
 
     hostTarget.apply {
+        if (!osName.contains("win")) {
+            compilations.getByName("main") {
+                cinterops {
+                    create("proc_spawn") {
+                        defFile(project.file("src/nativeInterop/cinterop/proc_spawn.def"))
+                    }
+                }
+            }
+        }
         binaries {
             executable {
                 entryPoint = "com.jefferyforbes.flowdebugger.cli.main"

@@ -1,37 +1,28 @@
 package com.jefferyforbes.flowdebugger.cli.compare.record
 
+import com.jefferyforbes.flowdebugger.cli.compare.record.cinterop.fd_proc_spawn
 import com.orion.nativeio.fs.PlatformFileSystem
-import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CPointerVar
-import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.IntVar
+import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.cstr
 import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.ptr
 import kotlinx.cinterop.set
-import kotlinx.cinterop.usePinned
+import kotlinx.cinterop.value
+import platform.posix.EINTR
 import platform.posix.SIGKILL
-import platform.posix.X_OK
-import platform.posix.access
-import platform.posix.dup2
-import platform.posix.execvp
-import platform.posix.fclose
-import platform.posix.fileno
-import platform.posix.fopen
-import platform.posix.fork
-import platform.posix.fread
+import platform.posix._SC_OPEN_MAX
 import platform.posix.getpid
-import platform.posix.getenv
-import platform.posix._exit
 import platform.posix.kill
+import platform.posix.posix_errno
 import platform.posix.remove
+import platform.posix.sysconf
 import platform.posix.usleep
 import platform.posix.waitpid
-import kotlinx.cinterop.IntVar
-import kotlinx.cinterop.alloc
-import kotlinx.cinterop.ptr
-import kotlinx.cinterop.toKString
-import kotlinx.cinterop.value
 
 /** Argv-only process runner (fork/execvp). Never invokes a shell. */
 @OptIn(ExperimentalForeignApi::class)
@@ -46,41 +37,37 @@ internal object Proc {
     /** Spawns argv; stdout goes to [stdoutFile] (or /dev/null), stderr to /dev/null (or merged into stdout). Returns pid or -1. */
     fun spawn(argv: List<String>, stdoutFile: String? = null, mergeStderr: Boolean = false): Int {
         require(argv.isNotEmpty())
-        val pid = fork()
-        if (pid != 0) return pid
-        val out = fopen(stdoutFile ?: "/dev/null", "wb")
-        if (out != null) {
-            val outFd = fileno(out)
-            dup2(outFd, 1)
-            if (mergeStderr) {
-                dup2(outFd, 2)
-            }
-        }
-        if (!mergeStderr) {
-            val err = fopen("/dev/null", "wb")
-            if (err != null) dup2(fileno(err), 2)
-        }
-        memScoped {
+        val maxFd = (sysconf(_SC_OPEN_MAX).takeIf { it > 0L } ?: 1024L).coerceAtMost(65536L).toInt()
+        return memScoped {
+            val argv0 = argv[0].cstr.ptr
             val arr = allocArray<CPointerVar<ByteVar>>(argv.size + 1)
-            argv.forEachIndexed { i, s -> arr[i] = s.cstr.ptr }
+            arr[0] = argv0
+            for (i in 1 until argv.size) {
+                arr[i] = argv[i].cstr.ptr
+            }
             arr[argv.size] = null
-            execvp(argv[0], arr)
+            val stdoutPtr = stdoutFile?.cstr?.ptr
+            fd_proc_spawn(argv0, arr, stdoutPtr, if (mergeStderr) 1 else 0, maxFd)
         }
-        _exit(127)
-        return -1
     }
 
     fun await(pid: Int): Int {
-        if (pid < 0) return -1
+        if (pid <= 0) return -1
         return memScoped {
             val st = alloc<IntVar>()
-            waitpid(pid, st.ptr, 0)
+            var rc: Int
+            do {
+                rc = waitpid(pid, st.ptr, 0)
+            } while (rc < 0 && posix_errno() == EINTR)
+            if (rc <= 0) return@memScoped -1
             val v = st.value
             if (v and 0x7f == 0) (v shr 8) and 0xff else 128 + (v and 0x7f)
         }
     }
 
-    fun kill(pid: Int) { kill(pid, SIGKILL) }
+    fun kill(pid: Int) {
+        if (pid > 0) kill(pid, SIGKILL)
+    }
 
     fun run(argv: List<String>, stdoutFile: String? = null, mergeStderr: Boolean = false): Int =
         await(spawn(argv, stdoutFile, mergeStderr))

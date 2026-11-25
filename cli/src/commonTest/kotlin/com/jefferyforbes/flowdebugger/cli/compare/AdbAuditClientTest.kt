@@ -497,4 +497,56 @@ class AdbAuditClientTest {
         assertEquals("""{"activity": "HomeActivity", "touch_target_violations_count": 0}""", result)
         assertEquals(2, catAttempts)
     }
+
+    @Test
+    fun `sendActionBroadcast escapes JSON and mksh metacharacters at ADB boundary while preserving safe tokens`() {
+        val fakeAdb = FakeAdbRunner()
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+
+        assertFailsWith<IllegalArgumentException> {
+            client.sendActionBroadcast("com.example.app", "   ")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            client.sendActionBroadcast("com.example.app", "DISPATCH_STEP", listOf("--es", "step", "bad\u0000payload"))
+        }
+        assertEquals(0, fakeAdb.callCount)
+
+        client.sendActionBroadcast(
+            "com.example.app",
+            "DISPATCH_STEP",
+            listOf("--es", "step", "{\"name\":\"tap btn\",\"type\":\"TAP\"}", "--es", "inject", "a; rm -rf /")
+        )
+        assertEquals(
+            listOf(
+                "shell", "am", "broadcast",
+                "-a", "com.jefferyforbes.flowdebugger.DISPATCH_STEP",
+                "-p", "com.example.app",
+                "--es", "step", "'{\"name\":\"tap btn\",\"type\":\"TAP\"}'",
+                "--es", "inject", "'a; rm -rf /'"
+            ),
+            fakeAdb.calls.last()
+        )
+
+        client.sendActionBroadcast("com.example.app", "STATE_TOGGLE", listOf("--es", "empty_val", ""))
+        assertEquals(
+            listOf(
+                "shell", "am", "broadcast",
+                "-a", "com.jefferyforbes.flowdebugger.STATE_TOGGLE",
+                "-p", "com.example.app",
+                "--es", "empty_val", "''"
+            ),
+            fakeAdb.calls.last()
+        )
+
+        client.sendActionBroadcast("com.example.app", "com.custom.ACTION WITH SPACE", listOf("--es", "k", "safe_value"))
+        assertEquals(
+            listOf(
+                "shell", "am", "broadcast",
+                "-a", "'com.custom.ACTION WITH SPACE'",
+                "-p", "com.example.app",
+                "--es", "k", "safe_value"
+            ),
+            fakeAdb.calls.last()
+        )
+    }
 }

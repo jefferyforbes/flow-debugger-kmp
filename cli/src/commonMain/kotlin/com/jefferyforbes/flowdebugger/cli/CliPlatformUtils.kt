@@ -39,31 +39,78 @@ internal object CliPlatformUtils {
     }
 
     private fun consumeGlobalCliArg(rawArgs: List<String>, idx: Int, state: GlobalArgScanState): Int {
+        if (state.command == null) {
+            consumePreCommandToken(rawArgs, idx, state)?.let { return it }
+        }
+        state.commandArgs.add(rawArgs[idx])
+        return idx + 1
+    }
+
+    private fun consumePreCommandToken(rawArgs: List<String>, idx: Int, state: GlobalArgScanState): Int? {
         val arg = rawArgs[idx]
-        if (arg == "-s" || arg == "--device") {
-            return consumeDeviceFlag(rawArgs, idx, arg, state)
+        return when {
+            arg == "-s" || arg == "--device" -> consumeDeviceFlag(rawArgs, idx, arg, state)
+            arg.startsWith("--device=") -> consumeEqualsDeviceFlag(arg, idx, state)
+            arg == "-p" || arg == "--package" -> consumePackageFlag(rawArgs, idx, arg, state)
+            arg.startsWith("--package=") -> consumeEqualsPackageFlag(arg, idx, state)
+            !arg.startsWith("-") -> {
+                state.command = arg
+                idx + 1
+            }
+            else -> null
         }
-        if (arg == "-p" || arg == "--package") {
-            return consumePackageFlag(rawArgs, idx, arg, state)
-        }
-        if (state.command == null && !arg.startsWith("-")) {
-            state.command = arg
+    }
+
+    private fun consumeDeviceFlag(rawArgs: List<String>, idx: Int, arg: String, state: GlobalArgScanState): Int {
+        if (state.device != null) {
+            state.error = "Duplicate device option '$arg'."
         } else {
-            state.commandArgs.add(arg)
+            val value = readNextFlagValue(rawArgs, idx)
+            if (value == null || value.isBlank()) {
+                state.error = "Missing device serial after '$arg'."
+            } else {
+                state.device = value
+            }
+        }
+        return idx + 2
+    }
+
+    private fun consumeEqualsDeviceFlag(arg: String, idx: Int, state: GlobalArgScanState): Int {
+        val value = arg.substringAfter('=')
+        if (value.isBlank() || value.startsWith("-")) {
+            state.error = "Missing or invalid device serial in '$arg'."
+        } else if (state.device != null) {
+            state.error = "Duplicate device option '$arg'."
+        } else {
+            state.device = value
         }
         return idx + 1
     }
 
-    private fun consumeDeviceFlag(rawArgs: List<String>, idx: Int, arg: String, state: GlobalArgScanState): Int {
-        val value = readNextFlagValue(rawArgs, idx)
-        if (value == null) state.error = "Missing device serial after '$arg'." else state.device = value
+    private fun consumePackageFlag(rawArgs: List<String>, idx: Int, arg: String, state: GlobalArgScanState): Int {
+        if (state.targetPackage != null) {
+            state.error = "Duplicate package option '$arg'."
+        } else {
+            val value = readNextFlagValue(rawArgs, idx)
+            if (value == null || value.isBlank()) {
+                state.error = "Missing package name after '$arg'."
+            } else {
+                state.targetPackage = value
+            }
+        }
         return idx + 2
     }
 
-    private fun consumePackageFlag(rawArgs: List<String>, idx: Int, arg: String, state: GlobalArgScanState): Int {
-        val value = readNextFlagValue(rawArgs, idx)
-        if (value == null) state.error = "Missing package name after '$arg'." else state.targetPackage = value
-        return idx + 2
+    private fun consumeEqualsPackageFlag(arg: String, idx: Int, state: GlobalArgScanState): Int {
+        val value = arg.substringAfter('=')
+        if (value.isBlank() || value.startsWith("-")) {
+            state.error = "Missing or invalid package name in '$arg'."
+        } else if (state.targetPackage != null) {
+            state.error = "Duplicate package option '$arg'."
+        } else {
+            state.targetPackage = value
+        }
+        return idx + 1
     }
 
     fun readNextFlagValue(args: List<String>, currentIdx: Int): String? {
@@ -85,6 +132,26 @@ internal object CliPlatformUtils {
         } else {
             "'" + arg.replace("'", "'\\''") + "'"
         }
+    }
+
+    private fun isSafeAdbShellArgChar(ch: Char): Boolean =
+        ch in 'A'..'Z' ||
+            ch in 'a'..'z' ||
+            ch in '0'..'9' ||
+            ch == '_' || ch == '.' || ch == '/' || ch == ':' ||
+            ch == '=' || ch == ',' || ch == '@' || ch == '+' || ch == '-'
+
+    /**
+     * Escapes an argument for Android `adb shell ...` execution under `mksh`,
+     * regardless of host OS. Rejects NUL bytes and POSIX-single-quotes anything
+     * empty or containing shell metacharacters/whitespace.
+     */
+    fun escapeAdbShellArg(arg: String): String {
+        require('\u0000' !in arg) { "ADB shell argument must not contain NUL character." }
+        if (arg.isNotEmpty() && arg.all(::isSafeAdbShellArgChar)) {
+            return arg
+        }
+        return "'" + arg.replace("'", "'\\''") + "'"
     }
 
     fun extractBalancedJsonObjects(text: String): List<String> {

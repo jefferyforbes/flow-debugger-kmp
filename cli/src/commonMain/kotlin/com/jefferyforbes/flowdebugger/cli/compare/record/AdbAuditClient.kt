@@ -46,7 +46,7 @@ internal class AdbAuditClient(
     fun triggerAudit(pkg: String, minTouchTargetDp: Int = DEFAULT_MIN_TOUCH_TARGET_DP): AdbResult {
         requireValidPackage(pkg)
         val extra = if (minTouchTargetDp != DEFAULT_MIN_TOUCH_TARGET_DP) listOf("--ei", "min_touch_target", minTouchTargetDp.toString()) else emptyList()
-        return adb.run(listOf("shell", "am", "broadcast", "-a", AUDIT_LAYOUT_ACTION, "-p", pkg) + extra)
+        return adb.run(Adb.buildBroadcastArgs(AUDIT_LAYOUT_ACTION, pkg, extra))
     }
 
     /** Pulls layout audit JSON across `run-as`, `/sdcard`, `/data/local/tmp`, then `logcat`. */
@@ -84,7 +84,7 @@ internal class AdbAuditClient(
         requireValidPackage(pkg)
         if (maxAttempts <= 0) return null
         warnIfFailed("logcat -c", adb.run(listOf("logcat", "-c")))
-        warnIfFailed("STATUS broadcast ($pkg)", adb.run(listOf("shell", "am", "broadcast", "-a", STATUS_ACTION, "-p", pkg)))
+        warnIfFailed("STATUS broadcast ($pkg)", adb.run(Adb.buildBroadcastArgs(STATUS_ACTION, pkg)))
         return pollUntil(maxAttempts, intervalMs) { pullStatusJsonOnce() }
     }
 
@@ -93,7 +93,7 @@ internal class AdbAuditClient(
         requireValidPackage(pkg)
         require(action.isNotBlank()) { "Broadcast action must not be blank." }
         val resolvedAction = if (action.contains('.')) action else "$ACTION_PREFIX$action"
-        return adb.run(listOf("shell", "am", "broadcast", "-a", resolvedAction, "-p", pkg) + extraArgs)
+        return adb.run(Adb.buildBroadcastArgs(resolvedAction, pkg, extraArgs))
     }
 
     /** Captures current `font_scale` and `cmd uimode night` values for later restoration. */
@@ -352,7 +352,10 @@ internal class AdbAuditClient(
         }
         if (clearFirst && !clearActiveField()) return false
         val encoded = Base64.encode(text.encodeToByteArray())
-        return warnIfFailed("ADB_INPUT_B64 broadcast", adb.run(listOf("shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", encoded)))
+        return warnIfFailed(
+            "ADB_INPUT_B64 broadcast",
+            adb.run(Adb.buildBroadcastArgs("ADB_INPUT_B64", pkg = null, extraArgs = listOf("--es", "msg", encoded)))
+        )
     }
 
     private fun sendAsciiText(text: String): Boolean {
