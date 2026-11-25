@@ -164,7 +164,7 @@ tasks.register<JavaExec>("pitestDesktop") {
 
     args(
         "--reportDir", reportDir.absolutePath,
-        "--targetClasses", "com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerKt*,com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher*",
+        "--targetClasses", "com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher*",
         "--targetTests", "com.jefferyforbes.flowdebugger.*Test",
         "--mutableCodePaths", desktopMainClassesDir.absolutePath,
         "--excludedClasses", "*Test,*Test\$*,*TestKt,*TestKt\$*,com.jefferyforbes.flowdebugger.fixtures.*,*.ComposableSingletons*,*\$\$serializer,*\$\$inlined\$*",

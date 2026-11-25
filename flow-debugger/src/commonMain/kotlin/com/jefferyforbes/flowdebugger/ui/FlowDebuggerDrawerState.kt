@@ -1,6 +1,10 @@
 package com.jefferyforbes.flowdebugger.ui
 
 import androidx.compose.runtime.Immutable
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import com.jefferyforbes.flowdebugger.model.FlowDefinition
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
@@ -18,6 +22,15 @@ private const val TEXT_PASS = "PASS"
 private const val TEXT_AUDIT_SUMMARY_PREFIX = "Audit Summary: "
 
 internal object FlowDebuggerDrawerState {
+    val BrandBlue = Color(0xFF00539F)
+    val BrandRed = Color(0xFFEE1C2E)
+    val BrandGreen = Color(0xFF00A859)
+    val DarkText = Color(0xFF1E293B)
+    val SubtitleText = Color(0xFF64748B)
+    val GrayBg = Color(0xFFF8FAFC)
+    val BorderColor = Color(0xFFE2E8F0)
+    val ScrimColor = Color(0x52000000)
+
     val DELAY_PRESET_SECONDS = listOf(1, 2, 3, 5, 10)
 
     enum class DebuggerTab(val label: String) {
@@ -226,4 +239,52 @@ internal fun formatFailingElementTitle(element: FlowDebuggerDrawerState.FailingE
 
 internal fun formatFailingElementDetails(element: FlowDebuggerDrawerState.FailingElementUiState): String {
     return "${element.widthDp}x${element.heightDp}dp (deficit: W=${element.widthDeficit}dp, H=${element.heightDeficit}dp)"
+}
+
+internal fun drawerSelectionFontWeight(isSelected: Boolean): FontWeight {
+    return if (isSelected) FontWeight.Bold else FontWeight.Normal
+}
+
+internal fun drawerSelectionTextColor(isSelected: Boolean): Color {
+    return if (isSelected) FlowDebuggerDrawerState.BrandBlue else FlowDebuggerDrawerState.DarkText
+}
+
+internal fun drawerSelectionBorderColor(isSelected: Boolean): Color {
+    return if (isSelected) FlowDebuggerDrawerState.BrandBlue else FlowDebuggerDrawerState.BorderColor
+}
+
+internal fun activeRedOrBlueColor(isActive: Boolean): Color {
+    return if (isActive) FlowDebuggerDrawerState.BrandRed else FlowDebuggerDrawerState.BrandBlue
+}
+
+internal fun delayChipBackgroundColor(isSelected: Boolean): Color {
+    return if (isSelected) FlowDebuggerDrawerState.BrandBlue else Color.White
+}
+
+internal fun delayChipTextColor(isSelected: Boolean): Color {
+    return if (isSelected) Color.White else FlowDebuggerDrawerState.DarkText
+}
+
+internal fun playerStepRowBackgroundColor(isCurrent: Boolean): Color {
+    return if (isCurrent) FlowDebuggerDrawerState.BrandBlue.copy(alpha = 0.1f) else Color.Transparent
+}
+
+internal fun playerStepDotColor(isCurrent: Boolean): Color {
+    return if (isCurrent) FlowDebuggerDrawerState.BrandBlue else FlowDebuggerDrawerState.BorderColor
+}
+
+internal fun stateToggleBadgeTintColor(enabled: Boolean): Color {
+    return if (enabled) FlowDebuggerDrawerState.BrandGreen else FlowDebuggerDrawerState.SubtitleText
+}
+
+internal fun presetCardBorderWidth(isSelected: Boolean): Dp {
+    return if (isSelected) 1.5.dp else 1.dp
+}
+
+internal fun presetCardBackgroundColor(isSelected: Boolean): Color {
+    return if (isSelected) FlowDebuggerDrawerState.BrandBlue.copy(alpha = 0.05f) else Color.White
+}
+
+internal fun auditStatusColor(hasViolations: Boolean): Color {
+    return if (hasViolations) FlowDebuggerDrawerState.BrandRed else FlowDebuggerDrawerState.BrandGreen
 }
