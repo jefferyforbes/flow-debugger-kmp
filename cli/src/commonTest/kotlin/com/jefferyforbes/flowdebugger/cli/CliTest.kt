@@ -1,6 +1,7 @@
 package com.jefferyforbes.flowdebugger.cli
 
 import com.jefferyforbes.flowdebugger.cli.compare.FakeAdbRunner
+import com.jefferyforbes.flowdebugger.cli.compare.FakeProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
 import com.jefferyforbes.flowdebugger.cli.compare.record.AdbAuditClient
 import com.jefferyforbes.flowdebugger.cli.compare.record.AdbResult
@@ -207,21 +208,13 @@ class CliTest {
 
     @Test
     fun `ArgvProcess uses executorOverride when set and resets cleanly`() {
-        val capturedArgvs = mutableListOf<List<String>>()
-        ArgvProcess.executorOverride = object : ProcessExecutor {
-            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
-            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
-                capturedArgvs += argv
-                return 0 to "mock-stdout"
-            }
-            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-            override fun await(handle: Int): Int = 0
-        }
+        val fakeExecutor = FakeProcessExecutor(defaultCapture = 0 to "mock-stdout")
+        ArgvProcess.executorOverride = fakeExecutor
         try {
             val result = ArgvProcess.run(listOf("echo", "hello"))
             assertTrue(result.ok)
             assertEquals("mock-stdout", result.output)
-            assertEquals(listOf(listOf("echo", "hello")), capturedArgvs)
+            assertEquals(listOf(listOf("echo", "hello")), fakeExecutor.calls)
         } finally {
             ArgvProcess.executorOverride = null
         }

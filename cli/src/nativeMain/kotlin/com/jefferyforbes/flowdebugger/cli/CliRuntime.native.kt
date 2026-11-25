@@ -16,6 +16,7 @@ import platform.posix.remove
 import platform.posix.rename
 import platform.posix.rmdir
 import platform.posix.stderr
+import kotlin.concurrent.Volatile
 import kotlin.experimental.ExperimentalNativeApi
 import kotlin.native.OsFamily
 
@@ -43,6 +44,7 @@ internal actual object CliRuntime {
 
     actual val defaultProcessExecutor: ProcessExecutor = NativeProcessExecutor
 
+    @Volatile
     actual var sleeperOverride: ((Long) -> Unit)? = null
 
     actual fun getenv(name: String): String? = posixGetenv(name)?.toKString()
