@@ -17,3 +17,4 @@
 /tools/flow_debugger*
 .tmp/
 .artifacts/
+.agents/

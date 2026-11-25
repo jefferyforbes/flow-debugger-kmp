@@ -102,13 +102,32 @@ flow-debugger-kmp/
 
 ## 🚀 Quick Start
 
-### 1. Add Dependency (Gradle)
+### 1. Add Repository & Dependency (Gradle)
+
+Artifacts are published to **GitHub Packages** (`com.jefferyforbes.flowdebugger:flow-debugger`). Add the repository to `settings.gradle.kts` (using a GitHub token with `read:packages` via `gpr.user`/`gpr.key` or `GITHUB_ACTOR`/`GITHUB_TOKEN`):
+
+```kotlin
+// settings.gradle.kts (Host App)
+dependencyResolutionManagement {
+    repositories {
+        maven {
+            url = uri("https://maven.pkg.github.com/jefferyforbes/flow-debugger-kmp")
+            credentials {
+                username = providers.gradleProperty("gpr.user").orNull ?: System.getenv("GITHUB_ACTOR")
+                password = providers.gradleProperty("gpr.key").orNull ?: System.getenv("GITHUB_TOKEN")
+            }
+        }
+        google()
+        mavenCentral()
+    }
+}
+```
 
 ```kotlin
 // build.gradle.kts (Host App)
 dependencies {
     // Include in debug builds only
-    debugImplementation("com.jefferyforbes.flowdebugger:flow-debugger:1.0.2")
+    debugImplementation("com.jefferyforbes.flowdebugger:flow-debugger:1.1.0")
 }
 ```
 
@@ -413,7 +432,16 @@ atlas audit --project flow-debugger-kmp
 
 # Publish to Maven Local
 ./gradlew :flow-debugger:publishToMavenLocal
+
+# Publish to GitHub Packages (requires gpr.user/gpr.key or GITHUB_ACTOR/GITHUB_TOKEN)
+./gradlew :flow-debugger:publishAllPublicationsToGitHubPackagesRepository
 ```
+
+### Standard Release Flow
+
+1. Update `VERSION_NAME` in `gradle.properties` (single source of truth for `:flow-debugger`, `:cli`, and `flow_debugger --version`) and update the dependency snippet above, then merge to `main`.
+2. Tag `main` with `v<VERSION_NAME>` (for example `git tag -a v1.1.0 -m "Release 1.1.0" && git push origin v1.1.0`).
+3. [Release Workflow](.github/workflows/release.yml) verifies tag parity, runs `./gradlew check test :cli:assemble`, publishes all KMP publications to GitHub Packages, and creates the GitHub Release with the macOS ARM64 `flow_debugger` tarball + SHA-256 checksum.
 
 ---
 

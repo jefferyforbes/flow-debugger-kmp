@@ -192,4 +192,10 @@ class CliTest {
         assertEquals("clear_toggles", FlowDebuggerCli.resolveCommandRoute("CLEAR_TOGGLES"))
         assertNull(FlowDebuggerCli.resolveCommandRoute("unknown_command"))
     }
+
+    @Test
+    fun `generated CLI_VERSION matches release semver`() {
+        assertTrue(CLI_VERSION.isNotBlank())
+        assertTrue(Regex("""^\d+\.\d+\.\d+([-.].+)?$""").matches(CLI_VERSION))
+    }
 }

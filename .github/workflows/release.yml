@@ -1,0 +1,85 @@
+name: Release
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  publish-release:
+    name: Verify, Publish KMP Package & Release CLI
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag matches gradle.properties VERSION_NAME
+        run: |
+          if ! [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.].+)?$ ]]; then
+            echo "Invalid release tag format: $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PROP_VERSION="$(grep -E '^VERSION_NAME=' gradle.properties | cut -d'=' -f2 | tr -d '[:space:]')"
+          if [ -z "$PROP_VERSION" ] || [ "$TAG_VERSION" != "$PROP_VERSION" ]; then
+            echo "Tag version ($TAG_VERSION) does not match gradle.properties VERSION_NAME ($PROP_VERSION)" >&2
+            exit 1
+          fi
+
+      - name: Set up JDK 21 (Zulu)
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: 'zulu'
+          java-version: '21'
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Verify, test, and assemble CLI binary
+        run: ./gradlew check test :cli:assemble --no-daemon
+
+      - name: Publish Flow Debugger KMP publications to GitHub Packages
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./gradlew :flow-debugger:publishAllPublicationsToGitHubPackagesRepository --no-daemon
+
+      - name: Package macOS ARM64 CLI binary
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          rm -rf dist && mkdir -p dist
+          test -x tools/flow_debugger
+          ACTUAL_CLI_VERSION="$(./tools/flow_debugger --version)"
+          if [ "$ACTUAL_CLI_VERSION" != "flow_debugger ${TAG_VERSION}" ]; then
+            echo "CLI version mismatch: got '$ACTUAL_CLI_VERSION', expected 'flow_debugger ${TAG_VERSION}'" >&2
+            exit 1
+          fi
+          ASSET_TAR="dist/flow_debugger-${GITHUB_REF_NAME}-macos-arm64.tar.gz"
+          tar -czf "$ASSET_TAR" -C tools flow_debugger
+          (cd dist && shasum -a 256 "$(basename "$ASSET_TAR")" > "$(basename "$ASSET_TAR").sha256")
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ASSET_TAR="dist/flow_debugger-${GITHUB_REF_NAME}-macos-arm64.tar.gz"
+          ASSET_SHA="${ASSET_TAR}.sha256"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$ASSET_TAR" "$ASSET_SHA" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$ASSET_TAR" "$ASSET_SHA" \
+              --verify-tag \
+              --title "Flow Debugger ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
