@@ -1,6 +1,7 @@
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
     alias(libs.plugins.kotlinSerialization)
+    alias(libs.plugins.kotlinx.kover)
 }
 
 group = providers.gradleProperty("VERSION_GROUP").get()
@@ -73,6 +74,14 @@ kotlin {
     }
 }
 
+kover {
+    currentProject {
+        createVariant("merged") {
+            add("jvm")
+        }
+    }
+}
+
 val installFlowDebuggerBinary = tasks.register<Copy>("installFlowDebuggerBinary") {
     val hostTarget = kotlin.targets.getByName("host") as org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
     val binary = hostTarget.binaries.getExecutable("RELEASE")
@@ -116,4 +125,36 @@ tasks.named("assemble") {
 
 tasks.register("macosArm64Test") {
     dependsOn("hostTest")
+}
+
+val pitestConfiguration = configurations.create("pitest")
+
+dependencies {
+    pitestConfiguration(libs.pitest.command.line)
+}
+
+tasks.register<JavaExec>("pitest") {
+    group = "verification"
+    description = "Executes Pitest mutation testing on CLI JVM unit and integration tests."
+    dependsOn("compileKotlinJvm", "compileTestKotlinJvm")
+
+    val jvmTestTask = tasks.named<Test>("jvmTest")
+    val reportDir = layout.buildDirectory.dir("reports/pitest").get().asFile
+    val jvmMainClassesDir = layout.buildDirectory.dir("classes/kotlin/jvm/main").get().asFile
+
+    classpath = pitestConfiguration + files(jvmMainClassesDir) + files({ jvmTestTask.get().classpath })
+
+    mainClass.set("org.pitest.mutationtest.commandline.MutationCoverageReport")
+
+    args(
+        "--reportDir", reportDir.absolutePath,
+        "--targetClasses", "com.jefferyforbes.flowdebugger.cli.*",
+        "--targetTests", "com.jefferyforbes.flowdebugger.cli.*Test",
+        "--mutableCodePaths", jvmMainClassesDir.absolutePath,
+        "--excludedClasses", "*Test,*Test\$*,*TestKt,*TestKt\$*,*\$\$serializer,*\$\$inlined\$*,com.jefferyforbes.flowdebugger.cli.compare.Fake*",
+        "--sourceDirs", "${projectDir}/src/commonMain/kotlin,${projectDir}/src/jvmMain/kotlin",
+        "--avoidCallsTo", "java.util.logging,org.apache.log4j,org.apache.logging.log4j,org.slf4j,org.apache.commons.logging,org.jboss.logging",
+        "--outputFormats", "HTML,XML,CSV",
+        "--timestampedReports=false"
+    )
 }

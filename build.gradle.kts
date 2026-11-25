@@ -14,6 +14,7 @@ plugins {
 
 dependencies {
     kover(project(":flow-debugger"))
+    kover(project(":cli"))
 }
 
 kover {
@@ -49,8 +50,8 @@ tasks.register("test") {
 
 tasks.register("pitest") {
     group = "verification"
-    description = "Runs Pitest mutation testing on the core library."
-    dependsOn(":flow-debugger:pitest")
+    description = "Runs Pitest mutation testing across core library and CLI."
+    dependsOn(":flow-debugger:pitest", ":cli:pitest")
 }
 
 tasks.register("macosArm64Test") {
@@ -62,11 +63,12 @@ tasks.register("macosArm64Test") {
 tasks.register("pitestVerify") {
     group = "verification"
     description = "Verifies combined Pitest killed count (>= 4000) and test strength (>= 85.0%)."
-    dependsOn(":flow-debugger:pitestAndroid", ":flow-debugger:pitestDesktop")
+    dependsOn(":flow-debugger:pitestAndroid", ":flow-debugger:pitestDesktop", ":cli:pitest")
     doLast {
         val reportFiles = listOf(
             project(":flow-debugger").layout.buildDirectory.file("reports/pitest-android/mutations.xml").get().asFile,
-            project(":flow-debugger").layout.buildDirectory.file("reports/pitest-desktop/mutations.xml").get().asFile
+            project(":flow-debugger").layout.buildDirectory.file("reports/pitest-desktop/mutations.xml").get().asFile,
+            project(":cli").layout.buildDirectory.file("reports/pitest/mutations.xml").get().asFile
         )
         var killed = 0
         var survived = 0
