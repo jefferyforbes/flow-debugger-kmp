@@ -161,10 +161,10 @@ object FlowDebugger {
         val expectedGeneration: Long
         val job: Job
         synchronized(initLock) {
-            isEnabledInRelease = enableInRelease
             isInitialized = true
             if (hasRegisteredCallbacks) return
             hasRegisteredCallbacks = true
+            isEnabledInRelease = enableInRelease
             this.allowExternalBroadcastsInRelease = allowExternalBroadcastsInRelease
             this.broadcastAuthToken = broadcastAuthToken
             expectedGeneration = ++initGeneration

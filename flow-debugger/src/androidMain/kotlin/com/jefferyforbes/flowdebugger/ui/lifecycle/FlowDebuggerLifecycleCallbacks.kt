@@ -94,6 +94,7 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
     private val sessions = mutableMapOf<Int, MutableList<ActivitySession>>()
 
     internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    internal var mainDispatcher: CoroutineDispatcher = Dispatchers.Main
     internal var identityHashProvider: (Activity) -> Int = { System.identityHashCode(it) }
     internal var composeOverlayFactory: (Activity) -> View = ::createDefaultComposeOverlay
 
@@ -155,7 +156,7 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
         val sharedDefaultCanonical = File(FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH).canonicalFile
         val isSharedDefaultFile = canonicalFile == defaultCanonical || canonicalFile == sharedDefaultCanonical
         val content = canonicalFile.readText()
-        withContext(Dispatchers.Main) {
+        withContext(mainDispatcher) {
             val accepted = if (!isDebuggable || isSharedDefaultFile) {
                 FlowDebuggerController.loadExternalManifestJson(content, requireExplicitAppId = true)
             } else {

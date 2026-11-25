@@ -756,4 +756,14 @@ class FlowDebuggerTest {
             executor.shutdownNow()
         }
     }
+
+    @Test
+    fun `repeated FlowDebugger init does not mutate isEnabledInRelease after initial registration`() {
+        val app = createDebuggableApplication()
+        FlowDebugger.init(app, enableInRelease = false)
+        assertThat(FlowDebugger.isEnabledInRelease).isFalse()
+
+        FlowDebugger.init(app, enableInRelease = true)
+        assertThat(FlowDebugger.isEnabledInRelease).isFalse()
+    }
 }

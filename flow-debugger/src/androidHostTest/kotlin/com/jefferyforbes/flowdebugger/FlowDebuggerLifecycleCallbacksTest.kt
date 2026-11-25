@@ -2858,4 +2858,41 @@ class FlowDebuggerLifecycleCallbacksTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun `checkAndApplyDeviceManifest dispatches manifest application through injected mainDispatcher`() {
+        val tempRoot = Files.createTempDirectory("fd_main_disp_").toFile()
+        val allowedDir = File(tempRoot, "allowed").apply { mkdirs() }
+        val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
+        callbacks.ioDispatcher = testDispatcher
+        callbacks.mainDispatcher = testDispatcher
+        val prevAllowedDir = FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory
+        try {
+            FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory = allowedDir
+            FlowDebuggerController.resetForTesting()
+            FlowDebuggerLifecycleCallbacks.resetCompanionStateForTesting()
+            FlowDebuggerController.setTargetAppId("com.example.maindisp")
+            val pkgFile = File(allowedDir, "flows_com.example.maindisp.json").apply {
+                writeText("""{"app_id":"com.example.maindisp","flows":[{"id":"main_disp_flow","name":"Main","steps":[]}]}""")
+                setLastModified(50_000L)
+            }
+            assertThat(pkgFile.exists()).isTrue()
+
+            val decor = FakeDecorView.createSpy().apply { attachedToWindow = true }
+            val activity = createDecorActivity<TestActivityA>(decor).apply {
+                every { packageName } returns "com.example.maindisp"
+                every { applicationInfo } returns ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+            }
+            callbacks.onActivityResumed(activity)
+            testDispatcher.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("main_disp_flow")
+        } finally {
+            callbacks.mainDispatcher = Dispatchers.Main
+            FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory = prevAllowedDir
+            FlowDebugger.resetForTesting()
+            FlowDebuggerBroadcastReceiver.resetForTesting()
+            FlowDebuggerLifecycleCallbacks.resetCompanionStateForTesting()
+            tempRoot.deleteRecursively()
+        }
+    }
 }
