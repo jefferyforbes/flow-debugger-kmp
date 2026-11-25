@@ -573,4 +573,38 @@ class AdbAuditClientTest {
             assertNull(client.extractLastValidJsonObject(listOf(payload), requireAuditRoot = false))
         }
     }
+
+    @Test
+    fun `parseStatusJsonFromLogcat extracts last complete multiline or wrapped status object`() {
+        // Arrange
+        val multilineLogcat = """
+            --------- beginning of main
+            11-21 09:00:00.000 100 100 I FLOW_DEBUGGER_STATUS: {"activePreset":{"currentStep":0}}
+            11-21 09:00:00.500 100 100 D OtherTag: {"ignored": true}
+            11-21 09:00:01.000 100 100 I FLOW_DEBUGGER_STATUS: {
+              "activePreset": {
+                "id": "checkout",
+                "currentStep": 2
+              }
+            }
+            11-21 09:00:01.200 100 100 I OtherTag: trailing noise
+        """.trimIndent()
+        val wrappedPad = "a".repeat(3500)
+        val chunkedLogcat = "11-21 09:00:02.000 100 100 I FLOW_DEBUGGER_STATUS: {\"pad\":\"$wrappedPad\"," +
+            "\n11-21 09:00:02.001 100 100 I FLOW_DEBUGGER_STATUS: \"activePreset\":{\"currentStep\":4}}"
+
+        // Act
+        val parsedMultiline = AdbAuditClient.parseStatusJsonFromLogcat(multilineLogcat)
+        val parsedChunked = AdbAuditClient.parseStatusJsonFromLogcat(chunkedLogcat)
+
+        // Assert
+        assertNotNull(parsedMultiline)
+        assertTrue(parsedMultiline.contains("\"currentStep\": 2"))
+        assertNotNull(parsedChunked)
+        assertTrue(parsedChunked.contains("\"currentStep\":4"))
+        assertNull(AdbAuditClient.parseStatusJsonFromLogcat(""))
+        assertNull(AdbAuditClient.parseStatusJsonFromLogcat("   \n  "))
+        assertNull(AdbAuditClient.parseStatusJsonFromLogcat("11-21 09:00:00.000 100 100 I FLOW_DEBUGGER_STATUS: {\"broken\":"))
+        assertNull(AdbAuditClient.parseStatusJsonFromLogcat("11-21 09:00:00.000 100 100 I OTHER_TAG: {\"activePreset\":{\"currentStep\":1}}"))
+    }
 }

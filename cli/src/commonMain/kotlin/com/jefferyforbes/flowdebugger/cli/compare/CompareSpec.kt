@@ -21,6 +21,13 @@ internal data class CompareSpec(
     val flow: FlowSpec?,
     val captureMode: String
 ) {
+    init {
+        require(stepsCount >= 1) { "steps_count must be >= 1 (was $stepsCount)" }
+        require(stepDuration.isFinite() && stepDuration >= 0.2) {
+            "step_duration must be finite and >= 0.2 (was $stepDuration)"
+        }
+    }
+
     companion object {
         fun load(path: String, serialOverride: String?): CompareSpec {
             val text = CliRuntime.readFileBytes(path)?.decodeToString() ?: error("Cannot read spec $path")

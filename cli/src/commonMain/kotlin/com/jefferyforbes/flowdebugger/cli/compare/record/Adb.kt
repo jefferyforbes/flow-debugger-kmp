@@ -7,7 +7,7 @@ import com.jefferyforbes.flowdebugger.cli.ProcessExecutor
 /** adb wrapper using argv only. */
 internal class Adb(
     private val serial: String?,
-    private val processExecutor: ProcessExecutor = CliRuntime.defaultProcessExecutor
+    private val processExecutor: ProcessExecutor = CliRuntime.processExecutorOverride ?: CliRuntime.defaultProcessExecutor
 ) : AdbRunner {
     override fun run(args: List<String>): AdbResult = capture(*args.toTypedArray()).let { AdbResult(it.first, it.second) }
 
@@ -16,6 +16,7 @@ internal class Adb(
     fun run(vararg args: String): Int = processExecutor.run(base() + args)
     fun capture(vararg args: String): Pair<Int, String> = processExecutor.capture(base() + args)
     fun spawn(vararg args: String): Int = processExecutor.spawn(base() + args)
+    fun await(handle: Int): Int = processExecutor.await(handle)
     fun runTo(file: String, vararg args: String): Int = processExecutor.run(base() + args, file)
 
     fun broadcast(action: String, pkg: String? = null, extraArgs: List<String> = emptyList()): Int =

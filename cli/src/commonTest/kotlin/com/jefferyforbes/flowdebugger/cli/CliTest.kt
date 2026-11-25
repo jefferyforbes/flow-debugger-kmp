@@ -29,6 +29,7 @@ class CliTest {
     fun tearDown() {
         FlowDebuggerCli.auditClientOverride = null
         CliRuntime.sleeperOverride = null
+        CliRuntime.processExecutorOverride = null
         ArgvProcess.executorOverride = null
     }
 
@@ -680,5 +681,46 @@ class CliTest {
             CliRuntime.removeFile(outFile)
             CliRuntime.removeDir(tempDir)
         }
+    }
+
+    @Test
+    fun `splitCommandLine parses single double quotes backslash escapes empty args and rejects unclosed quotes`() {
+        // Arrange
+        val validCases = listOf(
+            "" to emptyList(),
+            "   \t \n  " to emptyList(),
+            "  adb\t shell  input   text  abc " to listOf("adb", "shell", "input", "text", "abc"),
+            """am broadcast --es msg "it's a test" """ to listOf("am", "broadcast", "--es", "msg", "it's a test"),
+            """--es json '{"a": "b\\c"}'""" to listOf("--es", "json", """{"a": "b\\c"}"""),
+            """--es key="val with spaces"""" to listOf("--es", "key=val with spaces"),
+            """'it'\''s'""" to listOf("it's"),
+            """cmd "" ''""" to listOf("cmd", "", ""),
+            "echo hello\\ world \"a\\\"b\\\\c\\n\\\$d\\`e\" " to listOf("echo", "hello world", "a\"b\\c\\n\$d`e")
+        )
+        val invalidCommands = listOf(
+            """"unclosed double""",
+            """'unclosed single""",
+            """echo trailing\""",
+            """echo "trailing escape\"""
+        )
+
+        // Act & Assert
+        for ((command, expected) in validCases) {
+            assertEquals(expected, CliPlatformUtils.splitCommandLine(command), "command=$command")
+        }
+        for (badCommand in invalidCommands) {
+            assertFailsWith<IllegalArgumentException>("Expected failure for $badCommand") {
+                CliPlatformUtils.splitCommandLine(badCommand)
+            }
+        }
+    }
+
+    @Test
+    fun `formatStepProgressLabel formats zero and positive step counts cleanly`() {
+        // Arrange & Act & Assert
+        assertEquals("No steps loaded", CliPlatformUtils.formatStepProgressLabel(0, 0))
+        assertEquals("No steps loaded", CliPlatformUtils.formatStepProgressLabel(1, -1))
+        assertEquals("Step 1 of 1", CliPlatformUtils.formatStepProgressLabel(0, 1))
+        assertEquals("Step 3 of 5", CliPlatformUtils.formatStepProgressLabel(2, 5))
     }
 }

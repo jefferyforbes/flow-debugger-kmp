@@ -27,6 +27,7 @@ internal interface ProcessExecutor {
 internal expect object CliRuntime {
     val hostOs: HostOs
     val defaultProcessExecutor: ProcessExecutor
+    var processExecutorOverride: ProcessExecutor?
     var sleeperOverride: ((Long) -> Unit)?
 
     fun getenv(name: String): String?

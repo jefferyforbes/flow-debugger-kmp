@@ -366,6 +366,86 @@ internal object CliPlatformUtils {
         return false
     }
 
+    fun splitCommandLine(command: String): List<String> {
+        val tokens = mutableListOf<String>()
+        val current = StringBuilder()
+        var inToken = false
+        var mode = QuoteState.Unquoted
+        var i = 0
+        while (i < command.length) {
+            val c = command[i]
+            when (mode) {
+                QuoteState.Unquoted -> {
+                    when {
+                        c.isWhitespace() -> {
+                            if (inToken) {
+                                tokens.add(current.toString())
+                                current.clear()
+                                inToken = false
+                            }
+                        }
+                        c == '\\' -> {
+                            if (i + 1 >= command.length) {
+                                throw IllegalArgumentException("Trailing backslash escape in command")
+                            }
+                            current.append(command[++i])
+                            inToken = true
+                        }
+                        c == '\'' -> {
+                            mode = QuoteState.SingleQuoted
+                            inToken = true
+                        }
+                        c == '"' -> {
+                            mode = QuoteState.DoubleQuoted
+                            inToken = true
+                        }
+                        else -> {
+                            current.append(c)
+                            inToken = true
+                        }
+                    }
+                }
+                QuoteState.SingleQuoted -> {
+                    if (c == '\'') {
+                        mode = QuoteState.Unquoted
+                    } else {
+                        current.append(c)
+                    }
+                }
+                QuoteState.DoubleQuoted -> {
+                    when (c) {
+                        '"' -> mode = QuoteState.Unquoted
+                        '\\' -> {
+                            if (i + 1 >= command.length) {
+                                throw IllegalArgumentException("Trailing backslash escape in command")
+                            }
+                            val next = command[++i]
+                            if (next == '"' || next == '\\' || next == '$' || next == '`') {
+                                current.append(next)
+                            } else {
+                                current.append('\\').append(next)
+                            }
+                        }
+                        else -> current.append(c)
+                    }
+                }
+            }
+            i++
+        }
+        when (mode) {
+            QuoteState.SingleQuoted -> throw IllegalArgumentException("Unclosed single quote in command")
+            QuoteState.DoubleQuoted -> throw IllegalArgumentException("Unclosed double quote in command")
+            QuoteState.Unquoted -> if (inToken) tokens.add(current.toString())
+        }
+        return tokens
+    }
+
+    private enum class QuoteState {
+        Unquoted,
+        SingleQuoted,
+        DoubleQuoted
+    }
+
     private class GlobalArgScanState {
         var device: String? = null
         var targetPackage: String? = null

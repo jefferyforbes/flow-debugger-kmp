@@ -51,7 +51,7 @@ internal object JourneyRecorder {
             }
         }
         if (spec.captureMode == "screenrecord") {
-            driver.goTo(0)
+            driver.rewindToStart()
             val chunks = ScreenRecorder.record(adb, spec, mode) {
                 spec.startBroadcast?.let { adb.run("shell", "am", "broadcast", "-a", it) }
             }

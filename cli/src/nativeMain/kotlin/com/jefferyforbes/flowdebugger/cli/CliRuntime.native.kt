@@ -48,6 +48,9 @@ internal actual object CliRuntime {
     actual val defaultProcessExecutor: ProcessExecutor = NativeProcessExecutor
 
     @Volatile
+    actual var processExecutorOverride: ProcessExecutor? = null
+
+    @Volatile
     actual var sleeperOverride: ((Long) -> Unit)? = null
 
     private val nextBackupSeq = AtomicLong(0L)
@@ -97,15 +100,17 @@ internal actual object CliRuntime {
         }
     }
 
+    private fun effectiveExecutor(): ProcessExecutor = processExecutorOverride ?: defaultProcessExecutor
+
     actual fun runProcess(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int =
-        defaultProcessExecutor.run(argv, stdoutFile, mergeStderr)
+        effectiveExecutor().run(argv, stdoutFile, mergeStderr)
 
     actual fun captureProcess(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> =
-        defaultProcessExecutor.capture(argv, mergeStderr)
+        effectiveExecutor().capture(argv, mergeStderr)
 
     actual fun spawnProcess(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int =
-        defaultProcessExecutor.spawn(argv, stdoutFile, mergeStderr)
+        effectiveExecutor().spawn(argv, stdoutFile, mergeStderr)
 
     actual fun awaitProcess(handle: Int): Int =
-        defaultProcessExecutor.await(handle)
+        effectiveExecutor().await(handle)
 }
