@@ -2,54 +2,173 @@ package com.jefferyforbes.flowdebugger.ui.window
 
 import android.app.Activity
 import android.os.Looper
-import android.view.Window
 import android.view.WindowManager
+import java.lang.ref.WeakReference
 
 /**
  * Presentation helper that safely toggles [WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON]
- * and decorView.keepScreenOn on host Activities.
+ * and decorView.keepScreenOn on host Activities without clobbering host-owned flags.
  */
 internal object ActivityWindowKeepScreenOnHelper {
-    private val hostKeepScreenOnFlags = mutableMapOf<Int, Boolean>()
+    private data class HostKeepScreenOnState(
+        val hadWindowFlag: Boolean,
+        val hadDecorKeepScreenOn: Boolean
+    )
+
+    private class TrackedEntry(
+        val activityRef: WeakReference<Activity>,
+        var hostState: HostKeepScreenOnState? = null,
+        var desiredEngaged: Boolean = false
+    )
+
+    private data class PendingUiSync(
+        val desiredEngaged: Boolean,
+        val hostState: HostKeepScreenOnState?
+    )
+
+    private val lock = Any()
+    private val trackedEntries = mutableListOf<TrackedEntry>()
 
     fun apply(activity: Activity, enabled: Boolean) {
-        if (activity.isFinishing || activity.isDestroyed) return
-        val key = System.identityHashCode(activity)
+        if (activity.isFinishing || activity.isDestroyed) {
+            synchronized(lock) { removeEntryLocked(activity) }
+            return
+        }
 
-        runOnActivityUiThread(activity) {
-            val window = runCatching { activity.window }.getOrNull() ?: return@runOnActivityUiThread
+        val shouldDispatchUi = synchronized(lock) {
+            pruneDeadEntriesLocked()
+            val existing = findEntryLocked(activity)
             if (enabled) {
-                enableKeepScreenOn(window, key)
+                if (existing != null) {
+                    existing.desiredEngaged = true
+                } else {
+                    trackedEntries.add(
+                        TrackedEntry(
+                            activityRef = WeakReference(activity),
+                            desiredEngaged = true
+                        )
+                    )
+                }
+                true
             } else {
-                disableKeepScreenOn(window, key)
+                when {
+                    existing == null -> false
+                    existing.hostState == null -> {
+                        trackedEntries.remove(existing)
+                        false
+                    }
+                    else -> {
+                        existing.desiredEngaged = false
+                        true
+                    }
+                }
             }
+        }
+
+        if (shouldDispatchUi) {
+            runOnActivityUiThread(activity) { syncEntryOnUiThread(activity) }
+        }
+    }
+
+    fun disableAll() {
+        val activitiesToRestore = synchronized(lock) {
+            val toRestore = mutableListOf<Activity>()
+            val iterator = trackedEntries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                val activity = entry.activityRef.get()
+                if (activity == null || activity.isFinishing || activity.isDestroyed || entry.hostState == null) {
+                    iterator.remove()
+                } else {
+                    entry.desiredEngaged = false
+                    toRestore.add(activity)
+                }
+            }
+            toRestore
+        }
+        activitiesToRestore.forEach { activity ->
+            runOnActivityUiThread(activity) { syncEntryOnUiThread(activity) }
         }
     }
 
     fun removeActivity(activity: Activity) {
-        hostKeepScreenOnFlags.remove(System.identityHashCode(activity))
+        synchronized(lock) { removeEntryLocked(activity) }
     }
 
     fun clear() {
-        hostKeepScreenOnFlags.clear()
+        synchronized(lock) { trackedEntries.clear() }
     }
 
-    private fun enableKeepScreenOn(window: Window, key: Int) {
-        if (!hostKeepScreenOnFlags.containsKey(key)) {
-            val currentFlags = runCatching { window.attributes?.flags ?: 0 }.getOrDefault(0)
-            val hostAlreadyHadFlag = (currentFlags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
-            hostKeepScreenOnFlags[key] = hostAlreadyHadFlag
+    internal fun trackedEntryCountForTesting(): Int = synchronized(lock) { trackedEntries.size }
+
+    private fun syncEntryOnUiThread(activity: Activity) {
+        if (activity.isFinishing || activity.isDestroyed) {
+            synchronized(lock) { removeEntryLocked(activity) }
+            return
         }
-        runCatching { window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
-        runCatching { window.decorView.keepScreenOn = true }
+
+        val pending = synchronized(lock) {
+            pruneDeadEntriesLocked()
+            val entry = findEntryLocked(activity) ?: return@synchronized null
+            if (entry.desiredEngaged) {
+                PendingUiSync(desiredEngaged = true, hostState = entry.hostState)
+            } else {
+                trackedEntries.remove(entry)
+                PendingUiSync(desiredEngaged = false, hostState = entry.hostState)
+            }
+        } ?: return
+
+        val window = runCatching { activity.window }.getOrNull() ?: return
+
+        if (pending.desiredEngaged) {
+            if (pending.hostState == null) {
+                val currentFlags = runCatching { window.attributes?.flags ?: 0 }.getOrDefault(0)
+                val hadWindowFlag = (currentFlags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
+                val hadDecorKeepScreenOn = runCatching { window.decorView.keepScreenOn }.getOrDefault(false)
+                val capturedState = HostKeepScreenOnState(
+                    hadWindowFlag = hadWindowFlag,
+                    hadDecorKeepScreenOn = hadDecorKeepScreenOn
+                )
+                val stillEngaged = synchronized(lock) {
+                    pruneDeadEntriesLocked()
+                    val entry = findEntryLocked(activity)
+                    if (entry == null || !entry.desiredEngaged) {
+                        false
+                    } else {
+                        if (entry.hostState == null) {
+                            entry.hostState = capturedState
+                        }
+                        true
+                    }
+                }
+                if (!stillEngaged) return
+            }
+            runCatching { window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+            runCatching { window.decorView.keepScreenOn = true }
+        } else {
+            val hostState = pending.hostState ?: return
+            if (!hostState.hadWindowFlag) {
+                runCatching { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+            }
+            if (!hostState.hadDecorKeepScreenOn) {
+                runCatching { window.decorView.keepScreenOn = false }
+            }
+        }
     }
 
-    private fun disableKeepScreenOn(window: Window, key: Int) {
-        val hostAlreadyHadFlag = hostKeepScreenOnFlags.remove(key) ?: false
-        if (!hostAlreadyHadFlag) {
-            runCatching { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    private fun pruneDeadEntriesLocked() {
+        trackedEntries.removeAll { it.activityRef.get() == null }
+    }
+
+    private fun findEntryLocked(activity: Activity): TrackedEntry? {
+        return trackedEntries.firstOrNull { it.activityRef.get() === activity }
+    }
+
+    private fun removeEntryLocked(activity: Activity) {
+        trackedEntries.removeAll { entry ->
+            val tracked = entry.activityRef.get()
+            tracked == null || tracked === activity
         }
-        runCatching { window.decorView.keepScreenOn = false }
     }
 
     private fun runOnActivityUiThread(activity: Activity, action: () -> Unit) {
