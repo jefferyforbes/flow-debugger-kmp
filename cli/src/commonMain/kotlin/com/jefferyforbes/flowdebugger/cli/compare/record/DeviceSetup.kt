@@ -1,5 +1,6 @@
 package com.jefferyforbes.flowdebugger.cli.compare.record
 
+import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
 
 internal object DeviceSetup {
@@ -7,8 +8,8 @@ internal object DeviceSetup {
         println("Configuring device to ${size ?: "-"} @ ${density ?: "-"}dpi portrait")
         adb.run(listOf("shell", "settings", "put", "system", "accelerometer_rotation", "0"))
         adb.run(listOf("shell", "settings", "put", "system", "user_rotation", "0"))
-        if (!size.isNullOrBlank()) adb.run(listOf("shell", "wm", "size", size))
-        if (!density.isNullOrBlank()) adb.run(listOf("shell", "wm", "density", density))
+        if (!size.isNullOrBlank()) adb.run(listOf("shell", "wm", "size", CliPlatformUtils.escapeAdbShellArg(size)))
+        if (!density.isNullOrBlank()) adb.run(listOf("shell", "wm", "density", CliPlatformUtils.escapeAdbShellArg(density)))
         CliRuntime.sleepMs(1000)
     }
 

@@ -1,5 +1,6 @@
 package com.jefferyforbes.flowdebugger.cli.compare.record
 
+import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.compare.CompareSpec
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
@@ -23,13 +24,14 @@ internal object ScreenRecorder {
         while (remaining > 0) {
             val chunk = minOf(remaining, MAX_CHUNK)
             val remote = "/sdcard/${mode}_raw_$n.mp4"
-            adb.run("shell", "rm", "-f", remote)
-            val pid = adb.spawn("shell", "screenrecord", "--time-limit", chunk.toString(), "--bit-rate", "8000000", remote)
+            val escapedRemote = CliPlatformUtils.escapeAdbShellArg(remote)
+            adb.run("shell", "rm", "-f", escapedRemote)
+            val pid = adb.spawn("shell", "screenrecord", "--time-limit", chunk.toString(), "--bit-rate", "8000000", escapedRemote)
             if (!started) { CliRuntime.sleepMs(2000); onStart(); started = true }
             adb.await(pid)
             val local = "$outDir/${mode}_raw_$n.mp4"
             val pullOk = adb.run("pull", remote, local) == 0 && CompareFiles.fileExists(local)
-            adb.run("shell", "rm", "-f", remote)
+            adb.run("shell", "rm", "-f", escapedRemote)
             if (pullOk) {
                 println("Saved raw recording chunk $local")
                 chunkFiles += local

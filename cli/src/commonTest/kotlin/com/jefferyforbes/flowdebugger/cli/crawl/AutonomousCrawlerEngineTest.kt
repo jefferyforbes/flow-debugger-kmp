@@ -1,7 +1,9 @@
 package com.jefferyforbes.flowdebugger.cli.crawl
 
 import com.jefferyforbes.flowdebugger.cli.compare.FakeAdbRunner
+import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.compare.record.AdbResult
+import com.orion.nativeio.fs.PlatformFileSystem
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -1250,5 +1252,344 @@ class AutonomousCrawlerEngineTest {
         assertTrue(snapshot.elements[0].passes48dp)
         assertFalse(snapshot.elements[0].isEditable)
         assertEquals(listOf("click"), snapshot.elements[0].actions)
+    }
+
+    @Test
+    fun `CLI-12 crawl retries multiple consecutive null snapshots at root without KEYCODE_BACK and aborts cleanly at max attempts`() {
+        // Case 1: 2 consecutive outer null snapshots (6 failed cat calls = attempts 0 and 1) then recovers on attempt 7
+        val homeJson = auditJsonWithElements(
+            activity = "HomeActivity",
+            elements = listOf("""{"id":"btn_cta","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}""")
+        )
+        var catAttempts = 0
+        val recoverAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("dumpsys window") -> AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/com.example.testapp.HomeActivity}")
+                cmd.contains("cat files/layout_audit.json") -> {
+                    catAttempts++
+                    if (catAttempts <= 6) AdbResult(1, "not ready") else AdbResult(0, homeJson)
+                }
+                else -> AdbResult(0, "")
+            }
+        }
+        val recoverResult = AutonomousCrawlerEngine.crawl(
+            pkg = "com.example.testapp",
+            config = CrawlCommandConfig(maxDepth = 2, maxStates = 1, delayMs = 0L),
+            adb = recoverAdb
+        )
+        assertTrue(recoverResult.isSuccess)
+        assertEquals(1, recoverResult.graph.totalStates())
+        assertEquals(0, recoverAdb.calls.count { it == listOf("shell", "input", "keyevent", "4") })
+        assertEquals(1, recoverAdb.calls.count { it.joinToString(" ").contains("input tap") })
+
+        // Case 2: persistent null snapshot at root exhausts MAX_RECOVERY_ATTEMPTS without KEYCODE_BACK
+        var persistentCats = 0
+        val abortAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("dumpsys window") -> AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/com.example.testapp.HomeActivity}")
+                cmd.contains("cat files/layout_audit.json") -> {
+                    persistentCats++
+                    AdbResult(1, "not ready")
+                }
+                else -> AdbResult(0, "")
+            }
+        }
+        val abortResult = AutonomousCrawlerEngine.crawl(
+            pkg = "com.example.testapp",
+            config = CrawlCommandConfig(maxDepth = 2, maxStates = 2, delayMs = 0L),
+            adb = abortAdb
+        )
+        assertTrue(abortResult.isSuccess)
+        assertEquals(0, abortResult.graph.totalStates())
+        assertEquals(0, abortResult.totalStepsExecuted)
+        assertEquals(0, abortAdb.calls.count { it == listOf("shell", "input", "keyevent", "4") })
+        assertEquals((AutonomousCrawlerEngine.MAX_RECOVERY_ATTEMPTS + 1) * 3, persistentCats)
+
+        // Case 3: non-empty historyStack still sends KEYCODE_BACK on null snapshot
+        val homeForDetailJson = auditJsonWithElements(
+            activity = "HomeActivity",
+            elements = listOf("""{"id":"btn_next","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}""")
+        )
+        val detailJson = auditJsonWithElements(
+            activity = "DetailActivity",
+            elements = listOf("""{"id":"btn_sub","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":20,"top":20,"width":120,"height":48}}""")
+        )
+        var stepStage = 0 // 0=Home, 1=Detail (after btn_next), 2=after btn_sub (cat fails until keyevent 4)
+        var failDetailCat = false
+        val nonRootAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("dumpsys window") -> AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/com.example.testapp.HomeActivity}")
+                cmd.contains("input tap") -> {
+                    stepStage++
+                    if (stepStage == 2) failDetailCat = true
+                    AdbResult(0, "")
+                }
+                cmd.contains("input keyevent 4") -> {
+                    failDetailCat = false
+                    stepStage = 0
+                    AdbResult(0, "")
+                }
+                cmd.contains("cat files/layout_audit.json") -> {
+                    when {
+                        failDetailCat -> AdbResult(1, "loading")
+                        stepStage == 0 -> AdbResult(0, homeForDetailJson)
+                        else -> AdbResult(0, detailJson)
+                    }
+                }
+                else -> AdbResult(0, "")
+            }
+        }
+        val nonRootResult = AutonomousCrawlerEngine.crawl(
+            pkg = "com.example.testapp",
+            config = CrawlCommandConfig(maxDepth = 3, maxStates = 3, delayMs = 0L),
+            adb = nonRootAdb
+        )
+        assertTrue(nonRootResult.isSuccess)
+        assertEquals(1, nonRootAdb.calls.count { it == listOf("shell", "input", "keyevent", "4") })
+    }
+
+    @Test
+    fun `crawler matches view bounds pool across priority tiers and falls back to 48dp default bounds`() {
+        val auditJson = """
+            {
+              "activity": "PoolActivity",
+              "density": 1.0,
+              "screen_width_dp": 400,
+              "screen_height_dp": 800,
+              "touch_target_violations_count": 0,
+              "views": [
+                {"id": "dup_btn", "class": "TextView", "bounds_dp": {"left": 10, "top": 10, "width": 50, "height": 50}},
+                {"id": "dup_btn", "class": "Button", "bounds_dp": {"left": 100, "top": 200, "width": 80, "height": 40}},
+                {"id": "dup_btn", "class": "Button", "bounds_dp": {"left": 300, "top": 400, "width": 60, "height": 60}}
+              ],
+              "interactive_elements": [
+                {"id": "dup_btn", "class": "Button", "width_dp": 80, "height_dp": 40, "passes_48dp": true},
+                {"id": "dup_btn", "class": "TextView", "width_dp": 60, "height_dp": 60, "passes_48dp": true},
+                {"id": "dup_btn", "class": "TextView", "passes_48dp": true},
+                {"id": "missing_pool_btn", "class": "Button", "passes_48dp": true}
+              ]
+            }
+        """.trimIndent()
+
+        val snapshot = AutonomousCrawlerEngine.parseAuditSnapshotFromJson(auditJson)
+        assertNotNull(snapshot)
+        assertEquals(4, snapshot.elements.size)
+        // Tier 1 (id + class + size): left=100, top=200 -> center (140, 220)
+        assertEquals(100, snapshot.elements[0].leftDp)
+        assertEquals(200, snapshot.elements[0].topDp)
+        // Tier 2 (id + size, class mismatch): left=300, top=400
+        assertEquals(300, snapshot.elements[1].leftDp)
+        assertEquals(400, snapshot.elements[1].topDp)
+        // Tier 3 (id + class): left=10, top=10, width=50, height=50
+        assertEquals(10, snapshot.elements[2].leftDp)
+        assertEquals(50, snapshot.elements[2].widthDp)
+        // Pool exhausted -> fallback (0, 0, 48, 48)
+        assertEquals(0, snapshot.elements[3].leftDp)
+        assertEquals(48, snapshot.elements[3].widthDp)
+        assertEquals(48, snapshot.elements[3].heightDp)
+    }
+
+    @Test
+    fun `matrix crawl validates environment values resets baseline between rows and handles tap input scroll failures`() {
+        val tmpDir = PlatformFileSystem.createTempDir("fd_crawl_matrix_")
+        try {
+            val matrixPath = "$tmpDir/matrix.json"
+            CompareFiles.write(
+                matrixPath,
+                """
+                {
+                  "parameters": [
+                    {"name": "font_scale", "values": ["0.5", "2.01"]},
+                    {"name": "ui_mode", "values": ["dark"]},
+                    {"name": "scenario", "values": ["promo"]},
+                    {"name": "vip", "values": ["true"]}
+                  ]
+                }
+                """.trimIndent()
+            )
+            val scrollAndInputAudit = """
+                {
+                  "activity": "ScrollInputActivity",
+                  "density": 1.0,
+                  "screen_width_dp": 400,
+                  "screen_height_dp": 100,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id": "input_name", "class": "EditText", "is_editable": true, "width_dp": 100, "height_dp": 48, "passes_48dp": true, "bounds_dp": {"left": 10, "top": 10, "width": 100, "height": 48}},
+                    {"id": "scroll_list", "class": "RecyclerView", "width_dp": 400, "height_dp": 1, "passes_48dp": true, "actions": ["ScrollBy"], "bounds_dp": {"left": 0, "top": -20, "width": 400, "height": 200}},
+                    {"id": "btn_fail", "class": "Button", "width_dp": 80, "height_dp": 48, "passes_48dp": true, "bounds_dp": {"left": 20, "top": 60, "width": 80, "height": 48}}
+                  ]
+                }
+            """.trimIndent()
+
+            var swipeAttempt = 0
+            val fakeAdb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("dumpsys window") -> AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/com.example.testapp.MainActivity}")
+                    cmd.contains("cat files/layout_audit.json") -> AdbResult(0, scrollAndInputAudit)
+                    cmd.contains("settings get system font_scale") -> AdbResult(0, "1.0")
+                    cmd.contains("cmd uimode night") && !cmd.contains("yes") && !cmd.contains("no") -> AdbResult(0, "Night mode: no")
+                    cmd.contains("input tap 60 84") -> AdbResult(1, "tap failed")
+                    cmd.contains("input swipe") -> {
+                        swipeAttempt++
+                        if (swipeAttempt == 1) AdbResult(1, "swipe failed") else AdbResult(0, "")
+                    }
+                    cmd.contains("KEYCODE_MOVE_END") -> AdbResult(1, "clear failed")
+                    else -> AdbResult(0, "")
+                }
+            }
+
+            val result = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 0, maxStates = 4, strength = 2, matrixPath = matrixPath, delayMs = 0L),
+                adb = fakeAdb
+            )
+            assertTrue(result.isSuccess)
+            assertEquals(2, result.graph.totalStates())
+            // font_scale 0.5 applied; 2.01 rejected
+            assertTrue(fakeAdb.calls.any { it == listOf("shell", "settings", "put", "system", "font_scale", "0.5") })
+            assertFalse(fakeAdb.calls.any { it.contains("2.01") })
+            // ui_mode dark -> yes
+            assertTrue(fakeAdb.calls.any { it == listOf("shell", "cmd", "uimode", "night", "yes") })
+            // scenario + state_toggle broadcasts routed through Adb.buildBroadcastArgs
+            assertTrue(fakeAdb.calls.any { it.contains("com.jefferyforbes.flowdebugger.SCENARIO") && it.contains("promo") })
+            assertTrue(fakeAdb.calls.any { it.contains("vip=true") })
+            // Matrix row > 0 launches monkey reset and restores baseline in finally
+            assertTrue(fakeAdb.calls.any { it.contains("monkey") && it.contains("com.example.testapp") })
+            assertTrue(fakeAdb.calls.any { it.contains("clear_toggles") })
+
+            // Non-zero depth crawl records ACTION_INPUT_SKIPPED, ACTION_SCROLL_FAILED, ACTION_TAP_FAILED
+            val stepResult = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 3, maxStates = 4, delayMs = 0L),
+                adb = fakeAdb
+            )
+            val actionTypes = stepResult.graph.transitions.map { it.actionType }
+            assertTrue(actionTypes.contains(AutonomousCrawlerEngine.ACTION_INPUT_SKIPPED))
+            assertTrue(actionTypes.contains(AutonomousCrawlerEngine.ACTION_SCROLL_FAILED))
+            assertTrue(actionTypes.contains(AutonomousCrawlerEngine.ACTION_TAP_FAILED))
+            val swipeCall = fakeAdb.calls.first { it.contains("swipe") }
+            val startY = swipeCall[4].toInt()
+            val endY = swipeCall[6].toInt()
+            assertTrue(startY in 0..100 && endY in 0..100 && startY > endY)
+        } finally {
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `crawler covers font scale bounds active_scenario input success 1px scroll fallback and external recovery monkey`() {
+        val tmpDir = PlatformFileSystem.createTempDir("fd_crawl_edges_")
+        try {
+            val matrixPath = "$tmpDir/matrix2.json"
+            CompareFiles.write(
+                matrixPath,
+                """
+                {
+                  "parameters": [
+                    {"name": "font_scale", "values": ["0.49", "2.0"]},
+                    {"name": "dark_mode", "values": ["light"]},
+                    {"name": "active_scenario", "values": ["vip"]}
+                  ]
+                }
+                """.trimIndent()
+            )
+            val edgeAudit = """
+                {
+                  "activity": "EdgeActivity",
+                  "density": 1.0,
+                  "screen_width_dp": 0,
+                  "screen_height_dp": 0,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id": "input_ok", "class": "EditText", "is_editable": true, "width_dp": 100, "height_dp": 48, "passes_48dp": true, "bounds_dp": {"left": 10, "top": 10, "width": 100, "height": 48}},
+                    {"id": "tiny_scroll", "class": "ScrollView", "width_dp": 200, "height_dp": 1, "passes_48dp": true, "actions": ["ScrollBy"], "bounds_dp": {"left": 0, "top": 50, "width": 200, "height": 1}}
+                  ]
+                }
+            """.trimIndent()
+
+            val adbCalls = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("dumpsys window") -> AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/com.example.testapp.EdgeActivity}")
+                    cmd.contains("cat files/layout_audit.json") -> AdbResult(0, edgeAudit)
+                    else -> AdbResult(0, "")
+                }
+            }
+            val sleepCalls = mutableListOf<Long>()
+            val r1 = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, strength = 2, matrixPath = matrixPath, delayMs = 1L),
+                adb = adbCalls,
+                sleepFn = { sleepCalls += it }
+            )
+            assertTrue(r1.isSuccess)
+            assertEquals(2, r1.graph.totalStates())
+            assertTrue(adbCalls.calls.any { it == listOf("shell", "settings", "put", "system", "font_scale", "2.0") })
+            assertFalse(adbCalls.calls.any { it.contains("0.49") })
+            assertTrue(adbCalls.calls.any { it == listOf("shell", "cmd", "uimode", "night", "no") })
+            assertTrue(adbCalls.calls.any { it.contains("com.jefferyforbes.flowdebugger.SCENARIO") && it.contains("vip") })
+            assertTrue(r1.graph.transitions.any { it.actionType == AutonomousCrawlerEngine.ACTION_INPUT && it.inputValue != null })
+            assertTrue(sleepCalls.contains(50L))
+            // 1px tall container triggers startY == endY fallback -> startY=51, endY=50
+            val swipe = adbCalls.calls.first { it.contains("swipe") }
+            assertEquals("51", swipe[4])
+            assertEquals("50", swipe[6])
+
+            // maxStates = 0 still captures 1 snapshot with 0 steps
+            val rZero = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 0, delayMs = 0L),
+                adb = adbCalls
+            )
+            assertEquals(1, rZero.graph.totalStates())
+            assertEquals(0, rZero.totalStepsExecuted)
+
+            // External recovery returns to pkg on final attempt without monkey when postBackPkg == ctx.pkg
+            var backCount = 0
+            val returnAfterBackAdb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("input keyevent 4") -> {
+                        backCount++
+                        AdbResult(1, "back err")
+                    }
+                    cmd.contains("dumpsys window") -> {
+                        val pkgName = if (backCount >= AutonomousCrawlerEngine.MAX_RECOVERY_ATTEMPTS) "com.example.testapp" else "com.other.ext"
+                        AdbResult(0, "mCurrentFocus=Window{1 u0 $pkgName/$pkgName.Act}")
+                    }
+                    cmd.contains("cat files/layout_audit.json") -> AdbResult(0, edgeAudit)
+                    else -> AdbResult(0, "")
+                }
+            }
+            AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 1, maxStates = 1, delayMs = 0L),
+                adb = returnAfterBackAdb
+            )
+            assertEquals(0, returnAfterBackAdb.calls.count { it.contains("monkey") })
+
+            // External recovery still external on attempt == MAX_RECOVERY_ATTEMPTS - 1 invokes monkey (and warns on failure)
+            val stuckExtAdb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("dumpsys window") -> AdbResult(0, "mCurrentFocus=Window{1 u0 com.other.ext/com.other.ext.Act}")
+                    cmd.contains("monkey") -> AdbResult(1, "monkey err")
+                    else -> AdbResult(0, "")
+                }
+            }
+            AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 1, maxStates = 1, delayMs = 0L),
+                adb = stuckExtAdb
+            )
+            assertEquals(1, stuckExtAdb.calls.count { it.contains("monkey") })
+        } finally {
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
     }
 }
