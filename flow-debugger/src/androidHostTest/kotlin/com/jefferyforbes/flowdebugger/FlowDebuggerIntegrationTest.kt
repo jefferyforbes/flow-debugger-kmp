@@ -1,9 +1,11 @@
 package com.jefferyforbes.flowdebugger
 
 import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.res.AssetManager
 import android.content.res.Resources
 import android.util.DisplayMetrics
 import android.view.View
@@ -18,9 +20,12 @@ import com.jefferyforbes.flowdebugger.model.PlaybackState
 import com.jefferyforbes.flowdebugger.model.StepType
 import com.jefferyforbes.flowdebugger.receiver.FlowDebuggerBroadcastReceiver
 import io.mockk.EqMatcher
+import io.mockk.Runs
 import io.mockk.every
+import io.mockk.just
 import io.mockk.mockk
 import io.mockk.mockkConstructor
+import io.mockk.mockkObject
 import io.mockk.unmockkAll
 import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +37,7 @@ import org.assertj.core.api.Assertions.assertThat
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.nio.file.Files
 
 /**
@@ -47,6 +53,7 @@ class FlowDebuggerIntegrationTest {
     @Before
     fun setUp() {
         Dispatchers.setMain(testDispatcher)
+        FlowDebuggerBroadcastReceiver.resetForTesting()
         FlowDebugger.isInitialized = true
         FlowDebuggerController.resetForTesting()
         PlatformDispatcher.clearActivityForTesting()
@@ -432,5 +439,333 @@ class FlowDebuggerIntegrationTest {
         assertThat(FlowDebuggerController.stateExtras.value).isEmpty()
         assertThat(dispatched).isEmpty()
         assertThat(FlowDebuggerBroadcastReceiver.buildStatusJson()).contains("\"activeScenario\":null")
+    }
+
+    @Test
+    fun `delayed FlowDebugger init does not overwrite inline HOT_RELOAD broadcast received before async load completes`() {
+        // Arrange
+        FlowDebugger.resetForTesting()
+        FlowDebugger.ioDispatcher = testDispatcher
+        FlowDebugger.mainDispatcher = testDispatcher
+        val testReceiver = FlowDebuggerBroadcastReceiver(
+            ioDispatcher = testDispatcher,
+            mainDispatcher = testDispatcher
+        )
+
+        val application = mockk<Application>(relaxed = true)
+        val appInfo = ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+        val assets = mockk<AssetManager>()
+        every { application.applicationInfo } returns appInfo
+        every { application.packageName } returns "com.example.integration"
+        every { application.assets } returns assets
+        every { assets.open("flows.json") } answers {
+            ByteArrayInputStream(
+                """{"app_id":"com.example.integration","flows":[{"id":"bundled_asset_flow","name":"Bundled Asset","steps":[]}]}""".toByteArray()
+            )
+        }
+
+        // Act
+        FlowDebugger.init(application)
+
+        val hotReloadJson = """{"app_id":"com.example.integration","flows":[{"id":"hot_reload_flow","name":"Hot Reload","steps":[]}]}"""
+        testReceiver.onReceive(
+            application,
+            createMockIntent(
+                "com.jefferyforbes.flowdebugger.HOT_RELOAD",
+                mapOf("manifest" to hotReloadJson)
+            )
+        )
+
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        // Assert
+        assertThat(FlowDebuggerController.hasExplicitHotReload).isTrue()
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("hot_reload_flow")
+    }
+
+    @Test
+    fun `mismatched app_id HOT_RELOAD broadcast rolls back without overwriting initialized preset or dispatching steps`() {
+        // Arrange
+        FlowDebugger.resetForTesting()
+        FlowDebugger.ioDispatcher = testDispatcher
+        FlowDebugger.mainDispatcher = testDispatcher
+        val testReceiver = FlowDebuggerBroadcastReceiver(
+            ioDispatcher = testDispatcher,
+            mainDispatcher = testDispatcher
+        )
+
+        val application = mockk<Application>(relaxed = true)
+        val appInfo = ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+        val assets = mockk<AssetManager>()
+        every { application.applicationInfo } returns appInfo
+        every { application.packageName } returns "com.example.integration"
+        every { application.assets } returns assets
+        every { assets.open("flows.json") } answers {
+            ByteArrayInputStream(
+                """{"app_id":"com.example.integration","flows":[{"id":"bundled_asset_flow","name":"Bundled Asset","steps":[]}]}""".toByteArray()
+            )
+        }
+
+        var dispatchedCount = 0
+        FlowDebuggerController.setOnStepDispatchedListener { dispatchedCount++ }
+
+        FlowDebugger.init(application)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("bundled_asset_flow")
+
+        // Act: send invalid/mismatched app_id inline HOT_RELOAD
+        testReceiver.onReceive(
+            application,
+            createMockIntent(
+                "com.jefferyforbes.flowdebugger.HOT_RELOAD",
+                mapOf("manifest" to """{"app_id":"com.other.app","flows":[{"id":"hijacked","name":"Hijacked","steps":[]}]}""")
+            )
+        )
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        // Assert rollback: bundled preset remains intact, explicit hot-reload flag stays false, zero dispatches
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("bundled_asset_flow")
+        assertThat(FlowDebuggerController.hasExplicitHotReload).isFalse()
+        assertThat(dispatchedCount).isEqualTo(0)
+    }
+
+    @Test
+    fun `SET_DELAY broadcast enforces boundaryCases without overwriting valid delay`() {
+        // Arrange
+        val context = createDebuggableContext()
+        val boundaryCases = listOf(
+            -5 to 3,
+            0 to 3,
+            1 to 1,
+            12 to 12
+        )
+
+        for ((delayInput, expectedDelay) in boundaryCases) {
+            FlowDebuggerController.resetForTesting()
+
+            // Act
+            receiver.onReceive(
+                context,
+                createMockIntent(
+                    "com.jefferyforbes.flowdebugger.SET_DELAY",
+                    mapOf("delay" to delayInput)
+                )
+            )
+
+            // Assert
+            assertThat(FlowDebuggerController.delaySeconds.value).isEqualTo(expectedDelay)
+        }
+    }
+
+    @Test
+    fun `delayed FlowDebugger init applies asset manifest when no broadcast overrides it and allows PLAY`() {
+        FlowDebugger.resetForTesting()
+        FlowDebugger.ioDispatcher = testDispatcher
+        FlowDebugger.mainDispatcher = testDispatcher
+        val testReceiver = FlowDebuggerBroadcastReceiver(
+            ioDispatcher = testDispatcher,
+            mainDispatcher = testDispatcher
+        )
+
+        val application = mockk<Application>(relaxed = true)
+        val appInfo = ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+        val assets = mockk<AssetManager>()
+        every { application.applicationInfo } returns appInfo
+        every { application.packageName } returns "com.example.integration"
+        every { application.assets } returns assets
+        every { assets.open("flows.json") } answers {
+            ByteArrayInputStream(
+                """{"app_id":"com.example.integration","flows":[{"id":"bundled_asset_flow","name":"Bundled Asset","steps":[{"name":"Home Step","type":"route","target":"home/main"}]}]}""".toByteArray()
+            )
+        }
+
+        val dispatched = mutableListOf<FlowStep>()
+        FlowDebuggerController.setOnStepDispatchedListener { dispatched.add(it) }
+
+        FlowDebugger.init(application)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("bundled_asset_flow")
+
+        testReceiver.onReceive(
+            application,
+            createMockIntent(
+                "com.jefferyforbes.flowdebugger.ACTION",
+                mapOf("action" to "play", "preset" to "bundled_asset_flow")
+            )
+        )
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertThat(dispatched.map { it.target }).containsExactly("home/main")
+    }
+
+    @Test
+    fun `FlowDebugger resetForTesting before HOT_RELOAD cancels pending asset load without resurrecting stale manifest`() {
+        FlowDebugger.resetForTesting()
+        FlowDebugger.ioDispatcher = testDispatcher
+        FlowDebugger.mainDispatcher = testDispatcher
+        val testReceiver = FlowDebuggerBroadcastReceiver(
+            ioDispatcher = testDispatcher,
+            mainDispatcher = testDispatcher
+        )
+
+        val application = mockk<Application>(relaxed = true)
+        val appInfo = ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+        val assets = mockk<AssetManager>()
+        every { application.applicationInfo } returns appInfo
+        every { application.packageName } returns "com.example.integration"
+        every { application.assets } returns assets
+        every { assets.open("flows.json") } answers {
+            ByteArrayInputStream(
+                """{"app_id":"com.example.integration","flows":[{"id":"stale_asset_flow","name":"Stale Asset","steps":[]}]}""".toByteArray()
+            )
+        }
+
+        FlowDebugger.init(application)
+        FlowDebugger.resetForTesting()
+        FlowDebugger.isInitialized = true
+
+        val hotReloadJson = """{"app_id":"com.example.integration","flows":[{"id":"hot_reload_flow","name":"Hot Reload","steps":[]}]}"""
+        testReceiver.onReceive(
+            application,
+            createMockIntent(
+                "com.jefferyforbes.flowdebugger.HOT_RELOAD",
+                mapOf("manifest" to hotReloadJson)
+            )
+        )
+
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("hot_reload_flow")
+    }
+
+    @Test
+    fun `manifest updates and preset loads during playback clear keepScreenOn and emit state update only when scenario active`() {
+        FlowDebuggerController.resetForTesting()
+        FlowDebuggerController.playbackDispatcherOverride = testDispatcher
+        mockkObject(PlatformDispatcher)
+        every { PlatformDispatcher.setKeepScreenOn(any()) } answers { callOriginal() }
+        every { PlatformDispatcher.dispatchStep(any()) } just Runs
+
+        val steps = listOf(
+            FlowStep(name = "Step 0", type = StepType.ROUTE, target = "screen/0", delaySec = 1),
+            FlowStep(name = "Step 1", type = StepType.ROUTE, target = "screen/1", delaySec = 1)
+        )
+        val playingPreset = FlowDefinition(id = "playing", name = "Playing", steps = steps)
+        val nextPreset = FlowDefinition(
+            id = "next",
+            name = "Next",
+            steps = listOf(FlowStep(name = "Next 0", type = StepType.ROUTE, target = "next/0"))
+        )
+        val nextManifest = FlowManifest(version = 1, flows = listOf(nextPreset))
+
+        // 1. applyManifest while PLAYING and activeScenario != null
+        FlowDebuggerController.loadPreset(playingPreset, autoExecuteFirstStep = false)
+        FlowDebuggerController.updateScenarioState(
+            scenarioId = "active_promo",
+            toggles = mapOf("flag" to true),
+            extras = mapOf("tier" to "silver")
+        )
+        FlowDebuggerController.play()
+        testDispatcher.scheduler.runCurrent()
+        assertThat(PlatformDispatcher.isKeepScreenOn).isTrue()
+
+        FlowDebuggerController.applyManifest(nextManifest)
+        assertThat(PlatformDispatcher.isKeepScreenOn).isFalse()
+        assertThat(FlowDebuggerController.playbackState.value).isEqualTo(PlaybackState.IDLE)
+        verify(exactly = 1) {
+            PlatformDispatcher.dispatchStep(
+                match {
+                    it.name == "state_update" &&
+                        it.scenarioId == null &&
+                        it.stateToggles.isEmpty() &&
+                        it.extras.isEmpty()
+                }
+            )
+        }
+        testDispatcher.scheduler.advanceTimeBy(5_000L)
+        testDispatcher.scheduler.runCurrent()
+        verify(exactly = 0) { PlatformDispatcher.dispatchStep(match { it.name == "Step 1" }) }
+
+        // 2. applyInitialManifestIfUnmodified while PLAYING and activeScenario != null
+        FlowDebuggerController.resetForTesting()
+        FlowDebuggerController.playbackDispatcherOverride = testDispatcher
+        val epoch = FlowDebuggerController.snapshotManifestEpoch()
+        FlowDebuggerController.updateScenarioState(scenarioId = "boot_scenario")
+        val initialManifest = FlowManifest(version = 1, flows = listOf(playingPreset))
+        assertThat(FlowDebuggerController.applyInitialManifestIfUnmodified(initialManifest, epoch)).isTrue()
+        verify(exactly = 2) {
+            PlatformDispatcher.dispatchStep(
+                match {
+                    it.name == "state_update" &&
+                        it.scenarioId == null &&
+                        it.stateToggles.isEmpty() &&
+                        it.extras.isEmpty()
+                }
+            )
+        }
+
+        // 3. applyManifest without scenario state must not broadcast state_update
+        FlowDebuggerController.applyManifest(nextManifest)
+        verify(exactly = 2) {
+            PlatformDispatcher.dispatchStep(match { it.name == "state_update" && it.scenarioId == null })
+        }
+
+        // 4. loadPreset while PLAYING stops loop and disables keepScreenOn
+        FlowDebuggerController.loadPreset(playingPreset, autoExecuteFirstStep = false)
+        FlowDebuggerController.play()
+        testDispatcher.scheduler.runCurrent()
+        assertThat(PlatformDispatcher.isKeepScreenOn).isTrue()
+
+        FlowDebuggerController.loadPreset(nextPreset, autoExecuteFirstStep = false)
+        assertThat(PlatformDispatcher.isKeepScreenOn).isFalse()
+        assertThat(FlowDebuggerController.playbackState.value).isEqualTo(PlaybackState.IDLE)
+        testDispatcher.scheduler.advanceTimeBy(5_000L)
+        testDispatcher.scheduler.runCurrent()
+        verify(exactly = 0) { PlatformDispatcher.dispatchStep(match { it.name == "Step 1" }) }
+    }
+
+    @Test
+    fun `pause stop and jumpToStep during playback release keepScreenOn and jump dispatches target step`() {
+        FlowDebuggerController.resetForTesting()
+        FlowDebuggerController.playbackDispatcherOverride = testDispatcher
+        mockkObject(PlatformDispatcher)
+        every { PlatformDispatcher.setKeepScreenOn(any()) } answers { callOriginal() }
+        every { PlatformDispatcher.dispatchStep(any()) } just Runs
+
+        val preset = FlowDefinition(
+            id = "playback_controls",
+            name = "Playback Controls",
+            steps = listOf(
+                FlowStep(name = "Step 0", type = StepType.ROUTE, target = "screen/0", delaySec = 1),
+                FlowStep(name = "Step 1", type = StepType.ROUTE, target = "screen/1", delaySec = 1)
+            )
+        )
+
+        // 1. pause() while PLAYING drops keepScreenOn
+        FlowDebuggerController.loadPreset(preset, autoExecuteFirstStep = false)
+        FlowDebuggerController.play()
+        testDispatcher.scheduler.runCurrent()
+        assertThat(PlatformDispatcher.isKeepScreenOn).isTrue()
+        FlowDebuggerController.pause()
+        assertThat(PlatformDispatcher.isKeepScreenOn).isFalse()
+        assertThat(FlowDebuggerController.playbackState.value).isEqualTo(PlaybackState.PAUSED)
+
+        // 2. stop() while PLAYING drops keepScreenOn
+        FlowDebuggerController.play()
+        testDispatcher.scheduler.runCurrent()
+        assertThat(PlatformDispatcher.isKeepScreenOn).isTrue()
+        FlowDebuggerController.stop()
+        assertThat(PlatformDispatcher.isKeepScreenOn).isFalse()
+        assertThat(FlowDebuggerController.playbackState.value).isEqualTo(PlaybackState.IDLE)
+
+        // 3. jumpToStep(1) while PLAYING drops keepScreenOn and dispatches Step 1
+        FlowDebuggerController.play()
+        testDispatcher.scheduler.runCurrent()
+        assertThat(PlatformDispatcher.isKeepScreenOn).isTrue()
+        FlowDebuggerController.jumpToStep(1)
+        assertThat(PlatformDispatcher.isKeepScreenOn).isFalse()
+        assertThat(FlowDebuggerController.playbackState.value).isEqualTo(PlaybackState.PAUSED)
+        verify(exactly = 1) { PlatformDispatcher.dispatchStep(match { it.name == "Step 1" }) }
     }
 }

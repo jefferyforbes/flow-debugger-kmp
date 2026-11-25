@@ -21,18 +21,25 @@ import io.mockk.slot
 import io.mockk.spyk
 import io.mockk.unmockkAll
 import io.mockk.verify
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.After
 import org.junit.Before
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import org.junit.Test
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.test.StandardTestDispatcher
-import kotlinx.coroutines.test.resetMain
-import kotlinx.coroutines.test.setMain
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.CoroutineContext
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class FlowDebuggerBroadcastReceiverTest {
@@ -44,6 +51,7 @@ class FlowDebuggerBroadcastReceiverTest {
     fun setUp() {
         Dispatchers.setMain(testDispatcher)
         FlowDebugger.isInitialized = true
+        FlowDebuggerBroadcastReceiver.resetForTesting()
         FlowDebuggerController.resetForTesting()
         PlatformDispatcher.clearActivityForTesting()
         mockkObject(FlowDebuggerController)
@@ -53,6 +61,7 @@ class FlowDebuggerBroadcastReceiverTest {
     fun tearDown() {
         unmockkAll()
         FlowDebugger.resetForTesting()
+        FlowDebuggerBroadcastReceiver.resetForTesting()
         FlowDebuggerController.resetForTesting()
         PlatformDispatcher.clearActivityForTesting()
         Dispatchers.resetMain()
@@ -1047,4 +1056,531 @@ class FlowDebuggerBroadcastReceiverTest {
         receiver.onReceive(context, intent)
         assertThat(FlowDebuggerController.stateToggles.value).containsEntry("fast_lane", true)
     }
+
+    @Test
+    fun `rapid back-to-back file HOT_RELOAD cancels prior job and finishes pending result`() {
+        // Arrange
+        unmockkAll()
+        FlowDebuggerController.resetForTesting()
+        FlowDebuggerBroadcastReceiver.resetForTesting()
+        FlowDebugger.isInitialized = true
+
+        val tempDir = Files.createTempDirectory("fd_hot_reload_file_race").toFile()
+        try {
+            val firstFile = File(tempDir, "first.json").apply {
+                writeText("""{"flows":[{"id":"first_file_flow","name":"First File","steps":[]}]}""")
+            }
+            val secondFile = File(tempDir, "second.json").apply {
+                writeText("""{"flows":[{"id":"second_file_flow","name":"Second File","steps":[]}]}""")
+            }
+            FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory = tempDir
+
+            val customIoDispatcher = StandardTestDispatcher()
+            val spyReceiver = spyk(
+                FlowDebuggerBroadcastReceiver(
+                    ioDispatcher = customIoDispatcher,
+                    mainDispatcher = customIoDispatcher
+                )
+            )
+            val pending1 = mockk<BroadcastReceiver.PendingResult>(relaxed = true)
+            val pending2 = mockk<BroadcastReceiver.PendingResult>(relaxed = true)
+            every { spyReceiver.goAsync() } returnsMany listOf(pending1, pending2)
+
+            val context = mockk<Context>()
+            val appInfo = ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+            every { context.applicationInfo } returns appInfo
+            every { context.packageName } returns "com.example.test"
+
+            fun createFileIntent(path: String): Intent {
+                val intent = mockk<Intent>()
+                every { intent.action } returns "com.jefferyforbes.flowdebugger.HOT_RELOAD"
+                every { intent.getStringExtra("manifest") } returns null
+                every { intent.getStringExtra("json") } returns null
+                every { intent.getStringExtra("file") } returns path
+                return intent
+            }
+
+            // Act
+            spyReceiver.onReceive(context, createFileIntent(firstFile.absolutePath))
+            val job1 = FlowDebuggerBroadcastReceiver.activeHotReloadJob
+            assertThat(job1).isNotNull()
+
+            spyReceiver.onReceive(context, createFileIntent(secondFile.absolutePath))
+            val job2 = FlowDebuggerBroadcastReceiver.activeHotReloadJob
+
+            // Assert
+            assertThat(job1!!.isCancelled).isTrue()
+            assertThat(job2).isNotSameAs(job1)
+            verify(exactly = 0) { pending2.finish() }
+
+            customIoDispatcher.scheduler.advanceUntilIdle()
+
+            verify(exactly = 1) { pending1.finish() }
+            verify(exactly = 1) { pending2.finish() }
+            assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("second_file_flow")
+            assertThat(FlowDebuggerBroadcastReceiver.activeHotReloadJob).isNull()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `file HOT_RELOAD enforces boundaryCases for empty, missing, outside-dir, and valid files`() {
+        // Arrange
+        unmockkAll()
+        FlowDebuggerController.resetForTesting()
+        FlowDebuggerBroadcastReceiver.resetForTesting()
+        FlowDebugger.isInitialized = true
+
+        val tempDir = Files.createTempDirectory("fd_hot_reload_boundaries").toFile()
+        try {
+            val emptyFile = File(tempDir, "empty.json").apply { writeText("") }
+            val missingFile = File(tempDir, "missing.json")
+            val validFile = File(tempDir, "valid.json").apply {
+                writeText("""{"flows":[{"id":"valid_file_flow","name":"Valid","steps":[]}]}""")
+            }
+            val boundaryCases = listOf(
+                emptyFile.absolutePath to "default_empty",
+                missingFile.absolutePath to "default_empty",
+                "/etc/passwd" to "default_empty",
+                validFile.absolutePath to "valid_file_flow"
+            )
+
+            for ((path, expectedPresetId) in boundaryCases) {
+                FlowDebuggerController.resetForTesting()
+                FlowDebuggerBroadcastReceiver.resetForTesting()
+                FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory = tempDir
+
+                val customIoDispatcher = StandardTestDispatcher()
+                val spyReceiver = spyk(
+                    FlowDebuggerBroadcastReceiver(
+                        ioDispatcher = customIoDispatcher,
+                        mainDispatcher = customIoDispatcher
+                    )
+                )
+                val pending = mockk<BroadcastReceiver.PendingResult>(relaxed = true)
+                every { spyReceiver.goAsync() } returns pending
+
+                val context = mockk<Context>()
+                val appInfo = ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+                every { context.applicationInfo } returns appInfo
+                every { context.packageName } returns "com.example.test"
+
+                val intent = mockk<Intent>()
+                every { intent.action } returns "com.jefferyforbes.flowdebugger.HOT_RELOAD"
+                every { intent.getStringExtra("manifest") } returns null
+                every { intent.getStringExtra("json") } returns null
+                every { intent.getStringExtra("file") } returns path
+
+                // Act
+                spyReceiver.onReceive(context, intent)
+                customIoDispatcher.scheduler.advanceUntilIdle()
+
+                // Assert
+                verify(exactly = 1) { pending.finish() }
+                assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly(expectedPresetId)
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `rapid back-to-back inline HOT_RELOAD cancels prior job and finishes pending result`() {
+        unmockkAll()
+        FlowDebuggerController.resetForTesting()
+        FlowDebuggerBroadcastReceiver.resetForTesting()
+        FlowDebugger.isInitialized = true
+
+        val customIoDispatcher = StandardTestDispatcher()
+        val customMainDispatcher = StandardTestDispatcher()
+        val spyReceiver = spyk(
+            FlowDebuggerBroadcastReceiver(
+                ioDispatcher = customIoDispatcher,
+                mainDispatcher = customMainDispatcher
+            )
+        )
+        val pending1 = mockk<BroadcastReceiver.PendingResult>(relaxed = true)
+        val pending2 = mockk<BroadcastReceiver.PendingResult>(relaxed = true)
+        val pending3 = mockk<BroadcastReceiver.PendingResult>(relaxed = true)
+        val pending4 = mockk<BroadcastReceiver.PendingResult>(relaxed = true)
+        every { spyReceiver.goAsync() } returnsMany listOf(pending1, pending2, pending3, pending4)
+
+        val context = mockk<Context>()
+        val appInfo = ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+        every { context.applicationInfo } returns appInfo
+        every { context.packageName } returns "com.example.test"
+
+        fun createInlineIntent(id: String): Intent {
+            val intent = mockk<Intent>()
+            every { intent.action } returns "com.jefferyforbes.flowdebugger.HOT_RELOAD"
+            every { intent.getStringExtra("manifest") } returns """{"flows":[{"id":"$id","name":"$id","steps":[]}]}"""
+            every { intent.getStringExtra("json") } returns null
+            every { intent.getStringExtra("file") } returns null
+            return intent
+        }
+
+        spyReceiver.onReceive(context, createInlineIntent("inline_first"))
+        val job1 = FlowDebuggerBroadcastReceiver.activeHotReloadJob
+        assertThat(job1).isNotNull()
+
+        spyReceiver.onReceive(context, createInlineIntent("inline_second"))
+        assertThat(job1!!.isCancelled).isTrue()
+        verify(exactly = 0) { pending2.finish() }
+
+        customMainDispatcher.scheduler.advanceUntilIdle()
+
+        verify(exactly = 1) { pending1.finish() }
+        verify(exactly = 1) { pending2.finish() }
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("inline_second")
+
+        // Inline HOT_RELOAD also cancels a queued file HOT_RELOAD job
+        val tempDir = Files.createTempDirectory("fd_inline_cancels_file").toFile()
+        try {
+            val file = File(tempDir, "stale.json").apply {
+                writeText("""{"flows":[{"id":"stale_file_flow","name":"Stale","steps":[]}]}""")
+            }
+            FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory = tempDir
+            val fileIntent = mockk<Intent>()
+            every { fileIntent.action } returns "com.jefferyforbes.flowdebugger.HOT_RELOAD"
+            every { fileIntent.getStringExtra("manifest") } returns null
+            every { fileIntent.getStringExtra("json") } returns null
+            every { fileIntent.getStringExtra("file") } returns file.absolutePath
+
+            spyReceiver.onReceive(context, fileIntent)
+            val fileJob = FlowDebuggerBroadcastReceiver.activeHotReloadJob
+            spyReceiver.onReceive(context, createInlineIntent("inline_wins"))
+
+            assertThat(fileJob!!.isCancelled).isTrue()
+            customIoDispatcher.scheduler.advanceUntilIdle()
+            customMainDispatcher.scheduler.advanceUntilIdle()
+
+            verify(exactly = 1) { pending3.finish() }
+            verify(exactly = 1) { pending4.finish() }
+            assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("inline_wins")
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `separate receiver instances share companion hot reload job and supervisor across broadcasts`() {
+        unmockkAll()
+        FlowDebuggerController.resetForTesting()
+        FlowDebuggerBroadcastReceiver.resetForTesting()
+        FlowDebugger.isInitialized = true
+
+        val tempDir = Files.createTempDirectory("fd_shared_companion").toFile()
+        try {
+            val firstFile = File(tempDir, "first.json").apply {
+                writeText("""{"flows":[{"id":"first_file_flow","name":"First","steps":[]}]}""")
+            }
+            val secondFile = File(tempDir, "second.json").apply {
+                writeText("""{"flows":[{"id":"second_file_flow","name":"Second","steps":[]}]}""")
+            }
+            FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory = tempDir
+
+            val customIoDispatcher = StandardTestDispatcher()
+            val customMainDispatcher = StandardTestDispatcher()
+            val receiverOne = FlowDebuggerBroadcastReceiver(customIoDispatcher, customMainDispatcher)
+            val receiverTwo = FlowDebuggerBroadcastReceiver(customIoDispatcher, customMainDispatcher)
+
+            val context = mockk<Context>()
+            val appInfo = ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+            every { context.applicationInfo } returns appInfo
+            every { context.packageName } returns "com.example.test"
+
+            fun createFileIntent(path: String): Intent {
+                val intent = mockk<Intent>()
+                every { intent.action } returns "com.jefferyforbes.flowdebugger.HOT_RELOAD"
+                every { intent.getStringExtra("manifest") } returns null
+                every { intent.getStringExtra("json") } returns null
+                every { intent.getStringExtra("file") } returns path
+                return intent
+            }
+
+            receiverOne.onReceive(context, createFileIntent(firstFile.absolutePath))
+            val jobFromFirst = FlowDebuggerBroadcastReceiver.activeHotReloadJob
+            assertThat(jobFromFirst).isNotNull()
+
+            receiverTwo.onReceive(context, createFileIntent(secondFile.absolutePath))
+            val jobFromSecond = FlowDebuggerBroadcastReceiver.activeHotReloadJob
+            assertThat(jobFromFirst!!.isCancelled).isTrue()
+            assertThat(jobFromSecond).isNotSameAs(jobFromFirst)
+
+            customIoDispatcher.scheduler.advanceUntilIdle()
+            customMainDispatcher.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("second_file_flow")
+
+            // FlowDebugger.resetForTesting() cancels queued receiver jobs and replaces supervisor cleanly
+            receiverOne.onReceive(context, createFileIntent(firstFile.absolutePath))
+            val queuedJob = FlowDebuggerBroadcastReceiver.activeHotReloadJob
+            assertThat(queuedJob).isNotNull()
+
+            FlowDebugger.resetForTesting()
+            assertThat(queuedJob!!.isCancelled).isTrue()
+            assertThat(FlowDebuggerBroadcastReceiver.activeHotReloadJob).isNull()
+
+            FlowDebugger.isInitialized = true
+            FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory = tempDir
+            receiverTwo.onReceive(context, createFileIntent(secondFile.absolutePath))
+            customIoDispatcher.scheduler.advanceUntilIdle()
+            customMainDispatcher.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("second_file_flow")
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `hot reload serializes under controller mutex so cancelled stale file read cannot overwrite newer inline reload`() =
+        runTest {
+            unmockkAll()
+            FlowDebuggerController.resetForTesting()
+            FlowDebuggerBroadcastReceiver.resetForTesting()
+            FlowDebugger.isInitialized = true
+
+            val tempDir = Files.createTempDirectory("fd_mutex_serialization").toFile()
+            try {
+                val staleFile = File(tempDir, "stale.json").apply {
+                    writeText("""{"flows":[{"id":"stale_file_flow","name":"Stale File","steps":[]}]}""")
+                }
+                val newerFile = File(tempDir, "newer.json").apply {
+                    writeText("""{"flows":[{"id":"newer_file_flow","name":"Newer File","steps":[]}]}""")
+                }
+                FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory = tempDir
+
+                val unconfined = UnconfinedTestDispatcher(testScheduler)
+                val receiverOne = FlowDebuggerBroadcastReceiver(unconfined, unconfined)
+                val receiverTwo = FlowDebuggerBroadcastReceiver(unconfined, unconfined)
+
+                val context = mockk<Context>()
+                val appInfo = ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+                every { context.applicationInfo } returns appInfo
+                every { context.packageName } returns "com.example.test"
+
+                fun createFileIntent(path: String): Intent {
+                    val intent = mockk<Intent>()
+                    every { intent.action } returns "com.jefferyforbes.flowdebugger.HOT_RELOAD"
+                    every { intent.getStringExtra("manifest") } returns null
+                    every { intent.getStringExtra("json") } returns null
+                    every { intent.getStringExtra("file") } returns path
+                    return intent
+                }
+
+                fun createInlineIntent(id: String): Intent {
+                    val intent = mockk<Intent>()
+                    every { intent.action } returns "com.jefferyforbes.flowdebugger.HOT_RELOAD"
+                    every { intent.getStringExtra("manifest") } returns """{"flows":[{"id":"$id","name":"$id","steps":[]}]}"""
+                    every { intent.getStringExtra("json") } returns null
+                    every { intent.getStringExtra("file") } returns null
+                    return intent
+                }
+
+                // Case 1: file read completes, suspends on mutex, then newer inline cancels it
+                FlowDebuggerController.mutex.lock()
+                try {
+                    receiverOne.onReceive(context, createFileIntent(staleFile.absolutePath))
+                    val staleFileJob = FlowDebuggerBroadcastReceiver.activeHotReloadJob
+                    assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("default_empty")
+
+                    receiverTwo.onReceive(context, createInlineIntent("newer_inline_flow"))
+                    assertThat(staleFileJob!!.isCancelled).isTrue()
+                } finally {
+                    if (FlowDebuggerController.mutex.isLocked) {
+                        FlowDebuggerController.mutex.unlock()
+                    }
+                }
+                testScheduler.advanceUntilIdle()
+                assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("newer_inline_flow")
+
+                // Case 2: older inline suspends on mutex, then newer file cancels it
+                FlowDebuggerController.mutex.lock()
+                try {
+                    receiverOne.onReceive(context, createInlineIntent("older_inline_flow"))
+                    val olderInlineJob = FlowDebuggerBroadcastReceiver.activeHotReloadJob
+                    receiverTwo.onReceive(context, createFileIntent(newerFile.absolutePath))
+                    assertThat(olderInlineJob!!.isCancelled).isTrue()
+                } finally {
+                    if (FlowDebuggerController.mutex.isLocked) {
+                        FlowDebuggerController.mutex.unlock()
+                    }
+                }
+                testScheduler.advanceUntilIdle()
+                assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("newer_file_flow")
+            } finally {
+                tempDir.deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `resetForTesting restores default allowed hot reload directory`() {
+        val tempDir = Files.createTempDirectory("fd_allowed_dir_reset").toFile()
+        try {
+            FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory = tempDir
+            assertThat(FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory).isEqualTo(tempDir)
+
+            FlowDebuggerBroadcastReceiver.resetForTesting()
+
+            assertThat(FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory)
+                .isEqualTo(File("/data/local/tmp"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `three overlapping hot reload jobs preserve second job when first completes until third cancels second`() {
+        unmockkAll()
+        FlowDebuggerController.resetForTesting()
+        FlowDebuggerBroadcastReceiver.resetForTesting()
+        FlowDebugger.isInitialized = true
+
+        val dispatcher1 = StandardTestDispatcher(TestCoroutineScheduler())
+        val dispatcher2 = StandardTestDispatcher(TestCoroutineScheduler())
+        val dispatcher3 = StandardTestDispatcher(TestCoroutineScheduler())
+        val receiver1 = FlowDebuggerBroadcastReceiver(dispatcher1, dispatcher1)
+        val receiver2 = FlowDebuggerBroadcastReceiver(dispatcher2, dispatcher2)
+        val receiver3 = FlowDebuggerBroadcastReceiver(dispatcher3, dispatcher3)
+
+        val context = mockk<Context>()
+        val appInfo = ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+        every { context.applicationInfo } returns appInfo
+
+        fun createInlineHotReloadIntent(id: String): Intent {
+            val intent = mockk<Intent>()
+            every { intent.action } returns "com.jefferyforbes.flowdebugger.HOT_RELOAD"
+            every { intent.getStringExtra("manifest") } returns """{"flows":[{"id":"$id","name":"$id","steps":[]}]}"""
+            every { intent.getStringExtra("json") } returns null
+            every { intent.getStringExtra("file") } returns null
+            return intent
+        }
+
+        receiver1.onReceive(context, createInlineHotReloadIntent("flow_1"))
+        val job1 = FlowDebuggerBroadcastReceiver.activeHotReloadJob!!
+
+        receiver2.onReceive(context, createInlineHotReloadIntent("flow_2"))
+        val job2 = FlowDebuggerBroadcastReceiver.activeHotReloadJob!!
+        assertThat(job1.isCancelled).isTrue()
+        assertThat(job2).isNotSameAs(job1)
+        assertThat(FlowDebuggerBroadcastReceiver.activeHotReloadJob).isSameAs(job2)
+
+        dispatcher1.scheduler.advanceUntilIdle()
+        assertThat(FlowDebuggerBroadcastReceiver.activeHotReloadJob).isSameAs(job2)
+        assertThat(job2.isCancelled).isFalse()
+
+        receiver3.onReceive(context, createInlineHotReloadIntent("flow_3"))
+        val job3 = FlowDebuggerBroadcastReceiver.activeHotReloadJob!!
+        assertThat(job2.isCancelled).isTrue()
+        assertThat(FlowDebuggerBroadcastReceiver.activeHotReloadJob).isSameAs(job3)
+
+        dispatcher2.scheduler.advanceUntilIdle()
+        dispatcher3.scheduler.advanceUntilIdle()
+        assertThat(FlowDebuggerBroadcastReceiver.activeHotReloadJob).isNull()
+        assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("flow_3")
+    }
+
+    @Test
+    fun `action inline manifest cancels queued file hot reload and resists stale overwrite under concurrency`() =
+        runTest {
+            unmockkAll()
+            FlowDebuggerController.resetForTesting()
+            FlowDebuggerBroadcastReceiver.resetForTesting()
+            FlowDebugger.isInitialized = true
+
+            val tempDir = Files.createTempDirectory("fd_action_vs_hotreload").toFile()
+            try {
+                val staleFile = File(tempDir, "stale.json").apply {
+                    writeText("""{"flows":[{"id":"stale_file_flow","name":"Stale File","steps":[]}]}""")
+                }
+                FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory = tempDir
+
+                val context = mockk<Context>()
+                val appInfo = ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+                every { context.applicationInfo } returns appInfo
+                every { context.packageName } returns "com.example.test"
+
+                fun createFileHotReloadIntent(path: String): Intent {
+                    val intent = mockk<Intent>()
+                    every { intent.action } returns "com.jefferyforbes.flowdebugger.HOT_RELOAD"
+                    every { intent.getStringExtra("manifest") } returns null
+                    every { intent.getStringExtra("json") } returns null
+                    every { intent.getStringExtra("file") } returns path
+                    return intent
+                }
+
+                fun createActionInlineIntent(manifestExtra: String?, jsonExtra: String?): Intent {
+                    val intent = mockk<Intent>()
+                    every { intent.action } returns "com.jefferyforbes.flowdebugger.ACTION"
+                    every { intent.getStringExtra("manifest") } returns manifestExtra
+                    every { intent.getStringExtra("json") } returns jsonExtra
+                    every { intent.getStringExtra("action") } returns "load"
+                    every { intent.getStringExtra("preset") } returns null
+                    every { intent.hasExtra(any()) } returns false
+                    every { intent.getStringExtra("scenario") } returns null
+                    every { intent.getStringExtra("scenario_id") } returns null
+                    every { intent.getStringExtra("state_toggles") } returns null
+                    every { intent.getStringExtra("toggles") } returns null
+                    every { intent.getStringExtra("toggle_key") } returns null
+                    every { intent.getStringExtra("state_key") } returns null
+                    every { intent.getStringExtra("state_extras") } returns null
+                    every { intent.getStringExtra("extras") } returns null
+                    every { intent.getIntExtra("delay", -1) } returns -1
+                    return intent
+                }
+
+                // Part 1: Deterministic queued file HOT_RELOAD cancelled by ACTION inline manifest
+                val ioTestDispatcher = StandardTestDispatcher()
+                val mainTestDispatcher = StandardTestDispatcher()
+                val queuedReceiver = FlowDebuggerBroadcastReceiver(ioTestDispatcher, mainTestDispatcher)
+                queuedReceiver.onReceive(context, createFileHotReloadIntent(staleFile.absolutePath))
+                val queuedJob = FlowDebuggerBroadcastReceiver.activeHotReloadJob!!
+
+                val validInlineJson = """{"flows":[{"id":"inline_action_flow","name":"Inline Action","steps":[]}]}"""
+                queuedReceiver.onReceive(context, createActionInlineIntent(validInlineJson, null))
+                assertThat(queuedJob.isCancelled).isTrue()
+                assertThat(FlowDebuggerController.hasExplicitHotReload).isTrue()
+                assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("inline_action_flow")
+
+                ioTestDispatcher.scheduler.advanceUntilIdle()
+                mainTestDispatcher.scheduler.advanceUntilIdle()
+                assertThat(FlowDebuggerController.allPresets.value.map { it.id }).containsExactly("inline_action_flow")
+
+                // Part 2: Invalid inline manifest on ACTION must not mark hasExplicitHotReload
+                FlowDebuggerController.resetForTesting()
+                queuedReceiver.onReceive(context, createActionInlineIntent(null, "{invalid json"))
+                assertThat(FlowDebuggerController.hasExplicitHotReload).isFalse()
+
+                // Part 3: Multi-thread race between HOT_RELOAD reaching mainDispatcher and ACTION inline commit
+                repeat(40) { round ->
+                    FlowDebuggerController.resetForTesting()
+                    FlowDebuggerBroadcastReceiver.resetForTesting()
+                    FlowDebugger.isInitialized = true
+                    FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory = tempDir
+
+                    val enteredMain = CountDownLatch(1)
+                    val racingMainDispatcher = object : CoroutineDispatcher() {
+                        override fun dispatch(context: CoroutineContext, block: Runnable) {
+                            enteredMain.countDown()
+                            Dispatchers.Default.dispatch(context, block)
+                        }
+                    }
+                    val raceReceiver = FlowDebuggerBroadcastReceiver(Dispatchers.IO, racingMainDispatcher)
+                    raceReceiver.onReceive(context, createFileHotReloadIntent(staleFile.absolutePath))
+                    val hotReloadJob = FlowDebuggerBroadcastReceiver.activeHotReloadJob
+
+                    assertThat(enteredMain.await(5, TimeUnit.SECONDS)).isTrue()
+                    val newerActionJson =
+                        """{"flows":[{"id":"newer_action_$round","name":"Newer $round","steps":[]}]}"""
+                    raceReceiver.onReceive(context, createActionInlineIntent(newerActionJson, null))
+                    hotReloadJob?.join()
+
+                    assertThat(FlowDebuggerController.hasExplicitHotReload).isTrue()
+                    assertThat(FlowDebuggerController.allPresets.value.map { it.id })
+                        .containsExactly("newer_action_$round")
+                }
+            } finally {
+                tempDir.deleteRecursively()
+            }
+        }
 }
