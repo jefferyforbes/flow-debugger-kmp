@@ -1,0 +1,94 @@
+@file:OptIn(ExperimentalForeignApi::class, ExperimentalNativeApi::class)
+
+package com.jefferyforbes.flowdebugger.cli
+
+import com.jefferyforbes.flowdebugger.cli.compare.record.Proc
+import com.orion.nativeio.fs.PlatformFileSystem
+import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.toKString
+import platform.posix.X_OK
+import platform.posix.access
+import platform.posix.fflush
+import platform.posix.fputs
+import platform.posix.getenv as posixGetenv
+import platform.posix.getpid
+import platform.posix.remove
+import platform.posix.rename
+import platform.posix.rmdir
+import platform.posix.stderr
+import kotlin.concurrent.Volatile
+import kotlin.experimental.ExperimentalNativeApi
+import kotlin.native.OsFamily
+
+private object NativeProcessExecutor : ProcessExecutor {
+    override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int =
+        Proc.run(argv, stdoutFile, mergeStderr)
+
+    override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> =
+        Proc.capture(argv, mergeStderr)
+
+    override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int =
+        Proc.spawn(argv, stdoutFile, mergeStderr)
+
+    override fun await(handle: Int): Int = Proc.await(handle)
+}
+
+internal actual object CliRuntime {
+    actual val hostOs: HostOs
+        get() = when (Platform.osFamily) {
+            OsFamily.WINDOWS -> HostOs.WINDOWS
+            OsFamily.MACOSX -> HostOs.MACOSX
+            OsFamily.LINUX -> HostOs.LINUX
+            else -> HostOs.OTHER
+        }
+
+    actual val defaultProcessExecutor: ProcessExecutor = NativeProcessExecutor
+
+    @Volatile
+    actual var sleeperOverride: ((Long) -> Unit)? = null
+
+    actual fun getenv(name: String): String? = posixGetenv(name)?.toKString()
+
+    actual fun printStderr(message: String) {
+        fputs("$message\n", stderr)
+        fflush(stderr)
+    }
+
+    actual fun isExecutable(path: String): Boolean =
+        PlatformFileSystem.isRegularFile(path) && access(path, X_OK) == 0
+
+    actual fun fileExists(path: String): Boolean = PlatformFileSystem.exists(path)
+
+    actual fun readFileBytes(path: String): ByteArray? =
+        if (PlatformFileSystem.isRegularFile(path)) Proc.readBytes(path) else null
+
+    actual fun renameFile(sourcePath: String, targetPath: String): Boolean =
+        rename(sourcePath, targetPath) == 0
+
+    actual fun removeFile(path: String): Boolean = remove(path) == 0
+
+    actual fun removeDir(path: String): Boolean = rmdir(path) == 0
+
+    actual fun processId(): Int = getpid()
+
+    actual fun sleepMs(ms: Long) {
+        val override = sleeperOverride
+        if (override != null) {
+            override(ms)
+        } else {
+            Proc.sleepMs(ms)
+        }
+    }
+
+    actual fun runProcess(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int =
+        defaultProcessExecutor.run(argv, stdoutFile, mergeStderr)
+
+    actual fun captureProcess(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> =
+        defaultProcessExecutor.capture(argv, mergeStderr)
+
+    actual fun spawnProcess(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int =
+        defaultProcessExecutor.spawn(argv, stdoutFile, mergeStderr)
+
+    actual fun awaitProcess(handle: Int): Int =
+        defaultProcessExecutor.await(handle)
+}

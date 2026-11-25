@@ -1,0 +1,267 @@
+package com.jefferyforbes.flowdebugger.cli
+
+internal object CliPlatformUtils {
+
+    private val PACKAGE_NAME_REGEX = Regex("""^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$""")
+    private val LOG_HEADER_REGEX = Regex("""^([0-9]{2}-[0-9]{2}\s|[VDIWEAF]/).*""")
+
+    data class ParsedGlobalCliArgs(
+        val device: String?,
+        val targetPackage: String?,
+        val command: String?,
+        val commandArgs: List<String>,
+        val error: String? = null
+    )
+
+    fun isValidPackageName(pkg: String): Boolean {
+        return pkg.isNotBlank() && PACKAGE_NAME_REGEX.matches(pkg)
+    }
+
+    fun formatStepProgressLabel(currentStepZeroBased: Int, totalSteps: Int): String {
+        return if (totalSteps <= 0) {
+            "No steps loaded"
+        } else {
+            "Step ${currentStepZeroBased + 1} of $totalSteps"
+        }
+    }
+
+    fun parseGlobalCliArgs(rawArgs: List<String>): ParsedGlobalCliArgs {
+        val state = GlobalArgScanState()
+        var idx = 0
+        while (idx < rawArgs.size) {
+            val nextIdx = consumeGlobalCliArg(rawArgs, idx, state)
+            if (state.error != null) {
+                return ParsedGlobalCliArgs(null, null, null, emptyList(), state.error)
+            }
+            idx = nextIdx
+        }
+        return ParsedGlobalCliArgs(state.device, state.targetPackage, state.command, state.commandArgs)
+    }
+
+    private fun consumeGlobalCliArg(rawArgs: List<String>, idx: Int, state: GlobalArgScanState): Int {
+        val arg = rawArgs[idx]
+        if (arg == "-s" || arg == "--device") {
+            return consumeDeviceFlag(rawArgs, idx, arg, state)
+        }
+        if (arg == "-p" || arg == "--package") {
+            return consumePackageFlag(rawArgs, idx, arg, state)
+        }
+        if (state.command == null && !arg.startsWith("-")) {
+            state.command = arg
+        } else {
+            state.commandArgs.add(arg)
+        }
+        return idx + 1
+    }
+
+    private fun consumeDeviceFlag(rawArgs: List<String>, idx: Int, arg: String, state: GlobalArgScanState): Int {
+        val value = readNextFlagValue(rawArgs, idx)
+        if (value == null) state.error = "Missing device serial after '$arg'." else state.device = value
+        return idx + 2
+    }
+
+    private fun consumePackageFlag(rawArgs: List<String>, idx: Int, arg: String, state: GlobalArgScanState): Int {
+        val value = readNextFlagValue(rawArgs, idx)
+        if (value == null) state.error = "Missing package name after '$arg'." else state.targetPackage = value
+        return idx + 2
+    }
+
+    fun readNextFlagValue(args: List<String>, currentIdx: Int): String? {
+        val nextIdx = currentIdx + 1
+        if (nextIdx >= args.size) return null
+        val candidate = args[nextIdx]
+        return if (candidate.startsWith("-")) null else candidate
+    }
+
+    fun computeExitCode(status: Int, osFamily: HostOs = CliRuntime.hostOs): Int {
+        return if (status >= 0) {
+            if (osFamily == HostOs.WINDOWS) status else (status shr 8) and 0xFF
+        } else -1
+    }
+
+    fun escapeShellArg(arg: String, osFamily: HostOs = CliRuntime.hostOs): String {
+        return if (osFamily == HostOs.WINDOWS) {
+            "\"" + arg.replace("\"", "\\\"") + "\""
+        } else {
+            "'" + arg.replace("'", "'\\''") + "'"
+        }
+    }
+
+    fun extractBalancedJsonObjects(text: String): List<String> {
+        return extractBalancedJsonObjectsFrom(text, 0).first
+    }
+
+    fun extractBalancedJsonObjectsRecoveringPrefix(text: String, maxRestarts: Int = 32): List<String> {
+        val allObjects = mutableListOf<String>()
+        var cursor = 0
+        var restarts = 0
+        while (cursor < text.length && restarts <= maxRestarts) {
+            val (objects, unclosedStart) = extractBalancedJsonObjectsFrom(text, cursor)
+            allObjects.addAll(objects)
+            if (unclosedStart < 0) break
+            val nextNewline = text.indexOf('\n', unclosedStart)
+            cursor = if (nextNewline >= 0) {
+                nextNewline + 1
+            } else if (!isLikelyTruncatedJsonObject(text, unclosedStart)) {
+                unclosedStart + 1
+            } else {
+                break
+            }
+            restarts++
+        }
+        return allObjects
+    }
+
+    private fun isLikelyTruncatedJsonObject(text: String, openBraceIdx: Int): Boolean {
+        var i = openBraceIdx + 1
+        while (i < text.length && text[i].isWhitespace()) i++
+        return i < text.length && text[i] == '"'
+    }
+
+    private fun extractBalancedJsonObjectsFrom(text: String, startIndex: Int): Pair<List<String>, Int> {
+        val objects = mutableListOf<String>()
+        val state = BraceScanState()
+        for (i in startIndex until text.length) {
+            val completed = stepBraceScanner(text, i, state)
+            if (completed != null) {
+                objects.add(completed)
+                state.currentStart = -1
+            }
+        }
+        val unclosedStart = if (state.depth > 0 && state.currentStart >= 0) state.currentStart else -1
+        return objects to unclosedStart
+    }
+
+    private fun stepBraceScanner(text: String, index: Int, state: BraceScanState): String? {
+        val c = text[index]
+        if (state.inString) {
+            advanceInString(c, state)
+            return null
+        }
+        return advanceOutsideString(text, index, c, state)
+    }
+
+    private fun advanceInString(c: Char, state: BraceScanState) {
+        if (state.isEscaped) {
+            state.isEscaped = false
+        } else if (c == '\\') {
+            state.isEscaped = true
+        } else if (c == '"') {
+            state.inString = false
+        }
+    }
+
+    private fun advanceOutsideString(text: String, index: Int, c: Char, state: BraceScanState): String? {
+        if (c == '"') {
+            state.inString = true
+            return null
+        }
+        if (c == '{') {
+            if (state.depth == 0) state.currentStart = index
+            state.depth++
+            return null
+        }
+        if (c == '}' && state.depth > 0) {
+            state.depth--
+            if (state.depth == 0 && state.currentStart != -1) {
+                return text.substring(state.currentStart, index + 1).trim()
+            }
+        }
+        return null
+    }
+
+    fun extractLastJsonPayload(text: String): String? {
+        return extractBalancedJsonObjects(text).lastOrNull()
+    }
+
+    fun parseLogcatAuditOutput(logcatOutput: String): String? {
+        val candidateBlocks = collectAuditCandidateBlocks(logcatOutput)
+        for (i in candidateBlocks.indices.reversed()) {
+            val extracted = extractLastJsonPayload(candidateBlocks[i])
+            if (extracted != null) return extracted
+        }
+        return null
+    }
+
+    private fun collectAuditCandidateBlocks(logcatOutput: String): List<String> {
+        val state = AuditBlockCollectorState()
+        for (line in logcatOutput.lines()) {
+            processLogcatAuditLine(line, state)
+        }
+        state.flushCurrentBlock()
+        return state.blocks
+    }
+
+    private fun processLogcatAuditLine(line: String, state: AuditBlockCollectorState) {
+        if (line.startsWith("---------")) return
+        if (line.contains("FLOW_DEBUGGER_AUDIT:")) {
+            appendTaggedAuditLine(line, state)
+            return
+        }
+        if (state.inAuditBlock && line.isNotBlank()) {
+            appendUntaggedAuditLine(line, state)
+        }
+    }
+
+    private fun appendTaggedAuditLine(line: String, state: AuditBlockCollectorState) {
+        val content = line.substringAfter("FLOW_DEBUGGER_AUDIT:").removePrefix(" ")
+        if (content.trimStart().startsWith("{")) {
+            state.flushCurrentBlock()
+        }
+        state.inAuditBlock = true
+        state.currentLines.add(content)
+    }
+
+    private fun appendUntaggedAuditLine(line: String, state: AuditBlockCollectorState) {
+        if (isUnindentedLogHeader(line)) {
+            state.flushCurrentBlock()
+            state.inAuditBlock = false
+        } else {
+            state.currentLines.add(line)
+        }
+    }
+
+    private fun isUnindentedLogHeader(line: String): Boolean {
+        return !line.startsWith(" ") && LOG_HEADER_REGEX.matches(line)
+    }
+
+    fun parseDeviceSerials(adbDevicesOutput: String): List<String> {
+        val lines = adbDevicesOutput.lines().drop(1).map { it.trim() }.filter { it.endsWith("device") }
+        return lines.map { it.substringBefore("\t").trim() }.filter { it.isNotBlank() }
+    }
+
+    fun selectPreferredDevice(devices: List<String>): String? {
+        if (devices.isEmpty()) return null
+        if (devices.size == 1) return devices.first()
+        val emulator = devices.firstOrNull { it.startsWith("emulator-") }
+        return emulator ?: devices.first()
+    }
+
+    private class GlobalArgScanState {
+        var device: String? = null
+        var targetPackage: String? = null
+        var command: String? = null
+        val commandArgs = mutableListOf<String>()
+        var error: String? = null
+    }
+
+    private class AuditBlockCollectorState {
+        val blocks = mutableListOf<String>()
+        val currentLines = mutableListOf<String>()
+        var inAuditBlock: Boolean = false
+
+        fun flushCurrentBlock() {
+            if (currentLines.isNotEmpty()) {
+                blocks.add(currentLines.joinToString("\n"))
+                currentLines.clear()
+            }
+        }
+    }
+
+    private class BraceScanState {
+        var inString: Boolean = false
+        var isEscaped: Boolean = false
+        var depth: Int = 0
+        var currentStart: Int = -1
+    }
+}
