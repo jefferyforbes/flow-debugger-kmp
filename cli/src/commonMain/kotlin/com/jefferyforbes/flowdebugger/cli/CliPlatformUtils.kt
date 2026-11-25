@@ -304,6 +304,68 @@ internal object CliPlatformUtils {
         return emulator ?: devices.first()
     }
 
+    fun resolveParentDir(path: String, hostOs: HostOs = CliRuntime.hostOs): String {
+        if (path.isEmpty()) return "."
+        val sepIdx = if (hostOs == HostOs.WINDOWS) {
+            maxOf(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+        } else {
+            path.lastIndexOf('/')
+        }
+        if (sepIdx < 0) return "."
+        if (sepIdx == 0) return path.substring(0, 1)
+        val prefix = path.substring(0, sepIdx)
+        val normalized = prefix.trimEnd { ch -> ch == '/' || (hostOs == HostOs.WINDOWS && ch == '\\') }
+        if (hostOs == HostOs.WINDOWS && normalized.length == 2 && normalized[1] == ':') {
+            return "$normalized${path[sepIdx]}"
+        }
+        return normalized.ifEmpty { path.substring(0, 1) }
+    }
+
+    fun resolveTempDir(
+        hostOs: HostOs = CliRuntime.hostOs,
+        getenv: (String) -> String? = CliRuntime::getenv
+    ): String {
+        val keys = if (hostOs == HostOs.WINDOWS) {
+            listOf("TMPDIR", "TEMP", "TMP")
+        } else {
+            listOf("TMPDIR", "TMP", "TEMP")
+        }
+        for (key in keys) {
+            val raw = getenv(key)?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            if (raw == "/") return "/"
+            val stripped = raw.trimEnd { ch -> ch == '/' || (hostOs == HostOs.WINDOWS && ch == '\\') }
+            if (stripped.isEmpty()) return "/"
+            if (hostOs == HostOs.WINDOWS && stripped.length == 2 && stripped[1] == ':') {
+                return "$stripped\\"
+            }
+            return stripped
+        }
+        return if (hostOs == HostOs.WINDOWS) "." else "/tmp"
+    }
+
+    internal fun replaceFileWithBackup(
+        sourcePath: String,
+        targetPath: String,
+        exists: (String) -> Boolean,
+        rename: (String, String) -> Boolean,
+        remove: (String) -> Boolean,
+        processId: Int,
+        nextSeq: () -> Long
+    ): Boolean {
+        if (!exists(sourcePath)) return false
+        if (sourcePath == targetPath) return true
+        if (rename(sourcePath, targetPath)) return true
+        if (!exists(targetPath)) return false
+        val backupPath = "$targetPath.bak.${processId}_${nextSeq()}"
+        if (!rename(targetPath, backupPath)) return false
+        if (rename(sourcePath, targetPath)) {
+            remove(backupPath)
+            return true
+        }
+        rename(backupPath, targetPath)
+        return false
+    }
+
     private class GlobalArgScanState {
         var device: String? = null
         var targetPackage: String? = null

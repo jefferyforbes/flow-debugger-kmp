@@ -1,9 +1,13 @@
 package com.jefferyforbes.flowdebugger.cli.compare
 
+import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
+import com.jefferyforbes.flowdebugger.cli.HostOs
+import com.jefferyforbes.flowdebugger.cli.ProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.compare.compose.ComposeFilter
 import com.jefferyforbes.flowdebugger.cli.compare.compose.ComposeStage
+import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.LayoutEvidence
@@ -15,11 +19,14 @@ import com.jefferyforbes.flowdebugger.cli.compare.record.AdbResult
 import com.jefferyforbes.flowdebugger.cli.compare.record.DeviceSetup
 import kotlinx.serialization.json.JsonObject
 import com.jefferyforbes.flowdebugger.cli.compare.record.JourneyEncoder
+import com.jefferyforbes.flowdebugger.cli.compare.render.BaseCanvasRenderer
 import com.jefferyforbes.flowdebugger.cli.compare.render.DrawGraph
 import com.jefferyforbes.flowdebugger.cli.compare.render.FfmpegColor
+import com.jefferyforbes.flowdebugger.cli.compare.render.FfmpegImage
 import com.jefferyforbes.flowdebugger.cli.compare.render.RenderStage
 import com.jefferyforbes.flowdebugger.cli.compare.render.StepOverlayRenderer
 import com.jefferyforbes.flowdebugger.cli.compare.render.TextWrap
+import com.orion.nativeio.fs.PlatformFileSystem
 import kotlin.random.Random
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -35,6 +42,11 @@ class CompareTest {
     @AfterTest
     fun tearDown() {
         ToolLocator.drawtextOverride = null
+        ToolLocator.ffmpegOverride = null
+        ToolLocator.ffprobeOverride = null
+        ArgvProcess.executorOverride = null
+        AtlasResolver.runnerOverride = null
+        DrawGraph.fontResolverOverride = null
     }
 
     @Test
@@ -623,7 +635,7 @@ class CompareTest {
               "screen_name": "Checkout",
               "screen_sub": "Review Basket",
               "callouts": [
-                {"title": "C1", "badge": "B1", "badge_color": "#00A859", "desc": "Desc 1"},
+                {"title": "C1", "badge": "B1", "badge_color": "#00A859", "desc": "This is a deliberately long callout description line that wraps onto two lines in the overlay panel."},
                 {"title": "C2"},
                 {"title": "C3"},
                 {"title": "C4"},
@@ -664,10 +676,12 @@ class CompareTest {
         assertTrue(graphBuilt.contains("drawbox=x=1174:y=126:w=138:h=32:color=0x64748B@1.0:t=1:replace=1"))
         assertTrue(graphBuilt.contains("drawbox=x=1174:y=208:w=696:h=1:color=0x334155@1.0:t=fill:replace=1"))
         assertTrue(graphBuilt.contains("drawbox=x=1174:y=232:w=664:h=136:color=0x1E293B@0.70:t=fill:replace=1"))
+        assertTrue(graphBuilt.contains("drawbox=x=1174:y=232:w=664:h=136:color=0x334155@1.0:t=1:replace=1"))
         assertTrue(graphBuilt.contains("drawbox=x=1744:y=246:w=74:h=24:color=0x003ADC@1.0:t=fill:replace=1"))
         assertTrue(graphBuilt.contains("drawbox=x=1174:y=384:w=664:h=136:color=0x1E293B@0.70:t=fill:replace=1"))
         assertTrue(graphBuilt.contains("drawbox=x=9:y=19:w=92:h=182:color=0x38BDF8@1.0:t=3:replace=1"))
         assertTrue(graphBuilt.contains("drawbox=x=22:y=208:w=76:h=28:color=0x0F172A@0.94:t=fill:replace=1"))
+        assertTrue(graphBuilt.contains("drawbox=x=22:y=208:w=76:h=28:color=0x38BDF8@1.0:t=2:replace=1"))
         assertTrue(graphBuilt.contains("x=1186:y=133:fontsize=14:fontcolor=0x94A3B8@1.0"))
         assertTrue(graphBuilt.contains("x=1174:y=170:fontsize=28:fontcolor=0xFFFFFF@1.0"))
         assertTrue(graphBuilt.contains("x=1194:y=248:fontsize=18:fontcolor=0xF1F5F9@1.0"))
@@ -680,21 +694,329 @@ class CompareTest {
         assertEquals("0 violations Source: Home.kt", CompareFiles.read("$tmpTextDir/.text/overlay0_7.txt"))
         assertEquals("Target", CompareFiles.read("$tmpTextDir/.text/overlay0_8.txt"))
 
-        // richStepObj verifies screen_sub y-offset (+36), 5-card height cap (y + 136 > 1052), and top chip placement
+        // richStepObj verifies screen_sub y-offset (+36), badge_color, wrapped desc (+24), 5-card height cap, and top chip
         assertTrue(richBuilt.contains("drawbox=x=1174:y=244:w=696:h=1:color=0x334155@1.0:t=fill:replace=1"))
         assertTrue(richBuilt.contains("drawbox=x=1174:y=268:w=664:h=136:color=0x1E293B@0.70:t=fill:replace=1"))
+        assertTrue(richBuilt.contains("drawbox=x=1780:y=282:w=38:h=24:color=0x00A859@1.0:t=fill:replace=1"))
+        assertTrue(richBuilt.contains("x=1194:y=316:fontsize=15:fontcolor=0xCBD5E1@1.0"))
+        assertTrue(richBuilt.contains("x=1194:y=340:fontsize=15:fontcolor=0xCBD5E1@1.0"))
         assertTrue(richBuilt.contains("drawbox=x=1174:y=876:w=664:h=136:color=0x1E293B@0.70:t=fill:replace=1"))
         assertFalse(richBuilt.contains("drawbox=x=1174:y=1028:"))
+        assertFalse(richBuilt.contains("Layout Evidence"))
         assertTrue(richBuilt.contains("drawbox=x=42:y=66:w=85:h=28:color=0x0F172A@0.94:t=fill:replace=1"))
         assertEquals("Review Basket", CompareFiles.read("$tmpTextDir/.text/overlay1_2.txt"))
-        assertEquals("TopChip", CompareFiles.read("$tmpTextDir/.text/overlay1_14.txt"))
-        assertFalse(CompareFiles.fileExists("$tmpTextDir/.text/overlay1_15.txt"))
+        assertEquals("TopChip", CompareFiles.read("$tmpTextDir/.text/overlay1_15.txt"))
+        assertFalse(CompareFiles.fileExists("$tmpTextDir/.text/overlay1_16.txt"))
 
-        for (i in 0..16) {
+        for (i in 0..17) {
             CliRuntime.removeFile("$tmpTextDir/.text/overlay0_$i.txt")
             CliRuntime.removeFile("$tmpTextDir/.text/overlay1_$i.txt")
         }
         CliRuntime.removeDir("$tmpTextDir/.text")
         CliRuntime.removeDir(tmpTextDir)
+    }
+
+    @Test
+    fun `DrawGraph escapeFilterOptionValue applies two-level escaping handles null font and executes drawtext when available`() {
+        // Arrange
+        val rawSpecial = "a'b:c\\d,e[f]=g h"
+        assertEquals("'a\\'\\''b\\:c\\\\d,e[f]=g h'", DrawGraph.escapeFilterOptionValue(rawSpecial))
+        assertEquals("'triple\\'\\''\\'\\''\\'\\''quotes'", DrawGraph.escapeFilterOptionValue("triple'''quotes"))
+        assertEquals("'trailing_bs\\\\'", DrawGraph.escapeFilterOptionValue("trailing_bs\\"))
+        assertEquals("'C\\:\\\\Users\\\\it\\'\\''s\\:dir\\\\font,1[2]=3;4 café.ttf'", DrawGraph.escapeFilterOptionValue("C:\\Users\\it's:dir\\font,1[2]=3;4 café.ttf"))
+
+        val parentDir = PlatformFileSystem.createTempDir("fd_cli06_root_")
+        val quoteDir = "$parentDir/quote's dir"
+        try {
+            ToolLocator.drawtextOverride = true
+            DrawGraph.fontResolverOverride = { bold ->
+                if (bold) "/tmp/My Fonts/Bold's:1,2[3]=4;5\\a.ttf" else null
+            }
+
+            // Act
+            val graph = DrawGraph(quoteDir, "esc")
+            assertTrue(CompareFiles.fileExists(quoteDir))
+            graph.text("Title", 10, 20, 16, "0xFFFFFF@1.0", bold = true)
+            graph.text("Sub", 10, 50, 14, "0xCBD5E1@1.0", bold = false)
+            val built = graph.build()
+
+            // Assert
+            val expectedFont = "fontfile='/tmp/My Fonts/Bold\\'\\''s\\:1,2[3]=4;5\\\\a.ttf':"
+            assertTrue(built.contains("drawtext=$expectedFont"))
+            assertTrue(built.contains(":x=10:y=20:fontsize=16:fontcolor=0xFFFFFF@1.0"))
+            assertTrue(built.contains(":x=10:y=50:fontsize=14:fontcolor=0xCBD5E1@1.0"))
+            assertFalse(built.contains("drawtext=fontfile=$expectedFont:textfile="))
+            if (!parentDir.contains('\'') && !parentDir.contains(':') && !parentDir.contains('\\')) {
+                val expectedTxt0 = "textfile='$parentDir/quote\\'\\''s dir/esc_0.txt'"
+                val expectedTxt1 = "textfile='$parentDir/quote\\'\\''s dir/esc_1.txt'"
+                assertTrue(built.contains("drawtext=$expectedFont$expectedTxt0:x=10:y=20:fontsize=16:fontcolor=0xFFFFFF@1.0"))
+                assertTrue(built.contains("drawtext=$expectedTxt1:x=10:y=50:fontsize=14:fontcolor=0xCBD5E1@1.0"))
+            }
+            assertTrue(CompareFiles.fileExists("$quoteDir/esc_0.txt"))
+
+            // Cleanup removes tracked text files and textDir
+            graph.cleanup()
+            assertFalse(CompareFiles.fileExists("$quoteDir/esc_0.txt"))
+            assertFalse(CompareFiles.fileExists("$quoteDir/esc_1.txt"))
+            assertFalse(CompareFiles.fileExists(quoteDir))
+
+            // Drawtext disabled skips writing files
+            ToolLocator.drawtextOverride = false
+            val noTextGraph = DrawGraph(quoteDir, "notext")
+            noTextGraph.text("Ignored", 0, 0, 12, "0xFFFFFF@1.0")
+            assertEquals("null", noTextGraph.build())
+            assertFalse(CompareFiles.fileExists("$quoteDir/notext_0.txt"))
+            noTextGraph.cleanup()
+            assertFalse(CompareFiles.fileExists(quoteDir))
+
+            // Real FFmpeg drawtext execution check when a drawtext-capable ffmpeg binary is present
+            val drawtextFfmpeg = listOfNotNull(
+                ToolLocator.find("ffmpeg"),
+                "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg",
+                "/opt/homebrew/Cellar/ffmpeg-full/9.0.2/bin/ffmpeg"
+            ).distinct().firstOrNull { cand ->
+                CliRuntime.isExecutable(cand) &&
+                    ArgvProcess.run(listOf(cand, "-v", "quiet", "-filters")).let { it.ok && it.output.contains("drawtext") }
+            }
+            if (drawtextFfmpeg != null && CliRuntime.hostOs != HostOs.WINDOWS) {
+                ToolLocator.drawtextOverride = true
+                val baseFont = DrawGraph.resolveFont(bold = false)
+                val trickyFont = if (baseFont != null) {
+                    val ext = baseFont.substringAfterLast('.', "ttf")
+                    val fontPath = "$parentDir/my'font:test\\bold[0],a=b;c.$ext"
+                    val cpRes = ArgvProcess.run(listOf("cp", baseFont, fontPath))
+                    if (cpRes.ok) fontPath else baseFont
+                } else {
+                    null
+                }
+                DrawGraph.fontResolverOverride = { trickyFont }
+                val trickyCases = listOf(
+                    "single'quote",
+                    "triple'''quotes",
+                    "colon:colon",
+                    "back\\slash",
+                    "trailing_bs\\",
+                    "spaces,comma[0]=1;2_café"
+                )
+                for (sub in trickyCases) {
+                    val caseDir = "$parentDir/$sub"
+                    val dtGraph = DrawGraph(caseDir, "dt")
+                    try {
+                        dtGraph.text("Hello café", 10, 10, 16, "0xFFFFFF@1.0", bold = true)
+                        if (CliRuntime.fileExists("$caseDir/dt_0.txt")) {
+                            val vf = dtGraph.build()
+                            val ffRes = ArgvProcess.run(
+                                listOf(
+                                    drawtextFfmpeg,
+                                    "-v", "error",
+                                    "-f", "lavfi",
+                                    "-i", "color=c=black:s=320x180:d=1",
+                                    "-vf", vf,
+                                    "-frames:v", "1",
+                                    "-f", "null",
+                                    "-"
+                                )
+                            )
+                            assertTrue(ffRes.ok, "ffmpeg drawtext failed for '$sub' (vf=$vf): ${ffRes.output}")
+                        }
+                    } finally {
+                        dtGraph.cleanup()
+                        CliRuntime.removeFile("$parentDir/back/slash/dt_0.txt")
+                        CliRuntime.removeDir("$parentDir/back/slash")
+                        CliRuntime.removeDir("$parentDir/back")
+                        CliRuntime.removeFile("$parentDir/trailing_bs/dt_0.txt")
+                        CliRuntime.removeDir("$parentDir/trailing_bs")
+                    }
+                }
+                if (trickyFont != null && trickyFont.startsWith(parentDir)) {
+                    CliRuntime.removeFile(trickyFont)
+                }
+            }
+        } finally {
+            CliRuntime.removeDir(quoteDir)
+            CliRuntime.removeDir(parentDir)
+        }
+    }
+
+    @Test
+    fun `DrawGraph clamps non-positive dimensions and StepOverlayRenderer rejects inverted or off-screen boxes`() {
+        // Arrange
+        ToolLocator.drawtextOverride = true
+        val tmpDir = PlatformFileSystem.createTempDir("fd_cli13_")
+        try {
+            val directGraph = DrawGraph(tmpDir, "clamp")
+            directGraph.fill(10, 20, 0, -5, "0xFFFFFF@1.0")
+            directGraph.outline(5, 6, -3, 0, "0x38BDF8@1.0", 0)
+            directGraph.outline(5, 6, 10, 10, "0x38BDF8@1.0", -2)
+            val directBuilt = directGraph.build()
+            assertTrue(directBuilt.contains("drawbox=x=10:y=20:w=1:h=1:color=0xFFFFFF@1.0:t=fill:replace=1"))
+            assertTrue(directBuilt.contains("drawbox=x=5:y=6:w=1:h=1:color=0x38BDF8@1.0:t=1:replace=1"))
+            assertTrue(directBuilt.contains("drawbox=x=5:y=6:w=10:h=10:color=0x38BDF8@1.0:t=1:replace=1"))
+            directGraph.cleanup()
+
+            val invalidStep = SafeJson.parseObjectOrNull(
+                """
+                {
+                  "highlights": [
+                    {"box": [100, 200, 100, 250], "label": "ZeroW"},
+                    {"box": [100, 200, 50, 250], "label": "InvW"},
+                    {"box": [10, 200, 100, 200], "label": "ZeroH"},
+                    {"box": [10, 200, 100, 100], "label": "InvH"},
+                    {"box": [-50, 10, 0, 100], "label": "OffLeft"},
+                    {"box": [1920, 10, 2000, 100], "label": "OffRight"},
+                    {"box": [10, -50, 100, 0], "label": "OffTop"},
+                    {"box": [10, 1080, 100, 1200], "label": "OffBottom"}
+                  ]
+                }
+                """.trimIndent()
+            )
+            assertNotNull(invalidStep)
+
+            val partialEdgeStep = SafeJson.parseObjectOrNull(
+                """
+                {
+                  "highlights": [
+                    {"box": [-20, -10, 100, 50], "label": ""},
+                    {"box": [1919, 1079, 2200, 1300], "label": "EdgeChip", "chip_pos": "bottom"}
+                  ]
+                }
+                """.trimIndent()
+            )
+            assertNotNull(partialEdgeStep)
+
+            // Act
+            val invalidGraph = StepOverlayRenderer.buildGraph(tmpDir, StepOverlayRenderer.StepOverlayInput(0, invalidStep))
+            val invalidBuilt = invalidGraph.build()
+            val edgeGraph = StepOverlayRenderer.buildGraph(tmpDir, StepOverlayRenderer.StepOverlayInput(1, partialEdgeStep))
+            val edgeBuilt = edgeGraph.build()
+
+            // Assert
+            assertFalse(invalidBuilt.contains("color=0x38BDF8@1.0:t=3"))
+            assertFalse(invalidBuilt.contains("color=0x0F172A@0.94"))
+            assertFalse(CompareFiles.fileExists("$tmpDir/.text/overlay0_2.txt"))
+
+            assertTrue(edgeBuilt.contains("drawbox=x=0:y=0:w=101:h=51:color=0x38BDF8@1.0:t=3:replace=1"))
+            assertTrue(edgeBuilt.contains("drawbox=x=1918:y=1078:w=2:h=2:color=0x38BDF8@1.0:t=3:replace=1"))
+            assertTrue(edgeBuilt.contains("drawbox=x=1826:y=1052:w=94:h=28:color=0x0F172A@0.94:t=fill:replace=1"))
+            assertEquals("EdgeChip", CompareFiles.read("$tmpDir/.text/overlay1_2.txt"))
+
+            invalidGraph.cleanup()
+            edgeGraph.cleanup()
+        } finally {
+            CliRuntime.removeDir(tmpDir)
+        }
+    }
+
+    @Test
+    fun `RenderStage BaseCanvasRenderer StepOverlayRenderer and FfmpegImage clean temp text dirs across success and failure`() {
+        // Arrange
+        val outDir = PlatformFileSystem.createTempDir("fd_render_stage_")
+        val allocatedTextDir = DrawGraph.allocateTempTextDir("fd_unit_alloc_")
+        try {
+            assertTrue(allocatedTextDir.startsWith(CliPlatformUtils.resolveTempDir()))
+            assertTrue(CompareFiles.fileExists(allocatedTextDir))
+            DrawGraph(allocatedTextDir, "alloc").apply {
+                ToolLocator.drawtextOverride = true
+                text("Allocated", 0, 0, 12, "0xFFFFFF@1.0")
+                cleanup()
+            }
+            assertFalse(CompareFiles.fileExists(allocatedTextDir))
+
+            // Missing ffmpeg returns false
+            ToolLocator.ffmpegOverride = ""
+            assertFalse(FfmpegImage.render(DrawGraph(outDir, "missing"), "black@0.0", "$outDir/none.png"))
+            CliRuntime.removeDir(outDir.let { "$it/.text" })
+
+            ToolLocator.ffmpegOverride = "/fake/ffmpeg"
+            ToolLocator.drawtextOverride = true
+            CompareFiles.write(
+                "$outDir/evidence_step0.json",
+                """{"activity":"HomeActivity","summary":"0 violations","elements":[]}"""
+            )
+            AtlasResolver.runnerOverride = {
+                ProcessResult(0, """{"node":{"fileId":"flow:ui/HomeScreen.kt"}}""")
+            }
+            val rawSpec = SafeJson.parseObjectOrNull(
+                """
+                {
+                  "output_dir": "$outDir",
+                  "steps_count": 2,
+                  "steps": [
+                    {"step_tag": "STEP 1", "screen_name": "HomeScreen"}
+                  ]
+                }
+                """.trimIndent()
+            )
+            assertNotNull(rawSpec)
+            val spec = CompareSpec(
+                raw = rawSpec,
+                outputDir = outDir,
+                packageName = "com.example.app",
+                activity = "HomeActivity",
+                stepsCount = 2,
+                stepDuration = 8.0,
+                stepCommands = null,
+                serial = null,
+                startBroadcast = null,
+                setupDevice = false,
+                screenSize = "1080x1920",
+                screenDensity = "180",
+                flow = null,
+                captureMode = "stills"
+            )
+
+            // Act 1: Success path records all 3 ffmpeg invocations and leaves zero .text leftovers
+            val recorded = mutableListOf<List<String>>()
+            ArgvProcess.executorOverride = object : ProcessExecutor {
+                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
+                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                    recorded += argv
+                    return 0 to ""
+                }
+                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+                override fun await(handle: Int): Int = 0
+            }
+            RenderStage.run(spec)
+
+            // Assert 1
+            assertEquals(3, recorded.size)
+            assertTrue(recorded[0].contains("color=c=0x0F172A@1.0:s=1920x1080:d=1,format=rgba"))
+            assertEquals("$outDir/base_canvas.png", recorded[0].last())
+            assertTrue(recorded[1].contains("color=c=black@0.0:s=1920x1080:d=1,format=rgba"))
+            assertEquals("$outDir/overlay_step0.png", recorded[1].last())
+            assertEquals("$outDir/overlay_step1.png", recorded[2].last())
+            assertFalse(CompareFiles.fileExists("$outDir/.text"))
+
+            // Act 2: Base canvas render failure cleans .text and throws IllegalStateException
+            ArgvProcess.executorOverride = object : ProcessExecutor {
+                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
+                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> = 1 to "base fail"
+                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+                override fun await(handle: Int): Int = 0
+            }
+            val baseEx = assertFailsWith<IllegalStateException> { RenderStage.run(spec) }
+            assertTrue(baseEx.message.orEmpty().contains("base canvas render failed"))
+            assertFalse(CompareFiles.fileExists("$outDir/.text"))
+
+            // Act 3: Step 0 overlay failure cleans .text and throws IllegalStateException
+            var callIdx = 0
+            ArgvProcess.executorOverride = object : ProcessExecutor {
+                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
+                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                    callIdx++
+                    return if (callIdx == 1) 0 to "" else 1 to "overlay fail"
+                }
+                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+                override fun await(handle: Int): Int = 0
+            }
+            val overlayEx = assertFailsWith<IllegalStateException> { RenderStage.run(spec) }
+            assertTrue(overlayEx.message.orEmpty().contains("overlay 0 failed"))
+            assertFalse(CompareFiles.fileExists("$outDir/.text"))
+        } finally {
+            CliRuntime.removeFile("$outDir/evidence_step0.json")
+            CliRuntime.removeDir("$outDir/.text")
+            CliRuntime.removeDir(allocatedTextDir)
+            CliRuntime.removeDir(outDir)
+        }
     }
 }

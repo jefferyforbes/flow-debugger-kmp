@@ -45,6 +45,10 @@ object BaseCanvasRenderer {
 
         g.fill(1142, 98, 728, 954, "0x111827@0.96")
         g.outline(1142, 98, 728, 954, "0x1F2937@1.0", 2)
-        return FfmpegImage.render(g, "0x0F172A@1.0", "$outputDir/base_canvas.png")
+        return try {
+            FfmpegImage.render(g, "0x0F172A@1.0", "$outputDir/base_canvas.png")
+        } finally {
+            g.cleanup()
+        }
     }
 }

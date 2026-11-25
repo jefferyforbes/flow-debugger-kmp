@@ -1,13 +1,14 @@
 package com.jefferyforbes.flowdebugger.cli.capture
 
+import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
+import com.jefferyforbes.flowdebugger.cli.HostOs
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
 import com.jefferyforbes.flowdebugger.cli.compare.render.DrawGraph
 import com.jefferyforbes.flowdebugger.cli.compare.render.FfmpegColor
 import com.jefferyforbes.flowdebugger.cli.compare.render.TextWrap
-import com.orion.nativeio.fs.PlatformFileSystem
 
 /**
  * Renders custom banner, highlight boxes, and callout cards directly onto a captured screenshot PNG
@@ -23,24 +24,44 @@ object CaptureAnnotationRenderer {
         spec: CaptureAnnotationSpec
     ): Boolean {
         if (!spec.hasAnnotations()) return true
+        if (imagePath.isBlank() || imagePath.endsWith('/') || imagePath.endsWith('\\')) return false
         val ffmpeg = ToolLocator.ffmpeg() ?: return false
         val (imgW, imgH) = probeDimensions(imagePath)
-        val parentDir = imagePath.substringBeforeLast('/', ".").ifEmpty { "." }
-        val textDir = "$parentDir/.flow_debugger_text"
-        val graph = buildGraph(spec, GraphBuildContext(imgW, imgH, textDir))
-        val filterStr = graph.build()
-        if (filterStr == "null") return true
+        val parentDir = CliPlatformUtils.resolveParentDir(imagePath)
+        val fileName = if (CliRuntime.hostOs == HostOs.WINDOWS) {
+            imagePath.substringAfterLast('/').substringAfterLast('\\')
+        } else {
+            imagePath.substringAfterLast('/')
+        }
+        val prefix = when {
+            parentDir == "/" || parentDir.endsWith("\\") || parentDir.endsWith("/") -> parentDir
+            parentDir == "." -> ""
+            else -> "$parentDir/"
+        }
+        val tempOut = "$prefix$fileName.annotated.${CliRuntime.processId()}.png"
+        var textDir: String? = null
+        var graph: DrawGraph? = null
+        try {
+            val allocatedTextDir = DrawGraph.allocateTempTextDir("flow_debugger_text_")
+            textDir = allocatedTextDir
+            graph = buildGraph(spec, GraphBuildContext(imgW, imgH, allocatedTextDir))
+            val filterStr = graph.build()
+            if (filterStr == "null") return true
 
-        val tempOut = "$imagePath.annotated.png"
-        val argv = listOf(
-            ffmpeg, "-y", "-v", "error",
-            "-i", imagePath,
-            "-vf", filterStr,
-            "-frames:v", "1", tempOut
-        )
-        val res = ArgvProcess.run(argv)
-        if (!res.ok) return false
-        return replaceImageFile(tempOut, imagePath)
+            val argv = listOf(
+                ffmpeg, "-y", "-v", "error",
+                "-i", imagePath,
+                "-vf", filterStr,
+                "-frames:v", "1", tempOut
+            )
+            val res = ArgvProcess.run(argv)
+            if (!res.ok) return false
+            return replaceImageFile(tempOut, imagePath)
+        } finally {
+            graph?.cleanup()
+            CliRuntime.removeFile(tempOut)
+            textDir?.let { CliRuntime.removeDir(it) }
+        }
     }
 
     private data class ImageSize(val width: Int, val height: Int)
@@ -63,6 +84,7 @@ object CaptureAnnotationRenderer {
     ): DrawGraph {
         val g = DrawGraph(context.textDir, context.prefix)
         val size = ImageSize(context.width, context.height)
+        if (size.width <= 0 || size.height <= 0) return g
         spec.banner?.let { drawBanner(g, it, size) }
         spec.highlights.forEach { drawHighlight(g, it, size) }
         drawCalloutStack(g, spec, size)
@@ -131,10 +153,17 @@ object CaptureAnnotationRenderer {
     ) {
         val coords = hl.box ?: return
         if (coords.size != 4) return
-        val x1 = coords[0].coerceIn(0, size.width)
-        val y1 = coords[1].coerceIn(0, size.height)
-        val x2 = coords[2].coerceIn(x1 + 1, size.width)
-        val y2 = coords[3].coerceIn(y1 + 1, size.height)
+        val rawX1 = coords[0]
+        val rawY1 = coords[1]
+        val rawX2 = coords[2]
+        val rawY2 = coords[3]
+        if (rawX2 <= rawX1 || rawY2 <= rawY1) return
+        if (rawX2 <= 0 || rawX1 >= size.width || rawY2 <= 0 || rawY1 >= size.height) return
+
+        val x1 = rawX1.coerceIn(0, size.width - 1)
+        val y1 = rawY1.coerceIn(0, size.height - 1)
+        val x2 = rawX2.coerceIn(x1 + 1, size.width)
+        val y2 = rawY2.coerceIn(y1 + 1, size.height)
         val box = BoxRect(x1, y1, x2, y2)
 
         val color = FfmpegColor.parseToFfmpegColor(hl.color, "#38BDF8")
@@ -156,7 +185,7 @@ object CaptureAnnotationRenderer {
         size: ImageSize
     ) {
         val color = FfmpegColor.parseToFfmpegColor(hl.color, "#38BDF8")
-        val chipW = (hl.label.length * 10 + 28).coerceAtMost(size.width - 16)
+        val chipW = (hl.label.length * 10 + 28).coerceAtMost(size.width - 16).coerceAtLeast(1)
         val chipH = 34
         val chipX = (box.x1 + 4).coerceIn(8, (size.width - chipW - 8).coerceAtLeast(8))
         val chipY = if (hl.chipPos == "bottom") {
@@ -237,7 +266,6 @@ object CaptureAnnotationRenderer {
 
     private fun replaceImageFile(tempPath: String, targetPath: String): Boolean {
         if (!CompareFiles.fileExists(tempPath)) return false
-        PlatformFileSystem.delete(targetPath)
         return CliRuntime.renameFile(tempPath, targetPath)
     }
 }

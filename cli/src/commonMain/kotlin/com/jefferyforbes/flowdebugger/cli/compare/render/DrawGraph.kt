@@ -1,8 +1,16 @@
+@file:OptIn(ExperimentalAtomicApi::class)
+
 package com.jefferyforbes.flowdebugger.cli.compare.render
 
+import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
+import com.jefferyforbes.flowdebugger.cli.HostOs
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
+import com.orion.nativeio.fs.PlatformFileSystem
+import kotlin.concurrent.atomics.AtomicLong
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.concurrent.atomics.incrementAndFetch
 
 /**
  * Accumulates ffmpeg drawbox/drawtext filters. Text is written to files and referenced via
@@ -10,6 +18,7 @@ import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
  */
 class DrawGraph(private val textDir: String, private val prefix: String) {
     private val filters = mutableListOf<String>()
+    private val writtenTextFiles = mutableListOf<String>()
     private var textCount = 0
 
     init {
@@ -17,11 +26,16 @@ class DrawGraph(private val textDir: String, private val prefix: String) {
     }
 
     fun fill(x: Int, y: Int, w: Int, h: Int, color: String) {
-        filters += "drawbox=x=$x:y=$y:w=$w:h=$h:color=$color:t=fill:replace=1"
+        val safeW = w.coerceAtLeast(1)
+        val safeH = h.coerceAtLeast(1)
+        filters += "drawbox=x=$x:y=$y:w=$safeW:h=$safeH:color=$color:t=fill:replace=1"
     }
 
     fun outline(x: Int, y: Int, w: Int, h: Int, color: String, thickness: Int) {
-        filters += "drawbox=x=$x:y=$y:w=$w:h=$h:color=$color:t=$thickness:replace=1"
+        val safeW = w.coerceAtLeast(1)
+        val safeH = h.coerceAtLeast(1)
+        val safeThickness = thickness.coerceAtLeast(1)
+        filters += "drawbox=x=$x:y=$y:w=$safeW:h=$safeH:color=$color:t=$safeThickness:replace=1"
     }
 
     fun text(value: String, x: Int, y: Int, size: Int, color: String, bold: Boolean = false) {
@@ -32,15 +46,55 @@ class DrawGraph(private val textDir: String, private val prefix: String) {
         }
         val path = "$textDir/${prefix}_${textCount++}.txt"
         CompareFiles.write(path, value)
-        val font = resolveFont(bold)
-        val fontParam = if (font != null) "fontfile='$font':" else ""
-        filters += "drawtext=${fontParam}textfile='$path':x=$x:y=$y:fontsize=$size:fontcolor=$color"
+        writtenTextFiles += path
+        val override = fontResolverOverride
+        val font = if (override != null) override(bold) else resolveFont(bold)
+        val fontParam = if (font != null) "fontfile=${escapeFilterOptionValue(font)}:" else ""
+        val escapedPath = escapeFilterOptionValue(path)
+        filters += "drawtext=${fontParam}textfile=$escapedPath:x=$x:y=$y:fontsize=$size:fontcolor=$color"
     }
 
     fun build(): String = filters.joinToString(",").ifEmpty { "null" }
 
+    fun cleanup() {
+        for (path in writtenTextFiles) {
+            CliRuntime.removeFile(path)
+        }
+        writtenTextFiles.clear()
+        CliRuntime.removeDir(textDir)
+    }
+
     companion object {
         private var hasWarned = false
+        private val nextTextDirSeq = AtomicLong(0L)
+
+        internal var fontResolverOverride: ((Boolean) -> String?)? = null
+
+        internal fun escapeFilterOptionValue(raw: String): String {
+            val level1 = raw
+                .replace("\\", "\\\\")
+                .replace(":", "\\:")
+                .replace("'", "\\'")
+            return "'" + level1.replace("'", "'\\''") + "'"
+        }
+
+        internal fun allocateTempTextDir(prefix: String = "flow_debugger_text_"): String {
+            val tempRoot = CliPlatformUtils.resolveTempDir()
+            val pid = CliRuntime.processId()
+            val base = if (tempRoot == "/" || (CliRuntime.hostOs == HostOs.WINDOWS && tempRoot.endsWith("\\"))) {
+                tempRoot
+            } else {
+                "$tempRoot/"
+            }
+            var candidate: String
+            do {
+                val seq = nextTextDirSeq.incrementAndFetch()
+                candidate = "$base$prefix${pid}_$seq"
+            } while (CliRuntime.fileExists(candidate))
+            val created = PlatformFileSystem.mkdirs(candidate)
+            check(created) { "Failed to create directory: $candidate" }
+            return candidate
+        }
 
         private fun warnNoDrawtextOnce() {
             if (!hasWarned) {
