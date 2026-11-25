@@ -1,14 +1,8 @@
 package com.jefferyforbes.flowdebugger.cli.compare
 
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
-import kotlinx.serialization.json.Json
+import com.jefferyforbes.flowdebugger.cli.SafeJson
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.contentOrNull
 
 /** Parsed comparison spec; [raw] keeps the full JSON for render/compose stages. */
 internal data class CompareSpec(
@@ -30,39 +24,39 @@ internal data class CompareSpec(
     companion object {
         fun load(path: String, serialOverride: String?): CompareSpec {
             val text = CliRuntime.readFileBytes(path)?.decodeToString() ?: error("Cannot read spec $path")
-            val obj = Json.parseToJsonElement(text).jsonObject
+            val obj = SafeJson.parseObjectOrNull(text) ?: error("Invalid compare spec JSON object: $path")
             val stepsCount = resolveStepsCount(obj)
-            val captureMode = resolveCaptureMode(obj["capture_mode"]?.jsonPrimitive?.contentOrNull)
+            val captureMode = resolveCaptureMode(SafeJson.strOrNull(obj["capture_mode"]))
 
             return CompareSpec(
                 raw = obj,
-                outputDir = obj["output_dir"]?.jsonPrimitive?.contentOrNull ?: "./build/reports/ui_comparison",
-                packageName = obj["package"]?.jsonPrimitive?.contentOrNull,
-                activity = obj["activity"]?.jsonPrimitive?.contentOrNull,
+                outputDir = SafeJson.strOrNull(obj["output_dir"]) ?: "./build/reports/ui_comparison",
+                packageName = SafeJson.strOrNull(obj["package"]),
+                activity = SafeJson.strOrNull(obj["activity"]),
                 stepsCount = stepsCount,
-                stepDuration = obj["step_duration"]?.jsonPrimitive?.doubleOrNull ?: 8.0,
-                stepCommands = obj["step_commands"]?.jsonArray?.map { it.jsonPrimitive.content },
-                serial = serialOverride ?: obj["serial"]?.jsonPrimitive?.contentOrNull,
-                startBroadcast = obj["start_broadcast"]?.jsonPrimitive?.contentOrNull,
-                setupDevice = obj["setup_device"]?.jsonPrimitive?.booleanOrNull ?: true,
-                screenSize = obj["screen_size"]?.jsonPrimitive?.contentOrNull ?: "1080x1920",
-                screenDensity = obj["screen_density"]?.jsonPrimitive?.contentOrNull ?: "180",
+                stepDuration = SafeJson.doubleOrNull(obj["step_duration"]) ?: 8.0,
+                stepCommands = SafeJson.arrayOrNull(obj["step_commands"])?.mapNotNull { SafeJson.strOrNull(it) },
+                serial = serialOverride ?: SafeJson.strOrNull(obj["serial"]),
+                startBroadcast = SafeJson.strOrNull(obj["start_broadcast"]),
+                setupDevice = SafeJson.boolOrNull(obj["setup_device"]) ?: true,
+                screenSize = SafeJson.strOrNull(obj["screen_size"]) ?: "1080x1920",
+                screenDensity = SafeJson.strOrNull(obj["screen_density"]) ?: "180",
                 flow = parseFlowSpec(obj),
                 captureMode = captureMode
             )
         }
 
         private fun parseFlowSpec(obj: JsonObject): FlowSpec? {
-            val flowObj = obj["flow"]?.jsonObject ?: return null
-            val id = flowObj["id"]?.jsonPrimitive?.content ?: return null
-            val flowsJson = flowObj["flows_json"]?.jsonPrimitive?.content ?: return null
+            val flowObj = SafeJson.objOrNull(obj["flow"]) ?: return null
+            val id = SafeJson.strOrNull(flowObj["id"]) ?: return null
+            val flowsJson = SafeJson.strOrNull(flowObj["flows_json"]) ?: return null
             return FlowSpec(id, flowsJson)
         }
 
         private fun resolveStepsCount(obj: JsonObject): Int {
-            val explicit = obj["steps_count"]?.jsonPrimitive?.doubleOrNull?.toInt()
+            val explicit = SafeJson.numberToIntOrNull(obj["steps_count"])
             if (explicit != null) return explicit
-            val steps = obj["steps"]?.jsonArray?.size ?: 0
+            val steps = SafeJson.arrayOrNull(obj["steps"])?.size ?: 0
             return steps.coerceAtLeast(2)
         }
 

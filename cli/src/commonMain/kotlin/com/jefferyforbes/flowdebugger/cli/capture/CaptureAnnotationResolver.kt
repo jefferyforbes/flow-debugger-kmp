@@ -1,14 +1,9 @@
 package com.jefferyforbes.flowdebugger.cli.capture
 
+import com.jefferyforbes.flowdebugger.cli.SafeJson
 import kotlin.math.roundToInt
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * Resolves [CaptureHighlight] bounding boxes in pixel coordinates `[x1, y1, x2, y2]` either from
@@ -34,13 +29,13 @@ object CaptureAnnotationResolver {
         }
         val targetQuery = hl.target?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val root = auditJson ?: return null
-        val density = root["density"]?.jsonPrimitive?.doubleOrNull ?: 1.0
-        val views = root["views"]?.jsonArray ?: return null
+        val density = SafeJson.doubleOrNull(root["density"])?.takeIf { it > 0.0 } ?: 1.0
+        val views = SafeJson.arrayOrNull(root["views"]) ?: return null
 
         val matchedView = findMatchingView(views, targetQuery) ?: return null
         val pixelBox = extractPixelBounds(matchedView, density) ?: return null
         val resolvedLabel = hl.label.ifEmpty {
-            matchedView["id"]?.jsonPrimitive?.contentOrNull ?: targetQuery
+            SafeJson.strOrNull(matchedView["id"])?.takeIf { it.isNotEmpty() } ?: targetQuery
         }
         return hl.copy(box = pixelBox, label = resolvedLabel)
     }
@@ -54,8 +49,8 @@ object CaptureAnnotationResolver {
 
     private fun findExactIdMatch(views: JsonArray, query: String): JsonObject? {
         for (element in views) {
-            val obj = element.jsonObject
-            val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: continue
+            val obj = SafeJson.objOrNull(element) ?: continue
+            val id = SafeJson.strOrNull(obj["id"]) ?: continue
             if (id == query || id.substringAfterLast('/') == query) return obj
         }
         return null
@@ -63,8 +58,8 @@ object CaptureAnnotationResolver {
 
     private fun findCaseInsensitiveIdMatch(views: JsonArray, query: String): JsonObject? {
         for (element in views) {
-            val obj = element.jsonObject
-            val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: continue
+            val obj = SafeJson.objOrNull(element) ?: continue
+            val id = SafeJson.strOrNull(obj["id"]) ?: continue
             if (id.equals(query, ignoreCase = true) || id.substringAfterLast('/').equals(query, ignoreCase = true)) {
                 return obj
             }
@@ -74,9 +69,9 @@ object CaptureAnnotationResolver {
 
     private fun findSubstringMatch(views: JsonArray, query: String): JsonObject? {
         for (element in views) {
-            val obj = element.jsonObject
-            val id = obj["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val cls = obj["class"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val obj = SafeJson.objOrNull(element) ?: continue
+            val id = SafeJson.strOrNull(obj["id"]).orEmpty()
+            val cls = SafeJson.strOrNull(obj["class"]).orEmpty()
             if (id.contains(query, ignoreCase = true) || cls.contains(query, ignoreCase = true)) {
                 return obj
             }
@@ -85,11 +80,11 @@ object CaptureAnnotationResolver {
     }
 
     private fun extractPixelBounds(viewObj: JsonObject, density: Double): List<Int>? {
-        val bounds = viewObj["bounds_dp"]?.jsonObject ?: return null
-        val leftDp = bounds["left"]?.jsonPrimitive?.intOrNull ?: return null
-        val topDp = bounds["top"]?.jsonPrimitive?.intOrNull ?: return null
-        val rightDp = bounds["right"]?.jsonPrimitive?.intOrNull ?: return null
-        val bottomDp = bounds["bottom"]?.jsonPrimitive?.intOrNull ?: return null
+        val bounds = SafeJson.objOrNull(viewObj["bounds_dp"]) ?: return null
+        val leftDp = SafeJson.intOrNull(bounds["left"]) ?: return null
+        val topDp = SafeJson.intOrNull(bounds["top"]) ?: return null
+        val rightDp = SafeJson.intOrNull(bounds["right"]) ?: return null
+        val bottomDp = SafeJson.intOrNull(bounds["bottom"]) ?: return null
         if (rightDp <= leftDp || bottomDp <= topDp) return null
         return listOf(
             (leftDp * density).roundToInt(),

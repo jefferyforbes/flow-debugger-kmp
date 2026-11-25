@@ -2,20 +2,12 @@ package com.jefferyforbes.flowdebugger.cli.crawl
 
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
+import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.compare.record.AdbAuditClient
 import com.jefferyforbes.flowdebugger.cli.compare.record.AdbRunner
-import kotlinx.serialization.SerializationException
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
 import kotlin.math.roundToInt
 
 /**
@@ -24,7 +16,6 @@ import kotlin.math.roundToInt
  */
 internal object AutonomousCrawlerEngine {
 
-    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val VALID_NIGHT_MODES = setOf("yes", "no", "auto", "custom_schedule", "custom_bedtime")
     private const val MAX_STEPS_MULTIPLIER = 4
     private const val MAX_BACKTRACK_NO_OPS = 2
@@ -172,11 +163,11 @@ internal object AutonomousCrawlerEngine {
 
     internal fun parseParameterMatrixJson(rawJson: String): List<ParameterDefinition> {
         val element = parseJsonObjectOrNull(rawJson) ?: return emptyList()
-        val paramsArray = element["parameters"] as? JsonArray ?: return emptyList()
+        val paramsArray = SafeJson.arrayOrNull(element["parameters"]) ?: return emptyList()
         return paramsArray.mapNotNull { item ->
-            val obj = item as? JsonObject ?: return@mapNotNull null
+            val obj = SafeJson.objOrNull(item) ?: return@mapNotNull null
             val name = obj.str("name") ?: return@mapNotNull null
-            val values = (obj["values"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
+            val values = SafeJson.arrayOrNull(obj["values"])?.mapNotNull { SafeJson.primitiveTextOrNull(it) }.orEmpty()
             if (values.isNotEmpty()) ParameterDefinition(name, values) else null
         }
     }
@@ -511,7 +502,7 @@ internal object AutonomousCrawlerEngine {
         val root = parseJsonObjectOrNull(rawJson) ?: return null
         if ("error" in root) return null
         val viewPool = extractViewBoundsPool(root)
-        val rawDensity = (root["density"] as? JsonPrimitive)?.doubleOrNull?.toFloat() ?: 1.0f
+        val rawDensity = SafeJson.doubleOrNull(root["density"])?.toFloat() ?: 1.0f
         return ParsedAuditSnapshot(
             activity = root.str("activity") ?: "UnknownActivity",
             density = normalizeDensity(rawDensity),
@@ -522,17 +513,11 @@ internal object AutonomousCrawlerEngine {
         )
     }
 
-    private fun parseJsonObjectOrNull(rawJson: String): JsonObject? = try {
-        json.parseToJsonElement(rawJson.trim()).jsonObject
-    } catch (_: SerializationException) {
-        null
-    } catch (_: IllegalArgumentException) {
-        null
-    }
+    private fun parseJsonObjectOrNull(rawJson: String): JsonObject? = SafeJson.parseObjectOrNull(rawJson)
 
     private fun normalizeDensity(rawDensity: Float): Float = if (rawDensity.isFinite() && rawDensity > 0f) rawDensity else 1.0f
-    private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
-    private fun JsonObject.intField(key: String): Int? = (this[key] as? JsonPrimitive)?.intOrNull
+    private fun JsonObject.str(key: String): String? = SafeJson.strOrNull(this[key])
+    private fun JsonObject.intField(key: String): Int? = SafeJson.intOrNull(this[key])
 
     private fun parseDirectBounds(b: JsonObject, fallbackWidth: Int?, fallbackHeight: Int?): ElementBounds {
         val left = b.intField("left") ?: 0
@@ -543,11 +528,11 @@ internal object AutonomousCrawlerEngine {
     }
 
     private fun extractViewBoundsPool(root: JsonObject): MutableList<ViewBoundsEntry> {
-        val viewsArray = root["views"] as? JsonArray ?: return mutableListOf()
+        val viewsArray = SafeJson.arrayOrNull(root["views"]) ?: return mutableListOf()
         return viewsArray.mapNotNullTo(mutableListOf()) { v ->
-            val vObj = v as? JsonObject ?: return@mapNotNullTo null
+            val vObj = SafeJson.objOrNull(v) ?: return@mapNotNullTo null
             val id = vObj.str("id") ?: return@mapNotNullTo null
-            val b = vObj["bounds_dp"] as? JsonObject ?: return@mapNotNullTo null
+            val b = SafeJson.objOrNull(vObj["bounds_dp"]) ?: return@mapNotNullTo null
             val left = b.intField("left") ?: 0
             val top = b.intField("top") ?: 0
             ViewBoundsEntry(
@@ -559,8 +544,8 @@ internal object AutonomousCrawlerEngine {
     }
 
     private fun extractInteractiveElements(root: JsonObject, viewPool: MutableList<ViewBoundsEntry>): List<CrawlElement> {
-        val arr = root["interactive_elements"] as? JsonArray ?: return emptyList()
-        return arr.mapNotNull { (it as? JsonObject)?.let { obj -> parseElementFromJson(obj, viewPool) } }
+        val arr = SafeJson.arrayOrNull(root["interactive_elements"]) ?: return emptyList()
+        return arr.mapNotNull { SafeJson.objOrNull(it)?.let { obj -> parseElementFromJson(obj, viewPool) } }
     }
 
     private fun parseElementFromJson(obj: JsonObject, viewPool: MutableList<ViewBoundsEntry>): CrawlElement? {
@@ -568,9 +553,9 @@ internal object AutonomousCrawlerEngine {
         val className = obj.str("class") ?: "View"
         val bounds = resolveElementBounds(obj, viewPool, id, className)
         if (bounds.width <= 0 || bounds.height <= 0) return null
-        val passes = (obj["passes_48dp"] as? JsonPrimitive)?.booleanOrNull ?: true
+        val passes = SafeJson.boolOrNull(obj["passes_48dp"]) ?: true
         val editable = resolveEditableFlag(obj, id, className)
-        val actions = (obj["actions"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull } ?: emptyList()
+        val actions = SafeJson.arrayOrNull(obj["actions"])?.mapNotNull { SafeJson.strOrNull(it) } ?: emptyList()
         return CrawlElement(id, className, bounds.left, bounds.top, bounds.width, bounds.height, passes, editable, editable, actions)
     }
 
@@ -582,7 +567,7 @@ internal object AutonomousCrawlerEngine {
     ): ElementBounds {
         val elemW = obj.intField("width_dp")
         val elemH = obj.intField("height_dp")
-        (obj["bounds_dp"] as? JsonObject)?.let { direct ->
+        SafeJson.objOrNull(obj["bounds_dp"])?.let { direct ->
             val parsed = parseDirectBounds(direct, elemW, elemH)
             val matchedIdx = viewPool.indexOfFirst {
                 it.id == id && (it.className == null || it.className == className) &&
@@ -616,7 +601,7 @@ internal object AutonomousCrawlerEngine {
     }
 
     private fun resolveEditableFlag(obj: JsonObject, id: String, className: String): Boolean {
-        (obj["is_editable"] as? JsonPrimitive)?.booleanOrNull?.let { return it }
+        SafeJson.boolOrNull(obj["is_editable"])?.let { return it }
         return className.contains("Edit", ignoreCase = true) ||
             className.contains("TextField", ignoreCase = true) ||
             id.contains("input", ignoreCase = true)

@@ -1,5 +1,7 @@
 package com.jefferyforbes.flowdebugger.cli.capture
 
+import com.jefferyforbes.flowdebugger.cli.ProcessExecutor
+import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -20,6 +22,7 @@ class CaptureAnnotationTest {
     @AfterTest
     fun tearDown() {
         ToolLocator.drawtextOverride = null
+        ArgvProcess.executorOverride = null
     }
 
     @Test
@@ -187,5 +190,152 @@ class CaptureAnnotationTest {
         val built = graph.build()
         assertTrue(built.contains("drawbox="))
         assertTrue(built.contains("drawtext="))
+    }
+
+    @Test
+    fun `parseJsonSpec returns null on non-object or malformed JSON and tolerates JsonNull and wrong-type fields`() {
+        // Arrange
+        val rejectedRoots = listOf("", "   ", "null", "[]", "123", "\"str\"", "{bad")
+
+        // Act & Assert
+        for (raw in rejectedRoots) {
+            assertNull(CaptureAnnotationParser.parseJsonSpec(raw))
+        }
+
+        val messy = """
+            {
+              "banner": null,
+              "title": "Checkout",
+              "subtitle": {},
+              "step_tag": 42,
+              "highlights": [
+                null,
+                "bad",
+                {"box": [10, null, 20, 30, 40]},
+                {"box": [10, "NaN", 20, 30]},
+                {"box": [10.0, 20.0, 30.0, 40.0], "label": 123, "color": [], "chip_pos": null}
+              ],
+              "callouts": [
+                null,
+                42,
+                {"title": null},
+                {"title": "Valid Callout", "badge": null, "badge_color": 123, "desc": {}}
+              ]
+            }
+        """.trimIndent()
+
+        val spec = CaptureAnnotationParser.parseJsonSpec(messy)
+        assertNotNull(spec)
+        assertEquals("Checkout", spec.banner?.title)
+        assertNull(spec.banner?.subtitle)
+        assertNull(spec.banner?.tag)
+        assertEquals(1, spec.highlights.size)
+        assertEquals(listOf(10, 20, 30, 40), spec.highlights[0].box)
+        assertEquals("", spec.highlights[0].label)
+        assertEquals("#38BDF8", spec.highlights[0].color)
+        assertEquals("top", spec.highlights[0].chipPos)
+        assertEquals(1, spec.callouts.size)
+        assertEquals("Valid Callout", spec.callouts[0].title)
+        assertEquals("NOTE", spec.callouts[0].badge)
+        assertEquals("#003ADC", spec.callouts[0].badgeColor)
+        assertEquals("", spec.callouts[0].desc)
+    }
+
+    @Test
+    fun `resolveHighlights handles non-finite or non-positive density and wrong-type view entries without crashing`() {
+        // Arrange
+        val auditRaw = """
+            {
+              "density": -2.0,
+              "views": [
+                null,
+                "str",
+                {"id": 123, "bounds_dp": {"left": 0, "top": 0, "right": 50, "bottom": 50}},
+                {"id": "btn_null_bounds", "bounds_dp": null},
+                {"id": "btn_bad_coord", "bounds_dp": {"left": "10", "top": 0, "right": 50, "bottom": 50}},
+                {"id": "btn_valid", "class": {}, "bounds_dp": {"left": 10, "top": 20, "right": 50, "bottom": 60}}
+              ]
+            }
+        """.trimIndent()
+        val auditObj = Json.parseToJsonElement(auditRaw).jsonObject
+        val badDensityObj = Json.parseToJsonElement("""{"density": {}, "views": null}""").jsonObject
+
+        // Act
+        val resolved = CaptureAnnotationResolver.resolveHighlights(
+            listOf(
+                CaptureHighlight(target = "btn_valid"),
+                CaptureHighlight(target = "btn_bad_coord"),
+                CaptureHighlight(target = "missing")
+            ),
+            auditObj
+        )
+        val noViews = CaptureAnnotationResolver.resolveHighlights(listOf(CaptureHighlight(target = "btn_valid")), badDensityObj)
+
+        // Assert
+        assertEquals(1, resolved.size)
+        assertEquals(listOf(10, 20, 50, 60), resolved[0].box)
+        assertEquals("btn_valid", resolved[0].label)
+        assertTrue(noViews.isEmpty())
+    }
+
+    @Test
+    fun `resolveHighlights exercises zero density case-insensitive substring and zero-area bounds rejection`() {
+        // Arrange
+        val auditObj = Json.parseToJsonElement(
+            """
+            {
+              "density": 0.0,
+              "views": [
+                {"id": "com.app:id/btn_case", "class": "CustomWidget", "bounds_dp": {"left": 10, "top": 20, "right": 60, "bottom": 70}},
+                {"id": "flat_w", "class": "View", "bounds_dp": {"left": 10, "top": 20, "right": 10, "bottom": 70}},
+                {"id": "flat_h", "class": "View", "bounds_dp": {"left": 10, "top": 20, "right": 60, "bottom": 20}},
+                {"id": "widget_sub", "class": "MaterialCard", "bounds_dp": {"left": 5, "top": 10, "right": 45, "bottom": 50}}
+              ]
+            }
+            """.trimIndent()
+        ).jsonObject
+
+        // Act
+        val resolved = CaptureAnnotationResolver.resolveHighlights(
+            listOf(
+                CaptureHighlight(target = "@+id/BTN_CASE"),
+                CaptureHighlight(target = "MaterialCard"),
+                CaptureHighlight(target = "flat_w"),
+                CaptureHighlight(target = "flat_h")
+            ),
+            auditObj
+        )
+
+        // Assert
+        assertEquals(2, resolved.size)
+        assertEquals(listOf(10, 20, 60, 70), resolved[0].box)
+        assertEquals("com.app:id/btn_case", resolved[0].label)
+        assertEquals(listOf(5, 10, 45, 50), resolved[1].box)
+        assertEquals("widget_sub", resolved[1].label)
+    }
+
+    @Test
+    fun `renderOntoImage returns true without invoking ffmpeg when spec has no annotations`() {
+        // Arrange
+        var callCount = 0
+        ArgvProcess.executorOverride = object : ProcessExecutor {
+            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
+            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+                callCount++
+                return 0 to ""
+            }
+            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
+            override fun await(handle: Int): Int = 0
+        }
+        val boundaryCases = listOf(
+            CaptureAnnotationSpec(),
+            CaptureAnnotationSpec(highlights = emptyList(), callouts = emptyList())
+        )
+
+        // Act & Assert
+        for (spec in boundaryCases) {
+            assertTrue(CaptureAnnotationRenderer.renderOntoImage("/tmp/unused_capture.png", spec))
+        }
+        assertEquals(0, callCount)
     }
 }

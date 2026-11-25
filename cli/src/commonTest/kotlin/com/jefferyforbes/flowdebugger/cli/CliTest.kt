@@ -1,5 +1,7 @@
 package com.jefferyforbes.flowdebugger.cli
 
+import com.jefferyforbes.flowdebugger.cli.capture.CaptureAnnotationSpec
+import com.jefferyforbes.flowdebugger.cli.capture.CaptureHighlight
 import com.jefferyforbes.flowdebugger.cli.compare.FakeAdbRunner
 import com.jefferyforbes.flowdebugger.cli.compare.FakeProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
@@ -7,6 +9,7 @@ import com.jefferyforbes.flowdebugger.cli.compare.record.Adb
 import com.jefferyforbes.flowdebugger.cli.compare.record.AdbAuditClient
 import com.jefferyforbes.flowdebugger.cli.compare.record.AdbResult
 import com.orion.nativeio.fs.PlatformFileSystem
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -14,11 +17,20 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 
 class CliTest {
+
+    @AfterTest
+    fun tearDown() {
+        FlowDebuggerCli.auditClientOverride = null
+        CliRuntime.sleeperOverride = null
+        ArgvProcess.executorOverride = null
+    }
 
     @Test
     fun testComputeExitCodeWindows() {
@@ -488,5 +500,185 @@ class CliTest {
             listOf("shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", "aGVsbG8="),
             untargeted
         )
+    }
+
+    @Test
+    fun `formatParsedStatusLines formats StatusPayload booleans and safely skips JsonNull and wrong-type fields`() {
+        // Arrange
+        val statusObj = SafeJson.parseObjectOrNull(
+            """
+            {
+              "activeScreen": "CheckoutScreen",
+              "isOpen": true,
+              "playbackState": "PLAYING",
+              "isKeepScreenOn": true,
+              "touchBoundsOverlay": true,
+              "layoutBoundsOverlay": false,
+              "delaySeconds": 5,
+              "lastAuditViolations": 2,
+              "activePreset": { "name": "Checkout Flow", "id": "checkout", "currentStep": 1, "totalSteps": 4 },
+              "activeScenario": "vip_user",
+              "activeStateToggles": { "vip": true, "badObj": {}, "badNull": null, "strBool": "false" },
+              "activeStateExtras": { "tier": "gold", "retries": 3, "badArr": [], "badNull": null },
+              "lastError": null
+            }
+            """.trimIndent()
+        )
+        assertNotNull(statusObj)
+
+        // Act
+        val lines = FlowDebuggerCli.formatParsedStatusLines(statusObj)
+
+        // Assert
+        assertTrue(lines.contains("Active Screen:          CheckoutScreen"))
+        assertTrue(lines.contains("Drawer Open:            true"))
+        assertTrue(lines.contains("Keep Screen Awake:      true"))
+        assertTrue(lines.contains("Touch Bounds Overlay:   true"))
+        assertTrue(lines.contains("Layout Bounds Overlay:  false"))
+        assertTrue(lines.contains("Active Preset:          Checkout Flow (checkout)"))
+        assertTrue(lines.contains("Active Scenario:        vip_user"))
+        assertTrue(lines.contains("Active State Toggles:   vip=true, strBool=false"))
+        assertTrue(lines.contains("Active State Extras:    tier=gold, retries=3"))
+        assertFalse(lines.any { it.startsWith("Last Error:") })
+
+        val degradedObj = SafeJson.parseObjectOrNull(
+            """
+            {
+              "activeScreen": null,
+              "isOpen": "not_bool",
+              "isKeepScreenOn": {},
+              "touchBoundsOverlay": [],
+              "layoutBoundsOverlay": null,
+              "activePreset": null,
+              "activeScenario": {},
+              "activeStateToggles": { "onlyNull": null, "onlyObj": {} },
+              "activeStateExtras": { "onlyArr": [], "onlyNull": null },
+              "lastError": 123
+            }
+            """.trimIndent()
+        )
+        assertNotNull(degradedObj)
+        val degradedLines = FlowDebuggerCli.formatParsedStatusLines(degradedObj)
+        assertTrue(degradedLines.contains("Active Screen:          unknown"))
+        assertTrue(degradedLines.contains("Drawer Open:            unknown"))
+        assertTrue(degradedLines.contains("Keep Screen Awake:      false"))
+        assertTrue(degradedLines.contains("Touch Bounds Overlay:   false"))
+        assertTrue(degradedLines.contains("Layout Bounds Overlay:  false"))
+        assertTrue(degradedLines.contains("Active Preset:          Unknown (Unknown)"))
+        assertFalse(degradedLines.any { it.startsWith("Active State Toggles:") })
+        assertFalse(degradedLines.any { it.startsWith("Active State Extras:") })
+        assertFalse(degradedLines.any { it.startsWith("Active Scenario:") })
+        assertFalse(degradedLines.any { it.startsWith("Last Error:") })
+    }
+
+    @Test
+    fun `queryOverlayStates and fetchStatusObject handle StatusPayload booleans and reject non-object JSON`() {
+        // Arrange
+        var statusPayload = """{"layoutBoundsOverlay":true,"touchBoundsOverlay":false}"""
+        val fakeAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            if (cmd.contains("FLOW_DEBUGGER_STATUS:I")) AdbResult(0, "FLOW_DEBUGGER_STATUS: $statusPayload")
+            else AdbResult(0, "")
+        }
+        FlowDebuggerCli.auditClientOverride = { AdbAuditClient(fakeAdb, sleepFn = {}) }
+
+        // Act & Assert
+        assertEquals(Pair(true, false), FlowDebuggerCli.queryOverlayStates("com.example.app", null))
+
+        statusPayload = """{"layoutBoundsOverlay":null,"touchBoundsOverlay":"not_bool"}"""
+        assertEquals(Pair(false, false), FlowDebuggerCli.queryOverlayStates("com.example.app", null))
+
+        statusPayload = """[1, 2, 3]"""
+        assertNull(FlowDebuggerCli.fetchStatusObject("com.example.app", null))
+        assertNull(FlowDebuggerCli.queryOverlayStates("com.example.app", null))
+    }
+
+    @Test
+    fun `cmdAudit and printHumanAuditReport reject non-object JSON and safely tolerate null or wrong-type fields`() {
+        // Arrange
+        var auditPayload = """[1, 2, 3]"""
+        val fakeAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            if (cmd.contains("cat files/layout_audit.json")) AdbResult(0, auditPayload)
+            else AdbResult(0, "")
+        }
+        FlowDebuggerCli.auditClientOverride = { AdbAuditClient(fakeAdb, sleepFn = {}) }
+
+        // Act & Assert: non-object JSON returns exit code 1 without throwing
+        assertEquals(
+            1,
+            FlowDebuggerCli.processAuditJson(
+                "[1, 2, 3]",
+                FlowDebuggerCli.AuditCommandConfig(asJson = true, outputPath = null, assertTouch = false)
+            )
+        )
+        assertEquals(
+            1,
+            FlowDebuggerCli.processAuditJson(
+                "null",
+                FlowDebuggerCli.AuditCommandConfig(asJson = false, outputPath = null, assertTouch = false)
+            )
+        )
+        val nonObjectExit = FlowDebuggerCli.cmdAudit(
+            device = null,
+            explicitPackage = "com.example.app",
+            config = FlowDebuggerCli.AuditCommandConfig(asJson = true, outputPath = null, assertTouch = false)
+        )
+        assertEquals(1, nonObjectExit)
+
+        auditPayload = """
+            {
+              "activity": null,
+              "density": {},
+              "touch_target_violations_count": 1,
+              "interactive_elements": [
+                null,
+                "bad",
+                {
+                  "passes_48dp": false,
+                  "id": null,
+                  "class": [],
+                  "width_dp": "bad",
+                  "height_dp": 32,
+                  "deficit_dp": "bad",
+                  "suggested_remediation": null
+                },
+                {
+                  "passes_48dp": true,
+                  "id": "ok_btn"
+                }
+              ]
+            }
+        """.trimIndent()
+        val assertTouchExit = FlowDebuggerCli.cmdAudit(
+            device = null,
+            explicitPackage = "com.example.app",
+            config = FlowDebuggerCli.AuditCommandConfig(asJson = false, outputPath = null, assertTouch = true)
+        )
+        assertEquals(1, assertTouchExit)
+
+        val tempDir = PlatformFileSystem.createTempDir("cli_audit_test_")
+        val outFile = "$tempDir/audit_out.json"
+        try {
+            auditPayload = """{"activity":"Home","touch_target_violations_count":0,"views":[{"id":"btn_x","class":"Button","bounds_dp":{"left":10,"top":20,"right":60,"bottom":70}}]}"""
+            val okExit = FlowDebuggerCli.cmdAudit(
+                device = null,
+                explicitPackage = "com.example.app",
+                config = FlowDebuggerCli.AuditCommandConfig(asJson = true, outputPath = outFile, assertTouch = true)
+            )
+            assertEquals(0, okExit)
+            assertNotNull(SafeJson.parseObjectOrNull(PlatformFileSystem.readText(outFile).orEmpty()))
+
+            val spec = CaptureAnnotationSpec(highlights = listOf(CaptureHighlight(target = "btn_x")))
+            val resolvedSpec = FlowDebuggerCli.resolveAnnotationSpecAgainstDevice("com.example.app", null, spec)
+            assertEquals(listOf(10, 20, 60, 70), resolvedSpec.highlights.single().box)
+
+            auditPayload = """[]"""
+            val unresolvedSpec = FlowDebuggerCli.resolveAnnotationSpecAgainstDevice("com.example.app", null, spec)
+            assertTrue(unresolvedSpec.highlights.isEmpty())
+        } finally {
+            CliRuntime.removeFile(outFile)
+            CliRuntime.removeDir(tempDir)
+        }
     }
 }

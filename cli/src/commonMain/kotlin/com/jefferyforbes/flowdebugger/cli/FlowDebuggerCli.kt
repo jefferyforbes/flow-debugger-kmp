@@ -9,24 +9,16 @@ import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.compare.record.Adb
 import com.jefferyforbes.flowdebugger.cli.compare.record.AdbAuditClient
 import com.jefferyforbes.flowdebugger.cli.crawl.CrawlCommand
-import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 
 internal object FlowDebuggerCli {
     internal const val DEFAULT_DEVICE_HOT_RELOAD_PATH = "/data/local/tmp/flows.json"
-    internal val jsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
     internal val prettyParser = Json { prettyPrint = true; isLenient = true; ignoreUnknownKeys = true }
 
     internal var resolvedDeviceSerialCache: String? = null
     internal var hasResolvedDeviceSerial: Boolean = false
+    internal var auditClientOverride: ((String?) -> AdbAuditClient)? = null
 
     internal fun printError(message: String) {
         CliRuntime.printStderr(message)
@@ -68,7 +60,7 @@ internal object FlowDebuggerCli {
     }
 
     internal fun auditClientFor(device: String?): AdbAuditClient =
-        AdbAuditClient(Adb(resolveTargetDevice(device)))
+        auditClientOverride?.invoke(device) ?: AdbAuditClient(Adb(resolveTargetDevice(device)))
 
     internal fun getActivePackage(device: String? = null): String? =
         auditClientFor(device).resolveActivePackage()?.takeIf { CliPlatformUtils.isValidPackageName(it) }
@@ -108,16 +100,16 @@ internal object FlowDebuggerCli {
             printError("[-] Error: Failed to retrieve layout audit JSON from device.")
             return 1
         }
+        return processAuditJson(rawJson, config)
+    }
 
-        val rootElement: JsonElement = try {
-            jsonParser.parseToJsonElement(rawJson)
-        } catch (e: Exception) {
-            printError("[-] Error: Malformed audit JSON received: ${e.message}")
+    internal fun processAuditJson(rawJson: String, config: AuditCommandConfig): Int {
+        val obj = SafeJson.parseObjectOrNull(rawJson)
+        if (obj == null) {
+            printError("[-] Error: Malformed audit JSON received.")
             return 1
         }
-
-        val obj = rootElement.jsonObject
-        val formattedJson = prettyParser.encodeToString(JsonElement.serializer(), rootElement)
+        val formattedJson = prettyParser.encodeToString(JsonObject.serializer(), obj)
 
         if (config.asJson) {
             println(formattedJson)
@@ -134,16 +126,16 @@ internal object FlowDebuggerCli {
     }
 
     internal fun JsonObject.strField(key: String, default: String): String {
-        return this[key]?.jsonPrimitive?.content ?: default
+        return SafeJson.strOrNull(this[key]) ?: default
     }
 
     internal fun JsonObject.intField(key: String, default: Int): Int {
-        return this[key]?.jsonPrimitive?.intOrNull ?: default
+        return SafeJson.intOrNull(this[key]) ?: default
     }
 
     internal fun printHumanAuditReport(obj: JsonObject) {
         val activity = obj.strField("activity", "Unknown Activity")
-        val density = obj["density"]?.jsonPrimitive?.doubleOrNull ?: 1.0
+        val density = SafeJson.doubleOrNull(obj["density"]) ?: 1.0
         val screenWidth = obj.intField("screen_width_dp", 0)
         val screenHeight = obj.intField("screen_height_dp", 0)
         val totalViews = obj.intField("total_views_inspected", 0)
@@ -171,26 +163,26 @@ internal object FlowDebuggerCli {
 
     internal fun printAuditViolationsList(obj: JsonObject, targetThreshold: Int = 48) {
         println("VIOLATING TOUCH TARGETS (<${targetThreshold}dp):")
-        val elements = obj["interactive_elements"]?.jsonArray
+        val elements = SafeJson.arrayOrNull(obj["interactive_elements"])
         elements?.forEach { item ->
-            printSingleViolationElement(item.jsonObject)
+            SafeJson.objOrNull(item)?.let { printSingleViolationElement(it) }
         }
         println("--------------------------------------------------------------------------------")
     }
 
     internal fun printSingleViolationElement(elem: JsonObject) {
-        val passes = elem["passes_48dp"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: true
+        val passes = SafeJson.boolOrNull(elem["passes_48dp"]) ?: true
         if (passes) return
         val id = elem.strField("id", "unknown")
         val className = elem.strField("class", "unknown")
         val w = elem.intField("width_dp", 0)
         val h = elem.intField("height_dp", 0)
-        val deficit = elem["deficit_dp"]?.jsonObject
+        val deficit = SafeJson.objOrNull(elem["deficit_dp"])
         val wDef = deficit?.intField("width_deficit", 0) ?: 0
         val hDef = deficit?.intField("height_deficit", 0) ?: 0
         println(" [FAIL] ID: $id ($className)")
         println("        Dimensions: ${w}x${h} dp  |  Deficit: W=${wDef}dp, H=${hDef}dp")
-        val remediation = elem["suggested_remediation"]?.jsonPrimitive?.content
+        val remediation = SafeJson.strOrNull(elem["suggested_remediation"])
         if (!remediation.isNullOrBlank()) {
             println("        Remediation: $remediation")
         }
@@ -263,8 +255,8 @@ internal object FlowDebuggerCli {
 
     internal fun queryOverlayStates(pkg: String, device: String?): Pair<Boolean, Boolean>? {
         val statusObj = fetchStatusObject(pkg, device) ?: return null
-        val layoutOn = statusObj.strField("layoutBoundsOverlay", "false").toBooleanStrictOrNull() ?: false
-        val touchOn = statusObj.strField("touchBoundsOverlay", "false").toBooleanStrictOrNull() ?: false
+        val layoutOn = SafeJson.boolOrNull(statusObj["layoutBoundsOverlay"]) ?: false
+        val touchOn = SafeJson.boolOrNull(statusObj["touchBoundsOverlay"]) ?: false
         return Pair(layoutOn, touchOn)
     }
 
@@ -361,13 +353,7 @@ internal object FlowDebuggerCli {
         val needsTargetLookup = spec.highlights.any { it.box == null && !it.target.isNullOrBlank() }
         val auditObj = if (needsTargetLookup) {
             auditClientFor(device).captureAuditJson(pkg, minTouchTargetDp)?.let { raw ->
-                try {
-                    jsonParser.parseToJsonElement(raw).jsonObject
-                } catch (_: SerializationException) {
-                    null
-                } catch (_: IllegalArgumentException) {
-                    null
-                }
+                SafeJson.parseObjectOrNull(raw)
             }
         } else {
             null
@@ -417,13 +403,7 @@ internal object FlowDebuggerCli {
 
     internal fun fetchStatusObject(pkg: String, device: String?): JsonObject? {
         val json = auditClientFor(device).fetchStatusJson(pkg) ?: return null
-        return try {
-            jsonParser.parseToJsonElement(json).jsonObject
-        } catch (_: SerializationException) {
-            null
-        } catch (_: IllegalArgumentException) {
-            null
-        }
+        return SafeJson.parseObjectOrNull(json)
     }
 
     internal fun cmdStatus(
@@ -457,11 +437,7 @@ internal object FlowDebuggerCli {
     }
 
     internal fun printHumanStatusReport(pkg: String, statusJson: String) {
-        val root = try {
-            jsonParser.parseToJsonElement(statusJson).jsonObject
-        } catch (_: Exception) {
-            null
-        }
+        val root = SafeJson.parseObjectOrNull(statusJson)
 
         println("================================================================================")
         println(" FLOW DEBUGGER STATUS: $pkg")
@@ -476,46 +452,63 @@ internal object FlowDebuggerCli {
 
     internal fun formatParsedStatusLines(root: JsonObject): List<String> {
         val lines = mutableListOf<String>()
-        val presetObj = root["activePreset"]?.jsonObject
+        val presetObj = SafeJson.objOrNull(root["activePreset"])
         val presetName = presetObj?.strField("name", "Unknown") ?: "Unknown"
         val presetId = presetObj?.strField("id", "Unknown") ?: "Unknown"
         val currentStepZeroBased = presetObj?.intField("currentStep", 0) ?: 0
         val totalSteps = presetObj?.intField("totalSteps", 0) ?: 0
         val stepLabel = CliPlatformUtils.formatStepProgressLabel(currentStepZeroBased, totalSteps)
 
+        val drawerOpen = SafeJson.boolOrNull(root["isOpen"])?.toString() ?: "unknown"
+        val keepScreenOn = SafeJson.boolOrNull(root["isKeepScreenOn"]) ?: false
+        val touchOverlay = SafeJson.boolOrNull(root["touchBoundsOverlay"]) ?: false
+        val layoutOverlay = SafeJson.boolOrNull(root["layoutBoundsOverlay"]) ?: false
+
         lines.add("Active Screen:          ${root.strField("activeScreen", "unknown")}")
-        lines.add("Drawer Open:            ${root.strField("isOpen", "unknown")}")
+        lines.add("Drawer Open:            $drawerOpen")
         lines.add("Playback State:         ${root.strField("playbackState", "unknown")}")
-        lines.add("Keep Screen Awake:      ${root.strField("isKeepScreenOn", "false")}")
+        lines.add("Keep Screen Awake:      $keepScreenOn")
         lines.add("Active Preset:          $presetName ($presetId)")
         lines.add("Current Step:           $stepLabel")
         lines.add("Delay Interval:         ${root.intField("delaySeconds", 3)}s")
-        lines.add("Touch Bounds Overlay:   ${root.strField("touchBoundsOverlay", "false")}")
-        lines.add("Layout Bounds Overlay:  ${root.strField("layoutBoundsOverlay", "false")}")
+        lines.add("Touch Bounds Overlay:   $touchOverlay")
+        lines.add("Layout Bounds Overlay:  $layoutOverlay")
 
         val violations = root.intField("lastAuditViolations", -1)
         if (violations >= 0) {
             lines.add("Last Audit Violations:  $violations")
         }
 
-        val activeScenario = root["activeScenario"]?.jsonPrimitive?.contentOrNull
+        val activeScenario = SafeJson.strOrNull(root["activeScenario"])
         if (!activeScenario.isNullOrBlank()) {
             lines.add("Active Scenario:        $activeScenario")
         }
 
-        val toggles = root["activeStateToggles"]?.jsonObject
+        val toggles = SafeJson.objOrNull(root["activeStateToggles"])
         if (toggles != null && toggles.isNotEmpty()) {
-            val togglesStr = toggles.entries.joinToString(", ") { "${it.key}=${it.value.jsonPrimitive.content}" }
-            lines.add("Active State Toggles:   $togglesStr")
+            val togglesStr = toggles.entries.mapNotNull { entry ->
+                val value = SafeJson.boolOrNull(entry.value)?.toString()
+                    ?: SafeJson.strOrNull(entry.value)
+                    ?: return@mapNotNull null
+                "${entry.key}=$value"
+            }.joinToString(", ")
+            if (togglesStr.isNotEmpty()) {
+                lines.add("Active State Toggles:   $togglesStr")
+            }
         }
 
-        val extras = root["activeStateExtras"]?.jsonObject
+        val extras = SafeJson.objOrNull(root["activeStateExtras"])
         if (extras != null && extras.isNotEmpty()) {
-            val extrasStr = extras.entries.joinToString(", ") { "${it.key}=${it.value.jsonPrimitive.content}" }
-            lines.add("Active State Extras:    $extrasStr")
+            val extrasStr = extras.entries.mapNotNull { entry ->
+                val value = SafeJson.primitiveTextOrNull(entry.value) ?: return@mapNotNull null
+                "${entry.key}=$value"
+            }.joinToString(", ")
+            if (extrasStr.isNotEmpty()) {
+                lines.add("Active State Extras:    $extrasStr")
+            }
         }
 
-        val lastError = root["lastError"]?.jsonPrimitive?.contentOrNull
+        val lastError = SafeJson.strOrNull(root["lastError"])
         if (!lastError.isNullOrBlank()) {
             lines.add("Last Error:             $lastError")
         }
