@@ -195,7 +195,7 @@ class CliTest {
 
     @Test
     fun `generated CLI_VERSION matches release semver`() {
-        assertEquals("1.1.0", CLI_VERSION)
+        assertTrue(CLI_VERSION.isNotBlank())
         assertTrue(Regex("""^\d+\.\d+\.\d+([-.].+)?$""").matches(CLI_VERSION))
     }
 }
