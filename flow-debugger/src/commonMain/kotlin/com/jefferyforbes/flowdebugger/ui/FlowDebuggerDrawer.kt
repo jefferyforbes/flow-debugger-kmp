@@ -47,7 +47,6 @@ import androidx.compose.material.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material.Text
 import androidx.compose.material.TextFieldDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,10 +64,14 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.model.FlowDefinition
-import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.PlaybackState
-import com.jefferyforbes.flowdebugger.model.TouchTargetViolation
+import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.DELAY_PRESET_SECONDS
+import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.DebuggerTab
+import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.DrawerActions
+import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.DrawerInspectorState
+import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.DrawerPlayerState
+import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.FailingElementUiState
 
 private val BrandBlue = Color(0xFF00539F)
 private val BrandRed = Color(0xFFEE1C2E)
@@ -85,17 +88,11 @@ internal const val TAG_DEBUGGER_DRAWER = "flow_debugger_drawer"
 internal const val TAG_AUDIT_SUMMARY_CARD = "flow_debugger_audit_summary"
 
 private const val TEXT_APP_TITLE = "Flow Debugger"
-private const val TEXT_SCREEN_PREFIX = "Screen: "
 private const val TEXT_CLOSE = "Close"
 private const val TEXT_DEBUG = "DEBUG"
 private const val TEXT_ERROR_TITLE = "Flow Execution Error"
 private const val TEXT_DISMISS = "Dismiss"
-private const val TEXT_NO_STEPS = "No steps loaded"
-private const val TEXT_STEP_PREFIX = "Step "
-private const val TEXT_STEP_OF = " of "
 private const val TEXT_PREV = "Prev"
-private const val TEXT_PLAY = "Play"
-private const val TEXT_PAUSE = "Pause"
 private const val TEXT_STOP = "Stop"
 private const val TEXT_NEXT = "Next"
 private const val TEXT_DELAY = "Delay:"
@@ -111,16 +108,6 @@ private const val TEXT_LAYOUT_BOUNDS_SUBTITLE = "Cyan bounds, blue padding, oran
 private const val TEXT_AUDIT_SCREEN_LAYOUT = "Audit Screen Layout"
 private const val TEXT_AUDIT_SUBTITLE = "Dumps hierarchy and checks violations"
 private const val TEXT_RUN_AUDIT = "Run Audit"
-private const val TEXT_ENABLE = "Enable"
-private const val TEXT_DISABLE = "Disable"
-private const val TEXT_PASS = "PASS"
-private const val TEXT_AUDIT_SUMMARY_PREFIX = "Audit Summary: "
-
-private enum class DebuggerTab {
-    PLAYER,
-    PRESETS,
-    INSPECTOR
-}
 
 /**
  * Root Compose Multiplatform overlay containing the edge pull-tab, dismissible backdrop scrim,
@@ -218,85 +205,6 @@ fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
     }
 }
 
-@Immutable
-private data class DrawerPlayerState(
-    val preset: FlowDefinition,
-    val currentIndex: Int,
-    val playbackState: PlaybackState,
-    val delaySeconds: Int,
-    val remainingCountdown: Int,
-    val isUserOverride: Boolean
-)
-
-@Immutable
-private data class DrawerInspectorState(
-    val isTouchEnabled: Boolean,
-    val isLayoutBoundsEnabled: Boolean,
-    val lastAuditReport: LayoutAuditReport?
-)
-
-@Immutable
-private data class AuditSummaryUiState(
-    val activityName: String,
-    val violationsCount: Int,
-    val totalViewsInspected: Int,
-    val totalInteractiveElements: Int,
-    val targetThresholdDp: Int,
-    val screenWidthDp: Int,
-    val screenHeightDp: Int,
-    val failingElements: List<FailingElementUiState>
-)
-
-@Immutable
-private data class FailingElementUiState(
-    val elementId: String,
-    val className: String,
-    val widthDp: Int,
-    val heightDp: Int,
-    val widthDeficit: Int,
-    val heightDeficit: Int
-)
-
-private fun LayoutAuditReport.toUiState(): AuditSummaryUiState {
-    return AuditSummaryUiState(
-        activityName = activityName,
-        violationsCount = touchTargetViolationsCount,
-        totalViewsInspected = totalViewsInspected,
-        totalInteractiveElements = totalInteractiveElements,
-        targetThresholdDp = targetThresholdDp,
-        screenWidthDp = screenWidthDp,
-        screenHeightDp = screenHeightDp,
-        failingElements = interactiveElements.filter { !it.passes48dp }.map { item ->
-            FailingElementUiState(
-                elementId = item.id,
-                className = item.className,
-                widthDp = item.widthDp,
-                heightDp = item.heightDp,
-                widthDeficit = item.deficitDp?.widthDeficit ?: 0,
-                heightDeficit = item.deficitDp?.heightDeficit ?: 0
-            )
-        }
-    )
-}
-
-@Immutable
-private data class DrawerActions(
-    val onClose: () -> Unit,
-    val onClearError: () -> Unit,
-    val onStepPrevious: () -> Unit,
-    val onPlay: () -> Unit,
-    val onPause: () -> Unit,
-    val onStop: () -> Unit,
-    val onStepNext: () -> Unit,
-    val onSetDelaySeconds: (Int) -> Unit,
-    val onResetDelay: () -> Unit,
-    val onJumpToStep: (Int) -> Unit,
-    val onSelectPreset: (FlowDefinition) -> Unit,
-    val onToggleTouchTarget: () -> Unit,
-    val onToggleLayoutBounds: () -> Unit,
-    val onAuditLayout: () -> Unit
-)
-
 @Composable
 private fun DebuggerPullTab(
     onOpen: () -> Unit,
@@ -359,7 +267,7 @@ private fun FlowDebuggerDrawer(
                     .windowInsetsPadding(WindowInsets.navigationBars)
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
-                    if (!lastError.isNullOrBlank()) {
+                    if (shouldShowErrorBanner(lastError) && lastError != null) {
                         ErrorBannerCard(errorMessage = lastError, onDismiss = actions.onClearError)
                     }
 
@@ -408,7 +316,7 @@ private fun DrawerHeader(
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "$TEXT_SCREEN_PREFIX$activeScreen",
+                text = formatActiveScreenLabel(activeScreen),
                 color = Color.White.copy(alpha = 0.85f),
                 fontSize = 11.sp,
                 maxLines = 1,
@@ -436,12 +344,6 @@ private fun DrawerTabBar(
     activeTab: DebuggerTab,
     onSelectTab: (DebuggerTab) -> Unit
 ) {
-    val tabs = listOf(
-        DebuggerTab.PLAYER to "Player",
-        DebuggerTab.PRESETS to "Presets",
-        DebuggerTab.INSPECTOR to "Inspector"
-    )
-
     ScrollableTabRow(
         selectedTabIndex = activeTab.ordinal,
         backgroundColor = Color.White,
@@ -456,7 +358,7 @@ private fun DrawerTabBar(
             }
         }
     ) {
-        tabs.forEach { (tab, title) ->
+        DebuggerTab.entries.forEach { tab ->
             val isSelected = activeTab == tab
             Tab(
                 selected = isSelected,
@@ -464,7 +366,7 @@ private fun DrawerTabBar(
                 modifier = Modifier.defaultMinSize(minHeight = 48.dp),
                 text = {
                     Text(
-                        text = title,
+                        text = tab.label,
                         fontSize = 13.sp,
                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                         color = if (isSelected) BrandBlue else DarkText
@@ -572,11 +474,11 @@ private fun PlayerTabContent(
 
         itemsIndexed(
             items = preset.steps,
-            key = { index, step -> "${preset.id}_${index}_${step.name}" }
+            key = { index, step -> formatPlayerStepKey(preset.id, index, step.name) }
         ) { index, step ->
             PlayerStepRow(
                 name = step.name,
-                stepDetail = "${step.type} • ${step.target.substringAfterLast('.')}",
+                stepDetail = formatStepDetail(step),
                 scenarioId = step.scenarioId,
                 stateToggles = step.stateToggles,
                 isCurrent = index == state.currentIndex,
@@ -605,11 +507,7 @@ private fun PresetProgressCard(
                 color = DarkText
             )
             Spacer(modifier = Modifier.height(2.dp))
-            val stepProgressText = if (totalSteps == 0) {
-                TEXT_NO_STEPS
-            } else {
-                "$TEXT_STEP_PREFIX${currentIndex + 1}$TEXT_STEP_OF$totalSteps"
-            }
+            val stepProgressText = formatStepProgress(currentIndex = currentIndex, totalSteps = totalSteps)
             Text(
                 text = stepProgressText,
                 fontSize = 12.sp,
@@ -629,12 +527,11 @@ private fun TransportControlsRow(
     onStop: () -> Unit,
     onStepNext: () -> Unit
 ) {
-    val isPlaying = playbackState == PlaybackState.PLAYING
-    val playPauseLabel = when {
-        !isPlaying -> TEXT_PLAY
-        remainingCountdown > 0 -> "$TEXT_PAUSE (${remainingCountdown}s)"
-        else -> TEXT_PAUSE
-    }
+    val isPlaying = isPlaybackPlaying(playbackState)
+    val playPauseLabel = formatPlayPauseLabel(
+        playbackState = playbackState,
+        remainingCountdown = remainingCountdown
+    )
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -691,17 +588,17 @@ private fun DelaySelectorRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(text = TEXT_DELAY, fontSize = 11.sp, color = DarkText)
-        DelayStepChip(label = TEXT_MINUS, onClick = { onSetDelaySeconds(maxOf(1, delaySeconds - 1)) })
-        DelayStepChip(label = TEXT_PLUS, onClick = { onSetDelaySeconds(delaySeconds + 1) })
+        DelayStepChip(label = TEXT_MINUS, onClick = { onSetDelaySeconds(stepDelaySeconds(delaySeconds, -1)) })
+        DelayStepChip(label = TEXT_PLUS, onClick = { onSetDelaySeconds(stepDelaySeconds(delaySeconds, 1)) })
         DelayPresetChip(
             label = TEXT_DEFAULT,
             isSelected = !isUserOverride,
             onClick = onResetDelay
         )
-        listOf(1, 2, 3, 5, 10).forEach { sec ->
+        DELAY_PRESET_SECONDS.forEach { sec ->
             DelayPresetChip(
-                label = "${sec}s",
-                isSelected = isUserOverride && sec == delaySeconds,
+                label = formatDelayPresetLabel(sec),
+                isSelected = isDelayPresetSelected(sec, delaySeconds, isUserOverride),
                 onClick = { onSetDelaySeconds(sec) }
             )
         }
@@ -812,20 +709,20 @@ private fun StepMetadataBadges(
     scenarioId: String?,
     stateToggles: Map<String, Boolean>
 ) {
-    val scenario = scenarioId?.takeIf { it.isNotBlank() }
-    if (scenario == null && stateToggles.isEmpty()) return
+    if (!shouldShowStepMetadata(scenarioId, stateToggles)) return
 
+    val scenarioBadge = normalizeScenarioBadgeText(scenarioId)
     Spacer(modifier = Modifier.height(4.dp))
     Row(
         modifier = Modifier.horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        if (scenario != null) {
-            MetadataBadgePill(text = "scenario: $scenario", tintColor = BrandBlue)
+        if (scenarioBadge != null) {
+            MetadataBadgePill(text = scenarioBadge, tintColor = BrandBlue)
         }
         stateToggles.forEach { (key, enabled) ->
             val tint = if (enabled) BrandGreen else SubtitleText
-            MetadataBadgePill(text = "$key=$enabled", tintColor = tint)
+            MetadataBadgePill(text = formatStateToggleBadge(key, enabled), tintColor = tint)
         }
     }
 }
@@ -875,7 +772,7 @@ private fun PresetsTabContent(
         if (filteredPresets.isEmpty()) {
             item {
                 Text(
-                    text = "No presets found matching '$searchQuery'",
+                    text = formatEmptyPresetsMessage(searchQuery),
                     fontSize = 12.sp,
                     color = SubtitleText,
                     modifier = Modifier.padding(vertical = 12.dp)
@@ -885,7 +782,7 @@ private fun PresetsTabContent(
 
         itemsIndexed(
             items = filteredPresets,
-            key = { index, preset -> "${index}_${preset.id}" }
+            key = { index, preset -> formatPresetItemKey(index, preset.id) }
         ) { _, preset ->
             PresetItemCard(
                 name = preset.name,
@@ -894,18 +791,6 @@ private fun PresetsTabContent(
                 onClick = { onSelectPreset(preset) }
             )
         }
-    }
-}
-
-private fun filterPresetsByQuery(
-    allPresets: List<FlowDefinition>,
-    searchQuery: String
-): List<FlowDefinition> {
-    if (searchQuery.isBlank()) return allPresets
-    return allPresets.filter {
-        it.name.contains(searchQuery, ignoreCase = true) ||
-            it.id.contains(searchQuery, ignoreCase = true) ||
-            it.description.contains(searchQuery, ignoreCase = true)
     }
 }
 
@@ -1000,7 +885,7 @@ private fun InspectorTabContent(
         InspectorToggleCard(
             title = TEXT_TOUCH_TARGETS,
             subtitle = TEXT_TOUCH_TARGETS_SUBTITLE,
-            buttonLabel = if (state.isTouchEnabled) TEXT_DISABLE else TEXT_ENABLE,
+            buttonLabel = formatToggleActionLabel(state.isTouchEnabled),
             buttonColor = if (state.isTouchEnabled) BrandRed else BrandBlue,
             onClick = actions.onToggleTouchTarget
         )
@@ -1008,7 +893,7 @@ private fun InspectorTabContent(
         InspectorToggleCard(
             title = TEXT_LAYOUT_BOUNDS,
             subtitle = TEXT_LAYOUT_BOUNDS_SUBTITLE,
-            buttonLabel = if (state.isLayoutBoundsEnabled) TEXT_DISABLE else TEXT_ENABLE,
+            buttonLabel = formatToggleActionLabel(state.isLayoutBoundsEnabled),
             buttonColor = if (state.isLayoutBoundsEnabled) BrandRed else BrandBlue,
             onClick = actions.onToggleLayoutBounds
         )
@@ -1074,14 +959,10 @@ private fun InspectorToggleCard(
 
 @Composable
 private fun AuditSummaryReportCard(report: LayoutAuditReport) {
-    val count = report.touchTargetViolationsCount
-    val hasViolations = count > 0
+    val uiState = remember(report) { report.toUiState() }
+    val hasViolations = hasAuditViolations(uiState.violationsCount)
     val statusColor = if (hasViolations) BrandRed else BrandGreen
-    val statusText = when {
-        !hasViolations -> TEXT_PASS
-        count == 1 -> "1 Violation"
-        else -> "$count Violations"
-    }
+    val statusText = formatAuditStatusText(uiState.violationsCount)
 
     Card(
         modifier = Modifier
@@ -1105,7 +986,7 @@ private fun AuditSummaryReportCard(report: LayoutAuditReport) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "$TEXT_AUDIT_SUMMARY_PREFIX${report.activityName}",
+                    text = formatAuditSummaryTitle(uiState.activityName),
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
                     color = DarkText
@@ -1125,23 +1006,15 @@ private fun AuditSummaryReportCard(report: LayoutAuditReport) {
             }
 
             Text(
-                text = "Views: ${report.totalViewsInspected} | Interactive: ${report.totalInteractiveElements} | Target: ${report.targetThresholdDp}dp | Screen: ${report.screenWidthDp}x${report.screenHeightDp}dp",
+                text = formatAuditMetricsSummary(uiState),
                 fontSize = 11.sp,
                 color = SubtitleText
             )
 
-            val failingElements = report.interactiveElements.filter { !it.passes48dp }
-            if (failingElements.isNotEmpty()) {
+            if (uiState.failingElements.isNotEmpty()) {
                 Divider(color = BorderColor)
-                failingElements.forEach { item ->
-                    FailingElementRow(
-                        elementId = item.id,
-                        className = item.className,
-                        widthDp = item.widthDp,
-                        heightDp = item.heightDp,
-                        widthDeficit = item.deficitDp?.widthDeficit ?: 0,
-                        heightDeficit = item.deficitDp?.heightDeficit ?: 0
-                    )
+                uiState.failingElements.forEach { element ->
+                    FailingElementRow(element = element)
                 }
             }
         }
@@ -1149,23 +1022,16 @@ private fun AuditSummaryReportCard(report: LayoutAuditReport) {
 }
 
 @Composable
-private fun FailingElementRow(
-    elementId: String,
-    className: String,
-    widthDp: Int,
-    heightDp: Int,
-    widthDeficit: Int,
-    heightDeficit: Int
-) {
+private fun FailingElementRow(element: FailingElementUiState) {
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
-            text = "$elementId ($className)",
+            text = formatFailingElementTitle(element),
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
             color = BrandRed
         )
         Text(
-            text = "${widthDp}x${heightDp}dp (deficit: W=${widthDeficit}dp, H=${heightDeficit}dp)",
+            text = formatFailingElementDetails(element),
             fontSize = 10.sp,
             color = DarkText
         )

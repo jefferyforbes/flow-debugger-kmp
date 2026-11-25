@@ -4,6 +4,7 @@ plugins {
     alias(libs.plugins.jetbrainsCompose)
     alias(libs.plugins.composeCompiler)
     alias(libs.plugins.kotlinSerialization)
+    alias(libs.plugins.kotlinx.kover)
     `maven-publish`
 }
 
@@ -12,6 +13,22 @@ version = providers.gradleProperty("VERSION_NAME").get()
 
 composeCompiler {
     stabilityConfigurationFiles.add(rootProject.layout.projectDirectory.file("stability_config.conf"))
+}
+
+kover {
+    currentProject {
+        createVariant("merged") {
+            add("android")
+            add("desktop")
+        }
+    }
+    reports {
+        filters {
+            excludes {
+                classes("*.ComposableSingletons*", "*$\$serializer")
+            }
+        }
+    }
 }
 
 kotlin {
@@ -106,13 +123,13 @@ dependencies {
     pitestConfiguration(libs.pitest.command.line)
 }
 
-tasks.register<JavaExec>("pitest") {
+tasks.register<JavaExec>("pitestAndroid") {
     group = "verification"
-    description = "Executes Pitest mutation testing on host unit and integration tests."
+    description = "Executes Pitest mutation testing on Android host unit and integration tests."
     dependsOn("compileAndroidMain", "compileAndroidHostTest")
 
     val testTask = tasks.named<Test>("testAndroidHostTest")
-    val reportDir = layout.buildDirectory.dir("reports/pitest").get().asFile
+    val reportDir = layout.buildDirectory.dir("reports/pitest-android").get().asFile
     val androidMainClassesDir = layout.buildDirectory.dir("classes/kotlin/android/main").get().asFile
 
     classpath = pitestConfiguration + files(androidMainClassesDir) + files({ testTask.get().classpath })
@@ -124,11 +141,45 @@ tasks.register<JavaExec>("pitest") {
         "--targetClasses", "com.jefferyforbes.flowdebugger.*",
         "--targetTests", "com.jefferyforbes.flowdebugger.*Test",
         "--mutableCodePaths", androidMainClassesDir.absolutePath,
-        "--excludedClasses", "*Test,*Test\$*,*TestKt,*TestKt\$*,com.jefferyforbes.flowdebugger.fixtures.*,*.ComposableSingletons*,*\$\$serializer,*\$\$inlined\$*",
+        "--excludedClasses", "*Test,*Test\$*,*TestKt,*TestKt\$*,com.jefferyforbes.flowdebugger.fixtures.*,*.ComposableSingletons*,*\$\$serializer,*\$\$inlined\$*,com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerKt*",
         "--sourceDirs", "${projectDir}/src/commonMain/kotlin,${projectDir}/src/androidMain/kotlin",
+        "--avoidCallsTo", "java.util.logging,org.apache.log4j,org.apache.logging.log4j,org.slf4j,org.apache.commons.logging,org.jboss.logging,androidx.compose.runtime.ComposerKt,androidx.compose.runtime.Composer",
         "--outputFormats", "HTML,XML,CSV",
         "--timestampedReports=false"
     )
+}
+
+tasks.register<JavaExec>("pitestDesktop") {
+    group = "verification"
+    description = "Executes Pitest mutation testing on Desktop Compose UI and dispatcher tests."
+    dependsOn("compileKotlinDesktop", "compileTestKotlinDesktop")
+
+    val desktopTestTask = tasks.named<Test>("desktopTest")
+    val reportDir = layout.buildDirectory.dir("reports/pitest-desktop").get().asFile
+    val desktopMainClassesDir = layout.buildDirectory.dir("classes/kotlin/desktop/main").get().asFile
+
+    classpath = pitestConfiguration + files(desktopMainClassesDir) + files({ desktopTestTask.get().classpath })
+
+    mainClass.set("org.pitest.mutationtest.commandline.MutationCoverageReport")
+
+    args(
+        "--reportDir", reportDir.absolutePath,
+        "--targetClasses", "com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerKt*,com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher*",
+        "--targetTests", "com.jefferyforbes.flowdebugger.*Test",
+        "--mutableCodePaths", desktopMainClassesDir.absolutePath,
+        "--excludedClasses", "*Test,*Test\$*,*TestKt,*TestKt\$*,com.jefferyforbes.flowdebugger.fixtures.*,*.ComposableSingletons*,*\$\$serializer,*\$\$inlined\$*",
+        "--sourceDirs", "${projectDir}/src/commonMain/kotlin,${projectDir}/src/desktopMain/kotlin",
+        "--jvmArgs", "-Djava.awt.headless=true",
+        "--avoidCallsTo", "java.util.logging,org.apache.log4j,org.apache.logging.log4j,org.slf4j,org.apache.commons.logging,org.jboss.logging,androidx.compose.runtime.ComposerKt,androidx.compose.runtime.Composer",
+        "--outputFormats", "HTML,XML,CSV",
+        "--timestampedReports=false"
+    )
+}
+
+tasks.register("pitest") {
+    group = "verification"
+    description = "Runs both Android and Desktop Pitest mutation testing suites."
+    dependsOn("pitestAndroid", "pitestDesktop")
 }
 
 publishing {
