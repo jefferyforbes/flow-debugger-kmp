@@ -28,6 +28,8 @@ class CliTest {
     @AfterTest
     fun tearDown() {
         FlowDebuggerCli.auditClientOverride = null
+        FlowDebuggerCli.hasResolvedDeviceSerial = false
+        FlowDebuggerCli.resolvedDeviceSerialCache = null
         CliRuntime.sleeperOverride = null
         CliRuntime.processExecutorOverride = null
         ArgvProcess.executorOverride = null
