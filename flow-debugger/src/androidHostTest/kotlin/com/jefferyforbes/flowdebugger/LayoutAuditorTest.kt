@@ -50,7 +50,9 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.PrintStream
 import java.nio.file.Files
 import java.util.Collections
 import java.util.IdentityHashMap
@@ -4332,6 +4334,222 @@ class LayoutAuditorTest {
             arr[1] = y
         }
         return view
+    }
+
+    @Test
+    fun `auditing views enforces zero-size and sub-dp cutoffs, root offset, fallback density, and padding dp`() {
+        val zeroWidthView = mockInteractiveView(id = 1, x = 0, y = 0, w = 0, h = 50, interactive = true)
+        val zeroHeightView = mockInteractiveView(id = 2, x = 0, y = 0, w = 50, h = 0, interactive = true)
+        val zeroDensityActivity = createDecorAuditActivity(
+            children = listOf(zeroWidthView, zeroHeightView),
+            density = 0f
+        )
+        val zeroDensityJson = JSONObject(LayoutAuditor.audit(zeroDensityActivity))
+        assertThat(zeroDensityJson.getDouble("density")).isEqualTo(1.0)
+        assertThat(zeroDensityJson.getInt("screen_width_dp")).isEqualTo(720)
+        assertThat(zeroDensityJson.getInt("screen_height_dp")).isEqualTo(1280)
+        assertThat(zeroDensityJson.getString("activity")).doesNotContain("ByteBuddy")
+        assertThat(zeroDensityJson.getInt("total_views_inspected")).isEqualTo(1)
+
+        val subDpWidth = mockInteractiveView(id = 3, x = 0, y = 0, w = 4, h = 100, interactive = true)
+        val subDpHeight = mockInteractiveView(id = 4, x = 0, y = 0, w = 100, h = 4, interactive = true)
+        val subDpActivity = createDecorAuditActivity(
+            children = listOf(subDpWidth, subDpHeight),
+            density = 10f
+        )
+        val subDpJson = JSONObject(LayoutAuditor.audit(subDpActivity))
+        assertThat(subDpJson.getInt("total_views_inspected")).isEqualTo(1)
+        assertThat(subDpJson.getInt("total_interactive_elements")).isEqualTo(0)
+
+        val paddedChild = mockInteractiveView(id = 5, x = 120, y = 240, w = 100, h = 80, interactive = true).apply {
+            every { paddingLeft } returns 10
+            every { paddingTop } returns 20
+            every { paddingRight } returns 30
+            every { paddingBottom } returns 40
+        }
+        val offsetActivity = createDecorAuditActivity(children = listOf(paddedChild), density = 2f)
+        val decorView = offsetActivity.window.decorView as ViewGroup
+        every { decorView.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 100
+            arr[1] = 200
+        }
+
+        val offsetJson = JSONObject(LayoutAuditor.audit(offsetActivity))
+        assertThat(offsetJson.getInt("screen_width_dp")).isEqualTo(360)
+        assertThat(offsetJson.getInt("screen_height_dp")).isEqualTo(640)
+        val childObj = offsetJson.getJSONArray("views").getJSONObject(1)
+        val bounds = childObj.getJSONObject("bounds_dp")
+        assertThat(bounds.getInt("left")).isEqualTo(10)
+        assertThat(bounds.getInt("top")).isEqualTo(20)
+        assertThat(bounds.getInt("right")).isEqualTo(60)
+        assertThat(bounds.getInt("bottom")).isEqualTo(60)
+        val padding = childObj.getJSONObject("padding_dp")
+        assertThat(padding.getInt("left")).isEqualTo(5)
+        assertThat(padding.getInt("top")).isEqualTo(10)
+        assertThat(padding.getInt("right")).isEqualTo(15)
+        assertThat(padding.getInt("bottom")).isEqualTo(20)
+    }
+
+    @Test
+    fun `auditing Compose semantics enforces bounds, touch spans, editability, hidden barriers, and label budget`() {
+        val nanLeftNode = mockSemanticsNode(1, Float.NaN, 0f, 40f, 40f, props = mapOf("TestTag" to "nanL"))
+        val nanTopNode = mockSemanticsNode(2, 0f, Float.NaN, 40f, 40f, props = mapOf("TestTag" to "nanT"))
+        val nanRightNode = mockSemanticsNode(3, 0f, 0f, Float.NaN, 40f, props = mapOf("TestTag" to "nanR"))
+        val nanBottomNode = mockSemanticsNode(4, 0f, 0f, 40f, Float.NaN, props = mapOf("TestTag" to "nanB"))
+
+        val nonInteractiveNode = mockSemanticsNode(
+            id = 5, left = 20f, top = 40f, right = 60f, bottom = 80f,
+            props = mapOf("TestTag" to "static_box")
+        )
+        val nonEditableInput = mockSemanticsNode(
+            id = 6, left = 0f, top = 0f, right = 40f, bottom = 40f,
+            props = mapOf("TestTag" to "ro_input", "IsEditable" to false, "SetText" to "x")
+        )
+        val explicitEditable = mockSemanticsNode(
+            id = 7, left = 0f, top = 0f, right = 40f, bottom = 40f,
+            props = mapOf("TestTag" to "rw_input", "IsEditable" to true)
+        )
+        val zeroVisualPositiveTouch = mockSemanticsNode(
+            id = 8, left = 0f, top = 0f, right = 0f, bottom = 40f,
+            touchLeft = 10f, touchTop = 20f, touchRight = 50f, touchBottom = 80f,
+            props = mapOf("TestTag" to "touch_only", "OnClick" to "click")
+        )
+        val zeroVisualZeroTouch = mockSemanticsNode(
+            id = 9, left = 0f, top = 0f, right = 0f, bottom = 0f,
+            touchLeft = 0f, touchTop = 0f, touchRight = 0f, touchBottom = 0f,
+            props = mapOf("TestTag" to "invisible_btn", "OnClick" to "click")
+        )
+        val fallbackVisualFromZeroTouch = mockSemanticsNode(
+            id = 10, left = 20f, top = 40f, right = 100f, bottom = 100f,
+            touchLeft = 0f, touchTop = 0f, touchRight = 0f, touchBottom = 0f,
+            props = mapOf("TestTag" to "visual_fallback", "OnClick" to "click")
+        )
+
+        val hiddenChild = mockSemanticsNode(
+            id = 11, left = 0f, top = 0f, right = 20f, bottom = 20f,
+            props = mapOf("InvisibleToUser" to Unit, "Text" to listOf("SecretHidden"))
+        )
+        val longSegment = "L".repeat(130)
+        val labelChildA = mockSemanticsNode(
+            id = 12, left = 0f, top = 0f, right = 20f, bottom = 20f,
+            props = mapOf("ContentDescription" to listOf("  Save  ", "  ", null), "Text" to "Item")
+        )
+        val labelChildDup = mockSemanticsNode(
+            id = 13, left = 0f, top = 0f, right = 20f, bottom = 20f,
+            props = mapOf("ContentDescription" to "Save", "Text" to longSegment)
+        )
+        val labeledInteractive = mockSemanticsNode(
+            id = 14, left = 0f, top = 0f, right = 40f, bottom = 40f,
+            props = mapOf("OnClick" to "click"),
+            children = listOf(hiddenChild, labelChildA, labelChildDup)
+        )
+
+        val root = mockSemanticsNode(
+            id = 0, left = 0f, top = 0f, right = 720f, bottom = 1280f,
+            props = emptyMap(),
+            children = listOf(
+                nanLeftNode, nanTopNode, nanRightNode, nanBottomNode,
+                nonInteractiveNode, nonEditableInput, explicitEditable,
+                zeroVisualPositiveTouch, zeroVisualZeroTouch,
+                fallbackVisualFromZeroTouch, labeledInteractive
+            )
+        )
+        val activity = createComposeAuditActivity(root, density = 2f)
+        val json = JSONObject(LayoutAuditor.audit(activity))
+        val views = json.getJSONArray("views")
+        val viewIds = (0 until views.length()).map { views.getJSONObject(it).getString("id") }
+        assertThat(viewIds).contains("static_box", "ro_input", "rw_input", "visual_fallback")
+        assertThat(viewIds).doesNotContain("nanL", "nanT", "nanR", "nanB", "touch_only", "invisible_btn")
+
+        val staticBounds = (0 until views.length())
+            .map { views.getJSONObject(it) }
+            .first { it.getString("id") == "static_box" }
+            .getJSONObject("bounds_dp")
+        assertThat(staticBounds.getInt("left")).isEqualTo(10)
+        assertThat(staticBounds.getInt("top")).isEqualTo(20)
+        assertThat(staticBounds.getInt("right")).isEqualTo(30)
+        assertThat(staticBounds.getInt("bottom")).isEqualTo(40)
+
+        val interactive = json.getJSONArray("interactive_elements")
+        val interactiveIds = (0 until interactive.length()).map { interactive.getJSONObject(it).getString("id") }
+        assertThat(interactiveIds).contains("rw_input", "touch_only", "visual_fallback")
+        assertThat(interactiveIds).doesNotContain("static_box", "ro_input", "invisible_btn")
+
+        val touchOnlyInteractive = (0 until interactive.length())
+            .map { interactive.getJSONObject(it) }
+            .first { it.getString("id") == "touch_only" }
+        val touchOnlyObj = touchOnlyInteractive.getJSONObject("bounds_dp")
+        assertThat(touchOnlyObj.getInt("left")).isEqualTo(5)
+        assertThat(touchOnlyObj.getInt("top")).isEqualTo(10)
+        assertThat(touchOnlyObj.getInt("right")).isEqualTo(25)
+        assertThat(touchOnlyObj.getInt("bottom")).isEqualTo(40)
+        assertThat(touchOnlyObj.getInt("width")).isEqualTo(20)
+        assertThat(touchOnlyObj.getInt("height")).isEqualTo(30)
+        assertThat(touchOnlyInteractive.getJSONObject("deficit_dp").getInt("height_deficit")).isEqualTo(18)
+
+        val labeledId = interactiveIds.first { it.startsWith("Save Item") }
+        assertThat(labeledId).doesNotContain("SecretHidden")
+        assertThat(labeledId.length).isLessThanOrEqualTo(128)
+    }
+
+    @Test
+    fun `auditing chunks long logs, falls back to stdout on Log failure, writes both audit files, and resets caches`() {
+        val extDir = Files.createTempDirectory("fd_ext_audit").toFile()
+        val intDir = Files.createTempDirectory("fd_int_audit").toFile()
+        val roParentDir = Files.createTempDirectory("fd_ro_parent").toFile()
+        val originalOut = System.out
+        try {
+            mockkStatic(Log::class)
+            val loggedChunks = mutableListOf<String>()
+            every { Log.i(any(), capture(loggedChunks)) } returns 0
+
+            val activity = createLongTagAuditActivity(intDir, "tag_" + "a".repeat(3600))
+            every { activity.getExternalFilesDir(null) } returns extDir
+
+            LayoutAuditor.audit(activity)
+            LayoutAuditor.awaitAuditIoForTesting()
+
+            assertThat(loggedChunks.size).isGreaterThanOrEqualTo(2)
+            assertThat(loggedChunks.all { it.length <= 3500 }).isTrue()
+            val extFile = File(extDir, "layout_audit.json")
+            val intFile = File(intDir, "layout_audit.json")
+            assertThat(extFile).exists()
+            assertThat(intFile).exists()
+            assertThat(JSONObject(extFile.readText()).getInt("total_views_inspected")).isGreaterThanOrEqualTo(2)
+            assertThat(JSONObject(intFile.readText()).getInt("total_views_inspected")).isGreaterThanOrEqualTo(2)
+
+            val stdoutCapture = ByteArrayOutputStream()
+            System.setOut(PrintStream(stdoutCapture))
+            every { Log.i(any(), any()) } throws RuntimeException("log unavailable")
+            LayoutAuditor.audit(activity)
+            LayoutAuditor.awaitAuditIoForTesting()
+            System.setOut(originalOut)
+            assertThat(stdoutCapture.toString()).contains("\"total_views_inspected\"")
+
+            val fallbackTarget = File(roParentDir, "fallback_audit.json").apply { writeText("old") }
+            assertThat(roParentDir.setWritable(false)).isTrue()
+            try {
+                LayoutAuditor.writeAtomicallySafely(fallbackTarget, """{"ok":true}""")
+                assertThat(fallbackTarget.readText()).isEqualTo("""{"ok":true}""")
+            } finally {
+                roParentDir.setWritable(true)
+            }
+
+            LayoutAuditor.activeRootViewsProvider = { emptyList() }
+            assertThat(LayoutAuditor.activeRootViewsProvider).isNotNull()
+            WindowRootResolver.sdkIntProvider = { 99 }
+            LayoutAuditor.auditIoDispatcher = StandardTestDispatcher()
+            LayoutAuditor.clearCacheForTesting()
+            assertThat(LayoutAuditor.activeRootViewsProvider).isNull()
+            assertThat(WindowRootResolver.sdkIntProvider()).isNotEqualTo(99)
+        } finally {
+            System.setOut(originalOut)
+            LayoutAuditor.awaitAuditIoForTesting()
+            extDir.deleteRecursively()
+            intDir.deleteRecursively()
+            roParentDir.deleteRecursively()
+        }
     }
 }
 

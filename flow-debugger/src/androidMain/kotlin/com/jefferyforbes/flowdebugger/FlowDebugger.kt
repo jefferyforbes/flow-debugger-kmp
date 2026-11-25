@@ -1,11 +1,17 @@
 package com.jefferyforbes.flowdebugger
 
 import android.app.Application
+import android.content.Context
+import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
+import android.os.Build
 import android.os.Looper
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.controller.ManifestEpoch
 import com.jefferyforbes.flowdebugger.receiver.FlowDebuggerBroadcastReceiver
+import java.lang.ref.WeakReference
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -31,7 +37,26 @@ object FlowDebugger {
     internal var isEnabledInRelease = false
 
     @Volatile
+    internal var allowExternalBroadcastsInRelease = false
+
+    @Volatile
+    internal var broadcastAuthToken: String? = null
+
+    @Volatile
+    internal var sdkIntOverride: Int? = null
+
+    @Volatile
+    internal var intentFilterFactory: () -> IntentFilter = { FlowDebuggerBroadcastReceiver.createIntentFilter() }
+
+    @Volatile
     private var hasRegisteredCallbacks = false
+
+    @Volatile
+    private var registeredApplicationRef: WeakReference<Application>? = null
+
+    @Volatile
+    internal var registeredReceiver: FlowDebuggerBroadcastReceiver? = null
+        private set
 
     @Volatile
     internal var ioDispatcher: CoroutineDispatcher = defaultIoDispatcher()
@@ -82,21 +107,43 @@ object FlowDebugger {
 
     fun resetForTesting() {
         val jobToCancel: Job?
+        val appToUnregister: Application?
+        val receiverToUnregister: FlowDebuggerBroadcastReceiver?
+        val receiverJobsToCancel: Pair<Job?, CompletableJob>
         synchronized(initLock) {
             initGeneration++
             jobToCancel = initJob
             initJob = null
+            appToUnregister = registeredApplicationRef?.get()
+            receiverToUnregister = registeredReceiver
+            registeredApplicationRef = null
+            registeredReceiver = null
             isInitialized = false
             isEnabledInRelease = false
+            allowExternalBroadcastsInRelease = false
+            broadcastAuthToken = null
+            sdkIntOverride = null
+            intentFilterFactory = { FlowDebuggerBroadcastReceiver.createIntentFilter() }
             hasRegisteredCallbacks = false
             ioDispatcher = defaultIoDispatcher()
             mainDispatcher = defaultMainDispatcher()
             lifecycleBridge.resetForTesting()
             lifecycleBridge = createDefaultLifecycleBridge()
+            receiverJobsToCancel = FlowDebuggerBroadcastReceiver.resetStateForTesting()
+            FlowDebuggerController.setTargetAppId(null)
         }
         jobToCancel?.cancel()
-        FlowDebuggerBroadcastReceiver.resetForTesting()
-        FlowDebuggerController.setTargetAppId(null)
+        receiverJobsToCancel.first?.cancel()
+        receiverJobsToCancel.second.cancel()
+        if (appToUnregister != null && receiverToUnregister != null) {
+            try {
+                appToUnregister.unregisterReceiver(receiverToUnregister)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Best effort unregistration
+            }
+        }
     }
 
     @JvmStatic
@@ -104,7 +151,9 @@ object FlowDebugger {
     fun init(
         application: Application,
         defaultManifestJson: String? = null,
-        enableInRelease: Boolean = false
+        enableInRelease: Boolean = false,
+        allowExternalBroadcastsInRelease: Boolean = false,
+        broadcastAuthToken: String? = null
     ) {
         if (!isInitializationAllowed(application, enableInRelease)) return
 
@@ -112,10 +161,12 @@ object FlowDebugger {
         val expectedGeneration: Long
         val job: Job
         synchronized(initLock) {
-            isEnabledInRelease = enableInRelease
             isInitialized = true
             if (hasRegisteredCallbacks) return
             hasRegisteredCallbacks = true
+            isEnabledInRelease = enableInRelease
+            this.allowExternalBroadcastsInRelease = allowExternalBroadcastsInRelease
+            this.broadcastAuthToken = broadcastAuthToken
             expectedGeneration = ++initGeneration
             FlowDebuggerController.setTargetAppId(application.packageName)
             initEpoch = FlowDebuggerController.snapshotManifestEpoch()
@@ -130,6 +181,7 @@ object FlowDebugger {
             initJob = job
             if (isInitialized && initGeneration == expectedGeneration) {
                 registerLifecycleBridgeSafely(application)
+                registerBroadcastReceiverSafely(application, allowExternalBroadcastsInRelease)
             }
         }
         if (!job.start()) {
@@ -141,10 +193,13 @@ object FlowDebugger {
         }
     }
 
-    private fun isInitializationAllowed(application: Application, enableInRelease: Boolean): Boolean {
-        if (enableInRelease) return true
+    private fun isAppDebuggable(application: Application): Boolean {
         val appInfo = application.applicationInfo ?: return false
         return (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    }
+
+    private fun isInitializationAllowed(application: Application, enableInRelease: Boolean): Boolean {
+        return enableInRelease || isAppDebuggable(application)
     }
 
     private suspend fun loadInitialManifestAsync(
@@ -183,6 +238,31 @@ object FlowDebugger {
     private fun registerLifecycleBridgeSafely(application: Application) {
         try {
             lifecycleBridge.register(application)
+        } catch (_: Exception) {
+            // Best effort registration
+        }
+    }
+
+    private fun registerBroadcastReceiverSafely(
+        application: Application,
+        allowExternalBroadcastsInRelease: Boolean
+    ) {
+        val receiver = FlowDebuggerBroadcastReceiver()
+        val filter = intentFilterFactory()
+        val exportReceiver = isAppDebuggable(application) || allowExternalBroadcastsInRelease
+        val effectiveSdk = sdkIntOverride ?: Build.VERSION.SDK_INT
+        try {
+            if (effectiveSdk >= Build.VERSION_CODES.TIRAMISU) {
+                val flags = if (exportReceiver) Context.RECEIVER_EXPORTED else Context.RECEIVER_NOT_EXPORTED
+                application.registerReceiver(receiver, filter, flags)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                application.registerReceiver(receiver, filter)
+            }
+            registeredApplicationRef = WeakReference(application)
+            registeredReceiver = receiver
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             // Best effort registration
         }

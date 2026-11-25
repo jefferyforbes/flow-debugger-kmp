@@ -2,6 +2,7 @@ package com.jefferyforbes.flowdebugger.ui.lifecycle
 
 import android.app.Activity
 import android.app.Application
+import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.os.Bundle
 import android.view.View
@@ -20,15 +21,18 @@ import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.findViewTreeSavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.jefferyforbes.flowdebugger.FlowDebugger
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.inspector.LayoutBoundsOverlayView
 import com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView
+import com.jefferyforbes.flowdebugger.receiver.FlowDebuggerBroadcastReceiver
 import com.jefferyforbes.flowdebugger.ui.FlowDebuggerOverlay
 import com.jefferyforbes.flowdebugger.ui.window.ActivityWindowKeepScreenOnHelper
 import java.io.File
 import java.lang.ref.WeakReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -89,6 +93,8 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
     private val sessionsLock = Any()
     private val sessions = mutableMapOf<Int, MutableList<ActivitySession>>()
 
+    internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    internal var mainDispatcher: CoroutineDispatcher = Dispatchers.Main
     internal var identityHashProvider: (Activity) -> Int = { System.identityHashCode(it) }
     internal var composeOverlayFactory: (Activity) -> View = ::createDefaultComposeOverlay
 
@@ -114,27 +120,48 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
         lastResumedActivityClass = currentActivityClass
     }
 
+    private fun resolveIsDebuggable(activity: Activity): Boolean {
+        val appInfo = activity.applicationInfo ?: return false
+        return (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    }
+
     private fun scheduleAutoHotReload(activity: Activity) {
         val pkgName = try { activity.packageName } catch (_: Throwable) { null }
-        ioScope.launch {
+        val isDebuggable = resolveIsDebuggable(activity)
+        ioScope.launch(ioDispatcher) {
             try {
-                checkAndApplyDeviceManifest(pkgName)
+                checkAndApplyDeviceManifest(pkgName, isDebuggable)
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 // Best effort
             }
         }
     }
 
-    private suspend fun checkAndApplyDeviceManifest(pkgName: String?) {
+    internal suspend fun checkAndApplyDeviceManifest(pkgName: String?, isDebuggable: Boolean) {
+        if (!isDebuggable && (!FlowDebugger.isEnabledInRelease || !FlowDebugger.allowExternalBroadcastsInRelease)) return
+        if (FlowDebugger.broadcastAuthToken != null) return
         val targetFile = resolveAutoReloadCandidateFile(pkgName) ?: return
-        val canonicalPath = targetFile.canonicalPath
-        val modified = targetFile.lastModified()
+        val allowedDir = FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory
+        val canonicalFile = targetFile.canonicalFile
+        if (!FlowDebuggerBroadcastReceiver.isPathWithinAllowedDirectory(canonicalFile, allowedDir)) return
+        if (canonicalFile.length() > FlowDebuggerBroadcastReceiver.MAX_HOT_RELOAD_BYTES) return
+        val canonicalPath = canonicalFile.path
+        val modified = canonicalFile.lastModified()
         if (!FlowDebuggerController.shouldAutoReloadFile(canonicalPath, modified, lastRejectedModifiedMs)) {
             return
         }
-        val content = targetFile.readText()
-        withContext(Dispatchers.Main) {
-            val accepted = FlowDebuggerController.loadManifestJson(content, validateAppId = true)
+        val defaultCanonical = File(FlowDebuggerBroadcastReceiver.defaultHotReloadPath).canonicalFile
+        val sharedDefaultCanonical = File(FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH).canonicalFile
+        val isSharedDefaultFile = canonicalFile == defaultCanonical || canonicalFile == sharedDefaultCanonical
+        val content = canonicalFile.readText()
+        withContext(mainDispatcher) {
+            val accepted = if (!isDebuggable || isSharedDefaultFile) {
+                FlowDebuggerController.loadExternalManifestJson(content, requireExplicitAppId = true)
+            } else {
+                FlowDebuggerController.loadManifestJson(content, validateAppId = true)
+            }
             if (accepted) {
                 FlowDebuggerController.recordHotReloadFile(canonicalPath, modified)
             } else {
@@ -144,12 +171,11 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
     }
 
     private fun resolveAutoReloadCandidateFile(pkgName: String?): File? {
-        val packageSpecificFile = if (!pkgName.isNullOrBlank()) {
-            File("/data/local/tmp/flows_${pkgName}.json")
-        } else {
-            null
+        val allowedDir = FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory
+        val packageSpecificFile = pkgName?.takeIf { it.isNotBlank() }?.let {
+            File(allowedDir, "flows_${it}.json")
         }
-        val defaultFile = File(FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH)
+        val defaultFile = File(FlowDebuggerBroadcastReceiver.defaultHotReloadPath)
         return when {
             packageSpecificFile != null && packageSpecificFile.exists() && packageSpecificFile.isFile -> packageSpecificFile
             defaultFile.exists() && defaultFile.isFile -> defaultFile

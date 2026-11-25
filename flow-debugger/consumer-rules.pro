@@ -29,6 +29,9 @@
     *;
 }
 
+# Retain enum constant names and values() for FlowDebugger models under R8 shrinking
+-keep,allowshrinking enum com.jefferyforbes.flowdebugger.model.** { *; }
+
 # Retain Compose semantics reflection targets for FlowDebugger LayoutAuditor under R8 full mode
 -keepclassmembers class androidx.compose.ui.semantics.** {
     *** getUnmergedRootSemanticsNode(...);
