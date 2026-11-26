@@ -76,16 +76,23 @@ Modern mobile teams and autonomous AI agents face two pervasive workflow bottlen
 flow-debugger-kmp/
 ├── flow-debugger/                 # Core Multiplatform Library Module
 │   ├── src/commonMain/            # Flow Models, Playback State Machine, Compose Multiplatform 3-Tab Drawer
+│   ├── src/commonTest/            # Cross-platform controller, state, and serialization unit tests
 │   ├── src/androidMain/           # DecorView Auditor, Compose Semantics, Overlays, Shortcuts, ADB Receiver, Predictive Back
-│   ├── src/iosMain/               # Phase 2 stub: IosPlatformDispatcher (UIKit 44pt HIG & URL scheme roadmap)
-│   ├── src/desktopMain/           # Phase 2 stub: DesktopPlatformDispatcher (Compose Desktop semantics roadmap)
-│   └── src/androidHostTest/       # Robolectric-free fast JVM host tests (MockK & AssertJ)
-├── cli/                           # Kotlin/Native CLI Executable Module
-│   ├── src/nativeMain/            # Standalone Native CLI entry point, ADB bridge, JSON parser
+│   ├── src/androidHostTest/       # Robolectric-free fast JVM host tests (MockK & AssertJ)
+│   ├── src/iosMain/               # Phase 2 stub: IosPlatformDispatcher & PlatformLock (UIKit 44pt HIG roadmap)
+│   ├── src/desktopMain/           # Phase 2 stub: DesktopPlatformDispatcher & PlatformLock
+│   └── src/desktopTest/           # Desktop Compose UI & PlatformDispatcher tests
+├── cli/                           # Kotlin Multiplatform & Native CLI Module
+│   ├── src/commonMain/            # Shared CLI parser, SafeJson, ADB bridge, capture, compare, and crawler engine
+│   ├── src/commonTest/            # Shared CLI unit tests (executed on both JVM & Native)
+│   ├── src/jvmMain/               # JVM CliRuntime implementation (Kover & Pitest target)
+│   ├── src/jvmTest/               # JVM-specific output & CLI tests
+│   ├── src/nativeInterop/cinterop/# POSIX fd_proc_spawn process launcher interop
+│   ├── src/nativeMain/            # Kotlin/Native entry point, POSIX runtime, and video/FFmpeg utilities
 │   └── src/nativeTest/            # Native CLI unit tests
-└── tools/                         # Pre-compiled host binaries (built via ./gradlew :cli:assemble)
-    ├── audit_layout               # Standalone native CLI binary
-    └── flow_debugger              # CLI alias binary
+└── tools/                         # Pre-compiled macOS ARM64 host binaries (built via ./gradlew :cli:assemble)
+    ├── flow_debugger              # Standalone native CLI binary
+    └── audit_layout -> flow_debugger
 ```
 
 | Capability | Android (`androidMain`) | iOS (`iosMain`) | Desktop (`desktopMain`) |
@@ -143,8 +150,15 @@ class MyApplication : Application() {
         if (BuildConfig.DEBUG) {
             FlowDebugger.init(this)
         }
-        // For non-debuggable internal UAT/staging pre-production builds:
-        // FlowDebugger.init(this, enableInRelease = true)
+        // For non-debuggable internal UAT/staging builds:
+        // - Receiver is dynamically registered as RECEIVER_NOT_EXPORTED unless allowExternalBroadcastsInRelease = true.
+        // - Pass a non-blank broadcastAuthToken to require `--es auth_token <token>` on incoming broadcasts (API 34+ also verifies sentFromUid).
+        // FlowDebugger.init(
+        //     application = this,
+        //     enableInRelease = true,
+        //     allowExternalBroadcastsInRelease = true,
+        //     broadcastAuthToken = BuildConfig.FLOW_DEBUGGER_TOKEN
+        // )
     }
 }
 
@@ -155,6 +169,8 @@ FlowDebuggerController.setOnStepDispatchedListener { step ->
     }
 }
 ```
+
+> **Security note**: `FlowDebuggerBroadcastReceiver` is registered dynamically at runtime (no static manifest `<receiver>`). External hot-reload manifests (`/data/local/tmp/flows.json`) must declare `"app_id"` matching the host application's package name.
 
 ### 3. (Optional) Provide Default `assets/flows.json`
 
@@ -223,15 +239,15 @@ adb shell am broadcast -a com.jefferyforbes.flowdebugger.HOT_RELOAD --es file /d
 
 ## 🤖 Headless Agent Automation & Native CLI
 
-The repository includes high-performance compiled Kotlin/Native CLI binaries (`tools/audit_layout` and symlink/alias `tools/flow_debugger`) that interface directly with connected Android devices and emulators via ADB. It pairs natively with the Antigravity Agent Skill `android-layout-auditor` for CI gating and automated visual regression testing.
+The repository includes a compiled Kotlin/Native CLI binary (`tools/flow_debugger` and symlink `tools/audit_layout`) that interfaces directly with connected Android devices and emulators via ADB. It pairs natively with the Antigravity Agent Skill `flow-debugger` for CI gating, autonomous UI crawling, and automated visual regression testing.
 
 ### Command Reference
 
 | Command | Syntax | Description |
 |---|---|---|
-| **Audit Layout** | `audit [--json] [-o <path>] [--assert-touch] [--min-touch-target <dp>] [-P, --platform <name>]` | Run full layout & touch target audit on the active screen (Android 48dp, iOS 44dp, Desktop 24dp) |
-| **Set Overlays** | `overlay <on\|off> [-t <bounds\|touch\|all>]` | Programmatically toggle visual bounding box and touch target overlays |
-| **Capture Screen** | `capture [-o <path>] [--keep-overlays]` | Auto-enable overlays, capture annotated PNG screenshot, and revert overlays |
+| **Audit Layout** | `audit [--json] [-o <path>] [--assert-touch] [--min-touch-target <dp>] [-P, --platform <name>]` | Run full layout & touch target audit on the active screen (`android` 48dp, `ios` 44dp, `desktop`/`web` 24dp) |
+| **Set Overlays** | `overlay <on\|off> [-t <bounds\|touch\|all>] [--min-touch-target <dp>] [-P, --platform <name>]` | Programmatically toggle visual bounding box and touch target overlays |
+| **Capture Screen** | `capture [-o <path>] [--keep-overlays] [--no-bounds] [--no-touch] [--no-overlays\|--clean] [--min-touch-target <dp>] [-P, --platform <name>] [-b, --banner <spec>] [--highlight <spec>] [--callout <spec>] [-a, --annotations <file>]` | Auto-enable overlays, capture annotated PNG screenshot with optional banners/highlights/callouts, and revert overlays |
 | **Flow Status** | `status [--json]` | Query flow debugger status and active journey state |
 | **Push Manifest** | `push <manifest-path>` | Push flow manifest JSON to device via ADB file transfer |
 | **Play Flow** | `play` | Start or resume automated journey playback |
@@ -242,7 +258,12 @@ The repository includes high-performance compiled Kotlin/Native CLI binaries (`t
 | **Toggle Drawer** | `toggle` | Toggle in-app Compose debugger drawer open / closed |
 | **Load Preset** | `preset <flow_id> [--play]` | Load specific flow preset by ID (optionally begin playback immediately) |
 | **Set Delay** | `delay <seconds>` | Set playback interval countdown in seconds |
-| **Visual Comparison** | `compare <stage> --config <spec.json>` | Side-by-side UI video comparison pipeline (`record`, `render`, `compose`, `all`) |
+| **State Toggle** | `state-toggle <key> <value>` | Set scenario boolean toggle or extra state |
+| **Set Scenario** | `scenario <scenario_id>` | Set active flow scenario |
+| **Dispatch Step** | `dispatch-step <json>` | Dispatch a single step action directly to the runtime |
+| **Clear Toggles** | `clear-toggles` | Clear active scenario and all state toggles |
+| **Visual Comparison** | `compare <stage> --config <spec.json> [--skip-record] [--serial <serial>] [--assert-touch]` | Side-by-side UI video comparison pipeline (`record`, `render`, `compose`, `all`) |
+| **UI Crawler** | `crawl [--max-depth <n>] [--max-states <n>] [--t-way <2\|3>] [--matrix <path>] [--assert-touch] [--min-touch-target <dp>] [-P, --platform <name>] [-o <path>]` | Autonomous UI semantics crawler and combinatorial explorer |
 
 ### CLI Usage Examples
 
@@ -290,9 +311,11 @@ The repository includes high-performance compiled Kotlin/Native CLI binaries (`t
 
 ### CLI Global Options
 
+Pass global flags **before** `<command>`:
+
 * `-s, --device <serial>`: Target specific ADB device or emulator.
 * `-p, --package <pkg>`: Target application package (auto-detected from top resumed activity if omitted).
-* `-v, --version`: Print CLI version and exit.
+* `-v, --version`: Print CLI version (`flow_debugger 1.1.0`) and exit.
 
 ### GitHub Actions CI Accessibility Gate
 
@@ -327,19 +350,25 @@ Control the debugger programmatically from shell scripts, CI runners, or agent l
 | **Enable Touch Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_ON -p <package>` | Show green/red touch target badges |
 | **Disable Touch Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_OFF -p <package>` | Hide touch target badges |
 | **Toggle Touch Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOGGLE_TOUCH_BOUNDS -p <package>` | Toggle touch bounds overlay |
-| **Run Layout Audit** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.AUDIT_LAYOUT -p <package>` | Run audit & write report to storage / Logcat |
+| **Run Layout Audit** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.AUDIT_LAYOUT [--ei min_touch_target 44 \| --es target_platform ios] -p <package>` | Run audit (with optional dp/platform threshold) & write report to storage / Logcat |
 | **Query Status** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.STATUS -p <package>` | Emit current state JSON to Logcat (`FLOW_DEBUGGER_STATUS`) |
 | **Hot Reload Flows** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.HOT_RELOAD -p <package>` | Reload `/data/local/tmp/flows.json` |
+| **State Toggle / Scenario** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.STATE_TOGGLE --es scenario <id> --es state_key <k> --es state_value <true\|false> -p <package>` | Update scenario ID and runtime state toggles/extras (`SCENARIO`, `toggle_key`/`toggle_value`, `state_toggles` also supported) |
+| **Dispatch Single Step** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.DISPATCH_STEP --es step_type route --es target <dest> -p <package>` | Dispatch a single step action directly |
+| **Clear Toggles** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.CLEAR_TOGGLES -p <package>` | Clear active scenario and all state toggles |
 | **Atomic Action Dispatch** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.ACTION --es action play --es preset checkout_flow --ei delay 2 -p <package>` | Unified parameter dispatch |
 | **Pull Audit JSON** | `adb shell run-as <package> cat files/layout_audit.json` | Read audit JSON from internal storage |
 
+> Append `--es auth_token <token>` to broadcasts when `FlowDebugger.init(..., broadcastAuthToken = ...)` is configured.
+
 ### Atomic `ACTION` Parameters
 
-* `--es action <play|pause|stop|step_next|next|step_prev|prev|open|open_drawer|close|close_drawer|toggle|toggle_touch_bounds|toggle_layout_bounds|audit_layout>`
+* `--es action <play|pause|stop|step_next|next|step_prev|prev|open|open_drawer|close|close_drawer|toggle|toggle_touch_bounds|toggle_layout_bounds|touch_bounds_on|audit_layout|state_toggle|scenario|dispatch_step|clear_toggles|reset_toggles>`
 * `--es preset <flow_id>`: Loads specified flow by ID before executing action.
 * `--ei delay <seconds>`: Updates playback interval in seconds.
 * `--ez touch_bounds <true|false>`: Explicitly enables or disables touch target overlay.
 * `--ez layout_bounds <true|false>`: Explicitly enables or disables layout bounds overlay.
+* `--ei min_touch_target <dp>` / `--es target_platform <android|ios|desktop|web>`: Overrides minimum touch target threshold for overlay/audit commands.
 
 ---
 
@@ -421,10 +450,14 @@ When the Android emulator window is focused, use standard developer keyboard sho
 # Run Desktop Compose UI & common tests
 ./gradlew :flow-debugger:desktopTest
 
-# Run Kotlin/Native CLI unit tests
-./gradlew :cli:hostTest
+# Run CLI tests (JVM + Kotlin/Native host tests)
+./gradlew :cli:jvmTest :cli:hostTest
 
-# Build Native CLI binaries (outputs to ./tools/audit_layout and ./tools/flow_debugger)
+# Run full verification, coverage (>= 80% Kover), and mutation testing gates
+./gradlew check test :cli:assemble koverVerify --no-daemon
+./gradlew pitestVerify --no-daemon
+
+# Build Native CLI binaries (outputs to ./tools/flow_debugger and ./tools/audit_layout symlink)
 ./gradlew :cli:assemble
 
 # Run Atlas architectural integrity and single declaration audit
