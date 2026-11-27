@@ -44,8 +44,10 @@ object CaptureAnnotationRenderer {
         try {
             val allocatedTextDir = DrawGraph.allocateTempTextDir("flow_debugger_text_")
             textDir = allocatedTextDir
-            graph = buildGraph(spec, GraphBuildContext(imgW, imgH, allocatedTextDir))
-            val filterStr = graph.build()
+            val createdGraph = DrawGraph(allocatedTextDir, "cap")
+            graph = createdGraph
+            populateGraph(createdGraph, spec, GraphBuildContext(imgW, imgH, allocatedTextDir))
+            val filterStr = createdGraph.build()
             if (filterStr == "null") return true
 
             val argv = listOf(
@@ -83,12 +85,20 @@ object CaptureAnnotationRenderer {
         context: GraphBuildContext
     ): DrawGraph {
         val g = DrawGraph(context.textDir, context.prefix)
+        populateGraph(g, spec, context)
+        return g
+    }
+
+    private fun populateGraph(
+        g: DrawGraph,
+        spec: CaptureAnnotationSpec,
+        context: GraphBuildContext
+    ) {
         val size = ImageSize(context.width, context.height)
-        if (size.width <= 0 || size.height <= 0) return g
+        if (size.width <= 0 || size.height <= 0) return
         spec.banner?.let { drawBanner(g, it, size) }
         spec.highlights.forEach { drawHighlight(g, it, size) }
         drawCalloutStack(g, spec, size)
-        return g
     }
 
     private fun drawBanner(
@@ -167,10 +177,7 @@ object CaptureAnnotationRenderer {
         val box = BoxRect(x1, y1, x2, y2)
 
         val color = FfmpegColor.parseToFfmpegColor(hl.color, "#38BDF8")
-        val fillColor = FfmpegColor.parseToFfmpegColor(
-            hl.color.removePrefix("#").take(6).let { "#${it}26" },
-            "#38BDF826"
-        )
+        val fillColor = FfmpegColor.withAlpha(hl.color, 0x26 / 255.0, "#38BDF8")
         g.fill(box.x1, box.y1, box.width, box.height, fillColor)
         g.outline((box.x1 - 2).coerceAtLeast(0), (box.y1 - 2).coerceAtLeast(0), box.width + 4, box.height + 4, color, 4)
 
@@ -205,7 +212,7 @@ object CaptureAnnotationRenderer {
     ) {
         if (spec.callouts.isEmpty()) return
         val margin = 24
-        val cardWidth = (size.width - margin * 2).coerceIn(280, 680)
+        val cardWidth = minOf(680, (size.width - margin * 2).coerceAtLeast(1))
         val cardX = (size.width - cardWidth - margin).coerceAtLeast(margin)
         val cardHeight = 136
         val bottomReserved = if (spec.banner?.position == "bottom") 124 else 28

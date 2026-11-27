@@ -1,9 +1,33 @@
 package = com.jefferyforbes.flowdebugger.cli.compare.record.cinterop
 noStringConversion = fd_proc_spawn
 ---
+#include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
+
+static inline void fd_sleep_ms(long long ms) {
+    if (ms <= 0) return;
+    struct timespec req;
+    req.tv_sec = (time_t)(ms / 1000LL);
+    req.tv_nsec = (long)((ms % 1000LL) * 1000000LL);
+    struct timespec rem;
+    while (nanosleep(&req, &rem) < 0 && errno == EINTR) {
+        req = rem;
+    }
+}
+
+static inline int fd_create_temp_file(char *tmpl_buf) {
+    int fd = mkstemp(tmpl_buf);
+    if (fd >= 0) {
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+        close(fd);
+        return 0;
+    }
+    return -1;
+}
 
 static inline int fd_redirect_to(int fd, int target_fd) {
     if (fd == target_fd) {
@@ -28,8 +52,13 @@ static inline int fd_proc_spawn(
         return (int)pid;
     }
 
+    int in_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (in_fd < 0 || fd_redirect_to(in_fd, STDIN_FILENO) < 0) {
+        _exit(126);
+    }
+
     int out_fd = (stdout_path != NULL)
-        ? open(stdout_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)
+        ? open(stdout_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600)
         : open("/dev/null", O_WRONLY | O_CLOEXEC);
     if (out_fd < 0) {
         _exit(126);
@@ -53,6 +82,9 @@ static inline int fd_proc_spawn(
         }
     }
 
+    if (in_fd > STDERR_FILENO && in_fd != out_fd && in_fd != err_fd) {
+        close(in_fd);
+    }
     if (out_fd > STDERR_FILENO) {
         close(out_fd);
     }

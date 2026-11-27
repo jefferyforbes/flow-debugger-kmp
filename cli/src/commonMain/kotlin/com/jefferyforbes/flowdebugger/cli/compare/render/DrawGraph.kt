@@ -8,6 +8,7 @@ import com.jefferyforbes.flowdebugger.cli.HostOs
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
 import com.orion.nativeio.fs.PlatformFileSystem
+import kotlin.concurrent.Volatile
 import kotlin.concurrent.atomics.AtomicLong
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.concurrent.atomics.incrementAndFetch
@@ -65,10 +66,17 @@ class DrawGraph(private val textDir: String, private val prefix: String) {
     }
 
     companion object {
+        @Volatile
         private var hasWarned = false
         private val nextTextDirSeq = AtomicLong(0L)
 
+        @Volatile
         internal var fontResolverOverride: ((Boolean) -> String?)? = null
+
+        internal fun resetForTesting() {
+            hasWarned = false
+            fontResolverOverride = null
+        }
 
         internal fun escapeFilterOptionValue(raw: String): String {
             val level1 = raw

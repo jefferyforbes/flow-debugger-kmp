@@ -136,9 +136,11 @@ internal class AdbAuditClient(
         return displayOk && togglesOk
     }
 
-    /** Injects [text] safely over ADB (escaped ASCII chunks or Base64 `ADBKeyboard` for Unicode). */
+    /** Injects [text] safely over ADB (escaped ASCII chunks or Base64 `ADBKeyboard` for Unicode/special inputs). */
     fun sendInputText(text: String, clearFirst: Boolean = true): Boolean {
-        if (text.any { it > '\u007F' }) return sendUnicodeText(text, clearFirst)
+        if (text.any { it > '\u007F' } || text.startsWith("-") || text.contains('%')) {
+            return sendUnicodeText(text, clearFirst)
+        }
         if ((clearFirst || text.isEmpty()) && !clearActiveField()) return false
         return if (text.isEmpty()) true else sendAsciiText(text)
     }

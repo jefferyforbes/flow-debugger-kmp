@@ -1,5 +1,6 @@
 package com.jefferyforbes.flowdebugger.cli.crawl
 
+import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.compare.record.Adb
@@ -80,16 +81,21 @@ object CrawlCommand {
         println(result.graph.toMermaidDiagram())
     }
 
-    private fun saveCrawlOutput(result: CrawlResult, outputPath: String) {
-        val parent = outputPath.substringBeforeLast('/', "")
-        if (parent.isNotEmpty() && !CompareFiles.fileExists(parent)) {
+    private fun saveCrawlOutput(result: CrawlResult, outputPath: String): Boolean {
+        val parent = CliPlatformUtils.resolveParentDir(outputPath)
+        if (parent != "." && parent != "/" && !CompareFiles.fileExists(parent)) {
             runCatching { CompareFiles.mkdirs(parent) }
+                .onFailure { err ->
+                    printError("[-] Error: Failed to create output directory '$parent': ${err.message ?: err}")
+                }
         }
         val jsonPayload = prettyJson.encodeToString(result)
-        if (CompareFiles.write(outputPath, jsonPayload)) {
+        return if (CompareFiles.write(outputPath, jsonPayload)) {
             println("[+] Crawl state graph saved to: $outputPath")
+            true
         } else {
             printError("[-] Error: Failed to write crawl graph to: $outputPath")
+            false
         }
     }
 

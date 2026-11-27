@@ -14,7 +14,6 @@ internal class StepDriver(
     private val processExecutor: ProcessExecutor = CliRuntime.processExecutorOverride ?: CliRuntime.defaultProcessExecutor
 ) {
     private val action = "com.jefferyforbes.flowdebugger."
-    private val remoteFlows = "/data/local/tmp/flows.json"
     private var atPreparedStepZero: Boolean = false
 
     fun prepare() {
@@ -25,7 +24,6 @@ internal class StepDriver(
         launchActivity(pkg, 0)
         val packageSpecificFlows = "/data/local/tmp/flows_${pkg}.json"
         if (adb.run("push", flow.flowsJson, packageSpecificFlows) != 0) error("Failed to push ${flow.flowsJson}")
-        adb.run("push", flow.flowsJson, remoteFlows)
         adb.broadcast(action + "HOT_RELOAD", pkg, listOf("--es", "file", packageSpecificFlows))
         CliRuntime.sleepMs(500)
         adb.broadcast(action + "ACTION", pkg, listOf("--es", "preset", flow.id, "--es", "action", "load"))

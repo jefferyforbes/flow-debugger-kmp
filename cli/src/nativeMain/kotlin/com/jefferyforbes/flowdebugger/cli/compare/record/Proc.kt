@@ -1,6 +1,11 @@
+@file:OptIn(ExperimentalForeignApi::class)
+
 package com.jefferyforbes.flowdebugger.cli.compare.record
 
+import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
+import com.jefferyforbes.flowdebugger.cli.compare.record.cinterop.fd_create_temp_file
 import com.jefferyforbes.flowdebugger.cli.compare.record.cinterop.fd_proc_spawn
+import com.jefferyforbes.flowdebugger.cli.compare.record.cinterop.fd_sleep_ms
 import com.orion.nativeio.fs.PlatformFileSystem
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CPointerVar
@@ -12,6 +17,7 @@ import kotlinx.cinterop.cstr
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.set
+import kotlinx.cinterop.toKString
 import kotlinx.cinterop.value
 import platform.posix.EINTR
 import platform.posix.SIGKILL
@@ -21,16 +27,13 @@ import platform.posix.kill
 import platform.posix.posix_errno
 import platform.posix.remove
 import platform.posix.sysconf
-import platform.posix.usleep
 import platform.posix.waitpid
 
 /** Argv-only process runner (fork/execvp). Never invokes a shell. */
-@OptIn(ExperimentalForeignApi::class)
 internal object Proc {
-    private var counter = 0
 
     /** Replaceable in tests to skip real delays. */
-    var sleeper: (Long) -> Unit = { ms -> if (ms > 0) usleep((ms * 1000).toUInt()) }
+    var sleeper: (Long) -> Unit = { ms -> fd_sleep_ms(ms) }
 
     fun sleepMs(ms: Long) = sleeper(ms)
 
@@ -65,19 +68,49 @@ internal object Proc {
         }
     }
 
+    /** Sends SIGKILL to [pid]. Callers must follow with [await] or use [killAndAwait] to avoid zombies. */
     fun kill(pid: Int) {
         if (pid > 0) kill(pid, SIGKILL)
+    }
+
+    fun killAndAwait(pid: Int): Int {
+        if (pid <= 0) return -1
+        kill(pid, SIGKILL)
+        return await(pid)
     }
 
     fun run(argv: List<String>, stdoutFile: String? = null, mergeStderr: Boolean = false): Int =
         await(spawn(argv, stdoutFile, mergeStderr))
 
     fun capture(argv: List<String>, mergeStderr: Boolean = false): Pair<Int, String> {
-        val tmp = "/tmp/fdcmp_${getpid()}_${counter++}.txt"
-        val code = run(argv, tmp, mergeStderr)
-        val text = readBytes(tmp)?.decodeToString().orEmpty()
-        remove(tmp)
-        return code to text.trim()
+        val tmp = createSecureTempCapturePath()
+        return try {
+            val code = run(argv, tmp, mergeStderr)
+            val text = readBytes(tmp)?.decodeToString().orEmpty()
+            code to text.trim()
+        } finally {
+            remove(tmp)
+        }
+    }
+
+    private fun createSecureTempCapturePath(): String {
+        val tempRoot = CliPlatformUtils.resolveTempDir()
+        val roots = if (tempRoot == "/tmp") listOf("/tmp") else listOf(tempRoot, "/tmp")
+        for (root in roots) {
+            val prefix = if (root == "/") "/" else "$root/"
+            val template = "${prefix}fdcmp_${getpid()}_XXXXXX"
+            val created = tryCreateExclusiveTemp(template)
+            if (created != null) return created
+        }
+        throw IllegalStateException("Unable to create secure temporary capture file via mkstemp")
+    }
+
+    private fun tryCreateExclusiveTemp(template: String): String? = memScoped {
+        val bytes = template.encodeToByteArray()
+        val buf = allocArray<ByteVar>(bytes.size + 1)
+        for (i in bytes.indices) buf[i] = bytes[i]
+        buf[bytes.size] = 0
+        if (fd_create_temp_file(buf) == 0) buf.toKString() else null
     }
 
     fun readBytes(path: String): ByteArray? =
