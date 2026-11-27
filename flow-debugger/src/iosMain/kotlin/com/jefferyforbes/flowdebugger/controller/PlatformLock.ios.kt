@@ -1,9 +1,9 @@
 package com.jefferyforbes.flowdebugger.controller
 
-import platform.Foundation.NSLock
+import platform.Foundation.NSRecursiveLock
 
 internal actual class PlatformLock actual constructor() {
-    private val lock = NSLock()
+    private val lock = NSRecursiveLock()
 
     actual fun <T> withLock(block: () -> T): T {
         lock.lock()

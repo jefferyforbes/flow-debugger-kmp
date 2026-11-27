@@ -42,6 +42,7 @@ object FlowDebuggerController {
     internal val mutex = Mutex()
     private val manifestLock = PlatformLock()
     private val keepScreenOnDispatchLock = PlatformLock()
+    private val stateBroadcastDispatchLock = PlatformLock()
     private var manifestEpoch = ManifestEpoch()
 
     private data class ApplyManifestEffects(val detachedJob: Job?, val stateBroadcastStep: FlowStep?, val engagedChange: Boolean?)
@@ -178,15 +179,28 @@ object FlowDebuggerController {
     }
 
     internal fun shouldAutoReloadFile(canonicalPath: String, modifiedMs: Long, rejectedModifiedMs: Long): Boolean =
-        manifestLock.withLock {
-            if (modifiedMs <= 0L || modifiedMs == rejectedModifiedMs) return@withLock false
-            val previousForPath = lastHotReloadModifiedByPath.value[canonicalPath]
-            when {
-                previousForPath != null -> modifiedMs > previousForPath
-                hasExplicitHotReload -> modifiedMs > lastHotReloadModifiedMs && lastHotReloadModifiedMs > 0L
-                else -> modifiedMs != lastHotReloadModifiedMs
-            }
+        shouldAutoReloadFile(
+            canonicalPath = canonicalPath,
+            modifiedMs = modifiedMs,
+            rejectedModifiedByPath = emptyMap(),
+            fallbackRejectedMs = rejectedModifiedMs
+        )
+
+    internal fun shouldAutoReloadFile(
+        canonicalPath: String,
+        modifiedMs: Long,
+        rejectedModifiedByPath: Map<String, Long>,
+        fallbackRejectedMs: Long = -1L
+    ): Boolean = manifestLock.withLock {
+        val rejectedForPath = rejectedModifiedByPath[canonicalPath] ?: fallbackRejectedMs
+        if (modifiedMs <= 0L || modifiedMs == rejectedForPath) return@withLock false
+        val previousForPath = lastHotReloadModifiedByPath.value[canonicalPath]
+        when {
+            previousForPath != null -> modifiedMs > previousForPath
+            hasExplicitHotReload -> modifiedMs > lastHotReloadModifiedMs && lastHotReloadModifiedMs > 0L
+            else -> modifiedMs != lastHotReloadModifiedMs
         }
+    }
 
     private fun onEngagedChanged() {
         keepScreenOnDispatchLock.withLock {
@@ -224,16 +238,20 @@ object FlowDebuggerController {
 
     fun setDelaySeconds(seconds: Int) {
         val coerced = seconds.coerceAtLeast(1)
-        _delaySeconds.value = coerced
-        _isUserDelayOverride.value = true
-        if (_playbackState.value == PlaybackState.PLAYING && _remainingCountdown.value > coerced) {
-            _remainingCountdown.value = coerced
+        manifestLock.withLock {
+            _delaySeconds.value = coerced
+            _isUserDelayOverride.value = true
+            if (_playbackState.value == PlaybackState.PLAYING && _remainingCountdown.value > coerced) {
+                _remainingCountdown.value = coerced
+            }
         }
     }
 
     fun resetDelayToDefault() {
-        _isUserDelayOverride.value = false
-        _delaySeconds.value = 3
+        manifestLock.withLock {
+            _isUserDelayOverride.value = false
+            _delaySeconds.value = 3
+        }
     }
 
     fun clearError() {
@@ -341,11 +359,13 @@ object FlowDebuggerController {
         extras: Map<String, String> = emptyMap(),
         resetExisting: Boolean = false
     ) {
-        val stateStep = manifestLock.withLock {
-            mergeScenarioMetadataLocked(scenarioId, toggles, extras, resetExisting)
-            buildStateUpdateStepLocked()
+        stateBroadcastDispatchLock.withLock {
+            val stateStep = manifestLock.withLock {
+                mergeScenarioMetadataLocked(scenarioId, toggles, extras, resetExisting)
+                buildStateUpdateStepLocked()
+            }
+            dispatchStateUpdateBroadcast(stateStep)
         }
-        dispatchStateUpdateBroadcast(stateStep)
     }
 
     /**
@@ -353,11 +373,13 @@ object FlowDebuggerController {
      * then broadcasts the cleared state to the host without emitting step-player events.
      */
     fun clearScenarioState() {
-        val stateStep = manifestLock.withLock {
-            clearScenarioStateInternal()
-            buildStateUpdateStepLocked()
+        stateBroadcastDispatchLock.withLock {
+            val stateStep = manifestLock.withLock {
+                clearScenarioStateInternal()
+                buildStateUpdateStepLocked()
+            }
+            dispatchStateUpdateBroadcast(stateStep)
         }
-        dispatchStateUpdateBroadcast(stateStep)
     }
 
     /**
@@ -382,32 +404,42 @@ object FlowDebuggerController {
 
     fun setMinTouchTargetDp(dp: Int) {
         if (dp > 0) {
-            _minTouchTargetDp.value = dp
+            manifestLock.withLock { _minTouchTargetDp.value = dp }
         }
     }
 
     fun setTouchTargetOverlayEnabled(enabled: Boolean, minTouchTargetDp: Int? = null) {
-        if (minTouchTargetDp != null && minTouchTargetDp > 0) {
-            _minTouchTargetDp.value = minTouchTargetDp
+        manifestLock.withLock {
+            if (minTouchTargetDp != null && minTouchTargetDp > 0) {
+                _minTouchTargetDp.value = minTouchTargetDp
+            }
+            _isTouchTargetOverlayEnabled.value = enabled
         }
-        _isTouchTargetOverlayEnabled.value = enabled
     }
 
     fun toggleTouchTargetOverlay() {
-        setTouchTargetOverlayEnabled(!_isTouchTargetOverlayEnabled.value)
+        manifestLock.withLock {
+            _isTouchTargetOverlayEnabled.value = !_isTouchTargetOverlayEnabled.value
+        }
     }
 
     fun setLayoutBoundsEnabled(enabled: Boolean) {
-        _isLayoutBoundsEnabled.value = enabled
+        manifestLock.withLock {
+            _isLayoutBoundsEnabled.value = enabled
+        }
     }
 
     fun toggleLayoutBounds() {
-        setLayoutBoundsEnabled(!_isLayoutBoundsEnabled.value)
+        manifestLock.withLock {
+            _isLayoutBoundsEnabled.value = !_isLayoutBoundsEnabled.value
+        }
     }
 
-    fun auditLayout(minTouchTargetDp: Int = _minTouchTargetDp.value): String {
+    fun auditLayout(minTouchTargetDp: Int = manifestLock.withLock { _minTouchTargetDp.value }): String {
         if (minTouchTargetDp > 0) {
-            _minTouchTargetDp.value = minTouchTargetDp
+            manifestLock.withLock {
+                _minTouchTargetDp.value = minTouchTargetDp
+            }
         }
         val resultJson = PlatformDispatcher.auditLayout(minTouchTargetDp)
         try {
