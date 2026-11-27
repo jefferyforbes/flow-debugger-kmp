@@ -13,10 +13,13 @@ import com.orion.nativeio.fs.PlatformFileSystem
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.PrintStream
+import java.nio.file.Files
+import java.nio.file.Path
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -245,7 +248,7 @@ class CliOutputJvmTest {
                 assertEquals(1, CrawlCommand.runWithRunner(listOf("--t-way", "9"), null, "com.example.app", fakeAdb))
                 assertEquals(1, CrawlCommand.runWithRunner(emptyList(), null, null, fakeAdb))
                 assertEquals(1, CrawlCommand.runWithRunner(emptyList(), null, "bad;pkg", fakeAdb))
-                assertEquals(0, CrawlCommand.runWithRunner(listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "--matrix", matrixFile, "-o", occupiedDir), null, "com.example.app", fakeAdb))
+                assertEquals(1, CrawlCommand.runWithRunner(listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "--matrix", matrixFile, "-o", occupiedDir), null, "com.example.app", fakeAdb))
                 assertEquals(1, CrawlCommand.runWithRunner(listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "--assert-touch"), null, "com.example.app", failAdb))
             }
             assertTrue(crawlOut.contains("AUTONOMOUS UI SEMANTICS CRAWLER: com.example.app"))
@@ -346,6 +349,21 @@ class CliOutputJvmTest {
             CliRuntime.sleepMs(0L)
             CliRuntime.sleepMs(1L)
             assertTrue(CliRuntime.hostOs != HostOs.WINDOWS || System.getProperty("os.name").lowercase().contains("win"))
+
+            val realTarget = "$tmpDir/real_jvm.txt"
+            val symlinkOut = "$tmpDir/link_jvm.txt"
+            CompareFiles.write(realTarget, "untouched")
+            Files.createSymbolicLink(Path.of(symlinkOut), Path.of(realTarget))
+            assertFailsWith<IllegalArgumentException> {
+                CliRuntime.runProcess(listOf("sh", "-c", "echo hijack"), stdoutFile = symlinkOut)
+            }
+            assertEquals("untouched", File(realTarget).readText())
+
+            val sleepHandle = CliRuntime.spawnProcess(listOf("sleep", "30"))
+            assertTrue(sleepHandle >= 1)
+            val killedCode = CliRuntime.defaultProcessExecutor.killAndAwait(sleepHandle)
+            assertTrue(killedCode != 0)
+            assertEquals(-1, CliRuntime.defaultProcessExecutor.killAndAwait(-1))
         } finally {
             PlatformFileSystem.deleteRecursively(tmpDir)
         }

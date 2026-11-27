@@ -29,6 +29,10 @@ static inline int fd_create_temp_file(char *tmpl_buf) {
     return -1;
 }
 
+static inline int fd_create_temp_dir(char *tmpl_buf) {
+    return (mkdtemp(tmpl_buf) != NULL) ? 0 : -1;
+}
+
 static inline int fd_redirect_to(int fd, int target_fd) {
     if (fd == target_fd) {
         if (fcntl(fd, F_SETFD, 0) < 0) {

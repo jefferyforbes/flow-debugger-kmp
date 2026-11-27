@@ -48,7 +48,9 @@ object CrawlCommand {
         printCrawlSummary(result)
 
         if (!config.outputPath.isNullOrBlank()) {
-            saveCrawlOutput(result, config.outputPath)
+            if (!saveCrawlOutput(result, config.outputPath)) {
+                return 1
+            }
         }
 
         if (config.assertTouch && result.totalViolationsCount > 0) {
@@ -84,10 +86,12 @@ object CrawlCommand {
     private fun saveCrawlOutput(result: CrawlResult, outputPath: String): Boolean {
         val parent = CliPlatformUtils.resolveParentDir(outputPath)
         if (parent != "." && parent != "/" && !CompareFiles.fileExists(parent)) {
-            runCatching { CompareFiles.mkdirs(parent) }
-                .onFailure { err ->
-                    printError("[-] Error: Failed to create output directory '$parent': ${err.message ?: err}")
-                }
+            val mkdirResult = runCatching { CompareFiles.mkdirs(parent) }
+            if (mkdirResult.isFailure) {
+                val err = mkdirResult.exceptionOrNull()
+                printError("[-] Error: Failed to create output directory '$parent': ${err?.message ?: err}")
+                return false
+            }
         }
         val jsonPayload = prettyJson.encodeToString(result)
         return if (CompareFiles.write(outputPath, jsonPayload)) {

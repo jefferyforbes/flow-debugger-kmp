@@ -17,6 +17,7 @@ internal class Adb(
     fun capture(vararg args: String): Pair<Int, String> = processExecutor.capture(base() + args)
     fun spawn(vararg args: String): Int = processExecutor.spawn(base() + args)
     fun await(handle: Int): Int = processExecutor.await(handle)
+    fun killAndAwait(handle: Int): Int = processExecutor.killAndAwait(handle)
     fun runTo(file: String, vararg args: String): Int = processExecutor.run(base() + args, file)
 
     fun broadcast(action: String, pkg: String? = null, extraArgs: List<String> = emptyList()): Int =

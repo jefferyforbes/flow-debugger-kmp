@@ -125,9 +125,13 @@ internal object CliPlatformUtils {
      * On Windows, returns [status] directly.
      */
     fun decodePosixWaitStatus(status: Int, osFamily: HostOs = CliRuntime.hostOs): Int {
-        return if (status >= 0) {
-            if (osFamily == HostOs.WINDOWS) status else (status shr 8) and 0xFF
-        } else -1
+        if (status < 0) return -1
+        if (osFamily == HostOs.WINDOWS) return status
+        return if ((status and 0x7F) == 0) {
+            (status shr 8) and 0xFF
+        } else {
+            128 + (status and 0x7F)
+        }
     }
 
     fun computeExitCode(status: Int, osFamily: HostOs = CliRuntime.hostOs): Int =

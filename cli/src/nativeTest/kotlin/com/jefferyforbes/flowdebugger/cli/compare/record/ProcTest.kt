@@ -19,6 +19,7 @@ import platform.posix.getpid
 import platform.posix.open
 import platform.posix.siginterrupt
 import platform.posix.signal
+import platform.posix.symlink
 import kotlin.concurrent.AtomicInt
 import kotlin.native.concurrent.ObsoleteWorkersApi
 import kotlin.native.concurrent.TransferMode
@@ -216,5 +217,25 @@ class ProcTest {
         val (code, out) = Proc.capture(listOf("cat"))
         assertEquals(0, code)
         assertEquals("", out)
+    }
+
+    @Test
+    fun `spawn refuses symlink stdout redirection with O_NOFOLLOW and killAndAwait cleans up`() {
+        val tempDir = PlatformFileSystem.createTempDir("proc_test_symlink_")
+        try {
+            val realTarget = "$tempDir/real.txt"
+            val linkPath = "$tempDir/link.txt"
+            PlatformFileSystem.writeText(realTarget, "untouched")
+            assertEquals(0, symlink(realTarget, linkPath))
+            assertEquals(126, Proc.run(listOf("sh", "-c", "printf 'overwrite'"), stdoutFile = linkPath))
+            assertEquals("untouched", PlatformFileSystem.readText(realTarget))
+
+            assertEquals(-1, Proc.killAndAwait(0))
+            val pid = Proc.spawn(listOf("sleep", "30"))
+            assertTrue(pid > 0)
+            assertEquals(128 + SIGKILL, Proc.killAndAwait(pid))
+        } finally {
+            PlatformFileSystem.deleteRecursively(tempDir)
+        }
     }
 }

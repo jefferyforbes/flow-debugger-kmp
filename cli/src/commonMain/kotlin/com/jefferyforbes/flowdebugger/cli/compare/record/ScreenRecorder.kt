@@ -31,14 +31,21 @@ internal object ScreenRecorder {
                 println("[-] Warning: Failed to spawn screenrecord chunk $n on device")
                 break
             }
+            var completedNormally = false
             try {
                 if (!started) {
                     CliRuntime.sleepMs(2000)
                     onStart()
                     started = true
                 }
+                completedNormally = true
             } finally {
-                adb.await(pid)
+                if (completedNormally) {
+                    adb.await(pid)
+                } else {
+                    adb.killAndAwait(pid)
+                    adb.run("shell", "pkill", "-INT", "screenrecord")
+                }
             }
             val local = "$outDir/${mode}_raw_$n.mp4"
             val pullOk = adb.run("pull", remote, local) == 0 && CompareFiles.fileExists(local)

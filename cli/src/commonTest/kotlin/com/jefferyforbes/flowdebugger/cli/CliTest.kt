@@ -49,6 +49,9 @@ class CliTest {
         assertEquals(1, CliPlatformUtils.computeExitCode(256, HostOs.MACOSX))
         assertEquals(2, CliPlatformUtils.computeExitCode(512, HostOs.LINUX))
         assertEquals(255, CliPlatformUtils.computeExitCode(65280, HostOs.LINUX))
+        assertEquals(137, CliPlatformUtils.computeExitCode(9, HostOs.MACOSX))
+        assertEquals(139, CliPlatformUtils.computeExitCode(11, HostOs.LINUX))
+        assertEquals(143, CliPlatformUtils.computeExitCode(15, HostOs.MACOSX))
         assertEquals(-1, CliPlatformUtils.computeExitCode(-1, HostOs.MACOSX))
     }
 

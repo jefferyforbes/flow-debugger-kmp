@@ -3,8 +3,13 @@
 package com.jefferyforbes.flowdebugger.cli
 
 import com.jefferyforbes.flowdebugger.cli.compare.record.Proc
+import com.jefferyforbes.flowdebugger.cli.compare.record.cinterop.fd_create_temp_dir
 import com.orion.nativeio.fs.PlatformFileSystem
+import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.allocArray
+import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.set
 import kotlinx.cinterop.toKString
 import platform.posix.X_OK
 import platform.posix.access
@@ -34,6 +39,8 @@ private object NativeProcessExecutor : ProcessExecutor {
         Proc.spawn(argv, stdoutFile, mergeStderr)
 
     override fun await(handle: Int): Int = Proc.await(handle)
+
+    override fun killAndAwait(handle: Int): Int = Proc.killAndAwait(handle)
 }
 
 internal actual object CliRuntime {
@@ -88,6 +95,17 @@ internal actual object CliRuntime {
     actual fun removeFile(path: String): Boolean = remove(path) == 0
 
     actual fun removeDir(path: String): Boolean = rmdir(path) == 0
+
+    actual fun createTempDir(baseDir: String, prefix: String): String = memScoped {
+        val cleanBase = if (baseDir == "/") "/" else "${baseDir.trimEnd('/')}/"
+        val template = "$cleanBase${prefix}XXXXXX"
+        val bytes = template.encodeToByteArray()
+        val buf = allocArray<ByteVar>(bytes.size + 1)
+        for (i in bytes.indices) buf[i] = bytes[i]
+        buf[bytes.size] = 0
+        check(fd_create_temp_dir(buf) == 0) { "Failed to create temporary directory under $baseDir" }
+        buf.toKString()
+    }
 
     actual fun processId(): Int = getpid()
 

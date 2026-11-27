@@ -495,7 +495,7 @@ class FlowDebuggerCliCommandTest {
         assertEquals(0, runGlobal("-p", "com.example.app", "dispatch-step", "--type", "CLICK", "--target", "btn_go", "--name", "Go"))
         assertTrue(fakeAdb.calls.last().contains("step_type"))
         assertEquals(listOf("--es", "k", "v"), FlowDebuggerCli.buildDispatchStepBroadcastArgs(listOf("--es", "k", "v")))
-        assertEquals(listOf("raw_token"), FlowDebuggerCli.buildDispatchStepBroadcastArgs(listOf("raw_token", "--type")))
+        assertNull(FlowDebuggerCli.buildDispatchStepBroadcastArgs(listOf("raw_token", "--type")))
         assertEquals(listOf("--step"), FlowDebuggerCli.buildDispatchStepBroadcastArgs(listOf("--step")))
         assertNull(FlowDebuggerCli.buildDispatchStepBroadcastArgs(listOf("--type")))
         assertNull(FlowDebuggerCli.buildDispatchStepBroadcastArgs(listOf("--target")))
@@ -679,13 +679,10 @@ class FlowDebuggerCliCommandTest {
             val iosAudit = recorded.last { it.contains("com.jefferyforbes.flowdebugger.AUDIT_LAYOUT") }
             assertEquals("44", iosAudit[iosAudit.indexOf("min_touch_target") + 1])
 
-            // -P unknown -> defaults to 48 (omits min_touch_target)
-            recorded.clear()
-            assertEquals(0, runGlobal("compare", "record", "-c", specPath, "-P", "unknown", "--min-touch-target", "0"))
-            val unkAudit = recorded.last { it.contains("com.jefferyforbes.flowdebugger.AUDIT_LAYOUT") }
-            assertFalse(unkAudit.contains("min_touch_target"))
-
-            // Missing --config value returns 1
+            // Strict validation rejects unknown -P platform, non-positive --min-touch-target, unknown flags, and missing -c
+            assertEquals(1, runGlobal("compare", "record", "-c", specPath, "-P", "unknown"))
+            assertEquals(1, runGlobal("compare", "record", "-c", specPath, "--min-touch-target", "0"))
+            assertEquals(1, runGlobal("compare", "record", "-c", specPath, "--unknown-flag"))
             assertEquals(1, runGlobal("compare", "record", "-c"))
         } finally {
             PlatformFileSystem.deleteRecursively(tmpDir)
@@ -696,6 +693,16 @@ class FlowDebuggerCliCommandTest {
     fun `wave3 hardens broadcast arg builders and crawl fails fast before probing adb`() {
         assertNull(FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("-k", "-v")))
         assertNull(FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("-k", "k1", "-v")))
+        assertNull(FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("--es", "k1")))
+        assertNull(FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("--ei", "k1", "not_int")))
+        assertNull(FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("--ez", "k1", "maybe")))
+        assertNull(FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("--es", "k1", "v1", "-n", "evil/Comp")))
+        assertEquals(
+            listOf("--es", "k1", "v1", "--ez", "reset_existing", "true"),
+            FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("--es", "k1", "v1", "--reset"))
+        )
+        assertNull(FlowDebuggerCli.buildDispatchStepBroadcastArgs(listOf("--type")))
+        assertNull(FlowDebuggerCli.buildDispatchStepBroadcastArgs(listOf("--target", "--name")))
 
         val mixedDispatch = FlowDebuggerCli.buildDispatchStepBroadcastArgs(
             listOf("--type", "ROUTE", "--target", "/cart", "--es", "tier", "vip")
@@ -710,6 +717,7 @@ class FlowDebuggerCliCommandTest {
             }
         )
         assertEquals(1, runGlobal("crawl", "--unknown-flag"))
+        assertEquals(0, runGlobal("compare", "--help"))
         assertTrue(adbCalls.isEmpty())
     }
 }

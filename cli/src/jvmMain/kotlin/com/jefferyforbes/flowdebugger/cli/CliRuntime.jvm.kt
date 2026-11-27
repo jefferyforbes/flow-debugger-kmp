@@ -25,7 +25,13 @@ private object DefaultJvmProcessExecutor : ProcessExecutor {
         return ProcessBuilder(argv).apply {
             when {
                 captureStdout -> redirectOutput(ProcessBuilder.Redirect.PIPE)
-                stdoutFile != null -> redirectOutput(ProcessBuilder.Redirect.to(File(stdoutFile)))
+                stdoutFile != null -> {
+                    val outPath = Path.of(stdoutFile)
+                    require(!Files.isSymbolicLink(outPath)) {
+                        "Refusing symlink stdout redirection: $stdoutFile"
+                    }
+                    redirectOutput(ProcessBuilder.Redirect.to(outPath.toFile()))
+                }
                 else -> redirectOutput(ProcessBuilder.Redirect.DISCARD)
             }
             if (mergeStderr) {
@@ -62,7 +68,7 @@ private object DefaultJvmProcessExecutor : ProcessExecutor {
         return try {
             process = pb.start()
             runCatching { process.outputStream.close() }
-            val out = process.inputStream.readBytes().decodeToString().trim()
+            val out = process.inputStream.use { it.readBytes() }.decodeToString().trim()
             val code = process.waitFor()
             code to out
         } catch (_: InterruptedException) {
@@ -74,6 +80,9 @@ private object DefaultJvmProcessExecutor : ProcessExecutor {
             process?.destroyForcibly()
             runCatching { process?.waitFor() }
             127 to ""
+        } finally {
+            runCatching { process?.inputStream?.close() }
+            runCatching { process?.errorStream?.close() }
         }
     }
 
@@ -98,6 +107,18 @@ private object DefaultJvmProcessExecutor : ProcessExecutor {
         } catch (_: InterruptedException) {
             process.destroyForcibly()
             runCatching { process.waitFor() }
+            Thread.currentThread().interrupt()
+            -1
+        }
+    }
+
+    override fun killAndAwait(handle: Int): Int {
+        if (handle < 0) return -1
+        val process = activeProcesses.remove(handle) ?: return -1
+        process.destroyForcibly()
+        return try {
+            process.waitFor()
+        } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             -1
         }
@@ -167,6 +188,10 @@ internal actual object CliRuntime {
         } catch (_: IOException) {
             false
         }
+    }
+
+    actual fun createTempDir(baseDir: String, prefix: String): String {
+        return Files.createTempDirectory(Path.of(baseDir), prefix).toString()
     }
 
     actual fun processId(): Int = ProcessHandle.current().pid().toInt()

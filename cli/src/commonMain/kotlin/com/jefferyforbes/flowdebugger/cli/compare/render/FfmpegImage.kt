@@ -11,9 +11,10 @@ object FfmpegImage {
     /** [background] is an ffmpeg color, e.g. "0x0F172A@1.0" or "black@0.0" for transparent. */
     fun render(graph: DrawGraph, background: String, outPath: String): Boolean {
         val ffmpeg = ToolLocator.ffmpeg() ?: return false
+        val safeBackground = FfmpegColor.sanitizeFfmpegColorExpr(background, "0x000000@1.0")
         val argv = listOf(
             ffmpeg, "-y", "-v", "error",
-            "-f", "lavfi", "-i", "color=c=$background:s=${WIDTH}x$HEIGHT:d=1,format=rgba",
+            "-f", "lavfi", "-i", "color=c=$safeBackground:s=${WIDTH}x$HEIGHT:d=1,format=rgba",
             "-vf", graph.build(),
             "-frames:v", "1", outPath,
         )

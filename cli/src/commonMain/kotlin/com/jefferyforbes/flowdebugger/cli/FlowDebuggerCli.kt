@@ -879,7 +879,7 @@ internal object FlowDebuggerCli {
             "preset" -> dispatchPresetCommand(device, targetPackage, commandArgs)
             "push" -> cmdPush(device, targetPackage, commandArgs.firstOrNull { !it.startsWith("-") })
             "status" -> cmdStatus(device, targetPackage, commandArgs.contains("--json"))
-            "compare" -> CompareCommand.run(commandArgs, resolveTargetDevice(device))
+            "compare" -> CompareCommand.run(commandArgs, device, ::resolveTargetDevice)
             "crawl" -> {
                 val (_, parseError) = CrawlCommand.parseCrawlArgs(commandArgs)
                 if (parseError != null) {

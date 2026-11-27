@@ -56,4 +56,24 @@ object FfmpegColor {
         val clamped = ((alpha.coerceIn(0.0, 1.0)) * 100).toInt() / 100.0
         return "0x$rgb@$clamped"
     }
+
+    private val FFMPEG_HEX_EXPR_REGEX = Regex("^0x[0-9A-Fa-f]{6}(?:@[0-9]+(?:\\.[0-9]+)?)?$")
+    private val FFMPEG_ALPHA_REGEX = Regex("^[0-9]+(?:\\.[0-9]+)?$")
+
+    fun sanitizeFfmpegColorExpr(value: String?, default: String = "0xFFFFFF@1.0"): String {
+        val trimmed = value?.trim().orEmpty()
+        if (FFMPEG_HEX_EXPR_REGEX.matches(trimmed)) {
+            return trimmed
+        }
+        val atIdx = trimmed.indexOf('@')
+        if (atIdx > 0) {
+            val base = trimmed.substring(0, atIdx).lowercase()
+            val alpha = trimmed.substring(atIdx + 1)
+            if (base in NAMED_HEX_COLORS && FFMPEG_ALPHA_REGEX.matches(alpha)) {
+                return "$base@$alpha"
+            }
+        }
+        val fallback = if (FFMPEG_HEX_EXPR_REGEX.matches(default)) default else "0xFFFFFF@1.0"
+        return if (resolveHexOrNull(trimmed) != null) parseToFfmpegColor(trimmed) else fallback
+    }
 }

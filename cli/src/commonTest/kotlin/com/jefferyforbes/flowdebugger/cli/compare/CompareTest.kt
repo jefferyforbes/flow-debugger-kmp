@@ -752,14 +752,14 @@ class CompareTest {
             // Assert
             val expectedFont = "fontfile='/tmp/My Fonts/Bold\\'\\''s\\:1,2[3]=4;5\\\\a.ttf':"
             assertTrue(built.contains("drawtext=$expectedFont"))
-            assertTrue(built.contains(":x=10:y=20:fontsize=16:fontcolor=0xFFFFFF@1.0"))
-            assertTrue(built.contains(":x=10:y=50:fontsize=14:fontcolor=0xCBD5E1@1.0"))
+            assertTrue(built.contains(":x=10:y=20:fontsize=16:fontcolor=0xFFFFFF@1.0:expansion=none"))
+            assertTrue(built.contains(":x=10:y=50:fontsize=14:fontcolor=0xCBD5E1@1.0:expansion=none"))
             assertFalse(built.contains("drawtext=fontfile=$expectedFont:textfile="))
             if (!parentDir.contains('\'') && !parentDir.contains(':') && !parentDir.contains('\\')) {
                 val expectedTxt0 = "textfile='$parentDir/quote\\'\\''s dir/esc_0.txt'"
                 val expectedTxt1 = "textfile='$parentDir/quote\\'\\''s dir/esc_1.txt'"
-                assertTrue(built.contains("drawtext=$expectedFont$expectedTxt0:x=10:y=20:fontsize=16:fontcolor=0xFFFFFF@1.0"))
-                assertTrue(built.contains("drawtext=$expectedTxt1:x=10:y=50:fontsize=14:fontcolor=0xCBD5E1@1.0"))
+                assertTrue(built.contains("drawtext=$expectedFont$expectedTxt0:x=10:y=20:fontsize=16:fontcolor=0xFFFFFF@1.0:expansion=none"))
+                assertTrue(built.contains("drawtext=$expectedTxt1:x=10:y=50:fontsize=14:fontcolor=0xCBD5E1@1.0:expansion=none"))
             }
             assertTrue(CompareFiles.fileExists("$quoteDir/esc_0.txt"))
 
@@ -1882,6 +1882,9 @@ class CompareTest {
         assertEquals("0xFFFFFF@1.0", FfmpegColor.parseToFfmpegColor(null, "bad"))
         assertEquals("0x112233@1.0", FfmpegColor.parseToFfmpegColor("invalid", "#112233"))
         assertEquals("0xAABBCC@0.5", FfmpegColor.parseToFfmpegColor("#AABBCC80"))
+        assertEquals("0x94A3B8@1.0", FfmpegColor.sanitizeFfmpegColorExpr("0x94A3B8@1.0"))
+        assertEquals("0xFFFFFF@1.0", FfmpegColor.sanitizeFfmpegColorExpr("red,drawbox=x=0"))
+        assertEquals("0x00FF00@1.0", FfmpegColor.sanitizeFfmpegColorExpr("#00FF00"))
 
         // DrawGraph empty/no-drawtext/cleanup idempotence
         val tmpDir = PlatformFileSystem.createTempDir("fd_drawgraph_extra_")
@@ -1986,6 +1989,36 @@ class CompareTest {
             JourneyEncoder.concatVideos(listOf("$tmpDir/a.mp4", "$tmpDir/b.mp4"), "$tmpDir/out.mp4")
             val filterArg = encCalls.single()[encCalls.single().indexOf("-filter_complex") + 1]
             assertTrue(filterArg.contains("scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920"))
+
+            // ScreenRecorder kills spawned process and signals device screenrecord if onStart throws
+            val recEvents = mutableListOf<String>()
+            val recExec = object : ProcessExecutor {
+                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
+                    recEvents += "run:${argv.joinToString(" ")}"
+                    return 0
+                }
+                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> = 0 to ""
+                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
+                    recEvents += "spawn:${argv.joinToString(" ")}"
+                    return 42
+                }
+                override fun await(handle: Int): Int {
+                    recEvents += "await:$handle"
+                    return 0
+                }
+                override fun killAndAwait(handle: Int): Int {
+                    recEvents += "killAndAwait:$handle"
+                    return 137
+                }
+            }
+            assertFailsWith<IllegalStateException> {
+                ScreenRecorder.record(Adb(null, recExec), spec, "baseline") {
+                    error("onStart boom")
+                }
+            }
+            assertTrue(recEvents.contains("killAndAwait:42"))
+            assertTrue(recEvents.any { it.contains("pkill -INT screenrecord") })
+            assertFalse(recEvents.contains("await:42"))
         } finally {
             PlatformFileSystem.deleteRecursively(tmpDir)
         }

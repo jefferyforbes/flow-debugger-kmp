@@ -11,7 +11,7 @@ internal object BroadcastArgBuilders {
     fun buildStateToggleArgs(commandArgs: List<String>): List<String>? {
         if (commandArgs.isEmpty()) return null
         if (commandArgs.any { it in RAW_ADB_EXTRA_FLAGS }) {
-            return commandArgs
+            return parseValidatedRawExtraTriples(commandArgs)
         }
         var key: String? = null
         var value: String? = null
@@ -105,33 +105,62 @@ internal object BroadcastArgBuilders {
         return parseDispatchStepFlags(commandArgs)
     }
 
+    private fun parseValidatedRawExtraTriples(commandArgs: List<String>): List<String>? {
+        val out = mutableListOf<String>()
+        var i = 0
+        while (i < commandArgs.size) {
+            val flag = commandArgs[i]
+            when (flag) {
+                "--reset" -> {
+                    out.addAll(listOf("--ez", "reset_existing", "true"))
+                    i++
+                }
+                in RAW_ADB_EXTRA_FLAGS -> {
+                    if (i + 2 >= commandArgs.size) return null
+                    val key = commandArgs[i + 1]
+                    val value = commandArgs[i + 2]
+                    if (key.isBlank() || key.startsWith("-")) return null
+                    if (flag == "--ez" && value.toBooleanStrictOrNull() == null) return null
+                    if (flag == "--ei" && value.toIntOrNull() == null) return null
+                    out.addAll(listOf(flag, key, value))
+                    i += 3
+                }
+                else -> return null
+            }
+        }
+        return out.takeIf { it.isNotEmpty() }
+    }
+
     private fun parseDispatchStepFlags(commandArgs: List<String>): List<String>? {
         val out = mutableListOf<String>()
         var i = 0
         while (i < commandArgs.size) {
             val arg = commandArgs[i]
             when {
-                arg in RAW_ADB_EXTRA_FLAGS && i + 2 < commandArgs.size -> {
-                    out.addAll(listOf(arg, commandArgs[i + 1], commandArgs[i + 2]))
+                arg in RAW_ADB_EXTRA_FLAGS -> {
+                    if (i + 2 >= commandArgs.size) return null
+                    val key = commandArgs[i + 1]
+                    val value = commandArgs[i + 2]
+                    if (key.isBlank() || key.startsWith("-")) return null
+                    if (arg == "--ez" && value.toBooleanStrictOrNull() == null) return null
+                    if (arg == "--ei" && value.toIntOrNull() == null) return null
+                    out.addAll(listOf(arg, key, value))
                     i += 3
                 }
                 arg == "--type" || arg == "--step_type" -> {
-                    if (i + 1 < commandArgs.size) {
-                        out.addAll(listOf("--es", "step_type", commandArgs[i + 1]))
-                        i += 2
-                    } else i++
+                    val value = CliPlatformUtils.readNextFlagValue(commandArgs, i) ?: return null
+                    out.addAll(listOf("--es", "step_type", value))
+                    i += 2
                 }
                 arg == "--target" -> {
-                    if (i + 1 < commandArgs.size) {
-                        out.addAll(listOf("--es", "target", commandArgs[i + 1]))
-                        i += 2
-                    } else i++
+                    val value = CliPlatformUtils.readNextFlagValue(commandArgs, i) ?: return null
+                    out.addAll(listOf("--es", "target", value))
+                    i += 2
                 }
                 arg == "--name" -> {
-                    if (i + 1 < commandArgs.size) {
-                        out.addAll(listOf("--es", "name", commandArgs[i + 1]))
-                        i += 2
-                    } else i++
+                    val value = CliPlatformUtils.readNextFlagValue(commandArgs, i) ?: return null
+                    out.addAll(listOf("--es", "name", value))
+                    i += 2
                 }
                 else -> {
                     out.add(arg)

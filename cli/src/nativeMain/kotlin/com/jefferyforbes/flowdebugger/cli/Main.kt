@@ -19,8 +19,7 @@ fun main(args: Array<String>) {
         exitProcess(0)
     }
 
-    val hasHelpFlag = rawArgs.contains("-h") || rawArgs.contains("--help")
-    if (rawArgs.isEmpty() || (hasHelpFlag && !rawArgs.contains("compare"))) {
+    if (rawArgs.isEmpty() || isGlobalHelpRequested(rawArgs)) {
         FlowDebuggerCli.printUsage()
         exitProcess(0)
     }
@@ -40,4 +39,19 @@ fun main(args: Array<String>) {
 
     val exitCode = FlowDebuggerCli.dispatchCommand(command, parsed.device, parsed.targetPackage, parsed.commandArgs)
     exitProcess(exitCode)
+}
+
+private fun isGlobalHelpRequested(rawArgs: List<String>): Boolean {
+    var i = 0
+    while (i < rawArgs.size) {
+        val arg = rawArgs[i]
+        when {
+            arg == "-h" || arg == "--help" -> return true
+            arg == "-s" || arg == "--device" || arg == "-p" || arg == "--package" -> i += 2
+            arg.startsWith("--device=") || arg.startsWith("--package=") -> i++
+            !arg.startsWith("-") -> return false
+            else -> i++
+        }
+    }
+    return false
 }

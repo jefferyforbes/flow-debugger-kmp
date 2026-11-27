@@ -22,6 +22,7 @@ internal interface ProcessExecutor {
     fun capture(argv: List<String>, mergeStderr: Boolean = false): Pair<Int, String>
     fun spawn(argv: List<String>, stdoutFile: String? = null, mergeStderr: Boolean = false): Int
     fun await(handle: Int): Int
+    fun killAndAwait(handle: Int): Int = await(handle)
 }
 
 internal expect object CliRuntime {
@@ -38,6 +39,7 @@ internal expect object CliRuntime {
     fun renameFile(sourcePath: String, targetPath: String): Boolean
     fun removeFile(path: String): Boolean
     fun removeDir(path: String): Boolean
+    fun createTempDir(baseDir: String, prefix: String): String
     fun processId(): Int
     fun sleepMs(ms: Long)
 

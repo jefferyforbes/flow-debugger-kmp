@@ -216,11 +216,11 @@ class CrawlCommandTest {
             )
             assertTrue(CliRuntime.fileExists(nestedOut))
 
-            // Output path pointing to an existing directory triggers write failure warning cleanly
+            // Output path pointing to an existing directory triggers write failure and returns 1
             val dirOut = "$tmpDir/occupied_dir"
             PlatformFileSystem.mkdirs(dirOut)
             assertEquals(
-                0,
+                1,
                 CrawlCommand.runWithRunner(
                     listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "-o", dirOut),
                     device = null,

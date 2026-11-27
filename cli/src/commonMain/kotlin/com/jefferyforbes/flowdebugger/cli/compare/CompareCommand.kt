@@ -1,5 +1,6 @@
 package com.jefferyforbes.flowdebugger.cli.compare
 
+import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.compare.compose.ComposeStage
 import com.jefferyforbes.flowdebugger.cli.compare.record.JourneyRecorder
 import com.jefferyforbes.flowdebugger.cli.compare.render.RenderStage
@@ -17,13 +18,14 @@ internal object CompareCommand {
         val minTouchTarget: Int = 48
     )
 
-    private fun parsePlatformMinTouchTarget(platform: String?): Int = when (platform?.trim()?.lowercase()) {
+    private fun parsePlatformMinTouchTarget(platform: String?): Int? = when (platform?.trim()?.lowercase()) {
+        "android" -> 48
         "ios" -> 44
         "desktop", "macos", "web" -> 24
-        else -> 48
+        else -> null
     }
 
-    private fun parseOptions(args: List<String>, deviceFromGlobal: String?): CompareCliOptions {
+    private fun parseOptions(args: List<String>, deviceFromGlobal: String?): Pair<CompareCliOptions?, String?> {
         var sub: String? = null
         var config: String? = null
         var serial: String? = deviceFromGlobal
@@ -35,11 +37,15 @@ internal object CompareCommand {
         while (i < args.size) {
             when (val arg = args[i]) {
                 "-c", "--config" -> {
-                    config = args.getOrNull(i + 1)
+                    val value = CliPlatformUtils.readNextFlagValue(args, i)
+                        ?: return null to "Missing config file path after '$arg'."
+                    config = value
                     i += 2
                 }
                 "-s", "--serial" -> {
-                    serial = args.getOrNull(i + 1)
+                    val value = CliPlatformUtils.readNextFlagValue(args, i)
+                        ?: return null to "Missing device serial after '$arg'."
+                    serial = value
                     i += 2
                 }
                 "--skip-record" -> {
@@ -51,38 +57,69 @@ internal object CompareCommand {
                     i++
                 }
                 "--min-touch-target", "--target-dp" -> {
-                    val parsed = args.getOrNull(i + 1)?.toIntOrNull()
-                    if (parsed != null && parsed > 0) minTouchTarget = parsed
+                    val raw = CliPlatformUtils.readNextFlagValue(args, i)
+                        ?: return null to "Missing minimum touch target dp value after '$arg'."
+                    val parsed = raw.toIntOrNull()
+                    if (parsed == null || parsed <= 0) {
+                        return null to "Invalid minimum touch target dp '$raw'. Must be a positive integer."
+                    }
+                    minTouchTarget = parsed
                     i += 2
                 }
                 "-P", "--platform" -> {
-                    minTouchTarget = parsePlatformMinTouchTarget(args.getOrNull(i + 1))
+                    val raw = CliPlatformUtils.readNextFlagValue(args, i)
+                        ?: return null to "Missing platform name after '$arg'."
+                    val resolved = parsePlatformMinTouchTarget(raw)
+                        ?: return null to "Unknown platform '$raw'. Valid platforms are: android (48dp), ios (44dp), desktop/web (24dp)."
+                    minTouchTarget = resolved
                     i += 2
                 }
                 else -> {
-                    if (!arg.startsWith("-") && sub == null && arg in VALID_SUBCOMMANDS) {
+                    if (arg.startsWith("-")) {
+                        return null to "Unknown compare option '$arg'."
+                    }
+                    if (sub == null) {
+                        if (arg !in VALID_SUBCOMMANDS) {
+                            return null to "Unknown compare subcommand '$arg'."
+                        }
                         sub = arg
+                    } else {
+                        return null to "Unexpected positional argument '$arg'."
                     }
                     i++
                 }
             }
         }
-        return CompareCliOptions(sub, config, serial, skipRecord, assertTouch, minTouchTarget)
+        return CompareCliOptions(sub, config, serial, skipRecord, assertTouch, minTouchTarget) to null
     }
 
-    fun run(args: List<String>, deviceFromGlobal: String?): Int {
+    fun run(
+        args: List<String>,
+        deviceFromGlobal: String?,
+        deviceResolver: (String?) -> String? = { it }
+    ): Int {
         if (args.isEmpty() || args.contains("-h") || args.contains("--help")) {
             printUsage()
             return 0
         }
 
-        val options = parseOptions(args, deviceFromGlobal)
+        val (options, error) = parseOptions(args, deviceFromGlobal)
+        if (error != null || options == null) {
+            println("[-] Error: ${error ?: "Invalid compare options."}")
+            printUsage()
+            return 1
+        }
         if (options.sub == null || options.config == null) {
             println("[-] Error: Missing subcommand or --config spec.json")
             printUsage()
             return 1
         }
-        return executeStages(options)
+        val effectiveOptions = if (options.sub == "record" || (options.sub == "all" && !options.skipRecord)) {
+            options.copy(serial = deviceResolver(options.serial))
+        } else {
+            options
+        }
+        return executeStages(effectiveOptions)
     }
 
     fun printUsage() {
