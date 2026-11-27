@@ -2,6 +2,7 @@ package com.jefferyforbes.flowdebugger.cli
 
 import com.jefferyforbes.flowdebugger.cli.capture.CaptureCommandOptions
 import com.jefferyforbes.flowdebugger.cli.compare.FakeAdbRunner
+import com.jefferyforbes.flowdebugger.cli.compare.FakeProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
@@ -20,27 +21,6 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class FlowDebuggerCliCommandTest {
-
-    private class RecordingExecutor(
-        private val onRun: (List<String>, String?) -> Int = { _, _ -> 0 },
-        private val onCapture: (List<String>, Boolean) -> Pair<Int, String> = { _, _ -> 0 to "" }
-    ) : ProcessExecutor {
-        val runCalls = mutableListOf<List<String>>()
-        val captureCalls = mutableListOf<List<String>>()
-
-        override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
-            runCalls += argv
-            return onRun(argv, stdoutFile)
-        }
-
-        override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
-            captureCalls += argv
-            return onCapture(argv, mergeStderr)
-        }
-
-        override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-        override fun await(handle: Int): Int = 0
-    }
 
     @BeforeTest
     @AfterTest
@@ -262,7 +242,7 @@ class FlowDebuggerCliCommandTest {
         var screencapExit = 0
         var pullExit = 0
         var ffmpegExit = 0
-        val exec = RecordingExecutor(
+        val exec = FakeProcessExecutor(
             onCapture = { argv, _ ->
                 when {
                     argv.contains("screencap") -> screencapExit to ""
@@ -272,8 +252,8 @@ class FlowDebuggerCliCommandTest {
             }
         )
         CliRuntime.processExecutorOverride = exec
-        val argvExec = RecordingExecutor(
-            onRun = { _, _ -> ffmpegExit },
+        val argvExec = FakeProcessExecutor(
+            onRun = { _, _, _ -> ffmpegExit },
             onCapture = { argv, _ ->
                 when (argv.firstOrNull()) {
                     "/fake/ffprobe" -> 0 to "width=1080\nheight=1920"
@@ -330,7 +310,7 @@ class FlowDebuggerCliCommandTest {
             assertTrue(recordedSleeps.contains(350L))
             assertTrue(exec.captureCalls.any { it.contains("screencap") && it.contains("-s") && it.contains("emu-9") })
             assertTrue(exec.captureCalls.any { it.contains("pull") && it.contains(outPng) })
-            assertTrue(exec.captureCalls.any { it.contains("rm") && it.contains("/sdcard/flow_debugger_capture.png") })
+            assertTrue(exec.captureCalls.any { it.contains("rm") && it.contains("/sdcard/flow_debugger_capture_${CliRuntime.processId()}.png") })
             // Restores prior (layout=true, touch=false)
             assertTrue(fakeAdb.calls.any { it.contains("com.jefferyforbes.flowdebugger.LAYOUT_BOUNDS_ON") })
             assertTrue(fakeAdb.calls.any { it.contains("com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_OFF") })
@@ -426,7 +406,7 @@ class FlowDebuggerCliCommandTest {
         FlowDebuggerCli.auditClientOverride = { AdbAuditClient(fakeAdb, sleepFn = {}) }
         var primaryPushCode = 0
         var fallbackPushCode = 0
-        val exec = RecordingExecutor(
+        val exec = FakeProcessExecutor(
             onCapture = { argv, _ ->
                 if (argv.contains("push") && argv.last().contains("flows_com.example.app.json")) primaryPushCode to "push1"
                 else if (argv.contains("push")) fallbackPushCode to "push2"
@@ -539,8 +519,8 @@ class FlowDebuggerCliCommandTest {
         ToolLocator.drawtextOverride = false
 
         var ffprobeOutput = "width=1920\nheight=1080\nnb_read_frames=200\nduration=4.0"
-        val argvExec = RecordingExecutor(
-            onRun = { _, _ -> 0 },
+        val argvExec = FakeProcessExecutor(
+            onRun = { _, _, _ -> 0 },
             onCapture = { argv, _ ->
                 if (argv.firstOrNull() == "/fake/ffprobe") 0 to ffprobeOutput else 0 to ""
             }
@@ -612,7 +592,7 @@ class FlowDebuggerCliCommandTest {
               "interactive_elements": []
             }
         """.trimIndent()
-        val exec = RecordingExecutor(
+        val exec = FakeProcessExecutor(
             onCapture = { argv, _ ->
                 val joined = argv.joinToString(" ")
                 when {
@@ -710,5 +690,26 @@ class FlowDebuggerCliCommandTest {
         } finally {
             PlatformFileSystem.deleteRecursively(tmpDir)
         }
+    }
+
+    @Test
+    fun `wave3 hardens broadcast arg builders and crawl fails fast before probing adb`() {
+        assertNull(FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("-k", "-v")))
+        assertNull(FlowDebuggerCli.buildStateToggleBroadcastArgs(listOf("-k", "k1", "-v")))
+
+        val mixedDispatch = FlowDebuggerCli.buildDispatchStepBroadcastArgs(
+            listOf("--type", "ROUTE", "--target", "/cart", "--es", "tier", "vip")
+        )
+        assertEquals(listOf("--es", "step_type", "ROUTE", "--es", "target", "/cart", "--es", "tier", "vip"), mixedDispatch)
+
+        val adbCalls = mutableListOf<List<String>>()
+        CliRuntime.processExecutorOverride = FakeProcessExecutor(
+            onCapture = { argv, _ ->
+                adbCalls += argv
+                0 to ""
+            }
+        )
+        assertEquals(1, runGlobal("crawl", "--unknown-flag"))
+        assertTrue(adbCalls.isEmpty())
     }
 }
