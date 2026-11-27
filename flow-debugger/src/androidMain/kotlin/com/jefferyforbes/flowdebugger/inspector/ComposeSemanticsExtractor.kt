@@ -51,6 +51,8 @@ internal object ComposeSemanticsExtractor {
     private class SemanticsTraversalState(
         val offsetX: Float,
         val offsetY: Float,
+        val windowOriginOffsetX: Float = 0f,
+        val windowOriginOffsetY: Float = 0f,
         val visited: VisitedNodeTracker = VisitedNodeTracker(),
         val out: MutableList<LayoutAuditor.ComposeNodeSnapshot> = mutableListOf()
     )
@@ -85,11 +87,18 @@ internal object ComposeSemanticsExtractor {
 
         val hostLocation = IntArray(2)
         view.getLocationInWindow(hostLocation)
+        val windowOriginOffsetX = windowOffsetX - rootLocation[0].toFloat()
+        val windowOriginOffsetY = windowOffsetY - rootLocation[1].toFloat()
         val offsetX = (hostLocation[0] - rootLocation[0]).toFloat() + windowOffsetX
         val offsetY = (hostLocation[1] - rootLocation[1]).toFloat() + windowOffsetY
 
         val rootNodeId = (ReflectionMemberCache.invokeNoArg(rootNode, "getId") as? Number)?.toInt() ?: -1
-        val state = SemanticsTraversalState(offsetX = offsetX, offsetY = offsetY)
+        val state = SemanticsTraversalState(
+            offsetX = offsetX,
+            offsetY = offsetY,
+            windowOriginOffsetX = windowOriginOffsetX,
+            windowOriginOffsetY = windowOriginOffsetY
+        )
         traverseSemanticsNode(node = rootNode, parentNodeId = rootNodeId, isRoot = true, state = state)
         return state.out
     }
@@ -226,11 +235,11 @@ internal object ComposeSemanticsExtractor {
 
         val resolvedId = resolveComposeNodeId(node, semanticsProps, nodeIdNum, isInteractive) ?: return null
         val touchRect = resolveComposeTouchPx(explicitTouch, visualRect) ?: return null
-        val visualOffsetX = if (isRootRelative) state.offsetX else 0f
-        val visualOffsetY = if (isRootRelative) state.offsetY else 0f
+        val visualOffsetX = if (isRootRelative) state.offsetX else state.windowOriginOffsetX
+        val visualOffsetY = if (isRootRelative) state.offsetY else state.windowOriginOffsetY
         val touchIsRootRelative = explicitTouch != null || isRootRelative
-        val touchOffsetX = if (touchIsRootRelative) state.offsetX else 0f
-        val touchOffsetY = if (touchIsRootRelative) state.offsetY else 0f
+        val touchOffsetX = if (touchIsRootRelative) state.offsetX else state.windowOriginOffsetX
+        val touchOffsetY = if (touchIsRootRelative) state.offsetY else state.windowOriginOffsetY
         val baseVisual = visualRect ?: ComposeRectPx(touchRect.left, touchRect.top, 0f, 0f)
         val baseVisualOffsetX = if (visualRect != null) visualOffsetX else touchOffsetX
         val baseVisualOffsetY = if (visualRect != null) visualOffsetY else touchOffsetY

@@ -115,6 +115,8 @@ class BaseDebuggerOverlayViewTest {
 
         fun exposedRootLocation(): IntArray = rootLocation
 
+        fun exposedVisibleViewsBuffer(): MutableList<View> = visibleViewsBuffer
+
         fun exposedCollectVisibleViews(view: View?, result: MutableList<View>) {
             collectVisibleViews(view, result)
         }
@@ -365,6 +367,10 @@ class BaseDebuggerOverlayViewTest {
         assertTrue(overlay.exposedIsCacheValid())
 
         // Schedule trailing refresh then detach
+        overlay.exposedVisibleViewsBuffer().add(mockk(relaxed = true))
+        overlay.cachedComposeNodes.add(
+            LayoutAuditor.ComposeNodeSnapshot("n1", "Box", 0, 0f, 0f, 10f, 10f, 0f, 0f, 10f, 10f, false)
+        )
         currentTimeMs = 1_050L
         overlay.onScrollChanged()
         assertEquals(1, overlay.scheduledRunnables.size)
@@ -374,6 +380,8 @@ class BaseDebuggerOverlayViewTest {
 
         // Assert detach cleanup
         assertFalse(overlay.exposedIsCacheValid())
+        assertTrue(overlay.exposedVisibleViewsBuffer().isEmpty())
+        assertTrue(overlay.cachedComposeNodes.isEmpty())
         assertEquals(0, overlay.scheduledRunnables.size)
         assertTrue(overlay.removedCount >= 1)
         verify(exactly = 1) { vto.removeOnScrollChangedListener(overlay) }
@@ -427,6 +435,10 @@ class BaseDebuggerOverlayViewTest {
         verify(exactly = 1) { vto.addOnScrollChangedListener(overlay) }
 
         // Schedule trailing callback while visible
+        overlay.exposedVisibleViewsBuffer().add(mockk(relaxed = true))
+        overlay.cachedComposeNodes.add(
+            LayoutAuditor.ComposeNodeSnapshot("n2", "Box", 0, 0f, 0f, 10f, 10f, 0f, 0f, 10f, 10f, false)
+        )
         currentTimeMs = 1_040L
         overlay.fakeVisibility = View.VISIBLE
         overlay.onScrollChanged()
@@ -437,6 +449,8 @@ class BaseDebuggerOverlayViewTest {
 
         // Assert teardown and no extra postInvalidate on GONE
         assertFalse(overlay.exposedIsCacheValid())
+        assertTrue(overlay.exposedVisibleViewsBuffer().isEmpty())
+        assertTrue(overlay.cachedComposeNodes.isEmpty())
         assertEquals(0, overlay.scheduledRunnables.size)
         verify(exactly = 1) { vto.removeOnScrollChangedListener(overlay) }
         verify(exactly = 1) { vto.removeOnGlobalLayoutListener(overlay) }

@@ -30,17 +30,52 @@ import kotlinx.coroutines.withContext
  */
 object FlowDebugger {
 
+    internal data class ReceiverPolicySnapshot(
+        val isEnabledInRelease: Boolean,
+        val allowExternalBroadcastsInRelease: Boolean,
+        val broadcastAuthToken: String?
+    )
+
     @Volatile
     internal var isInitialized = false
 
-    @Volatile
+    @field:Volatile
     internal var isEnabledInRelease = false
+        set(value) {
+            field = value
+            refreshPolicySnapshot()
+        }
 
-    @Volatile
+    @field:Volatile
     internal var allowExternalBroadcastsInRelease = false
+        set(value) {
+            field = value
+            refreshPolicySnapshot()
+        }
+
+    @field:Volatile
+    internal var broadcastAuthToken: String? = null
+        set(value) {
+            field = value
+            refreshPolicySnapshot()
+        }
 
     @Volatile
-    internal var broadcastAuthToken: String? = null
+    private var policySnapshot = ReceiverPolicySnapshot(
+        isEnabledInRelease = false,
+        allowExternalBroadcastsInRelease = false,
+        broadcastAuthToken = null
+    )
+
+    private fun refreshPolicySnapshot() {
+        policySnapshot = ReceiverPolicySnapshot(
+            isEnabledInRelease = isEnabledInRelease,
+            allowExternalBroadcastsInRelease = allowExternalBroadcastsInRelease,
+            broadcastAuthToken = broadcastAuthToken
+        )
+    }
+
+    internal fun currentPolicySnapshot(): ReceiverPolicySnapshot = policySnapshot
 
     @Volatile
     internal var sdkIntOverride: Int? = null
@@ -165,12 +200,14 @@ object FlowDebugger {
         val expectedGeneration: Long
         val job: Job
         synchronized(initLock) {
-            isInitialized = true
             if (hasRegisteredCallbacks && hasRegisteredReceiver) return
             val firstInit = !hasRegisteredCallbacks
-            isEnabledInRelease = enableInRelease
-            this.allowExternalBroadcastsInRelease = allowExternalBroadcastsInRelease
-            this.broadcastAuthToken = broadcastAuthToken
+            if (!hasRegisteredReceiver) {
+                isEnabledInRelease = enableInRelease
+                this.allowExternalBroadcastsInRelease = allowExternalBroadcastsInRelease
+                this.broadcastAuthToken = broadcastAuthToken
+                refreshPolicySnapshot()
+            }
             expectedGeneration = ++initGeneration
             FlowDebuggerController.setTargetAppId(application.packageName)
             initEpoch = FlowDebuggerController.snapshotManifestEpoch()
@@ -184,13 +221,14 @@ object FlowDebugger {
                 )
             }
             initJob = job
-            if (isInitialized && initGeneration == expectedGeneration) {
+            if (initGeneration == expectedGeneration) {
                 if (firstInit) {
                     hasRegisteredCallbacks = registerLifecycleBridgeSafely(application)
                 }
                 if (!hasRegisteredReceiver) {
                     hasRegisteredReceiver = registerBroadcastReceiverSafely(application, allowExternalBroadcastsInRelease)
                 }
+                isInitialized = true
             }
         }
         if (!job.start()) {

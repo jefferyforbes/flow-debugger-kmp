@@ -2365,7 +2365,7 @@ class FlowDebuggerBroadcastReceiverTest {
     }
 
     @Test
-    fun `release builds on API below 34 reject tokenless external broadcasts while API 33 non-exported accepts`() {
+    fun `release builds on API below 34 reject tokenless broadcasts including API 33`() {
         val releaseCtx = mockk<Context>().apply {
             every { applicationInfo } returns ApplicationInfo().apply { flags = 0 }
         }
@@ -2392,6 +2392,11 @@ class FlowDebuggerBroadcastReceiverTest {
         FlowDebugger.allowExternalBroadcastsInRelease = false
         FlowDebuggerController.close()
         receiver.onReceive(releaseCtx, toggleIntentWithToken(null))
+        assertThat(FlowDebuggerController.isOpen.value).isFalse()
+
+        FlowDebugger.broadcastAuthToken = "rel-secret"
+        FlowDebuggerController.close()
+        receiver.onReceive(releaseCtx, toggleIntentWithToken("rel-secret"))
         assertThat(FlowDebuggerController.isOpen.value).isTrue()
 
         FlowDebugger.allowExternalBroadcastsInRelease = true
@@ -2399,5 +2404,30 @@ class FlowDebuggerBroadcastReceiverTest {
         FlowDebuggerController.close()
         receiver.onReceive(releaseCtx, toggleIntentWithToken("rel-secret"))
         assertThat(FlowDebuggerController.isOpen.value).isTrue()
+    }
+
+    @Test
+    fun `inline manifest extras exceeding MAX_HOT_RELOAD_BYTES are rejected before parsing`() {
+        val debugCtx = mockk<Context>().apply {
+            every { applicationInfo } returns ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+        }
+        val oversizedJson = "x".repeat(FlowDebuggerBroadcastReceiver.MAX_HOT_RELOAD_BYTES.toInt() + 1)
+        val actionIntent = mockk<Intent>(relaxed = true).apply {
+            every { action } returns "com.jefferyforbes.flowdebugger.ACTION"
+            every { getStringExtra(any()) } returns null
+            every { getStringExtra("manifest") } returns oversizedJson
+        }
+        FlowDebuggerController.clearError()
+        receiver.onReceive(debugCtx, actionIntent)
+        assertThat(FlowDebuggerController.lastError.value).contains("exceeds maximum allowed size")
+
+        val hotReloadIntent = mockk<Intent>(relaxed = true).apply {
+            every { action } returns "com.jefferyforbes.flowdebugger.HOT_RELOAD"
+            every { getStringExtra(any()) } returns null
+            every { getStringExtra("manifest") } returns oversizedJson
+        }
+        FlowDebuggerController.clearError()
+        receiver.onReceive(debugCtx, hotReloadIntent)
+        assertThat(FlowDebuggerController.lastError.value).contains("exceeds maximum allowed size")
     }
 }

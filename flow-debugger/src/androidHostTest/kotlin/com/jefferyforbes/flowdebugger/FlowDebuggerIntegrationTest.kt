@@ -850,6 +850,12 @@ class FlowDebuggerIntegrationTest {
         PlatformDispatcher.dispatchStep(FlowStep("DL_UNSAFE", StepType.DEEPLINK, "file:///etc/hosts"))
         assertThat(FlowDebuggerController.lastError.value).contains("Blocked unsafe deeplink scheme")
 
+        for (unsafeTarget in listOf("data:text/html,<script>1</script>", "android-app://com.other/path", "   ")) {
+            FlowDebuggerController.clearError()
+            PlatformDispatcher.dispatchStep(FlowStep("DL_BLOCKED", StepType.DEEPLINK, unsafeTarget))
+            assertThat(FlowDebuggerController.lastError.value).isNotNull()
+        }
+
         val evilComponent = mockk<ComponentName> { every { packageName } returns "com.evil.other" }
         every { anyConstructed<Intent>().resolveActivity(any()) } returns evilComponent
         FlowDebuggerController.clearError()

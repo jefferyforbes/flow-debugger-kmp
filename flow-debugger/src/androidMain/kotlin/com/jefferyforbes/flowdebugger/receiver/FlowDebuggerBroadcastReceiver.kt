@@ -269,24 +269,24 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
     }
 
     private fun isAllowedToProcess(intent: Intent, isDebuggable: Boolean): Boolean {
-        if (!isDebuggable && !FlowDebugger.isEnabledInRelease) return false
+        val policy = FlowDebugger.currentPolicySnapshot()
+        if (!isDebuggable && !policy.isEnabledInRelease) return false
 
         val effectiveSdk = sdkIntOverride ?: Build.VERSION.SDK_INT
         if (effectiveSdk >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val senderUid = ReceiverIntentParser.optExtraOrDefault(-1) { sentFromUidProvider?.invoke(this) ?: sentFromUid }
             val myUid = ReceiverIntentParser.optExtraOrDefault(-1) { myUidProvider() }
             if (senderUid < 0) return false
-            if (!isDebuggable && !FlowDebugger.allowExternalBroadcastsInRelease) {
+            if (!isDebuggable && !policy.allowExternalBroadcastsInRelease) {
                 if (senderUid != myUid) return false
             } else if (senderUid != myUid && senderUid != Process.SHELL_UID && senderUid != Process.ROOT_UID) {
                 return false
             }
         }
 
-        val expectedToken = FlowDebugger.broadcastAuthToken
+        val expectedToken = policy.broadcastAuthToken
         if (!isDebuggable && effectiveSdk in 1 until Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val requiresToken = effectiveSdk < Build.VERSION_CODES.TIRAMISU || FlowDebugger.allowExternalBroadcastsInRelease
-            if (requiresToken && expectedToken.isNullOrBlank()) {
+            if (expectedToken.isNullOrBlank()) {
                 return false
             }
         }
@@ -334,17 +334,27 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
         isSharedDefaultFile: Boolean = false
     ): Boolean = HotReloadCoordinator.loadValidatedManifest(rawJson, isDebuggable, isSharedDefaultFile)
 
-    private fun applyInlineManifestIfPresent(intent: Intent, isDebuggable: Boolean) {
+    private fun isInlineManifestWithinLimit(raw: String): Boolean {
+        if (raw.length > MAX_HOT_RELOAD_BYTES) return false
+        return raw.encodeToByteArray().size <= MAX_HOT_RELOAD_BYTES
+    }
+
+    private fun applyInlineManifestIfPresent(intent: Intent, isDebuggable: Boolean): Boolean {
         val raw = ReceiverIntentParser.optString(intent, "manifest")
             ?: ReceiverIntentParser.optString(intent, "json")
-            ?: return
-        if (raw.isBlank()) return
+            ?: return true
+        if (raw.isBlank()) return true
+        if (!isInlineManifestWithinLimit(raw)) {
+            ReceiverIntentParser.reportSanitizedError("Inline manifest exceeds maximum allowed size")
+            return false
+        }
         cancelActiveHotReloadJob()
         synchronized(hotReloadCommitLock) {
             if (loadManifestFromIntent(raw, isDebuggable)) {
                 FlowDebuggerController.recordInlineHotReload()
             }
         }
+        return true
     }
 
     private fun launchTrackedHotReloadJob(
@@ -398,6 +408,10 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
         val inlineRaw = ReceiverIntentParser.optString(intent, "manifest")
             ?: ReceiverIntentParser.optString(intent, "json")
         if (!inlineRaw.isNullOrBlank()) {
+            if (!isInlineManifestWithinLimit(inlineRaw)) {
+                ReceiverIntentParser.reportSanitizedError("Inline manifest exceeds maximum allowed size")
+                return
+            }
             val pending = ReceiverIntentParser.optExtraOrDefault(null) { goAsync() }
             launchTrackedHotReloadJob(mainDispatcher, pending) { currentJob, jobGeneration ->
                 FlowDebuggerController.mutex.withLock {
@@ -445,7 +459,7 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
     }
 
     private fun handleCompositeAction(intent: Intent, isDebuggable: Boolean) {
-        applyInlineManifestIfPresent(intent, isDebuggable)
+        if (!applyInlineManifestIfPresent(intent, isDebuggable)) return
         val action = (ReceiverIntentParser.optString(intent, "action") ?: "toggle").trim().lowercase()
         val presetId = ReceiverIntentParser.optString(intent, "preset")
         if (!presetId.isNullOrBlank()) {

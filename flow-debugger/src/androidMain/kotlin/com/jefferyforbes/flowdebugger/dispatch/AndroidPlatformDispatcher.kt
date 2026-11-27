@@ -139,18 +139,25 @@ actual object PlatformDispatcher {
         }
     }
 
+    private val BLOCKED_DEEPLINK_SCHEMES = setOf(
+        "file", "content", "intent", "javascript", "data", "android-app"
+    )
+
     private fun dispatchDeeplinkStep(activity: Activity, step: FlowStep) {
         try {
+            if (step.target.isBlank()) {
+                throw IllegalArgumentException("Deeplink target must not be blank")
+            }
             val scheme = step.target.substringBefore(':', "")
                 .takeIf { step.target.contains(':') }
                 ?.trim()
                 ?.lowercase()
-            if (scheme == "file" || scheme == "content" || scheme == "intent" || scheme == "javascript") {
+            if (scheme in BLOCKED_DEEPLINK_SCHEMES) {
                 throw SecurityException("Blocked unsafe deeplink scheme '$scheme' for target '${step.target}'")
             }
             val uri = Uri.parse(step.target)
             val parsedScheme = uri?.scheme?.lowercase()
-            if (parsedScheme == "file" || parsedScheme == "content" || parsedScheme == "intent" || parsedScheme == "javascript") {
+            if (parsedScheme in BLOCKED_DEEPLINK_SCHEMES) {
                 throw SecurityException("Blocked unsafe deeplink scheme '$parsedScheme' for target '${step.target}'")
             }
             val intent = Intent(Intent.ACTION_VIEW, uri)

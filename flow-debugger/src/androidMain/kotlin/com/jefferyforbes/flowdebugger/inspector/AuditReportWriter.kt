@@ -4,6 +4,8 @@ import android.app.Activity
 import android.util.Log
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -86,20 +88,66 @@ internal object AuditReportWriter {
         return if (fileName.length >= 2) "$fileName." else "audit_$fileName."
     }
 
-    fun writeAtomicallySafely(targetFile: File, content: String) {
+    private fun isSymlink(file: File): Boolean {
+        return try {
+            Files.isSymbolicLink(file.toPath())
+        } catch (_: LinkageError) {
+            isSymlinkByCanonicalPath(file)
+        } catch (_: UnsupportedOperationException) {
+            isSymlinkByCanonicalPath(file)
+        } catch (_: IOException) {
+            true
+        } catch (_: SecurityException) {
+            true
+        }
+    }
+
+    private fun isSymlinkByCanonicalPath(file: File): Boolean {
+        return try {
+            val parent = file.parentFile ?: file.absoluteFile.parentFile
+            val canonicalParent = parent?.canonicalFile ?: return true
+            val expectedPath = File(canonicalParent, file.name).path
+            file.canonicalPath != expectedPath
+        } catch (_: IOException) {
+            true
+        } catch (_: SecurityException) {
+            true
+        }
+    }
+
+    private fun isSafeExistingRegularTarget(targetFile: File): Boolean {
+        if (isSymlink(targetFile)) return false
+        return try {
+            Files.isRegularFile(targetFile.toPath(), LinkOption.NOFOLLOW_LINKS)
+        } catch (_: LinkageError) {
+            targetFile.exists() && targetFile.isFile
+        } catch (_: UnsupportedOperationException) {
+            targetFile.exists() && targetFile.isFile
+        } catch (_: IOException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    fun writeAtomicallySafely(targetFile: File, content: String, restrictToOwnerOnly: Boolean = true) {
+        if (isSymlink(targetFile)) return
         var tempFile: File? = null
         try {
             val parent = targetFile.parentFile ?: targetFile.absoluteFile.parentFile
             val prefix = atomicTempPrefix(targetFile.name)
             tempFile = File.createTempFile(prefix, ".tmp", parent).apply {
-                setReadable(false, false)
-                setReadable(true, true)
-                setWritable(false, false)
-                setWritable(true, true)
+                if (restrictToOwnerOnly) {
+                    setReadable(false, false)
+                    setReadable(true, true)
+                    setWritable(false, false)
+                    setWritable(true, true)
+                }
             }
             tempFile.writeText(content)
+            if (isSymlink(targetFile)) return
             if (!tempFile.renameTo(targetFile)) {
-                targetFile.writeText(content)
+                writeFallbackBestEffort(targetFile, content)
             }
         } catch (e: CancellationException) {
             throw e
@@ -143,10 +191,10 @@ internal object AuditReportWriter {
 
     private fun writeAuditReportToDisk(externalDir: File?, internalDir: File?, jsonString: String) {
         if (externalDir != null && externalDir.path.isNotBlank()) {
-            writeAtomicallySafely(File(externalDir, "layout_audit.json"), jsonString)
+            writeAtomicallySafely(File(externalDir, "layout_audit.json"), jsonString, restrictToOwnerOnly = false)
         }
         if (internalDir != null && internalDir.path.isNotBlank()) {
-            writeAtomicallySafely(File(internalDir, "layout_audit.json"), jsonString)
+            writeAtomicallySafely(File(internalDir, "layout_audit.json"), jsonString, restrictToOwnerOnly = true)
         }
         writeTmpAuditFileIfPermitted(jsonString)
     }
@@ -154,11 +202,12 @@ internal object AuditReportWriter {
     private fun writeTmpAuditFileIfPermitted(jsonString: String) {
         try {
             val tmpFile = File(AUDIT_FILE_PATH)
+            if (isSymlink(tmpFile)) return
             val parent = tmpFile.parentFile
             val canWriteToTmp = (parent != null && parent.exists() && parent.canWrite()) ||
-                (tmpFile.exists() && tmpFile.canWrite())
+                (isSafeExistingRegularTarget(tmpFile) && tmpFile.canWrite())
             if (canWriteToTmp) {
-                writeAtomicallySafely(tmpFile, jsonString)
+                writeAtomicallySafely(tmpFile, jsonString, restrictToOwnerOnly = false)
             }
         } catch (e: CancellationException) {
             throw e
@@ -168,6 +217,7 @@ internal object AuditReportWriter {
     }
 
     private fun writeFallbackBestEffort(targetFile: File, content: String) {
+        if (!isSafeExistingRegularTarget(targetFile)) return
         try {
             targetFile.writeText(content)
         } catch (nested: CancellationException) {

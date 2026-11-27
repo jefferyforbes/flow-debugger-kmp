@@ -768,6 +768,38 @@ class FlowDebuggerTest {
     }
 
     @Test
+    fun `partial init failure does not allow subsequent init to mutate active receiver security policy`() {
+        val app = createDebuggableApplication()
+        FlowDebugger.lifecycleBridge = object : FlowDebuggerLifecycleBridge {
+            var calls = 0
+            override fun register(application: Application) {
+                calls++
+                if (calls == 1) throw RuntimeException("Bridge init failed")
+            }
+
+            override fun resetForTesting() = Unit
+        }
+
+        FlowDebugger.init(
+            application = app,
+            enableInRelease = false,
+            allowExternalBroadcastsInRelease = false,
+            broadcastAuthToken = "initial-secret"
+        )
+        assertThat(FlowDebugger.isInitialized).isTrue()
+
+        FlowDebugger.init(
+            application = app,
+            enableInRelease = true,
+            allowExternalBroadcastsInRelease = true,
+            broadcastAuthToken = null
+        )
+        assertThat(FlowDebugger.isEnabledInRelease).isFalse()
+        assertThat(FlowDebugger.allowExternalBroadcastsInRelease).isFalse()
+        assertThat(FlowDebugger.broadcastAuthToken).isEqualTo("initial-secret")
+    }
+
+    @Test
     fun `DefaultFlowDebuggerLifecycleBridge unregisters registered callbacks on resetForTesting`() {
         val app = createDebuggableApplication()
         val bridge = DefaultFlowDebuggerLifecycleBridge()

@@ -79,11 +79,18 @@ abstract class BaseDebuggerOverlayView(
         }
     }
 
+    private fun clearViewBuffers() {
+        visibleViewsBuffer.clear()
+        composeViewsBuffer.clear()
+        cachedComposeNodes.clear()
+    }
+
     override fun onDetachedFromWindow() {
         cancelTrailingRefresh()
         detachTreeObserver()
         hasCacheTimestamp = false
         isCacheValid = false
+        clearViewBuffers()
         super.onDetachedFromWindow()
     }
 
@@ -99,6 +106,7 @@ abstract class BaseDebuggerOverlayView(
             detachTreeObserver()
             hasCacheTimestamp = false
             isCacheValid = false
+            clearViewBuffers()
         }
     }
 

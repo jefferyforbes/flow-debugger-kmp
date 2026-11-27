@@ -4530,10 +4530,15 @@ class LayoutAuditorTest {
             assertThat(stdoutCapture.toString()).contains("\"total_views_inspected\"")
 
             val fallbackTarget = File(roParentDir, "fallback_audit.json").apply { writeText("old") }
+            val symlinkSource = File(extDir, "symlink_secret.txt").apply { writeText("keep-me") }
+            val symlinkTarget = File(roParentDir, "symlink_audit.json")
+            java.nio.file.Files.createSymbolicLink(symlinkTarget.toPath(), symlinkSource.toPath())
             assertThat(roParentDir.setWritable(false)).isTrue()
             try {
                 LayoutAuditor.writeAtomicallySafely(fallbackTarget, """{"ok":true}""")
                 assertThat(fallbackTarget.readText()).isEqualTo("""{"ok":true}""")
+                LayoutAuditor.writeAtomicallySafely(symlinkTarget, """{"hijacked":true}""")
+                assertThat(symlinkSource.readText()).isEqualTo("keep-me")
             } finally {
                 roParentDir.setWritable(true)
             }
@@ -4611,6 +4616,18 @@ class LayoutAuditorTest {
         assertThat(extracted[0].topPx).isEqualTo(240f)
         assertThat(extracted[0].touchLeftPx).isEqualTo(120f)
         assertThat(extracted[0].touchTopPx).isEqualTo(240f)
+
+        val secondaryExtracted = LayoutAuditor.extractComposeNodes(
+            view = composeHostView,
+            rootLocation = intArrayOf(10, 25),
+            windowOffsetX = 40f,
+            windowOffsetY = 65f
+        )
+        assertThat(secondaryExtracted).hasSize(1)
+        assertThat(secondaryExtracted[0].leftPx).isEqualTo(150f)
+        assertThat(secondaryExtracted[0].topPx).isEqualTo(280f)
+        assertThat(secondaryExtracted[0].touchLeftPx).isEqualTo(150f)
+        assertThat(secondaryExtracted[0].touchTopPx).isEqualTo(280f)
     }
 }
 
