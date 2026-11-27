@@ -640,6 +640,11 @@ class FlowDebuggerOverlayTest {
         onNodeWithText("btn_a (Button)").assertIsDisplayed()
         onNodeWithText("btn_b (ImageButton)").assertIsDisplayed()
         onNodeWithText("30x30dp (deficit: W=0dp, H=0dp)").assertIsDisplayed()
+
+        FlowDebuggerController.setMinTouchTargetDp(44)
+        waitForIdle()
+        onNodeWithText("Touch Target Bounds (44dp)").assertIsDisplayed()
+        onNodeWithText("Green: >=44dp | Red: <44dp").assertIsDisplayed()
     }
 
     @Test
