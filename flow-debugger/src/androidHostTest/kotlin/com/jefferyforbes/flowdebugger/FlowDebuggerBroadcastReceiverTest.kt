@@ -2363,4 +2363,41 @@ class FlowDebuggerBroadcastReceiverTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `release builds on API below 34 reject tokenless external broadcasts while API 33 non-exported accepts`() {
+        val releaseCtx = mockk<Context>().apply {
+            every { applicationInfo } returns ApplicationInfo().apply { flags = 0 }
+        }
+        fun toggleIntentWithToken(token: String?): Intent = mockk<Intent>(relaxed = true).apply {
+            every { action } returns "com.jefferyforbes.flowdebugger.TOGGLE"
+            every { getStringExtra("auth_token") } returns token
+        }
+
+        FlowDebugger.isEnabledInRelease = true
+        FlowDebugger.allowExternalBroadcastsInRelease = false
+        FlowDebugger.broadcastAuthToken = null
+        FlowDebuggerBroadcastReceiver.sdkIntOverride = 32
+        FlowDebuggerController.close()
+        receiver.onReceive(releaseCtx, toggleIntentWithToken(null))
+        assertThat(FlowDebuggerController.isOpen.value).isFalse()
+
+        FlowDebuggerBroadcastReceiver.sdkIntOverride = 33
+        FlowDebugger.allowExternalBroadcastsInRelease = true
+        FlowDebugger.broadcastAuthToken = null
+        FlowDebuggerController.close()
+        receiver.onReceive(releaseCtx, toggleIntentWithToken(null))
+        assertThat(FlowDebuggerController.isOpen.value).isFalse()
+
+        FlowDebugger.allowExternalBroadcastsInRelease = false
+        FlowDebuggerController.close()
+        receiver.onReceive(releaseCtx, toggleIntentWithToken(null))
+        assertThat(FlowDebuggerController.isOpen.value).isTrue()
+
+        FlowDebugger.allowExternalBroadcastsInRelease = true
+        FlowDebugger.broadcastAuthToken = "rel-secret"
+        FlowDebuggerController.close()
+        receiver.onReceive(releaseCtx, toggleIntentWithToken("rel-secret"))
+        assertThat(FlowDebuggerController.isOpen.value).isTrue()
+    }
 }

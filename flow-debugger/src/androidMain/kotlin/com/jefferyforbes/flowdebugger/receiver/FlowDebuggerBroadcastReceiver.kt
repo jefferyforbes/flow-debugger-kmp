@@ -11,10 +11,7 @@ import android.os.Process
 import android.util.Log
 import com.jefferyforbes.flowdebugger.FlowDebugger
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
-import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
-import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.PlaybackState
-import com.jefferyforbes.flowdebugger.model.StepType
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
@@ -33,12 +30,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
 
 internal fun PlaybackState.toWireName(): String = when (this) {
     PlaybackState.IDLE -> "IDLE"
@@ -57,29 +49,14 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
 ) : BroadcastReceiver() {
 
     private fun interface ReceiverCommand {
-        fun execute()
+        fun execute(intent: Intent)
     }
 
     companion object {
         private const val ACTION_PREFIX = "com.jefferyforbes.flowdebugger."
         private const val DEFAULT_ALLOWED_TMP_DIR = "/data/local/tmp"
-        private const val MAX_TOGGLE_ENTRIES = 64
-        private const val MAX_VALUE_LENGTH = 256
-        private const val MAX_COLLECTION_PAYLOAD_LEN = 16_384
-        internal const val MAX_HOT_RELOAD_BYTES = 1_048_576L
+        internal const val MAX_HOT_RELOAD_BYTES = HotReloadCoordinator.MAX_HOT_RELOAD_BYTES
         private const val HOT_RELOAD_TIMEOUT_MS = 8_000L
-        private val KEY_REGEX = Regex("^[a-zA-Z0-9_.-]{1,64}$")
-        private val SCENARIO_REGEX = Regex("^[a-zA-Z0-9_.:/-]{1,128}$")
-        private val CONTROL_CHAR_REGEX = Regex("[\\r\\n\\u0000-\\u001F\\u007F]")
-        private val STATE_MUTATION_INTENT_KEYS = listOf(
-            "scenario", "scenario_id", "state_toggles", "toggles",
-            "toggle_key", "state_key", "state_extras", "extras",
-            "clear_toggles", "reset_existing", "reset"
-        )
-        private val lenientJson = Json {
-            ignoreUnknownKeys = true
-            isLenient = true
-        }
 
         internal val SUPPORTED_ACTIONS: List<String> = listOf(
             "TOGGLE", "PLAY", "PAUSE", "STOP", "TOGGLE_TOUCH_BOUNDS", "TOUCH_BOUNDS_ON", "TOUCH_BOUNDS_OFF",
@@ -98,14 +75,22 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
             "PAUSE" to ReceiverCommand { FlowDebuggerController.pause() },
             "STOP" to ReceiverCommand { FlowDebuggerController.stop() },
             "TOGGLE_TOUCH_BOUNDS" to ReceiverCommand { FlowDebuggerController.toggleTouchTargetOverlay() },
-            "TOUCH_BOUNDS_ON" to ReceiverCommand { FlowDebuggerController.setTouchTargetOverlayEnabled(true) },
+            "TOUCH_BOUNDS_ON" to ReceiverCommand { intent ->
+                ReceiverIntentParser.resolveMinTouchTargetOrNull(intent)
+                    ?.let { FlowDebuggerController.setTouchTargetOverlayEnabled(true, it) }
+                    ?: FlowDebuggerController.setTouchTargetOverlayEnabled(true)
+            },
             "TOUCH_BOUNDS_OFF" to ReceiverCommand { FlowDebuggerController.setTouchTargetOverlayEnabled(false) },
             "TOGGLE_LAYOUT_BOUNDS" to ReceiverCommand { FlowDebuggerController.toggleLayoutBounds() },
             "LAYOUT_BOUNDS_ON" to ReceiverCommand { FlowDebuggerController.setLayoutBoundsEnabled(true) },
             "LAYOUT_BOUNDS_OFF" to ReceiverCommand { FlowDebuggerController.setLayoutBoundsEnabled(false) },
             "STEP_NEXT" to ReceiverCommand { FlowDebuggerController.stepNext() },
             "STEP_PREV" to ReceiverCommand { FlowDebuggerController.stepPrevious() },
-            "AUDIT_LAYOUT" to ReceiverCommand { FlowDebuggerController.auditLayout() }
+            "AUDIT_LAYOUT" to ReceiverCommand { intent ->
+                ReceiverIntentParser.resolveMinTouchTargetOrNull(intent)
+                    ?.let { FlowDebuggerController.auditLayout(it) }
+                    ?: FlowDebuggerController.auditLayout()
+            }
         )
 
         private val compositeSubActionCommands: Map<String, ReceiverCommand> = mapOf(
@@ -121,22 +106,26 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
             "step_next" to ReceiverCommand { FlowDebuggerController.stepNext() },
             "prev" to ReceiverCommand { FlowDebuggerController.stepPrevious() },
             "step_prev" to ReceiverCommand { FlowDebuggerController.stepPrevious() },
-            "touch_bounds_on" to ReceiverCommand { FlowDebuggerController.setTouchTargetOverlayEnabled(true) },
+            "touch_bounds_on" to ReceiverCommand { intent ->
+                ReceiverIntentParser.resolveMinTouchTargetOrNull(intent)
+                    ?.let { FlowDebuggerController.setTouchTargetOverlayEnabled(true, it) }
+                    ?: FlowDebuggerController.setTouchTargetOverlayEnabled(true)
+            },
             "touch_bounds_off" to ReceiverCommand { FlowDebuggerController.setTouchTargetOverlayEnabled(false) },
             "toggle_touch_bounds" to ReceiverCommand { FlowDebuggerController.toggleTouchTargetOverlay() },
             "layout_bounds_on" to ReceiverCommand { FlowDebuggerController.setLayoutBoundsEnabled(true) },
             "layout_bounds_off" to ReceiverCommand { FlowDebuggerController.setLayoutBoundsEnabled(false) },
             "toggle_layout_bounds" to ReceiverCommand { FlowDebuggerController.toggleLayoutBounds() },
-            "audit_layout" to ReceiverCommand { FlowDebuggerController.auditLayout() }
+            "audit_layout" to ReceiverCommand { intent ->
+                ReceiverIntentParser.resolveMinTouchTargetOrNull(intent)
+                    ?.let { FlowDebuggerController.auditLayout(it) }
+                    ?: FlowDebuggerController.auditLayout()
+            }
         )
 
         private fun defaultMainDispatcher(): CoroutineDispatcher {
             return try {
-                if (Looper.getMainLooper() != null) {
-                    Dispatchers.Main.immediate
-                } else {
-                    Dispatchers.Unconfined
-                }
+                if (Looper.getMainLooper() != null) Dispatchers.Main.immediate else Dispatchers.Unconfined
             } catch (_: Throwable) {
                 Dispatchers.Unconfined
             }
@@ -145,17 +134,7 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
         internal fun isPathWithinAllowedDirectory(
             candidateFile: File,
             allowedDirectory: File = File(DEFAULT_ALLOWED_TMP_DIR)
-        ): Boolean {
-            return try {
-                val canonicalCandidate = candidateFile.canonicalFile
-                val canonicalBase = allowedDirectory.canonicalFile
-                val basePrefix = "${canonicalBase.path}${File.separator}"
-                canonicalCandidate.parentFile == canonicalBase ||
-                    canonicalCandidate.path.startsWith(basePrefix)
-            } catch (_: Exception) {
-                false
-            }
-        }
+        ): Boolean = HotReloadCoordinator.isPathWithinAllowedDirectory(candidateFile, allowedDirectory)
 
         private val statusJsonEncoder = Json { encodeDefaults = true }
 
@@ -178,11 +157,11 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
             val layoutBoundsOverlay: Boolean,
             val lastAuditViolations: Int,
             val lastError: String?,
-            val isKeepScreenOn: Boolean = false,
-            val activeScenario: String? = null,
-            val activeStateToggles: Map<String, Boolean> = emptyMap(),
-            val activeStateExtras: Map<String, String> = emptyMap(),
-            val minTouchTargetDp: Int = 48
+            val isKeepScreenOn: Boolean,
+            val activeScenario: String?,
+            val activeStateToggles: Map<String, Boolean>,
+            val activeStateExtras: Map<String, String>,
+            val minTouchTargetDp: Int
         )
 
         internal fun buildStatusJson(): String {
@@ -213,7 +192,7 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
         }
 
         private val hotReloadJobLock = Any()
-        private val hotReloadCommitLock = Any()
+        internal val hotReloadCommitLock = Any()
 
         @Volatile
         private var hotReloadGeneration: Long = 0L
@@ -265,48 +244,6 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
         }
     }
 
-    private class StateMutationBuilder(
-        var scenarioId: String? = null,
-        val toggles: MutableMap<String, Boolean> = LinkedHashMap(),
-        val extras: MutableMap<String, String> = LinkedHashMap(),
-        var resetExisting: Boolean = false,
-        var hasMutation: Boolean = false
-    )
-
-    private class CollectionSpec<V>(
-        val keys: List<String>,
-        val label: String,
-        val dest: MutableMap<String, V>,
-        val fromJson: (String, JsonElement) -> V?,
-        val fromCsv: (String, String) -> V?
-    )
-
-    private fun trimSpaces(value: String): String = value.trim(' ')
-
-    private fun <T> optExtraOrDefault(default: T, read: () -> T): T = try {
-        read()
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Throwable) {
-        default
-    }
-
-    private fun Intent.optString(name: String): String? = optExtraOrDefault(null) { getStringExtra(name) }
-    private fun Intent.optInt(name: String, default: Int = -1): Int = optExtraOrDefault(default) { getIntExtra(name, default) }
-    private fun Intent.optHasExtra(name: String): Boolean = optExtraOrDefault(false) { hasExtra(name) }
-    private fun Intent.hasExtraKey(name: String): Boolean = optString(name) != null || optHasExtra(name)
-
-    private fun Intent.optBooleanOrNull(name: String): Boolean? {
-        optString(name)?.let { return parseStrictBoolean(it) }
-        if (!optHasExtra(name)) return null
-        val f = optExtraOrDefault<Boolean?>(null) { getBooleanExtra(name, false) }
-        val t = optExtraOrDefault<Boolean?>(null) { getBooleanExtra(name, true) }
-        return when {
-            f != null && t != null -> if (f == t) f else when (optInt(name, Int.MIN_VALUE)) { 1 -> true; 0 -> false; else -> null }
-            else -> f ?: t
-        }
-    }
-
     override fun onReceive(context: Context, intent: Intent?) {
         val rawAction = intent?.action ?: return
         if (!rawAction.startsWith(ACTION_PREFIX) || !FlowDebugger.isInitialized) return
@@ -319,16 +256,10 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
             "STATUS" -> logStatusJson()
             "HOT_RELOAD" -> handleHotReload(context, intent, isDebuggable)
             "ACTION" -> handleCompositeAction(intent, isDebuggable)
-            "AUDIT_LAYOUT" -> resolveMinTouchTargetOrNull(intent)
-                ?.let { FlowDebuggerController.auditLayout(it) }
-                ?: simpleActionCommands.getValue("AUDIT_LAYOUT").execute()
-            "TOUCH_BOUNDS_ON" -> resolveMinTouchTargetOrNull(intent)
-                ?.let { FlowDebuggerController.setTouchTargetOverlayEnabled(true, it) }
-                ?: simpleActionCommands.getValue("TOUCH_BOUNDS_ON").execute()
             "STATE_TOGGLE", "SCENARIO" -> handleStateMutation(intent)
             "DISPATCH_STEP" -> handleDispatchStep(intent)
             "CLEAR_TOGGLES" -> FlowDebuggerController.clearScenarioState()
-            else -> simpleActionCommands[command]?.execute()
+            else -> simpleActionCommands[command]?.execute(intent)
         }
     }
 
@@ -342,8 +273,8 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
 
         val effectiveSdk = sdkIntOverride ?: Build.VERSION.SDK_INT
         if (effectiveSdk >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val senderUid = optExtraOrDefault(-1) { sentFromUidProvider?.invoke(this) ?: sentFromUid }
-            val myUid = optExtraOrDefault(-1) { myUidProvider() }
+            val senderUid = ReceiverIntentParser.optExtraOrDefault(-1) { sentFromUidProvider?.invoke(this) ?: sentFromUid }
+            val myUid = ReceiverIntentParser.optExtraOrDefault(-1) { myUidProvider() }
             if (senderUid < 0) return false
             if (!isDebuggable && !FlowDebugger.allowExternalBroadcastsInRelease) {
                 if (senderUid != myUid) return false
@@ -353,9 +284,15 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
         }
 
         val expectedToken = FlowDebugger.broadcastAuthToken
+        if (!isDebuggable && effectiveSdk in 1 until Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val requiresToken = effectiveSdk < Build.VERSION_CODES.TIRAMISU || FlowDebugger.allowExternalBroadcastsInRelease
+            if (requiresToken && expectedToken.isNullOrBlank()) {
+                return false
+            }
+        }
         if (expectedToken != null) {
             if (expectedToken.isBlank()) return false
-            val actualToken = intent.optString("auth_token") ?: return false
+            val actualToken = ReceiverIntentParser.optString(intent, "auth_token") ?: return false
             if (!MessageDigest.isEqual(
                     expectedToken.toByteArray(Charsets.UTF_8),
                     actualToken.toByteArray(Charsets.UTF_8)
@@ -368,10 +305,8 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
     }
 
     private fun applyPositiveDelay(intent: Intent) {
-        val delaySec = intent.optInt("delay", -1)
-        if (delaySec > 0) {
-            FlowDebuggerController.setDelaySeconds(delaySec)
-        }
+        val delaySeconds = ReceiverIntentParser.optInt(intent, "delay", -1)
+        if (delaySeconds > 0) FlowDebuggerController.setDelaySeconds(delaySeconds)
     }
 
     private fun logStatusJson() {
@@ -397,19 +332,15 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
         rawJson: String,
         isDebuggable: Boolean,
         isSharedDefaultFile: Boolean = false
-    ): Boolean {
-        return if (!isDebuggable || isSharedDefaultFile) {
-            FlowDebuggerController.loadExternalManifestJson(rawJson, requireExplicitAppId = true)
-        } else {
-            FlowDebuggerController.loadManifestJson(rawJson, validateAppId = true)
-        }
-    }
+    ): Boolean = HotReloadCoordinator.loadValidatedManifest(rawJson, isDebuggable, isSharedDefaultFile)
 
     private fun applyInlineManifestIfPresent(intent: Intent, isDebuggable: Boolean) {
-        val raw = intent.optString("manifest") ?: intent.optString("json") ?: return
+        val raw = ReceiverIntentParser.optString(intent, "manifest")
+            ?: ReceiverIntentParser.optString(intent, "json")
+            ?: return
         if (raw.isBlank()) return
+        cancelActiveHotReloadJob()
         synchronized(hotReloadCommitLock) {
-            cancelActiveHotReloadJob()
             if (loadManifestFromIntent(raw, isDebuggable)) {
                 FlowDebuggerController.recordInlineHotReload()
             }
@@ -423,7 +354,9 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
     ) {
         val pendingFinished = AtomicBoolean(false)
         fun finishPendingOnce() {
-            if (pending != null && pendingFinished.compareAndSet(false, true)) optExtraOrDefault(Unit) { pending.finish() }
+            if (pending != null && pendingFinished.compareAndSet(false, true)) {
+                ReceiverIntentParser.optExtraOrDefault(Unit) { pending.finish() }
+            }
         }
         fun clearIfCurrent(job: Job) = synchronized(hotReloadJobLock) {
             if (activeHotReloadJob === job) activeHotReloadJob = null
@@ -462,52 +395,48 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
     }
 
     private fun handleHotReload(context: Context, intent: Intent, isDebuggable: Boolean) {
-        val inlineRaw = intent.optString("manifest") ?: intent.optString("json")
+        val inlineRaw = ReceiverIntentParser.optString(intent, "manifest")
+            ?: ReceiverIntentParser.optString(intent, "json")
         if (!inlineRaw.isNullOrBlank()) {
-            val pending = optExtraOrDefault(null) { goAsync() }
+            val pending = ReceiverIntentParser.optExtraOrDefault(null) { goAsync() }
             launchTrackedHotReloadJob(mainDispatcher, pending) { currentJob, jobGeneration ->
                 FlowDebuggerController.mutex.withLock {
                     coroutineContext.ensureActive()
-                    synchronized(hotReloadCommitLock) {
+                    val loaded = synchronized(hotReloadCommitLock) {
                         coroutineContext.ensureActive()
-                        if (isCurrentHotReloadJob(currentJob, jobGeneration) &&
+                        isCurrentHotReloadJob(currentJob, jobGeneration) &&
                             loadManifestFromIntent(inlineRaw, isDebuggable)
-                        ) {
-                            FlowDebuggerController.recordInlineHotReload()
-                        }
+                    }
+                    if (loaded) {
+                        FlowDebuggerController.recordInlineHotReload()
                     }
                 }
             }
             return
         }
-        val explicitFile = intent.optString("file")
-        val pkgName = optExtraOrDefault(null) { context.packageName }
-        val pending = optExtraOrDefault(null) { goAsync() }
+        val explicitFile = ReceiverIntentParser.optString(intent, "file")
+        val pkgName = ReceiverIntentParser.optExtraOrDefault(null) { context.packageName }
+        val pending = ReceiverIntentParser.optExtraOrDefault(null) { goAsync() }
         launchTrackedHotReloadJob(ioDispatcher, pending) { currentJob, jobGeneration ->
             withTimeout(HOT_RELOAD_TIMEOUT_MS) {
-                val pkgFile = pkgName?.takeIf { it.isNotBlank() }?.let { File(allowedHotReloadDirectory, "flows_$it.json") }
-                val rawPath = explicitFile ?: pkgFile?.takeIf { it.exists() && it.isFile }?.path
-                    ?: defaultHotReloadPath
-                val file = File(rawPath).canonicalFile
-                if (isPathWithinAllowedDirectory(file, allowedHotReloadDirectory) &&
-                    file.exists() && file.isFile &&
-                    file.length() <= MAX_HOT_RELOAD_BYTES
-                ) {
-                    val defaultCanonical = File(defaultHotReloadPath).canonicalFile
-                    val sharedDefaultCanonical = File(FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH).canonicalFile
-                    val isSharedDefaultFile = file == defaultCanonical || file == sharedDefaultCanonical
-                    val (modified, content) = file.lastModified() to file.readText()
-                    withContext(mainDispatcher) {
-                        FlowDebuggerController.mutex.withLock {
+                val file = HotReloadCoordinator.resolveCandidateFile(
+                    allowedDirectory = allowedHotReloadDirectory,
+                    explicitFile = explicitFile,
+                    pkgName = pkgName,
+                    defaultHotReloadPath = defaultHotReloadPath
+                ) ?: return@withTimeout
+                val isSharedDefaultFile = HotReloadCoordinator.isSharedDefaultFile(file, defaultHotReloadPath)
+                val (modified, content) = file.lastModified() to file.readText()
+                withContext(mainDispatcher) {
+                    FlowDebuggerController.mutex.withLock {
+                        coroutineContext.ensureActive()
+                        val loaded = synchronized(hotReloadCommitLock) {
                             coroutineContext.ensureActive()
-                            synchronized(hotReloadCommitLock) {
-                                coroutineContext.ensureActive()
-                                if (isCurrentHotReloadJob(currentJob, jobGeneration) &&
-                                    loadManifestFromIntent(content, isDebuggable, isSharedDefaultFile)
-                                ) {
-                                    FlowDebuggerController.recordHotReloadFile(file.path, modified)
-                                }
-                            }
+                            isCurrentHotReloadJob(currentJob, jobGeneration) &&
+                                loadManifestFromIntent(content, isDebuggable, isSharedDefaultFile)
+                        }
+                        if (loaded) {
+                            FlowDebuggerController.recordHotReloadFile(file.path, modified)
                         }
                     }
                 }
@@ -517,355 +446,55 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
 
     private fun handleCompositeAction(intent: Intent, isDebuggable: Boolean) {
         applyInlineManifestIfPresent(intent, isDebuggable)
-        val action = (intent.optString("action") ?: "toggle").trim().lowercase()
-        val presetId = intent.optString("preset")
+        val action = (ReceiverIntentParser.optString(intent, "action") ?: "toggle").trim().lowercase()
+        val presetId = ReceiverIntentParser.optString(intent, "preset")
         if (!presetId.isNullOrBlank()) {
             val preset = FlowDebuggerController.allPresets.value.firstOrNull { it.id.equals(presetId, ignoreCase = true) }
-                ?: return Unit.also { reportSanitizedError("Preset '${presetId.take(64)}' not found") }
+                ?: return Unit.also { ReceiverIntentParser.reportSanitizedError("Preset '${presetId.take(64)}' not found") }
             FlowDebuggerController.loadPreset(preset, autoExecuteFirstStep = action != "play")
         }
-        val resolvedMinTarget = resolveMinTouchTargetOrNull(intent)
+        val resolvedMinTarget = ReceiverIntentParser.resolveMinTouchTargetOrNull(intent)
         if (resolvedMinTarget != null) {
             FlowDebuggerController.setMinTouchTargetDp(resolvedMinTarget)
         }
-        if (intent.optHasExtra("touch_bounds")) {
+        if (ReceiverIntentParser.hasExtraKey(intent, "touch_bounds")) {
             FlowDebuggerController.setTouchTargetOverlayEnabled(
-                intent.optBooleanOrNull("touch_bounds") ?: false,
+                ReceiverIntentParser.optBooleanOrNull(intent, "touch_bounds") ?: false,
                 resolvedMinTarget
             )
         }
-        if (intent.optHasExtra("layout_bounds")) {
-            FlowDebuggerController.setLayoutBoundsEnabled(intent.optBooleanOrNull("layout_bounds") ?: false)
+        if (ReceiverIntentParser.hasExtraKey(intent, "layout_bounds")) {
+            FlowDebuggerController.setLayoutBoundsEnabled(
+                ReceiverIntentParser.optBooleanOrNull(intent, "layout_bounds") ?: false
+            )
         }
         applyPositiveDelay(intent)
         when (action) {
-            "audit_layout" -> resolvedMinTarget
-                ?.let { FlowDebuggerController.auditLayout(it) }
-                ?: compositeSubActionCommands.getValue("audit_layout").execute()
-            "touch_bounds_on" -> resolvedMinTarget
-                ?.let { FlowDebuggerController.setTouchTargetOverlayEnabled(true, it) }
-                ?: compositeSubActionCommands.getValue("touch_bounds_on").execute()
             "state_toggle", "state-toggle", "scenario" -> handleStateMutation(intent)
             "dispatch_step" -> handleDispatchStep(intent)
             "clear_toggles", "reset_toggles" -> FlowDebuggerController.clearScenarioState()
             else -> {
-                if (hasAnyStateMutationExtra(intent) && !handleStateMutation(intent)) return
-                compositeSubActionCommands[action]?.execute()
+                if (ReceiverIntentParser.hasAnyStateMutationExtra(intent) && !handleStateMutation(intent)) return
+                compositeSubActionCommands[action]?.execute(intent)
             }
         }
     }
 
-    private fun hasAnyStateMutationExtra(intent: Intent): Boolean {
-        for (key in STATE_MUTATION_INTENT_KEYS) {
-            if (intent.hasExtraKey(key)) return true
-        }
-        return false
-    }
-
     private fun handleStateMutation(intent: Intent): Boolean {
-        val builder = parseStateMutation(intent) ?: return false
-        if (!builder.hasMutation) { reportSanitizedError("No valid scenario or state toggles provided"); return false }
+        val builder = ReceiverIntentParser.parseStateMutation(intent) ?: return false
+        if (!builder.hasMutation) {
+            ReceiverIntentParser.reportSanitizedError("No valid scenario or state toggles provided")
+            return false
+        }
         FlowDebuggerController.updateScenarioState(builder.scenarioId, builder.toggles, builder.extras, builder.resetExisting)
         return true
     }
 
-    private fun parseStateMutation(intent: Intent): StateMutationBuilder? {
-        val b = StateMutationBuilder()
-        if (!parseResetFlags(intent, b) || !parseScenarioExtras(intent, b) || !parseSingleToggleExtras(intent, b)) return null
-        val toggleSpec = CollectionSpec(
-            listOf("state_toggles", "toggles"), "state_toggles", b.toggles,
-            { k, el -> extractJsonBoolean(el) ?: run { reportSanitizedError("Invalid boolean value for toggle '${k.take(64)}'"); null } },
-            { k, v -> parseStrictBoolean(v) ?: run { reportSanitizedError("Invalid boolean value for toggle '${k.take(64)}'"); null } }
-        )
-        val extraSpec = CollectionSpec(
-            listOf("state_extras", "extras"), "state_extras", b.extras,
-            ::extractValidatedJsonString,
-            { k, v -> if (v.isEmpty() || !isValidExtraValue(v)) { reportSanitizedError("Invalid extra '${k.take(64)}'"); null } else v }
-        )
-        if (!parseCollectionExtra(intent, b, toggleSpec) || !parseCollectionExtra(intent, b, extraSpec)) return null
-        if (!validateStateMaps(b.toggles, b.extras, b.resetExisting)) return null
-        return b
-    }
-
-    private fun Intent.withCheckedStringExtra(key: String, block: (String) -> Boolean): Boolean {
-        if (!hasExtraKey(key)) return true
-        val raw = optString(key) ?: run { reportSanitizedError("Invalid '$key' extra"); return false }
-        if (CONTROL_CHAR_REGEX.containsMatchIn(raw)) { reportSanitizedError("Invalid control characters in '$key'"); return false }
-        return block(raw)
-    }
-
-    private fun parseResetFlags(intent: Intent, builder: StateMutationBuilder): Boolean {
-        for (flag in listOf("clear_toggles", "reset_existing", "reset")) {
-            if (!intent.hasExtraKey(flag)) continue
-            intent.optString(flag)?.let {
-                if (CONTROL_CHAR_REGEX.containsMatchIn(it)) { reportSanitizedError("Invalid control characters in '$flag'"); return false }
-            }
-            val v = intent.optBooleanOrNull(flag) ?: run { reportSanitizedError("Invalid boolean for '$flag'"); return false }
-            if (v) { builder.resetExisting = true; builder.hasMutation = true }
-        }
-        return true
-    }
-
-    private fun parseScenarioExtras(intent: Intent, builder: StateMutationBuilder): Boolean {
-        if (!intent.withCheckedStringExtra("scenario_id") { raw ->
-                builder.scenarioId = validateScenarioId(raw, "scenario_id") ?: return@withCheckedStringExtra false
-                builder.hasMutation = true
-                true
-            }
-        ) return false
-        return intent.withCheckedStringExtra("scenario") { raw ->
-            val eq = raw.indexOf('=')
-            if (eq >= 0) {
-                applyKeyValueToBuilder(trimSpaces(raw.substring(0, eq)), trimSpaces(raw.substring(eq + 1)), builder)
-            } else {
-                val id = validateScenarioId(raw, "scenario") ?: return@withCheckedStringExtra false
-                if (builder.scenarioId == null) builder.scenarioId = id
-                builder.hasMutation = true
-                true
-            }
-        }
-    }
-
-    private fun applyKeyValueToBuilder(key: String, value: String, builder: StateMutationBuilder): Boolean {
-        if (!isValidKey(key)) { reportSanitizedError("Invalid toggle key '${key.take(64)}'"); return false }
-        if (value.isEmpty() || value.length > MAX_VALUE_LENGTH) { reportSanitizedError("Invalid value length for '${key.take(64)}'"); return false }
-        val boolVal = parseStrictBoolean(value)
-        if (boolVal != null) builder.toggles[key] = boolVal else builder.extras[key] = value
-        builder.hasMutation = true
-        return true
-    }
-
-    private fun parseSingleToggleExtras(intent: Intent, builder: StateMutationBuilder): Boolean {
-        val toggleKey = intent.optString("toggle_key")
-        val rawKey = toggleKey ?: intent.optString("state_key")
-        if (rawKey == null && !intent.optHasExtra("toggle_key") && !intent.optHasExtra("state_key")) return true
-        val key = rawKey?.let(::trimSpaces)?.takeIf(::isValidKey)
-            ?: run { reportSanitizedError("Invalid toggle key '${rawKey.orEmpty().take(64)}'"); return false }
-        val strictKey = listOf("toggle_value", "enabled").firstOrNull { intent.hasExtraKey(it) }
-        if (strictKey != null) {
-            intent.optString(strictKey)?.let {
-                if (CONTROL_CHAR_REGEX.containsMatchIn(it)) { reportSanitizedError("Invalid control characters in '$strictKey'"); return false }
-            }
-            builder.toggles[key] = intent.optBooleanOrNull(strictKey)
-                ?: run { reportSanitizedError("Invalid boolean for '$strictKey'"); return false }
-            builder.hasMutation = true
-            return true
-        }
-        val flexKey = listOf("state_value", "value").firstOrNull { intent.hasExtraKey(it) }
-            ?: run { reportSanitizedError("Missing value for toggle key '${key.take(64)}'"); return false }
-        val rawFlex = intent.optString(flexKey)
-        if (rawFlex != null && CONTROL_CHAR_REGEX.containsMatchIn(rawFlex)) {
-            reportSanitizedError("Invalid control characters in '$flexKey'"); return false
-        }
-        intent.optBooleanOrNull(flexKey)?.let {
-            builder.toggles[key] = it; builder.hasMutation = true; return true
-        }
-        if (toggleKey == null && rawFlex != null) {
-            val v = trimSpaces(rawFlex)
-            if (v.isEmpty() || v.length > MAX_VALUE_LENGTH) { reportSanitizedError("Invalid value length for '${key.take(64)}'"); return false }
-            builder.extras[key] = v; builder.hasMutation = true; return true
-        }
-        reportSanitizedError("Invalid boolean for '$flexKey'"); return false
-    }
-
-    private fun <V> parseCollectionExtra(intent: Intent, builder: StateMutationBuilder, spec: CollectionSpec<V>): Boolean {
-        val key = spec.keys.firstOrNull { intent.hasExtraKey(it) } ?: return true
-        return intent.withCheckedStringExtra(key) { raw ->
-            if (raw.isBlank() || raw.length > MAX_COLLECTION_PAYLOAD_LEN) {
-                reportSanitizedError("Invalid '${spec.label}' payload")
-                return@withCheckedStringExtra false
-            }
-            val parsed = if (raw.trimStart().startsWith("{")) {
-                val root = parseJsonObjectRoot(raw, spec.label) ?: return@withCheckedStringExtra false
-                collectValidatedMap(root.entries.map { it.key to it.value }, spec.fromJson)
-            } else {
-                collectValidatedMap(parseCsvPairs(raw, spec.label) ?: return@withCheckedStringExtra false, spec.fromCsv)
-            } ?: return@withCheckedStringExtra false
-            if (parsed.isNotEmpty()) { spec.dest.putAll(parsed); builder.hasMutation = true }
-            true
-        }
-    }
-
-    private fun <T, V> collectValidatedMap(
-        entries: List<Pair<String, T>>,
-        transform: (String, T) -> V?
-    ): Map<String, V>? {
-        val out = LinkedHashMap<String, V>(entries.size)
-        for ((k, rawVal) in entries) {
-            if (!isValidKey(k)) { reportSanitizedError("Invalid key '${k.take(64)}'"); return null }
-            out[k] = transform(k, rawVal) ?: return null
-        }
-        return out
-    }
-
-    private fun <T> parseJsonSafe(errorMessage: String, parse: () -> T): T? = try {
-        parse()
-    } catch (_: SerializationException) {
-        reportSanitizedError(errorMessage); null
-    } catch (_: IllegalArgumentException) {
-        reportSanitizedError(errorMessage); null
-    }
-
-    private fun parseJsonObjectRoot(raw: String, fieldName: String): JsonObject? {
-        val root = parseJsonSafe("Malformed JSON in '$fieldName'") { lenientJson.parseToJsonElement(raw) } ?: return null
-        if (root !is JsonObject) { reportSanitizedError("'$fieldName' must be a JSON object"); return null }
-        if (root.size > MAX_TOGGLE_ENTRIES) { reportSanitizedError("'$fieldName' exceeds $MAX_TOGGLE_ENTRIES entries"); return null }
-        return root
-    }
-
-    private fun parseCsvPairs(raw: String, fieldName: String): List<Pair<String, String>>? {
-        if (CONTROL_CHAR_REGEX.containsMatchIn(raw) || raw.isBlank()) {
-            reportSanitizedError("Empty or invalid '$fieldName' payload"); return null
-        }
-        val pairs = ArrayList<Pair<String, String>>()
-        var start = 0
-        while (start <= raw.length) {
-            val comma = raw.indexOf(',', start).let { if (it < 0) raw.length else it }
-            if (pairs.size >= MAX_TOGGLE_ENTRIES) { reportSanitizedError("'$fieldName' exceeds $MAX_TOGGLE_ENTRIES entries"); return null }
-            val entry = trimSpaces(raw.substring(start, comma))
-            val eq = entry.indexOf('=')
-            if (entry.isEmpty() || eq <= 0) { reportSanitizedError("Malformed entry '${entry.take(64)}' in '$fieldName'"); return null }
-            pairs.add(trimSpaces(entry.substring(0, eq)) to trimSpaces(entry.substring(eq + 1)))
-            start = comma + 1
-        }
-        return pairs
-    }
-
-    private fun extractValidatedJsonString(key: String, elem: JsonElement): String? {
-        if (elem !is JsonPrimitive || !elem.isString) {
-            reportSanitizedError("Extra '${key.take(64)}' value must be a string"); return null
-        }
-        return elem.content.takeIf(::isValidExtraValue)
-            ?: run { reportSanitizedError("Invalid value for extra '${key.take(64)}'"); null }
-    }
-
-    private fun validateStateMaps(toggles: Map<String, Boolean>, extras: Map<String, String>, resetExisting: Boolean): Boolean {
-        if (toggles.size > MAX_TOGGLE_ENTRIES || extras.size > MAX_TOGGLE_ENTRIES) {
-            reportSanitizedError("State payload exceeds $MAX_TOGGLE_ENTRIES entries"); return false
-        }
-        toggles.keys.firstOrNull { !isValidKey(it) }?.let {
-            reportSanitizedError("Invalid toggle key '${it.take(64)}'"); return false
-        }
-        extras.entries.firstOrNull { (k, v) -> !isValidKey(k) || !isValidExtraValue(v) }?.let {
-            reportSanitizedError("Invalid extra '${it.key.take(64)}'"); return false
-        }
-        if (!resetExisting) {
-            val mergedToggles = (FlowDebuggerController.stateToggles.value + toggles).size
-            val mergedExtras = (FlowDebuggerController.stateExtras.value + extras).size
-            if (mergedToggles > MAX_TOGGLE_ENTRIES || mergedExtras > MAX_TOGGLE_ENTRIES) {
-                reportSanitizedError("Combined state exceeds $MAX_TOGGLE_ENTRIES entries"); return false
-            }
-        }
-        return true
-    }
-
     private fun handleDispatchStep(intent: Intent) {
-        val rawStepJson = intent.optString("step")
-        val step = (if (rawStepJson != null) parseDispatchStepFromJson(rawStepJson) else parseDispatchStepFromExtras(intent)) ?: return
-        if (!validateStepHeader(step) || !validateStateMaps(step.stateToggles, step.extras, resetExisting = false)) return
+        val step = ReceiverIntentParser.parseDispatchStep(intent) ?: return
         FlowDebuggerController.dispatchStep(step)
     }
 
-    private fun parseDispatchStepFromJson(rawStepJson: String): FlowStep? {
-        if (rawStepJson.isBlank() || rawStepJson.length > MAX_COLLECTION_PAYLOAD_LEN) {
-            reportSanitizedError("Empty or oversized 'step' JSON payload"); return null
-        }
-        return parseJsonSafe("Malformed 'step' JSON payload") { lenientJson.decodeFromString(FlowStep.serializer(), rawStepJson) }
-    }
-
-    private fun parseDispatchStepFromExtras(intent: Intent): FlowStep? {
-        val rawType = intent.optString("step_type") ?: intent.optString("type")
-            ?: run { reportSanitizedError("Missing 'step_type'"); return null }
-        if (CONTROL_CHAR_REGEX.containsMatchIn(rawType)) { reportSanitizedError("Invalid 'step_type'"); return null }
-        val stepType = parseStepType(rawType) ?: run { reportSanitizedError("Unknown step_type '${rawType.take(64)}'"); return null }
-        val rawTarget = intent.optString("target")
-        val rawName = intent.optString("name")
-        if (rawTarget != null && CONTROL_CHAR_REGEX.containsMatchIn(rawTarget)) {
-            reportSanitizedError("Invalid control characters in 'target'"); return null
-        }
-        if (rawName != null && CONTROL_CHAR_REGEX.containsMatchIn(rawName)) {
-            reportSanitizedError("Invalid control characters in 'name'"); return null
-        }
-        val stateBuilder = parseStateMutation(intent) ?: return null
-        return FlowStep(
-            name = rawName?.let(::trimSpaces)?.takeIf { it.isNotEmpty() } ?: "dispatch_step",
-            type = stepType,
-            target = rawTarget?.let(::trimSpaces) ?: "",
-            extras = stateBuilder.extras.toMap(),
-            scenarioId = stateBuilder.scenarioId,
-            stateToggles = stateBuilder.toggles.toMap()
-        )
-    }
-
-    private fun validateStepHeader(step: FlowStep): Boolean {
-        if (step.name.isBlank() || CONTROL_CHAR_REGEX.containsMatchIn(step.name) || step.name.length > MAX_VALUE_LENGTH) {
-            reportSanitizedError("Invalid step name"); return false
-        }
-        if (CONTROL_CHAR_REGEX.containsMatchIn(step.target) || step.target.length > MAX_VALUE_LENGTH) {
-            reportSanitizedError("Invalid step target"); return false
-        }
-        if (step.type != StepType.BROADCAST && step.target.isBlank()) {
-            reportSanitizedError("Target is required for step type '${step.type}'"); return false
-        }
-        if (step.type == StepType.BROADCAST && step.target.startsWith(ACTION_PREFIX) &&
-            step.target != PlatformDispatcher.APPLY_STATE_ACTION
-        ) {
-            reportSanitizedError("Broadcast target '${step.target.take(64)}' cannot invoke receiver actions"); return false
-        }
-        if (step.scenarioId?.let(::isValidScenario) == false) {
-            reportSanitizedError("Invalid scenario_id in step"); return false
-        }
-        return true
-    }
-
-    private fun validateScenarioId(raw: String, fieldName: String): String? {
-        if (CONTROL_CHAR_REGEX.containsMatchIn(raw)) {
-            reportSanitizedError("Invalid control characters in '$fieldName'"); return null
-        }
-        return trimSpaces(raw).takeIf(::isValidScenario)
-            ?: run { reportSanitizedError("Invalid '$fieldName' value"); null }
-    }
-
-    private fun isValidKey(key: String): Boolean = !CONTROL_CHAR_REGEX.containsMatchIn(key) && KEY_REGEX.matchEntire(key) != null
-    private fun isValidScenario(value: String): Boolean = !CONTROL_CHAR_REGEX.containsMatchIn(value) && SCENARIO_REGEX.matchEntire(value) != null
-    private fun isValidExtraValue(value: String): Boolean = !CONTROL_CHAR_REGEX.containsMatchIn(value) && value.length <= MAX_VALUE_LENGTH
-
-    private fun extractJsonBoolean(element: JsonElement): Boolean? {
-        if (element !is JsonPrimitive) return null
-        return if (element.isString) parseStrictBoolean(element.content) else element.booleanOrNull
-    }
-
-    private fun parseStrictBoolean(raw: String): Boolean? {
-        if (CONTROL_CHAR_REGEX.containsMatchIn(raw)) return null
-        return when (trimSpaces(raw).lowercase()) { "true" -> true; "false" -> false; else -> null }
-    }
-
-    private fun parseStepType(rawType: String): StepType? = when (trimSpaces(rawType).lowercase()) {
-        "activity" -> StepType.ACTIVITY
-        "route" -> StepType.ROUTE
-        "deeplink", "deep_link", "deep-link" -> StepType.DEEPLINK
-        "broadcast", "action", "scenario", "state_toggle", "state-toggle" -> StepType.BROADCAST
-        else -> null
-    }
-
-    private fun reportSanitizedError(message: String) = FlowDebuggerController.reportError(CONTROL_CHAR_REGEX.replace(message, " "))
-
-    internal fun resolveMinTouchTargetOrNull(intent: Intent): Int? {
-        val minTargetExtra = intent.optInt("min_touch_target", -1)
-        if (minTargetExtra > 0) return minTargetExtra
-
-        val targetDpExtra = intent.optInt("target_dp", -1)
-        if (targetDpExtra > 0) return targetDpExtra
-
-        val platform = (intent.optString("platform") ?: intent.optString("target_platform"))
-            ?.trim()
-            ?.lowercase()
-        return when (platform) {
-            "ios" -> 44
-            "desktop", "macos", "web" -> 24
-            "android" -> 48
-            else -> null
-        }
-    }
+    internal fun resolveMinTouchTargetOrNull(intent: Intent): Int? =
+        ReceiverIntentParser.resolveMinTouchTargetOrNull(intent)
 }
-
