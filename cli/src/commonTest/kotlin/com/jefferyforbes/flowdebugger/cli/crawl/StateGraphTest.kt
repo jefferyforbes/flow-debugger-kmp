@@ -150,4 +150,29 @@ class StateGraphTest {
         assertEquals(0, offscreenLeft.centerX(2.0f, maxWidthPx = 824))
         assertEquals(0, offscreenLeft.centerY(2.0f, maxHeightPx = 1784))
     }
+
+    @Test
+    fun `toMermaidDiagram sanitizes injection characters in activityName and targetElementId`() {
+        val node = CrawlStateNode(
+            id = "n1",
+            hash = "h1",
+            activityName = "HomeActivity\n-->Evil:inject",
+            screenWidthDp = 412,
+            screenHeightDp = 892,
+            density = 2f,
+            interactiveElements = emptyList(),
+            touchTargetViolationsCount = 0
+        )
+        val transition = CrawlTransition(
+            fromHash = "h1",
+            toHash = "h1",
+            actionType = "CLICK",
+            targetElementId = "btn[ok]\n-->State_9"
+        )
+        val diagram = CrawlStateGraph(nodes = mapOf("h1" to node), transitions = listOf(transition)).toMermaidDiagram()
+        assertFalse(diagram.contains("-->Evil"))
+        assertFalse(diagram.contains("-->State_9"))
+        assertTrue(diagram.contains("State_0: HomeActivity ->Evil inject"))
+        assertTrue(diagram.contains("State_0 --> State_0: CLICK [btn(ok) ->State_9]"))
+    }
 }

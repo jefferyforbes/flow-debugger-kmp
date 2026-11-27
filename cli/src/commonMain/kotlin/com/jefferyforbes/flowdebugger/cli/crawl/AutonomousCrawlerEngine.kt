@@ -470,8 +470,17 @@ internal object AutonomousCrawlerEngine {
         var startY = (containerTopPx + (containerHeightPx * 0.8f)).roundToInt()
         var endY = (containerTopPx + (containerHeightPx * 0.2f)).roundToInt()
         if (startY == endY) {
-            startY = containerBottomPx
+            val safeBottom = if (maxHeightPx != null && maxHeightPx > 0) {
+                minOf(containerBottomPx, maxHeightPx - 1)
+            } else {
+                containerBottomPx
+            }
+            startY = safeBottom
             endY = containerTopPx
+        }
+        if (maxHeightPx != null && maxHeightPx > 0) {
+            startY = startY.coerceIn(0, maxHeightPx - 1)
+            endY = endY.coerceIn(0, maxHeightPx - 1)
         }
 
         val attempts = (session.scrollAttemptsPerState[session.currentStateHash] ?: 0) + 1

@@ -27,8 +27,19 @@ internal object ScreenRecorder {
             val escapedRemote = CliPlatformUtils.escapeAdbShellArg(remote)
             adb.run("shell", "rm", "-f", escapedRemote)
             val pid = adb.spawn("shell", "screenrecord", "--time-limit", chunk.toString(), "--bit-rate", "8000000", escapedRemote)
-            if (!started) { CliRuntime.sleepMs(2000); onStart(); started = true }
-            adb.await(pid)
+            if (pid <= 0) {
+                println("[-] Warning: Failed to spawn screenrecord chunk $n on device")
+                break
+            }
+            try {
+                if (!started) {
+                    CliRuntime.sleepMs(2000)
+                    onStart()
+                    started = true
+                }
+            } finally {
+                adb.await(pid)
+            }
             val local = "$outDir/${mode}_raw_$n.mp4"
             val pullOk = adb.run("pull", remote, local) == 0 && CompareFiles.fileExists(local)
             adb.run("shell", "rm", "-f", escapedRemote)

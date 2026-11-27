@@ -4,6 +4,7 @@ import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.HostOs
 import com.jefferyforbes.flowdebugger.cli.ProcessExecutor
+import com.jefferyforbes.flowdebugger.cli.compare.FakeProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
@@ -996,6 +997,30 @@ class CaptureAnnotationTest {
             ffprobeOut = "width=600\nheight=800"
             assertTrue(CaptureAnnotationRenderer.renderOntoImage(imgPath, spec))
             assertEquals("annotated", PlatformFileSystem.readText(imgPath))
+
+            // Named highlight color and narrow screen callout clamping
+            val namedColorSpec = CaptureAnnotationSpec(
+                highlights = listOf(
+                    CaptureHighlight(box = listOf(10, 10, 80, 50), color = "red", label = "Bad")
+                ),
+                callouts = listOf(CaptureCallout(title = "Narrow", badge = "FAIL", desc = "Fits"))
+            )
+            var capturedVf = ""
+            val executor = FakeProcessExecutor(
+                onCapture = { argv, _ ->
+                    if (argv.firstOrNull() == "/fake/ffprobe") {
+                        0 to "width=200\nheight=400"
+                    } else {
+                        capturedVf = argv[argv.indexOf("-vf") + 1]
+                        CompareFiles.write(argv.last(), "narrow-annotated")
+                        0 to ""
+                    }
+                }
+            )
+            ArgvProcess.executorOverride = executor
+            assertTrue(CaptureAnnotationRenderer.renderOntoImage(imgPath, namedColorSpec))
+            assertTrue(capturedVf.contains("color=0xFF0000@0.14"))
+            assertTrue(capturedVf.contains("w=152:h=136"))
         } finally {
             PlatformFileSystem.deleteRecursively(tmpDir)
         }

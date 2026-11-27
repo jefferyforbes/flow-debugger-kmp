@@ -56,7 +56,7 @@ data class CrawlStateGraph(
         for ((hash, node) in nodes) {
             val alias = "State_$index"
             stateAliases[hash] = alias
-            val cleanActivity = node.activityName.ifEmpty { "Screen" }
+            val cleanActivity = sanitizeMermaidLabel(node.activityName).ifEmpty { "Screen" }
             val violationSuffix = if (node.touchTargetViolationsCount > 0) " (${node.touchTargetViolationsCount} violations)" else ""
             sb.appendLine("    $alias: $cleanActivity$violationSuffix")
             index++
@@ -68,12 +68,26 @@ data class CrawlStateGraph(
         for (transition in transitions) {
             val from = stateAliases[transition.fromHash] ?: "Unknown"
             val to = stateAliases[transition.toHash] ?: "Unknown"
-            val label = if (transition.targetElementId.isNotBlank()) {
-                "${transition.actionType} [${transition.targetElementId}]"
+            val cleanAction = sanitizeMermaidLabel(transition.actionType).ifEmpty { "action" }
+            val cleanTarget = sanitizeMermaidLabel(transition.targetElementId)
+            val label = if (cleanTarget.isNotEmpty()) {
+                "$cleanAction [$cleanTarget]"
             } else {
-                transition.actionType
+                cleanAction
             }
             sb.appendLine("    $from --> $to: $label")
         }
+    }
+
+    private fun sanitizeMermaidLabel(raw: String): String {
+        return raw
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .replace("-->", "->")
+            .replace(":", " ")
+            .replace(";", " ")
+            .replace("[", "(")
+            .replace("]", ")")
+            .trim()
     }
 }

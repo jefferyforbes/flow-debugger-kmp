@@ -39,24 +39,40 @@ private object DefaultJvmProcessExecutor : ProcessExecutor {
 
     override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
         val pb = build(argv, stdoutFile, mergeStderr, captureStdout = false)
+        var process: Process? = null
         return try {
-            val process = pb.start()
+            process = pb.start()
             runCatching { process.outputStream.close() }
             process.waitFor()
+        } catch (_: InterruptedException) {
+            process?.destroyForcibly()
+            runCatching { process?.waitFor() }
+            Thread.currentThread().interrupt()
+            130
         } catch (_: IOException) {
+            process?.destroyForcibly()
+            runCatching { process?.waitFor() }
             127
         }
     }
 
     override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
         val pb = build(argv, stdoutFile = null, mergeStderr = mergeStderr, captureStdout = true)
+        var process: Process? = null
         return try {
-            val process = pb.start()
+            process = pb.start()
             runCatching { process.outputStream.close() }
             val out = process.inputStream.readBytes().decodeToString().trim()
             val code = process.waitFor()
             code to out
+        } catch (_: InterruptedException) {
+            process?.destroyForcibly()
+            runCatching { process?.waitFor() }
+            Thread.currentThread().interrupt()
+            130 to ""
         } catch (_: IOException) {
+            process?.destroyForcibly()
+            runCatching { process?.waitFor() }
             127 to ""
         }
     }
@@ -77,7 +93,14 @@ private object DefaultJvmProcessExecutor : ProcessExecutor {
     override fun await(handle: Int): Int {
         if (handle < 0) return -1
         val process = activeProcesses.remove(handle) ?: return -1
-        return process.waitFor()
+        return try {
+            process.waitFor()
+        } catch (_: InterruptedException) {
+            process.destroyForcibly()
+            runCatching { process.waitFor() }
+            Thread.currentThread().interrupt()
+            -1
+        }
     }
 }
 
@@ -153,7 +176,11 @@ internal actual object CliRuntime {
         if (override != null) {
             override(ms)
         } else if (ms > 0L) {
-            Thread.sleep(ms)
+            try {
+                Thread.sleep(ms)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
         }
     }
 

@@ -210,4 +210,11 @@ class ProcTest {
             PlatformFileSystem.deleteRecursively(tempDir)
         }
     }
+
+    @Test
+    fun `spawn redirects child stdin to dev null and returns immediate EOF`() {
+        val (code, out) = Proc.capture(listOf("cat"))
+        assertEquals(0, code)
+        assertEquals("", out)
+    }
 }
