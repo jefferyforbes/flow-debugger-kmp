@@ -2430,4 +2430,29 @@ class FlowDebuggerBroadcastReceiverTest {
         receiver.onReceive(debugCtx, hotReloadIntent)
         assertThat(FlowDebuggerController.lastError.value).contains("exceeds maximum allowed size")
     }
+
+    @Test
+    fun `debuggable builds on API below 34 reject tokenless broadcasts when allowExternalBroadcastsInDebug is false`() {
+        val debugCtx = mockk<Context>().apply {
+            every { applicationInfo } returns ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+        }
+        fun toggleIntentWithToken(token: String?): Intent = mockk<Intent>(relaxed = true).apply {
+            every { action } returns "com.jefferyforbes.flowdebugger.TOGGLE"
+            every { getStringExtra("auth_token") } returns token
+        }
+
+        FlowDebugger.allowExternalBroadcastsInDebug = false
+        FlowDebugger.broadcastAuthToken = null
+        FlowDebuggerBroadcastReceiver.sdkIntOverride = 33
+        FlowDebuggerController.close()
+        receiver.onReceive(debugCtx, toggleIntentWithToken(null))
+        assertThat(FlowDebuggerController.isOpen.value).isFalse()
+
+        FlowDebugger.broadcastAuthToken = "dbg-secret"
+        receiver.onReceive(debugCtx, toggleIntentWithToken("wrong"))
+        assertThat(FlowDebuggerController.isOpen.value).isFalse()
+
+        receiver.onReceive(debugCtx, toggleIntentWithToken("dbg-secret"))
+        assertThat(FlowDebuggerController.isOpen.value).isTrue()
+    }
 }

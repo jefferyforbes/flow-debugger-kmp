@@ -1,10 +1,10 @@
 package com.jefferyforbes.flowdebugger.cli.compare.compose
 
 import com.jefferyforbes.flowdebugger.cli.SafeJson
-import com.jefferyforbes.flowdebugger.cli.compare.CompareSpec
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
+import com.jefferyforbes.flowdebugger.cli.compare.model.CompareSpec
+import com.jefferyforbes.flowdebugger.cli.platform.ArgvProcess
+import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
 
 /** Compose stage: ffmpeg side-by-side synthesis, ffprobe verification, diagnostic frames. */
 internal object ComposeStage {

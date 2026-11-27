@@ -1,5 +1,8 @@
 package com.jefferyforbes.flowdebugger.cli.compare.render
 
+import com.jefferyforbes.flowdebugger.cli.ffmpeg.DrawGraph
+import com.jefferyforbes.flowdebugger.cli.ffmpeg.FfmpegImage
+
 /** Draws the static header, phone frames and callout panel (port of create_base_canvas). */
 object BaseCanvasRenderer {
     data class CanvasHeaderSpec(

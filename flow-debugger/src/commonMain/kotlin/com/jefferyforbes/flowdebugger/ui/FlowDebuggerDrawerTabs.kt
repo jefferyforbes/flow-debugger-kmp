@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -172,28 +173,28 @@ private fun TransportControlsRow(
     ) {
         Button(
             onClick = onStepPrevious,
-            modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
+            modifier = Modifier.weight(1f).widthIn(min = 48.dp).defaultMinSize(minHeight = 48.dp),
             colors = ButtonDefaults.buttonColors(backgroundColor = BrandBlue)
         ) {
             Text(TEXT_PREV, color = Color.White, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Button(
             onClick = { if (isPlaying) onPause() else onPlay() },
-            modifier = Modifier.weight(1.3f).defaultMinSize(minHeight = 48.dp),
+            modifier = Modifier.weight(1.3f).widthIn(min = 48.dp).defaultMinSize(minHeight = 48.dp),
             colors = ButtonDefaults.buttonColors(backgroundColor = activeRedOrBlueColor(isPlaying))
         ) {
             Text(text = playPauseLabel, color = Color.White, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Button(
             onClick = onStop,
-            modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
+            modifier = Modifier.weight(1f).widthIn(min = 48.dp).defaultMinSize(minHeight = 48.dp),
             colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF64748B))
         ) {
             Text(TEXT_STOP, color = Color.White, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Button(
             onClick = onStepNext,
-            modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
+            modifier = Modifier.weight(1f).widthIn(min = 48.dp).defaultMinSize(minHeight = 48.dp),
             colors = ButtonDefaults.buttonColors(backgroundColor = BrandBlue)
         ) {
             Text(TEXT_NEXT, color = Color.White, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)

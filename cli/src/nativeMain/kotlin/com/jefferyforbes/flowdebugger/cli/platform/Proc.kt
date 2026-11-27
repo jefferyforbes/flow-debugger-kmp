@@ -1,11 +1,11 @@
 @file:OptIn(ExperimentalForeignApi::class)
 
-package com.jefferyforbes.flowdebugger.cli.compare.record
+package com.jefferyforbes.flowdebugger.cli.platform
 
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
-import com.jefferyforbes.flowdebugger.cli.compare.record.cinterop.fd_create_temp_file
-import com.jefferyforbes.flowdebugger.cli.compare.record.cinterop.fd_proc_spawn
-import com.jefferyforbes.flowdebugger.cli.compare.record.cinterop.fd_sleep_ms
+import com.jefferyforbes.flowdebugger.cli.platform.cinterop.fd_create_temp_file
+import com.jefferyforbes.flowdebugger.cli.platform.cinterop.fd_proc_spawn
+import com.jefferyforbes.flowdebugger.cli.platform.cinterop.fd_sleep_ms
 import com.orion.nativeio.fs.PlatformFileSystem
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CPointerVar

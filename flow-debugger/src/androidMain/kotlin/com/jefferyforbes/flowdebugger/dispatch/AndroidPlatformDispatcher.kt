@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.util.Log
-import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.StepType
@@ -32,6 +31,28 @@ actual object PlatformDispatcher {
     private val keepScreenOnLock = Any()
 
     @Volatile
+    private var controllerBridge: PlatformDispatchBridge? = null
+
+    private val controllerAuditDepth = ThreadLocal<Int>()
+
+    internal actual fun setControllerBridge(bridge: PlatformDispatchBridge?) {
+        controllerBridge = bridge
+        LayoutAuditor.reportSink = bridge?.let { target ->
+            { report -> target.updateLastAuditReport(report) }
+        }
+    }
+
+    internal actual fun <T> withControllerAuditScope(block: () -> T): T {
+        val prev = controllerAuditDepth.get() ?: 0
+        controllerAuditDepth.set(prev + 1)
+        return try {
+            block()
+        } finally {
+            if (prev == 0) controllerAuditDepth.remove() else controllerAuditDepth.set(prev)
+        }
+    }
+
+    @Volatile
     private var currentActivityRef: WeakReference<Activity>? = null
 
     @Volatile
@@ -49,7 +70,7 @@ actual object PlatformDispatcher {
     fun attachActivity(activity: Activity) {
         synchronized(keepScreenOnLock) {
             currentActivityRef = WeakReference(activity)
-            val engaged = FlowDebuggerController.isEngaged.value
+            val engaged = controllerBridge?.isEngaged() ?: false
             isKeepScreenOn = engaged
             screenOnDelegate?.setKeepScreenOn(activity, engaged)
         }
@@ -89,7 +110,7 @@ actual object PlatformDispatcher {
         val activity = currentActivityRef?.get()
         if (activity == null || activity.isFinishing || activity.isDestroyed) {
             if (!(step.type == StepType.BROADCAST && step.target.isBlank())) {
-                FlowDebuggerController.reportError("Cannot dispatch step '${step.name}': no active Activity")
+                controllerBridge?.reportError("Cannot dispatch step '${step.name}': no active Activity")
             }
             return
         }
@@ -101,7 +122,7 @@ actual object PlatformDispatcher {
                 step = step,
                 action = step.target.ifBlank { APPLY_STATE_ACTION }
             )
-            StepType.ROUTE -> if (!FlowDebuggerController.hasStepDispatchedListener()) {
+            StepType.ROUTE -> if (controllerBridge?.hasStepDispatchedListener() != true) {
                 dispatchPackageBroadcast(
                     activity = activity,
                     step = step,
@@ -207,9 +228,10 @@ actual object PlatformDispatcher {
     actual fun auditLayout(): String = auditLayout(48)
 
     actual fun auditLayout(minTouchTargetDp: Int): String {
+        val publishToController = (controllerAuditDepth.get() ?: 0) == 0
         val activity = currentActivityRef?.get()
         return if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
-            LayoutAuditor.audit(activity, minTouchTargetDp)
+            LayoutAuditor.audit(activity, minTouchTargetDp, publishToController = publishToController)
         } else {
             """{"error": "No active activity"}"""
         }
@@ -220,16 +242,17 @@ actual object PlatformDispatcher {
     }
 
     private fun putStepExtras(intent: Intent, step: FlowStep) {
-        val mergedExtras = FlowDebuggerController.stateExtras.value + step.extras
+        val bridge = controllerBridge
+        val mergedExtras = (bridge?.stateExtras() ?: emptyMap()) + step.extras
         mergedExtras.forEach { (k, v) ->
             if (!isReservedExtraKey(k)) {
                 intent.putExtra(k, v)
             }
         }
-        val mergedToggles = FlowDebuggerController.stateToggles.value + step.stateToggles
+        val mergedToggles = (bridge?.stateToggles() ?: emptyMap()) + step.stateToggles
         mergedToggles.forEach { (k, v) -> intent.putExtra("toggle_$k", v) }
         val effectiveScenario = step.scenarioId?.takeIf { it.isNotBlank() }
-            ?: FlowDebuggerController.activeScenario.value?.takeIf { it.isNotBlank() }
+            ?: bridge?.activeScenario()?.takeIf { it.isNotBlank() }
         if (effectiveScenario != null) {
             intent.putExtra("scenario_id", effectiveScenario)
         }
@@ -237,7 +260,7 @@ actual object PlatformDispatcher {
 
     private fun logDispatchFailure(step: FlowStep, error: Exception) {
         val msg = "Failed to dispatch step '${step.name}' (${step.type}: ${step.target}): ${error.message ?: error.javaClass.simpleName}"
-        FlowDebuggerController.reportError(msg)
+        controllerBridge?.reportError(msg)
         try {
             Log.w(TAG, msg, error)
         } catch (_: Throwable) {

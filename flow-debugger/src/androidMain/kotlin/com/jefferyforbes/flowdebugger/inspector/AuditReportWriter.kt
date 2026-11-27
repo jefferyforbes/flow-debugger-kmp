@@ -130,34 +130,45 @@ internal object AuditReportWriter {
         }
     }
 
-    fun writeAtomicallySafely(targetFile: File, content: String, restrictToOwnerOnly: Boolean = true) {
+    private fun createRestrictedTempFile(parent: File?, prefix: String, restrictToOwnerOnly: Boolean): File {
+        return File.createTempFile(prefix, ".tmp", parent).apply {
+            if (restrictToOwnerOnly) {
+                val permsApplied = setReadable(false, false) &&
+                    setReadable(true, true) &&
+                    setWritable(false, false) &&
+                    setWritable(true, true)
+                if (!permsApplied) {
+                    runCatching { Log.w(TAG, "Unable to restrict audit temp file permissions") }
+                }
+            }
+        }
+    }
+
+    fun writeAtomicallySafely(
+        targetFile: File,
+        content: String,
+        restrictToOwnerOnly: Boolean = true,
+        allowFallback: Boolean = true
+    ) {
         if (isSymlink(targetFile)) return
         var tempFile: File? = null
         try {
             val parent = targetFile.parentFile ?: targetFile.absoluteFile.parentFile
-            val prefix = atomicTempPrefix(targetFile.name)
-            tempFile = File.createTempFile(prefix, ".tmp", parent).apply {
-                if (restrictToOwnerOnly) {
-                    setReadable(false, false)
-                    setReadable(true, true)
-                    setWritable(false, false)
-                    setWritable(true, true)
-                }
-            }
+            tempFile = createRestrictedTempFile(parent, atomicTempPrefix(targetFile.name), restrictToOwnerOnly)
             tempFile.writeText(content)
             if (isSymlink(targetFile)) return
-            if (!tempFile.renameTo(targetFile)) {
+            if (!tempFile.renameTo(targetFile) && allowFallback) {
                 writeFallbackBestEffort(targetFile, content)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: IOException) {
-            writeFallbackBestEffort(targetFile, content)
+            if (allowFallback) writeFallbackBestEffort(targetFile, content)
         } catch (_: SecurityException) {
-            writeFallbackBestEffort(targetFile, content)
+            if (allowFallback) writeFallbackBestEffort(targetFile, content)
         } finally {
-            if (tempFile != null && tempFile.exists()) {
-                tempFile.delete()
+            if (tempFile != null && tempFile.exists() && !tempFile.delete()) {
+                tempFile.deleteOnExit()
             }
         }
     }
@@ -207,7 +218,7 @@ internal object AuditReportWriter {
             val canWriteToTmp = (parent != null && parent.exists() && parent.canWrite()) ||
                 (isSafeExistingRegularTarget(tmpFile) && tmpFile.canWrite())
             if (canWriteToTmp) {
-                writeAtomicallySafely(tmpFile, jsonString, restrictToOwnerOnly = false)
+                writeAtomicallySafely(tmpFile, jsonString, restrictToOwnerOnly = false, allowFallback = false)
             }
         } catch (e: CancellationException) {
             throw e

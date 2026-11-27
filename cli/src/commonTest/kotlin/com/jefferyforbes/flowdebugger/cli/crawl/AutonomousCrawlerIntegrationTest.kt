@@ -3,9 +3,9 @@
 package com.jefferyforbes.flowdebugger.cli.crawl
 
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
-import com.jefferyforbes.flowdebugger.cli.compare.FakeAdbRunner
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
-import com.jefferyforbes.flowdebugger.cli.compare.record.AdbResult
+import com.jefferyforbes.flowdebugger.cli.fixtures.FakeAdbRunner
+import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.random.Random

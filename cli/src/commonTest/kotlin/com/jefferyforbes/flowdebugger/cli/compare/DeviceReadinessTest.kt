@@ -1,7 +1,8 @@
 package com.jefferyforbes.flowdebugger.cli.compare
 
+import com.jefferyforbes.flowdebugger.cli.fixtures.FakeAdbRunner
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
-import com.jefferyforbes.flowdebugger.cli.compare.record.AdbResult
+import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
 import com.jefferyforbes.flowdebugger.cli.compare.record.CaptureSanity
 import com.jefferyforbes.flowdebugger.cli.compare.record.DeviceReadiness
 import kotlin.test.AfterTest

@@ -3,12 +3,12 @@ package com.jefferyforbes.flowdebugger.cli.capture
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.HostOs
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
-import com.jefferyforbes.flowdebugger.cli.compare.render.DrawGraph
-import com.jefferyforbes.flowdebugger.cli.compare.render.FfmpegColor
-import com.jefferyforbes.flowdebugger.cli.compare.render.TextWrap
+import com.jefferyforbes.flowdebugger.cli.platform.ArgvProcess
+import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
+import com.jefferyforbes.flowdebugger.cli.ffmpeg.DrawGraph
+import com.jefferyforbes.flowdebugger.cli.ffmpeg.FfmpegColor
+import com.jefferyforbes.flowdebugger.cli.ffmpeg.TextWrap
 
 /**
  * Renders custom banner, highlight boxes, and callout cards directly onto a captured screenshot PNG
@@ -33,15 +33,20 @@ object CaptureAnnotationRenderer {
         } else {
             imagePath.substringAfterLast('/')
         }
-        val prefix = when {
-            parentDir == "/" || parentDir.endsWith("\\") || parentDir.endsWith("/") -> parentDir
-            parentDir == "." -> ""
-            else -> "$parentDir/"
+        val workRoot = when {
+            parentDir == "." || parentDir.isEmpty() -> "."
+            else -> parentDir
         }
-        val tempOut = "$prefix$fileName.annotated.${CliRuntime.processId()}.png"
+        var workTempDir: String? = null
+        var tempOut: String? = null
         var textDir: String? = null
         var graph: DrawGraph? = null
         try {
+            val allocatedWorkDir = CliRuntime.createTempDir(workRoot, ".fd_annotate_")
+            workTempDir = allocatedWorkDir
+            val sep = if (allocatedWorkDir.endsWith("/") || allocatedWorkDir.endsWith("\\")) "" else "/"
+            val allocatedTempOut = "$allocatedWorkDir$sep$fileName.annotated.png"
+            tempOut = allocatedTempOut
             val allocatedTextDir = DrawGraph.allocateTempTextDir("flow_debugger_text_")
             textDir = allocatedTextDir
             val createdGraph = DrawGraph(allocatedTextDir, "cap")
@@ -54,14 +59,15 @@ object CaptureAnnotationRenderer {
                 ffmpeg, "-y", "-v", "error",
                 "-i", imagePath,
                 "-vf", filterStr,
-                "-frames:v", "1", tempOut
+                "-frames:v", "1", allocatedTempOut
             )
             val res = ArgvProcess.run(argv)
             if (!res.ok) return false
-            return replaceImageFile(tempOut, imagePath)
+            return replaceImageFile(allocatedTempOut, imagePath)
         } finally {
             graph?.cleanup()
-            CliRuntime.removeFile(tempOut)
+            tempOut?.let { CliRuntime.removeFile(it) }
+            workTempDir?.let { CliRuntime.removeDir(it) }
             textDir?.let { CliRuntime.removeDir(it) }
         }
     }

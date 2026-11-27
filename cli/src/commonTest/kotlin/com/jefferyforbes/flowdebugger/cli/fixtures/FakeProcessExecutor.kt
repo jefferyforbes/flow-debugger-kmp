@@ -1,4 +1,4 @@
-package com.jefferyforbes.flowdebugger.cli.compare
+package com.jefferyforbes.flowdebugger.cli.fixtures
 
 import com.jefferyforbes.flowdebugger.cli.ProcessExecutor
 
@@ -6,11 +6,15 @@ import com.jefferyforbes.flowdebugger.cli.ProcessExecutor
 internal class FakeProcessExecutor(
     private val defaultCapture: Pair<Int, String> = 0 to "",
     private val onRun: ((List<String>, String?, Boolean) -> Int)? = null,
-    private val onCapture: ((List<String>, Boolean) -> Pair<Int, String>)? = null
+    private val onCapture: ((List<String>, Boolean) -> Pair<Int, String>)? = null,
+    private val onSpawn: ((List<String>, String?, Boolean) -> Int)? = null,
+    private val onAwait: ((Int) -> Int)? = null,
+    private val onKillAndAwait: ((Int) -> Int)? = null
 ) : ProcessExecutor {
     val calls = mutableListOf<List<String>>()
     val runCalls = mutableListOf<List<String>>()
     val captureCalls = mutableListOf<List<String>>()
+    val spawnCalls = mutableListOf<List<String>>()
 
     override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
         calls += argv
@@ -26,8 +30,11 @@ internal class FakeProcessExecutor(
 
     override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
         calls += argv
-        return 1
+        spawnCalls += argv
+        return onSpawn?.invoke(argv, stdoutFile, mergeStderr) ?: 1
     }
 
-    override fun await(handle: Int): Int = defaultCapture.first
+    override fun await(handle: Int): Int = onAwait?.invoke(handle) ?: defaultCapture.first
+
+    override fun killAndAwait(handle: Int): Int = onKillAndAwait?.invoke(handle) ?: await(handle)
 }

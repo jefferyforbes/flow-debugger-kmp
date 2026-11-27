@@ -1,6 +1,6 @@
 @file:OptIn(ExperimentalEncodingApi::class)
 
-package com.jefferyforbes.flowdebugger.cli.compare.record
+package com.jefferyforbes.flowdebugger.cli.adb
 
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime

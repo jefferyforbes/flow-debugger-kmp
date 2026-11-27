@@ -2,9 +2,9 @@ package com.jefferyforbes.flowdebugger.cli.crawl
 
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
-import com.jefferyforbes.flowdebugger.cli.compare.record.Adb
-import com.jefferyforbes.flowdebugger.cli.compare.record.AdbRunner
+import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.adb.Adb
+import com.jefferyforbes.flowdebugger.cli.adb.AdbRunner
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 

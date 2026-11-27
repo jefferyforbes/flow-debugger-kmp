@@ -1,5 +1,6 @@
 package com.jefferyforbes.flowdebugger.cli.compare
 
+import com.jefferyforbes.flowdebugger.cli.compare.model.CompareSpec
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.compare.compose.ComposeStage
 import com.jefferyforbes.flowdebugger.cli.compare.record.JourneyRecorder

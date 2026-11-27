@@ -3,9 +3,9 @@ package com.jefferyforbes.flowdebugger.cli.crawl
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.SafeJson
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
-import com.jefferyforbes.flowdebugger.cli.compare.record.AdbAuditClient
-import com.jefferyforbes.flowdebugger.cli.compare.record.AdbRunner
+import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
+import com.jefferyforbes.flowdebugger.cli.adb.AdbRunner
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlin.math.roundToInt
@@ -220,30 +220,55 @@ internal object AutonomousCrawlerEngine {
         var consecutiveRecoveryAttempts = 0
         while (explorationSteps < explorationLimit && totalIterations < totalIterationLimit && session.graph.totalStates() < ctx.config.maxStates) {
             totalIterations++
-            val activePkg = ctx.adbClient.resolveActivePackage()
-            val isExternal = activePkg != null && activePkg != ctx.pkg
-            val snapshot = if (!isExternal) captureAuditSnapshot(ctx) else null
-
-            if (isExternal || snapshot == null) {
-                if (recoverToTargetPackage(ctx, session, isExternal, consecutiveRecoveryAttempts)) {
-                    consecutiveRecoveryAttempts++
-                    continue
-                }
+            val outcome = stepExplorationIteration(ctx, session, consecutiveRecoveryAttempts, explorationSteps)
+            consecutiveRecoveryAttempts = outcome.nextRecoveryAttempts
+            if (outcome.recoveredStep) {
+                continue
+            }
+            if (outcome.shouldBreak) {
                 break
             }
-            val wasRecovering = consecutiveRecoveryAttempts > 0
-            consecutiveRecoveryAttempts = 0
-
-            session.currentStateHash = resolveAndRecordCurrentState(ctx, session, snapshot)
-            if (wasRecovering) {
-                unwindHistoryStackTo(session.historyStack, session.currentStateHash)
-            }
-            if (session.graph.totalStates() >= ctx.config.maxStates && (ctx.config.maxStates > 1 || explorationSteps > 0)) break
-            if (!dispatchStepAction(ctx, session, snapshot)) break
             explorationSteps++
         }
         resolveFinalPendingTransition(ctx, session)
         return buildCrawlResult(session.graph, session.stepCount)
+    }
+
+    private data class IterationOutcome(
+        val nextRecoveryAttempts: Int,
+        val recoveredStep: Boolean = false,
+        val shouldBreak: Boolean = false
+    )
+
+    private fun stepExplorationIteration(
+        ctx: ExplorationContext,
+        session: CrawlSessionState,
+        consecutiveRecoveryAttempts: Int,
+        explorationSteps: Int
+    ): IterationOutcome {
+        val activePkg = ctx.adbClient.resolveActivePackage()
+        val isExternal = activePkg != null && activePkg != ctx.pkg
+        val snapshot = if (!isExternal) captureAuditSnapshot(ctx) else null
+
+        if (isExternal || snapshot == null) {
+            return if (recoverToTargetPackage(ctx, session, isExternal, consecutiveRecoveryAttempts)) {
+                IterationOutcome(nextRecoveryAttempts = consecutiveRecoveryAttempts + 1, recoveredStep = true)
+            } else {
+                IterationOutcome(nextRecoveryAttempts = consecutiveRecoveryAttempts, shouldBreak = true)
+            }
+        }
+
+        val wasRecovering = consecutiveRecoveryAttempts > 0
+        session.currentStateHash = resolveAndRecordCurrentState(ctx, session, snapshot)
+        if (wasRecovering) {
+            unwindHistoryStackTo(session.historyStack, session.currentStateHash)
+        }
+        val reachedLimit = session.graph.totalStates() >= ctx.config.maxStates &&
+            (ctx.config.maxStates > 1 || explorationSteps > 0)
+        if (reachedLimit || !dispatchStepAction(ctx, session, snapshot)) {
+            return IterationOutcome(nextRecoveryAttempts = 0, shouldBreak = true)
+        }
+        return IterationOutcome(nextRecoveryAttempts = 0)
     }
 
     private fun recoverToTargetPackage(

@@ -31,6 +31,12 @@ import com.jefferyforbes.flowdebugger.fixtures.FakeComposeBaseView
 import com.jefferyforbes.flowdebugger.fixtures.FakeWindowManagerGlobal
 import com.jefferyforbes.flowdebugger.fixtures.TextInputEditText
 import com.jefferyforbes.flowdebugger.inspector.BaseDebuggerOverlayView
+import com.jefferyforbes.flowdebugger.fixtures.BoundsRectContract
+import com.jefferyforbes.flowdebugger.fixtures.ComposeHostViewContract
+import com.jefferyforbes.flowdebugger.fixtures.SemanticsEntryContract
+import com.jefferyforbes.flowdebugger.fixtures.SemanticsKeyContract
+import com.jefferyforbes.flowdebugger.fixtures.SemanticsNodeContract
+import com.jefferyforbes.flowdebugger.fixtures.SemanticsOwnerContract
 import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
 import com.jefferyforbes.flowdebugger.inspector.LayoutBoundsOverlayView
 import com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView
@@ -61,38 +67,6 @@ import java.util.Collections
 import java.util.IdentityHashMap
 
 class LayoutAuditorTest {
-
-    interface SemanticsOwnerContract {
-        fun getUnmergedRootSemanticsNode(): SemanticsNodeContract
-    }
-
-    interface SemanticsNodeContract {
-        fun getId(): Int
-        fun getBoundsInRoot(): BoundsRectContract
-        fun getTouchBoundsInRoot(): BoundsRectContract?
-        fun getConfig(): Iterable<SemanticsEntryContract>
-        fun getReplacedChildren(): List<SemanticsNodeContract>
-    }
-
-    interface BoundsRectContract {
-        fun getLeft(): Float
-        fun getTop(): Float
-        fun getRight(): Float
-        fun getBottom(): Float
-    }
-
-    interface SemanticsEntryContract {
-        fun getKey(): SemanticsKeyContract
-        fun getValue(): Any?
-    }
-
-    interface SemanticsKeyContract {
-        fun getName(): String
-    }
-
-    abstract class ComposeHostViewContract(context: Context) : View(context) {
-        abstract fun getSemanticsOwner(): SemanticsOwnerContract
-    }
 
     private data class PaintState(
         var color: Int = 0,

@@ -1,7 +1,7 @@
 package com.jefferyforbes.flowdebugger.cli.compare.compose
 
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
+import com.jefferyforbes.flowdebugger.cli.platform.ArgvProcess
+import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
 
 /** ffprobe verification of duration, resolution and frame count. */
 object StreamVerifier {

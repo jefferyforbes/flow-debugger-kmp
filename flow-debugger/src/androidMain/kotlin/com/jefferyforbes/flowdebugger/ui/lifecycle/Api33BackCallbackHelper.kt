@@ -1,8 +1,10 @@
 package com.jefferyforbes.flowdebugger.ui.lifecycle
 
 import android.app.Activity
+import android.os.Build
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import androidx.annotation.RequiresApi
 import java.lang.ref.WeakReference
 import kotlinx.coroutines.CancellationException
 
@@ -10,6 +12,7 @@ import kotlinx.coroutines.CancellationException
  * Thread-safe wrapper around Android 13+ [OnBackInvokedDispatcher] registration for closing
  * the Flow Debugger drawer on predictive back gestures.
  */
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
 internal class Api33BackCallbackHelper(
     private val activityRef: WeakReference<Activity>,
     private val onBack: () -> Unit
@@ -24,7 +27,7 @@ internal class Api33BackCallbackHelper(
             if (!isRegistered && !activity.isFinishing && !activity.isDestroyed) {
                 try {
                     activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(
-                        OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                        OnBackInvokedDispatcher.PRIORITY_OVERLAY,
                         callback
                     )
                     isRegistered = true

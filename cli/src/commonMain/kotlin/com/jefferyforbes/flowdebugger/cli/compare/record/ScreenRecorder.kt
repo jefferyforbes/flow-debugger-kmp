@@ -1,9 +1,10 @@
 package com.jefferyforbes.flowdebugger.cli.compare.record
 
+import com.jefferyforbes.flowdebugger.cli.adb.Adb
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
-import com.jefferyforbes.flowdebugger.cli.compare.CompareSpec
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.compare.model.CompareSpec
+import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 
 /** Chunked screenrecord archive (<=170s per chunk; Android caps at 180s). */
 internal object ScreenRecorder {

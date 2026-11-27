@@ -4,12 +4,12 @@ import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.HostOs
 import com.jefferyforbes.flowdebugger.cli.ProcessExecutor
-import com.jefferyforbes.flowdebugger.cli.compare.FakeProcessExecutor
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
+import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
+import com.jefferyforbes.flowdebugger.cli.platform.ArgvProcess
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
-import com.jefferyforbes.flowdebugger.cli.compare.render.DrawGraph
+import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
+import com.jefferyforbes.flowdebugger.cli.ffmpeg.DrawGraph
 import com.orion.nativeio.fs.PlatformFileSystem
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -331,16 +331,8 @@ class CaptureAnnotationTest {
     @Test
     fun `renderOntoImage returns true without invoking ffmpeg when spec has no annotations`() {
         // Arrange
-        var callCount = 0
-        ArgvProcess.executorOverride = object : ProcessExecutor {
-            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
-            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
-                callCount++
-                return 0 to ""
-            }
-            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-            override fun await(handle: Int): Int = 0
-        }
+        val executor = FakeProcessExecutor()
+        ArgvProcess.executorOverride = executor
         val boundaryCases = listOf(
             CaptureAnnotationSpec(),
             CaptureAnnotationSpec(highlights = emptyList(), callouts = emptyList())
@@ -350,7 +342,7 @@ class CaptureAnnotationTest {
         for (spec in boundaryCases) {
             assertTrue(CaptureAnnotationRenderer.renderOntoImage("/tmp/unused_capture.png", spec))
         }
-        assertEquals(0, callCount)
+        assertEquals(0, executor.captureCalls.size)
     }
 
     @Test
@@ -602,16 +594,8 @@ class CaptureAnnotationTest {
     @Test
     fun `renderOntoImage rejects invalid paths and missing ffmpeg without invoking processes`() {
         // Arrange
-        var processCalls = 0
-        ArgvProcess.executorOverride = object : ProcessExecutor {
-            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
-            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
-                processCalls++
-                return 0 to ""
-            }
-            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-            override fun await(handle: Int): Int = 0
-        }
+        val executor = FakeProcessExecutor()
+        ArgvProcess.executorOverride = executor
         val spec = CaptureAnnotationSpec(banner = CaptureBanner(title = "Banner"))
 
         // Act & Assert
@@ -621,7 +605,7 @@ class CaptureAnnotationTest {
         }
         ToolLocator.ffmpegOverride = ""
         assertFalse(CaptureAnnotationRenderer.renderOntoImage("/tmp/valid.png", spec))
-        assertEquals(0, processCalls)
+        assertEquals(0, executor.captureCalls.size)
     }
 
     @Test
@@ -629,7 +613,6 @@ class CaptureAnnotationTest {
         // Arrange
         val tmpDir = PlatformFileSystem.createTempDir("cap_render_e2e_")
         val imagePath = "$tmpDir/capture.png"
-        val expectedTempOut = "$imagePath.annotated.${CliRuntime.processId()}.png"
         val resolvedTmpRoot = CliPlatformUtils.resolveTempDir()
         try {
             ToolLocator.ffmpegOverride = "/fake/ffmpeg"
@@ -647,24 +630,22 @@ class CaptureAnnotationTest {
 
             // Act 1: Success path
             assertTrue(CompareFiles.write(imagePath, "original-png"))
-            ArgvProcess.executorOverride = object : ProcessExecutor {
-                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
-                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+            ArgvProcess.executorOverride = FakeProcessExecutor(
+                onCapture = { argv, _ ->
                     if (argv.firstOrNull() == "/fake/ffprobe") {
                         capturedProbeArgv = argv
-                        return 0 to "width=720\nheight=1280"
+                        0 to "width=720\nheight=1280"
+                    } else {
+                        capturedFfmpegArgv = argv
+                        val vf = argv[argv.indexOf("-vf") + 1]
+                        val textFile = vf.substringAfter("textfile='").substringBefore("'")
+                        capturedTextDir = CliPlatformUtils.resolveParentDir(textFile)
+                        capturedTempOutArg = argv.last()
+                        CompareFiles.write(argv.last(), "annotated-png")
+                        0 to ""
                     }
-                    capturedFfmpegArgv = argv
-                    val vf = argv[argv.indexOf("-vf") + 1]
-                    val textFile = vf.substringAfter("textfile='").substringBefore("'")
-                    capturedTextDir = CliPlatformUtils.resolveParentDir(textFile)
-                    capturedTempOutArg = argv.last()
-                    CompareFiles.write(argv.last(), "annotated-png")
-                    return 0 to ""
                 }
-                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-                override fun await(handle: Int): Int = 0
-            }
+            )
 
             assertTrue(CaptureAnnotationRenderer.renderOntoImage(imagePath, spec))
 
@@ -674,69 +655,71 @@ class CaptureAnnotationTest {
             val ffmpegArgv = assertNotNull(capturedFfmpegArgv)
             assertTrue(ffmpegArgv.contains("-vf"))
             assertTrue(ffmpegArgv[ffmpegArgv.indexOf("-vf") + 1].contains("w=720:h=78"))
-            assertEquals(expectedTempOut, capturedTempOutArg)
+            val tempOutUsed = assertNotNull(capturedTempOutArg)
+            val tempOutDir = CliPlatformUtils.resolveParentDir(tempOutUsed)
+            assertTrue(tempOutUsed.startsWith("$tmpDir/.fd_annotate_"))
+            assertTrue(tempOutUsed.endsWith("/capture.png.annotated.png"))
             val textDirUsed = assertNotNull(capturedTextDir)
             assertTrue(textDirUsed.startsWith(resolvedTmpRoot))
             assertFalse(textDirUsed.startsWith(tmpDir))
             assertEquals("annotated-png", CompareFiles.read(imagePath))
-            assertFalse(CompareFiles.fileExists(expectedTempOut))
+            assertFalse(CompareFiles.fileExists(tempOutUsed))
+            assertFalse(CompareFiles.fileExists(tempOutDir))
             assertFalse(CompareFiles.fileExists(textDirUsed))
 
             // Act 2: ffprobe missing/invalid fallback uses 1080x1920, and ffmpeg fails after writing partial tempOut
             ToolLocator.ffprobeOverride = ""
             assertTrue(CompareFiles.write(imagePath, "preserve-on-ffmpeg-fail"))
             var failedTextDir: String? = null
+            var failedTempOut: String? = null
             var failedFilter = ""
-            ArgvProcess.executorOverride = object : ProcessExecutor {
-                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
-                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+            ArgvProcess.executorOverride = FakeProcessExecutor(
+                onCapture = { argv, _ ->
                     failedFilter = argv[argv.indexOf("-vf") + 1]
                     val textFile = failedFilter.substringAfter("textfile='").substringBefore("'")
                     failedTextDir = CliPlatformUtils.resolveParentDir(textFile)
+                    failedTempOut = argv.last()
                     CompareFiles.write(argv.last(), "corrupt-partial")
-                    return 1 to "encode error"
+                    1 to "encode error"
                 }
-                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-                override fun await(handle: Int): Int = 0
-            }
+            )
             assertFalse(CaptureAnnotationRenderer.renderOntoImage(imagePath, spec))
             assertTrue(failedFilter.contains("w=1080:h=78"))
             assertEquals("preserve-on-ffmpeg-fail", CompareFiles.read(imagePath))
-            assertFalse(CompareFiles.fileExists(expectedTempOut))
+            assertFalse(CompareFiles.fileExists(failedTempOut!!))
+            assertFalse(CompareFiles.fileExists(CliPlatformUtils.resolveParentDir(failedTempOut!!)))
             assertFalse(CompareFiles.fileExists(failedTextDir!!))
 
             // Act 3: ffprobe returns bad/non-positive output + ffmpeg exits 0 without writing tempOut
             ToolLocator.ffprobeOverride = "/fake/ffprobe"
             var noOutTextDir: String? = null
-            ArgvProcess.executorOverride = object : ProcessExecutor {
-                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
-                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+            ArgvProcess.executorOverride = FakeProcessExecutor(
+                onCapture = { argv, _ ->
                     if (argv.firstOrNull() == "/fake/ffprobe") {
-                        return 0 to "width=0\nheight=-10\nbadline"
+                        0 to "width=0\nheight=-10\nbadline"
+                    } else {
+                        val vf = argv[argv.indexOf("-vf") + 1]
+                        noOutTextDir = CliPlatformUtils.resolveParentDir(vf.substringAfter("textfile='").substringBefore("'"))
+                        0 to ""
                     }
-                    val vf = argv[argv.indexOf("-vf") + 1]
-                    noOutTextDir = CliPlatformUtils.resolveParentDir(vf.substringAfter("textfile='").substringBefore("'"))
-                    return 0 to ""
                 }
-                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-                override fun await(handle: Int): Int = 0
-            }
+            )
             assertFalse(CaptureAnnotationRenderer.renderOntoImage(imagePath, spec))
             assertEquals("preserve-on-ffmpeg-fail", CompareFiles.read(imagePath))
             assertFalse(CompareFiles.fileExists(noOutTextDir!!))
 
             // Act 4: filterStr == "null" (off-screen highlight only) returns true without invoking ffmpeg and cleans textDir
             var ffmpegInvokedOnNull = false
-            ArgvProcess.executorOverride = object : ProcessExecutor {
-                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
-                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
-                    if (argv.firstOrNull() == "/fake/ffprobe") return 1 to "probe failed"
-                    ffmpegInvokedOnNull = true
-                    return 0 to ""
+            ArgvProcess.executorOverride = FakeProcessExecutor(
+                onCapture = { argv, _ ->
+                    if (argv.firstOrNull() == "/fake/ffprobe") {
+                        1 to "probe failed"
+                    } else {
+                        ffmpegInvokedOnNull = true
+                        0 to ""
+                    }
                 }
-                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-                override fun await(handle: Int): Int = 0
-            }
+            )
             val offscreenOnly = CaptureAnnotationSpec(
                 highlights = listOf(CaptureHighlight(box = listOf(2000, 10, 2100, 50), label = "Off"))
             )
@@ -744,7 +727,6 @@ class CaptureAnnotationTest {
             assertFalse(ffmpegInvokedOnNull)
             assertFalse(CompareFiles.fileExists("$tmpDir/.flow_debugger_text"))
         } finally {
-            CliRuntime.removeFile(expectedTempOut)
             CliRuntime.removeFile(imagePath)
             CliRuntime.removeDir(tmpDir)
         }
@@ -779,9 +761,11 @@ class CaptureAnnotationTest {
             CliPlatformUtils.replaceFileWithBackup(
                 sourcePath = "missing",
                 targetPath = "dst",
-                exists = { files.containsKey(it) },
-                rename = { _, _ -> false },
-                remove = { files.remove(it) != null },
+                ops = CliPlatformUtils.BackupFileOps(
+                    exists = { files.containsKey(it) },
+                    rename = { _, _ -> false },
+                    remove = { files.remove(it) != null }
+                ),
                 processId = 42,
                 nextSeq = { ++seq }
             )
@@ -790,9 +774,11 @@ class CaptureAnnotationTest {
             CliPlatformUtils.replaceFileWithBackup(
                 sourcePath = "src",
                 targetPath = "src",
-                exists = { files.containsKey(it) },
-                rename = { _, _ -> false },
-                remove = { false },
+                ops = CliPlatformUtils.BackupFileOps(
+                    exists = { files.containsKey(it) },
+                    rename = { _, _ -> false },
+                    remove = { false }
+                ),
                 processId = 42,
                 nextSeq = { ++seq }
             )
@@ -801,9 +787,11 @@ class CaptureAnnotationTest {
             CliPlatformUtils.replaceFileWithBackup(
                 sourcePath = "src",
                 targetPath = "no_target",
-                exists = { files.containsKey(it) },
-                rename = { _, _ -> false },
-                remove = { false },
+                ops = CliPlatformUtils.BackupFileOps(
+                    exists = { files.containsKey(it) },
+                    rename = { _, _ -> false },
+                    remove = { false }
+                ),
                 processId = 42,
                 nextSeq = { ++seq }
             )
@@ -812,9 +800,11 @@ class CaptureAnnotationTest {
             CliPlatformUtils.replaceFileWithBackup(
                 sourcePath = "src",
                 targetPath = "dst",
-                exists = { files.containsKey(it) },
-                rename = { _, _ -> false },
-                remove = { false },
+                ops = CliPlatformUtils.BackupFileOps(
+                    exists = { files.containsKey(it) },
+                    rename = { _, _ -> false },
+                    remove = { false }
+                ),
                 processId = 42,
                 nextSeq = { ++seq }
             )
@@ -825,17 +815,19 @@ class CaptureAnnotationTest {
         val rollbackOk = CliPlatformUtils.replaceFileWithBackup(
             sourcePath = "src",
             targetPath = "dst",
-            exists = { files.containsKey(it) },
-            rename = { from, to ->
-                if (from == "src" && to == "dst") {
-                    false
-                } else {
-                    val v = files.remove(from) ?: return@replaceFileWithBackup false
-                    files[to] = v
-                    true
-                }
-            },
-            remove = { files.remove(it) != null },
+            ops = CliPlatformUtils.BackupFileOps(
+                exists = { files.containsKey(it) },
+                rename = { from, to ->
+                    if (from == "src" && to == "dst") {
+                        false
+                    } else {
+                        val v = files.remove(from) ?: return@BackupFileOps false
+                        files[to] = v
+                        true
+                    }
+                },
+                remove = { files.remove(it) != null }
+            ),
             processId = 42,
             nextSeq = { ++seq }
         )
@@ -847,17 +839,19 @@ class CaptureAnnotationTest {
         val swapOk = CliPlatformUtils.replaceFileWithBackup(
             sourcePath = "src",
             targetPath = "dst",
-            exists = { files.containsKey(it) },
-            rename = { from, to ->
-                if (to == "dst" && files.containsKey("dst")) {
-                    false // simulate Windows EEXIST when target exists
-                } else {
-                    val v = files.remove(from) ?: return@replaceFileWithBackup false
-                    files[to] = v
-                    true
-                }
-            },
-            remove = { files.remove(it) != null },
+            ops = CliPlatformUtils.BackupFileOps(
+                exists = { files.containsKey(it) },
+                rename = { from, to ->
+                    if (to == "dst" && files.containsKey("dst")) {
+                        false // simulate Windows EEXIST when target exists
+                    } else {
+                        val v = files.remove(from) ?: return@BackupFileOps false
+                        files[to] = v
+                        true
+                    }
+                },
+                remove = { files.remove(it) != null }
+            ),
             processId = 42,
             nextSeq = { ++seq }
         )
@@ -951,19 +945,19 @@ class CaptureAnnotationTest {
             ToolLocator.ffprobeOverride = "/fake/ffprobe"
             val dummyImg = "$tmpDir/partial_dim.png"
             CompareFiles.write(dummyImg, "png")
-            ArgvProcess.executorOverride = object : ProcessExecutor {
-                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
-                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
-                    if (argv.firstOrNull() == "/fake/ffprobe") return 0 to "width=0\nheight=500"
-                    // Verify ffmpeg filter uses DEFAULT_WIDTH=1080 and probed height=500 -> topY bottom banner = 500-78 = 422
-                    val vfArg = argv[argv.indexOf("-vf") + 1]
-                    assertTrue(vfArg.contains("w=1080:h=78"))
-                    assertTrue(vfArg.contains("y=422"))
-                    return 1 to ""
+            ArgvProcess.executorOverride = FakeProcessExecutor(
+                onCapture = { argv, _ ->
+                    if (argv.firstOrNull() == "/fake/ffprobe") {
+                        0 to "width=0\nheight=500"
+                    } else {
+                        // Verify ffmpeg filter uses DEFAULT_WIDTH=1080 and probed height=500 -> topY bottom banner = 500-78 = 422
+                        val vfArg = argv[argv.indexOf("-vf") + 1]
+                        assertTrue(vfArg.contains("w=1080:h=78"))
+                        assertTrue(vfArg.contains("y=422"))
+                        1 to ""
+                    }
                 }
-                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-                override fun await(handle: Int): Int = 0
-            }
+            )
             assertFalse(CaptureAnnotationRenderer.renderOntoImage(dummyImg, CaptureAnnotationSpec(banner = CaptureBanner(title = "B", position = "bottom"))))
 
             // renderOntoImage error paths: blank path, directory-trailing path, missing ffmpeg, ffprobe fallback 0x0, ffmpeg fail
@@ -979,18 +973,18 @@ class CaptureAnnotationTest {
             ToolLocator.ffprobeOverride = "/fake/ffprobe"
             var ffmpegExit = 1
             var ffprobeOut = "width=0\nheight=0"
-            ArgvProcess.executorOverride = object : ProcessExecutor {
-                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
-                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
-                    if (argv.firstOrNull() == "/fake/ffprobe") return 0 to ffprobeOut
-                    if (ffmpegExit == 0) {
-                        CompareFiles.write(argv.last(), "annotated")
+            ArgvProcess.executorOverride = FakeProcessExecutor(
+                onCapture = { argv, _ ->
+                    if (argv.firstOrNull() == "/fake/ffprobe") {
+                        0 to ffprobeOut
+                    } else {
+                        if (ffmpegExit == 0) {
+                            CompareFiles.write(argv.last(), "annotated")
+                        }
+                        ffmpegExit to ""
                     }
-                    return ffmpegExit to ""
                 }
-                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-                override fun await(handle: Int): Int = 0
-            }
+            )
             assertFalse(CaptureAnnotationRenderer.renderOntoImage(imgPath, spec))
 
             ffmpegExit = 0

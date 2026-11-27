@@ -1,13 +1,14 @@
 package com.jefferyforbes.flowdebugger.cli
 
 import com.jefferyforbes.flowdebugger.cli.compare.CompareCommand
-import com.jefferyforbes.flowdebugger.cli.compare.FakeAdbRunner
+import com.jefferyforbes.flowdebugger.cli.fixtures.FakeAdbRunner
+import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.compare.compose.StreamVerifier
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
-import com.jefferyforbes.flowdebugger.cli.compare.record.AdbAuditClient
-import com.jefferyforbes.flowdebugger.cli.compare.record.AdbResult
+import com.jefferyforbes.flowdebugger.cli.platform.ArgvProcess
+import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
+import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
+import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
 import com.jefferyforbes.flowdebugger.cli.crawl.CrawlCommand
 import com.orion.nativeio.fs.PlatformFileSystem
 import java.io.ByteArrayOutputStream
@@ -97,15 +98,13 @@ class CliOutputJvmTest {
 
             var push1Exit = 0
             var push2Exit = 0
-            CliRuntime.processExecutorOverride = object : ProcessExecutor {
-                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
-                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> =
+            CliRuntime.processExecutorOverride = FakeProcessExecutor(
+                onCapture = { argv, _ ->
                     if (argv.contains("push") && argv.last().contains("flows_com.example.app.json")) push1Exit to "p1err"
                     else if (argv.contains("push")) push2Exit to "p2err"
                     else 0 to ""
-                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-                override fun await(handle: Int): Int = 0
-            }
+                }
+            )
 
             // Unknown command & stray flag print stderr + usage without invoking ADB
             val callsBefore = fakeAdb.callCount
@@ -274,12 +273,9 @@ class CliOutputJvmTest {
                 ToolLocator.ffprobeOverride = "/fake/ffprobe"
                 var probeOut = "width=1920\nheight=1080\nnb_read_frames=100\nduration=4.0"
                 var probeCode = 0
-                ArgvProcess.executorOverride = object : ProcessExecutor {
-                    override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
-                    override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> = probeCode to probeOut
-                    override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-                    override fun await(handle: Int): Int = 0
-                }
+                ArgvProcess.executorOverride = FakeProcessExecutor(
+                    onCapture = { _, _ -> probeCode to probeOut }
+                )
                 assertTrue(StreamVerifier.verify("ok.mp4", 4.0))
                 probeCode = 1
                 assertFalse(StreamVerifier.verify("fail.mp4", 4.0))

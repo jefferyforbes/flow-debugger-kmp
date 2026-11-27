@@ -2,12 +2,12 @@ package com.jefferyforbes.flowdebugger.cli
 
 import com.jefferyforbes.flowdebugger.cli.capture.CaptureAnnotationSpec
 import com.jefferyforbes.flowdebugger.cli.capture.CaptureHighlight
-import com.jefferyforbes.flowdebugger.cli.compare.FakeAdbRunner
-import com.jefferyforbes.flowdebugger.cli.compare.FakeProcessExecutor
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
-import com.jefferyforbes.flowdebugger.cli.compare.record.Adb
-import com.jefferyforbes.flowdebugger.cli.compare.record.AdbAuditClient
-import com.jefferyforbes.flowdebugger.cli.compare.record.AdbResult
+import com.jefferyforbes.flowdebugger.cli.fixtures.FakeAdbRunner
+import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
+import com.jefferyforbes.flowdebugger.cli.platform.ArgvProcess
+import com.jefferyforbes.flowdebugger.cli.adb.Adb
+import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
+import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
 import com.orion.nativeio.fs.PlatformFileSystem
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -461,25 +461,16 @@ class CliTest {
 
     @Test
     fun `Adb broadcast builds escaped args and rejects invalid inputs before invoking executor`() {
-        val recordedCalls = mutableListOf<List<String>>()
-        var callCount = 0
         var nextReturnCode = 0
-        val fakeExecutor = object : ProcessExecutor {
-            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
-                callCount++
-                recordedCalls += argv
-                return nextReturnCode
-            }
-            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> = 0 to ""
-            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-            override fun await(handle: Int): Int = 0
-        }
+        val fakeExecutor = FakeProcessExecutor(
+            onRun = { _, _, _ -> nextReturnCode }
+        )
         val adb = Adb("emulator-5554", fakeExecutor)
 
         assertFailsWith<IllegalArgumentException> { adb.broadcast("", "com.example.app") }
         assertFailsWith<IllegalArgumentException> { adb.broadcast("ACTION", "invalid;pkg") }
         assertFailsWith<IllegalArgumentException> { adb.broadcast("ACTION", "com.example.app", listOf("bad\u0000val")) }
-        assertEquals(0, callCount)
+        assertEquals(0, fakeExecutor.runCalls.size)
 
         nextReturnCode = 42
         val code = adb.broadcast(
@@ -488,7 +479,7 @@ class CliTest {
             extraArgs = listOf("--es", "step", "{\"name\":\"tap btn\"}", "--es", "note", "it's $(id)")
         )
         assertEquals(42, code)
-        assertEquals(1, callCount)
+        assertEquals(1, fakeExecutor.runCalls.size)
         assertEquals(
             listOf(
                 "adb", "-s", "emulator-5554",
@@ -498,7 +489,7 @@ class CliTest {
                 "--es", "step", "'{\"name\":\"tap btn\"}'",
                 "--es", "note", "'it'\\''s $(id)'"
             ),
-            recordedCalls.single()
+            fakeExecutor.runCalls.single()
         )
 
         val untargeted = Adb.buildBroadcastArgs("ADB_INPUT_B64", pkg = null, extraArgs = listOf("--es", "msg", "aGVsbG8="))
@@ -510,16 +501,7 @@ class CliTest {
 
     @Test
     fun `Adb startActivity validates inputs supports stopFirst flag and single-quotes metacharacters once`() {
-        val recordedCalls = mutableListOf<List<String>>()
-        val fakeExecutor = object : ProcessExecutor {
-            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
-                recordedCalls += argv
-                return 0
-            }
-            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> = 0 to ""
-            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-            override fun await(handle: Int): Int = 0
-        }
+        val fakeExecutor = FakeProcessExecutor()
         val adb = Adb("emu-9", fakeExecutor)
 
         assertFailsWith<IllegalArgumentException> { adb.startActivity("invalid;pkg", ".MainActivity") }
@@ -527,7 +509,7 @@ class CliTest {
         assertFailsWith<IllegalArgumentException> {
             adb.startActivity("com.example.app", ".MainActivity", listOf("--es", "mode", "bad\u0000x"))
         }
-        assertEquals(0, recordedCalls.size)
+        assertEquals(0, fakeExecutor.runCalls.size)
 
         val exitCode = adb.startActivity(
             pkg = "com.example.app",
@@ -543,7 +525,7 @@ class CliTest {
                 "--es", "EXTRA_MODE", "'after '\\''v2'\\'' $(id)'",
                 "--ei", "EXTRA_STEP", "0"
             ),
-            recordedCalls.single()
+            fakeExecutor.runCalls.single()
         )
 
         val noStopArgs = Adb.buildStartActivityArgs(

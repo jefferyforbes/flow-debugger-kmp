@@ -1,10 +1,12 @@
 package com.jefferyforbes.flowdebugger.cli.compare.record
 
+import com.jefferyforbes.flowdebugger.cli.adb.Adb
+import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.ProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.SafeJson
-import com.jefferyforbes.flowdebugger.cli.compare.CompareSpec
+import com.jefferyforbes.flowdebugger.cli.compare.model.CompareSpec
 
 /** Brings the device to a given step: flow-debugger driver, step_commands, or am start fallback. */
 internal class StepDriver(

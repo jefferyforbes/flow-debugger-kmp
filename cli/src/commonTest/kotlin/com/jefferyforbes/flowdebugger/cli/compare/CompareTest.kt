@@ -1,5 +1,9 @@
 package com.jefferyforbes.flowdebugger.cli.compare
 
+import com.jefferyforbes.flowdebugger.cli.fixtures.FakeAdbRunner
+import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
+import com.jefferyforbes.flowdebugger.cli.compare.model.CompareSpec
+import com.jefferyforbes.flowdebugger.cli.compare.model.FlowSpec
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.HostOs
@@ -9,17 +13,17 @@ import com.jefferyforbes.flowdebugger.cli.compare.compose.ComposeFilter
 import com.jefferyforbes.flowdebugger.cli.compare.compose.ComposeStage
 import com.jefferyforbes.flowdebugger.cli.compare.compose.FrameExtractor
 import com.jefferyforbes.flowdebugger.cli.compare.compose.StreamVerifier
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
+import com.jefferyforbes.flowdebugger.cli.platform.ArgvProcess
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.LayoutEvidence
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ProcessResult
+import com.jefferyforbes.flowdebugger.cli.platform.ProcessResult
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.StepEvidence
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
-import com.jefferyforbes.flowdebugger.cli.compare.record.Adb
-import com.jefferyforbes.flowdebugger.cli.compare.record.AdbAuditClient
-import com.jefferyforbes.flowdebugger.cli.compare.record.AdbResult
-import com.jefferyforbes.flowdebugger.cli.compare.record.DeviceSetup
+import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
+import com.jefferyforbes.flowdebugger.cli.adb.Adb
+import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
+import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
+import com.jefferyforbes.flowdebugger.cli.adb.DeviceSetup
 import com.jefferyforbes.flowdebugger.cli.compare.record.JourneyEncoder
 import com.jefferyforbes.flowdebugger.cli.compare.record.JourneyRecorder
 import com.jefferyforbes.flowdebugger.cli.compare.record.ScreenRecorder
@@ -27,12 +31,12 @@ import com.jefferyforbes.flowdebugger.cli.compare.record.StableCapture
 import com.jefferyforbes.flowdebugger.cli.compare.record.StepDriver
 import kotlinx.serialization.json.JsonObject
 import com.jefferyforbes.flowdebugger.cli.compare.render.BaseCanvasRenderer
-import com.jefferyforbes.flowdebugger.cli.compare.render.DrawGraph
-import com.jefferyforbes.flowdebugger.cli.compare.render.FfmpegColor
-import com.jefferyforbes.flowdebugger.cli.compare.render.FfmpegImage
+import com.jefferyforbes.flowdebugger.cli.ffmpeg.DrawGraph
+import com.jefferyforbes.flowdebugger.cli.ffmpeg.FfmpegColor
+import com.jefferyforbes.flowdebugger.cli.ffmpeg.FfmpegImage
 import com.jefferyforbes.flowdebugger.cli.compare.render.RenderStage
 import com.jefferyforbes.flowdebugger.cli.compare.render.StepOverlayRenderer
-import com.jefferyforbes.flowdebugger.cli.compare.render.TextWrap
+import com.jefferyforbes.flowdebugger.cli.ffmpeg.TextWrap
 import com.orion.nativeio.fs.PlatformFileSystem
 import kotlin.random.Random
 import kotlin.test.AfterTest
@@ -975,49 +979,33 @@ class CompareTest {
             )
 
             // Act 1: Success path records all 3 ffmpeg invocations and leaves zero .text leftovers
-            val recorded = mutableListOf<List<String>>()
-            ArgvProcess.executorOverride = object : ProcessExecutor {
-                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
-                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
-                    recorded += argv
-                    return 0 to ""
-                }
-                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-                override fun await(handle: Int): Int = 0
-            }
+            val exec1 = FakeProcessExecutor()
+            ArgvProcess.executorOverride = exec1
             RenderStage.run(spec)
 
             // Assert 1
-            assertEquals(3, recorded.size)
-            assertTrue(recorded[0].contains("color=c=0x0F172A@1.0:s=1920x1080:d=1,format=rgba"))
-            assertEquals("$outDir/base_canvas.png", recorded[0].last())
-            assertTrue(recorded[1].contains("color=c=black@0.0:s=1920x1080:d=1,format=rgba"))
-            assertEquals("$outDir/overlay_step0.png", recorded[1].last())
-            assertEquals("$outDir/overlay_step1.png", recorded[2].last())
+            assertEquals(3, exec1.captureCalls.size)
+            assertTrue(exec1.captureCalls[0].contains("color=c=0x0F172A@1.0:s=1920x1080:d=1,format=rgba"))
+            assertEquals("$outDir/base_canvas.png", exec1.captureCalls[0].last())
+            assertTrue(exec1.captureCalls[1].contains("color=c=black@0.0:s=1920x1080:d=1,format=rgba"))
+            assertEquals("$outDir/overlay_step0.png", exec1.captureCalls[1].last())
+            assertEquals("$outDir/overlay_step1.png", exec1.captureCalls[2].last())
             assertFalse(CompareFiles.fileExists("$outDir/.text"))
 
             // Act 2: Base canvas render failure cleans .text and throws IllegalStateException
-            ArgvProcess.executorOverride = object : ProcessExecutor {
-                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
-                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> = 1 to "base fail"
-                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-                override fun await(handle: Int): Int = 0
-            }
+            ArgvProcess.executorOverride = FakeProcessExecutor(defaultCapture = 1 to "base fail")
             val baseEx = assertFailsWith<IllegalStateException> { RenderStage.run(spec) }
             assertTrue(baseEx.message.orEmpty().contains("base canvas render failed"))
             assertFalse(CompareFiles.fileExists("$outDir/.text"))
 
             // Act 3: Step 0 overlay failure cleans .text and throws IllegalStateException
             var callIdx = 0
-            ArgvProcess.executorOverride = object : ProcessExecutor {
-                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
-                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+            ArgvProcess.executorOverride = FakeProcessExecutor(
+                onCapture = { _, _ ->
                     callIdx++
-                    return if (callIdx == 1) 0 to "" else 1 to "overlay fail"
+                    if (callIdx == 1) 0 to "" else 1 to "overlay fail"
                 }
-                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-                override fun await(handle: Int): Int = 0
-            }
+            )
             val overlayEx = assertFailsWith<IllegalStateException> { RenderStage.run(spec) }
             assertTrue(overlayEx.message.orEmpty().contains("overlay 0 failed"))
             assertFalse(CompareFiles.fileExists("$outDir/.text"))
@@ -1123,18 +1111,14 @@ class CompareTest {
     @Test
     fun `FrameExtractor extractAll clamps boundary deltas for short durations and handles missing or failing ffmpeg`() {
         // Arrange
-        val recordedCalls = mutableListOf<List<String>>()
         var exitToReturn = 0
         ToolLocator.ffmpegOverride = "/fake/ffmpeg"
-        ArgvProcess.executorOverride = object : ProcessExecutor {
-            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = exitToReturn
-            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
-                recordedCalls += argv
-                return exitToReturn to if (exitToReturn == 0) "" else "ffmpeg err"
-            }
-            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-            override fun await(handle: Int): Int = 0
-        }
+        val exec = FakeProcessExecutor(
+            onRun = { _, _, _ -> exitToReturn },
+            onCapture = { _, _ -> exitToReturn to if (exitToReturn == 0) "" else "ffmpeg err" }
+        )
+        val recordedCalls = exec.captureCalls
+        ArgvProcess.executorOverride = exec
 
         // Act & Assert 1: 1 step @ 0.2s -> 1 midpoint at 0.1s, 0 boundary frames
         FrameExtractor.extractAll("video.mp4", "/tmp/frames", stepCount = 1, stepDuration = 0.2)
@@ -1192,20 +1176,16 @@ class CompareTest {
             flow = FlowSpec("checkout", "/tmp/flows.json"),
             captureMode = "stills"
         )
-        val recordedCalls = mutableListOf<List<String>>()
         var reportedStep = 0
         var pushFail = false
         var failStatus = false
-        val fakeExecutor = object : ProcessExecutor {
-            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
-                recordedCalls += argv
-                return if (pushFail && argv.contains("push")) 1 else 0
-            }
-
-            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
-                recordedCalls += argv
+        val fakeExecutor = FakeProcessExecutor(
+            onRun = { argv, _, _ ->
+                if (pushFail && argv.contains("push")) 1 else 0
+            },
+            onCapture = { argv, _ ->
                 val cmd = argv.joinToString(" ")
-                return when {
+                when {
                     pushFail && argv.contains("push") -> 1 to "push error"
                     cmd.contains("FLOW_DEBUGGER_STATUS:I") -> {
                         if (failStatus) 0 to ""
@@ -1214,10 +1194,8 @@ class CompareTest {
                     else -> 0 to ""
                 }
             }
-
-            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-            override fun await(handle: Int): Int = 0
-        }
+        )
+        val recordedCalls = fakeExecutor.calls
         val driver = StepDriver(spec, Adb("emu-1", fakeExecutor), "baseline", fakeExecutor)
 
         // Act & Assert 1: prepare leaves device at prepared step 0, so immediate goTo(0) does NOT duplicate STOP/ACTION
@@ -1367,14 +1345,9 @@ class CompareTest {
         val rawObj = SafeJson.parseObjectOrNull("{}")!!
         val spec = CompareSpec(rawObj, "/tmp/out", "com.example.app", null, 2, 2.0, null, "emu-1", null, false, null, null, null, "stills")
         var logcatResponse: Pair<Int, String> = 0 to ""
-        val fakeExecutor = object : ProcessExecutor {
-            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
-            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
-                return if (argv.contains("FLOW_DEBUGGER_STATUS:I")) logcatResponse else 0 to ""
-            }
-            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-            override fun await(handle: Int): Int = 0
-        }
+        val fakeExecutor = FakeProcessExecutor(
+            onCapture = { argv, _ -> if (argv.contains("FLOW_DEBUGGER_STATUS:I")) logcatResponse else 0 to "" }
+        )
         val driver = StepDriver(spec, Adb("emu-1", fakeExecutor), "baseline", fakeExecutor)
 
         // Act & Assert 1: pretty-printed multi-line status JSON preceded by older step 0 resolves step 2
@@ -1713,34 +1686,27 @@ class CompareTest {
             assertTrue(recordedArgvs.none { it.contains("start") })
 
             // JourneyRecorder single-quotes non-blank startBroadcast and skips blank startBroadcast
-            recordedArgvs.clear()
             val pngMagic = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A) + ByteArray(30_000)
             ToolLocator.ffmpegOverride = "/fake/ffmpeg"
             ToolLocator.ffprobeOverride = "/fake/ffprobe"
-            CliRuntime.processExecutorOverride = object : ProcessExecutor {
-                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
-                    recordedArgvs += argv
+            val srExec = FakeProcessExecutor(
+                onRun = { _, stdoutFile, _ ->
                     if (stdoutFile != null) {
-                        val tmpBytes = pngMagic
                         PlatformFileSystem.writeText(stdoutFile, "")
-                        writeBinaryBytes(stdoutFile, tmpBytes)
+                        writeBinaryBytes(stdoutFile, pngMagic)
                     }
-                    return 0
-                }
-                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
-                    recordedArgvs += argv
-                    return if (argv.contains("FLOW_DEBUGGER_STATUS:I")) {
+                    0
+                },
+                onCapture = { argv, _ ->
+                    if (argv.contains("FLOW_DEBUGGER_STATUS:I")) {
                         0 to "FLOW_DEBUGGER_STATUS: {\"activePreset\":{\"currentStep\":0}}"
                     } else {
                         0 to ""
                     }
-                }
-                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
-                    recordedArgvs += argv
-                    return 9
-                }
-                override fun await(handle: Int): Int = 0
-            }
+                },
+                onSpawn = { _, _, _ -> 9 }
+            )
+            CliRuntime.processExecutorOverride = srExec
             val srSpec = flowSpec.copy(
                 outputDir = "$tmpDir/sr_out",
                 activity = ".MainActivity",
@@ -1749,12 +1715,12 @@ class CompareTest {
                 captureMode = "screenrecord"
             )
             JourneyRecorder.run(srSpec, listOf("baseline"))
-            val startBroadcastCall = recordedArgvs.last { it.contains("broadcast") && it.any { a -> a.contains("START") } }
+            val startBroadcastCall = srExec.calls.last { it.contains("broadcast") && it.any { a -> a.contains("START") } }
             assertEquals("'com.example.START; echo pwned'", startBroadcastCall[startBroadcastCall.indexOf("-a") + 1])
 
-            recordedArgvs.clear()
+            srExec.calls.clear()
             JourneyRecorder.run(srSpec.copy(outputDir = "$tmpDir/sr_blank", startBroadcast = "   "), listOf("baseline"))
-            assertFalse(recordedArgvs.any { it.contains("broadcast") && it.none { a -> a.contains("flowdebugger") } })
+            assertFalse(srExec.calls.any { it.contains("broadcast") && it.none { a -> a.contains("flowdebugger") } })
         } finally {
             PlatformFileSystem.deleteRecursively(tmpDir)
         }
@@ -1766,13 +1732,10 @@ class CompareTest {
         ToolLocator.ffmpegOverride = "/fake/ffmpeg"
         ToolLocator.drawtextOverride = true
         DrawGraph.fontResolverOverride = { bold -> if (bold) "/fonts/Bold.ttf" else "/fonts/Reg.ttf" }
-        val capturedArgvs = mutableListOf<List<String>>()
         val capturedTexts = mutableMapOf<String, String>()
         var ffmpegExit = 0
-        ArgvProcess.executorOverride = object : ProcessExecutor {
-            override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
-            override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
-                capturedArgvs += argv
+        val exec = FakeProcessExecutor(
+            onCapture = { argv, _ ->
                 val vf = argv[argv.indexOf("-vf") + 1]
                 for (part in vf.split(",")) {
                     if (part.contains("textfile='")) {
@@ -1780,11 +1743,11 @@ class CompareTest {
                         capturedTexts[path] = PlatformFileSystem.readText(path).orEmpty()
                     }
                 }
-                return ffmpegExit to ""
+                ffmpegExit to ""
             }
-            override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-            override fun await(handle: Int): Int = 0
-        }
+        )
+        val capturedArgvs = exec.captureCalls
+        ArgvProcess.executorOverride = exec
 
         try {
             val spec = BaseCanvasRenderer.CanvasHeaderSpec(
@@ -1907,16 +1870,13 @@ class CompareTest {
             val sleeps = mutableListOf<Long>()
             CliRuntime.sleeperOverride = { sleeps += it }
             var pollAttempt = 0
-            val exec = object : ProcessExecutor {
-                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
-                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+            val exec = FakeProcessExecutor(
+                onCapture = { _, _ ->
                     pollAttempt++
                     val out = if (pollAttempt == 2) "FLOW_DEBUGGER_STATUS: {\"activePreset\":{\"currentStep\":3}}" else ""
-                    return 0 to out
+                    0 to out
                 }
-                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-                override fun await(handle: Int): Int = 0
-            }
+            )
             val spec = CompareSpec(
                 raw = JsonObject(emptyMap()),
                 outputDir = tmpDir,
@@ -1952,9 +1912,8 @@ class CompareTest {
             ToolLocator.ffmpegOverride = "/fake/ffmpeg"
             ToolLocator.drawtextOverride = true
             DrawGraph.fontResolverOverride = { null }
-            ArgvProcess.executorOverride = object : ProcessExecutor {
-                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
-                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
+            ArgvProcess.executorOverride = FakeProcessExecutor(
+                onCapture = { argv, _ ->
                     val vf = argv[argv.indexOf("-vf") + 1]
                     for (part in vf.split(",")) {
                         if (part.contains("textfile='")) {
@@ -1962,11 +1921,9 @@ class CompareTest {
                             renderTexts += PlatformFileSystem.readText(path).orEmpty()
                         }
                     }
-                    return 0 to ""
+                    0 to ""
                 }
-                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-                override fun await(handle: Int): Int = 0
-            }
+            )
             RenderStage.run(spec.copy(outputDir = renderOut, stepsCount = 2))
             assertTrue(CompareFiles.fileExists(renderOut))
             assertTrue(renderTexts.contains("STEP 1") && renderTexts.contains("Journey Step 1"))
@@ -1975,42 +1932,37 @@ class CompareTest {
             // JourneyEncoder odd anchor dimensions -> truncated even scale/pad
             ToolLocator.ffmpegOverride = "/fake/ffmpeg"
             ToolLocator.ffprobeOverride = "/fake/ffprobe"
-            val encCalls = mutableListOf<List<String>>()
-            CliRuntime.processExecutorOverride = object : ProcessExecutor {
-                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
-                    encCalls += argv
-                    return 0
-                }
-                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> =
+            val encExec = FakeProcessExecutor(
+                onCapture = { argv, _ ->
                     if (argv.contains("csv=s=x:p=0")) 0 to "1081x1921" else 0 to ""
-                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-                override fun await(handle: Int): Int = 0
-            }
+                }
+            )
+            val encCalls = encExec.runCalls
+            CliRuntime.processExecutorOverride = encExec
             JourneyEncoder.concatVideos(listOf("$tmpDir/a.mp4", "$tmpDir/b.mp4"), "$tmpDir/out.mp4")
             val filterArg = encCalls.single()[encCalls.single().indexOf("-filter_complex") + 1]
             assertTrue(filterArg.contains("scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920"))
 
             // ScreenRecorder kills spawned process and signals device screenrecord if onStart throws
             val recEvents = mutableListOf<String>()
-            val recExec = object : ProcessExecutor {
-                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
+            val recExec = FakeProcessExecutor(
+                onRun = { argv, _, _ ->
                     recEvents += "run:${argv.joinToString(" ")}"
-                    return 0
-                }
-                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> = 0 to ""
-                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
+                    0
+                },
+                onSpawn = { argv, _, _ ->
                     recEvents += "spawn:${argv.joinToString(" ")}"
-                    return 42
-                }
-                override fun await(handle: Int): Int {
+                    42
+                },
+                onAwait = { handle ->
                     recEvents += "await:$handle"
-                    return 0
-                }
-                override fun killAndAwait(handle: Int): Int {
+                    0
+                },
+                onKillAndAwait = { handle ->
                     recEvents += "killAndAwait:$handle"
-                    return 137
+                    137
                 }
-            }
+            )
             assertFailsWith<IllegalStateException> {
                 ScreenRecorder.record(Adb(null, recExec), spec, "baseline") {
                     error("onStart boom")

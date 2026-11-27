@@ -192,7 +192,8 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
         }
 
         private val hotReloadJobLock = Any()
-        internal val hotReloadCommitLock = Any()
+        internal val hotReloadCommitLock: Any
+            get() = HotReloadPolicyHolder.hotReloadCommitLock
 
         @Volatile
         private var hotReloadGeneration: Long = 0L
@@ -204,8 +205,11 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
         internal var activeHotReloadJob: Job? = null
             private set
 
-        @Volatile
-        internal var allowedHotReloadDirectory: File = File(DEFAULT_ALLOWED_TMP_DIR)
+        internal var allowedHotReloadDirectory: File
+            get() = HotReloadPolicyHolder.allowedHotReloadDirectory
+            set(value) {
+                HotReloadPolicyHolder.allowedHotReloadDirectory = value
+            }
 
         @Volatile
         internal var sdkIntOverride: Int? = null
@@ -216,8 +220,11 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
         @Volatile
         internal var myUidProvider: () -> Int = { Process.myUid() }
 
-        @Volatile
-        internal var defaultHotReloadPath: String = FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH
+        internal var defaultHotReloadPath: String
+            get() = HotReloadPolicyHolder.defaultHotReloadPath
+            set(value) {
+                HotReloadPolicyHolder.defaultHotReloadPath = value
+            }
 
         internal fun resetStateForTesting(): Pair<Job?, CompletableJob> {
             val previousJob: Job?
@@ -229,11 +236,10 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
                 previousSupervisor = hotReloadSupervisor
                 hotReloadSupervisor = SupervisorJob()
             }
-            allowedHotReloadDirectory = File(DEFAULT_ALLOWED_TMP_DIR)
+            HotReloadPolicyHolder.resetForTesting()
             sdkIntOverride = null
             sentFromUidProvider = null
             myUidProvider = { Process.myUid() }
-            defaultHotReloadPath = FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH
             return previousJob to previousSupervisor
         }
 
@@ -273,35 +279,44 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
         if (!isDebuggable && !policy.isEnabledInRelease) return false
 
         val effectiveSdk = sdkIntOverride ?: Build.VERSION.SDK_INT
-        if (effectiveSdk >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val senderUid = ReceiverIntentParser.optExtraOrDefault(-1) { sentFromUidProvider?.invoke(this) ?: sentFromUid }
-            val myUid = ReceiverIntentParser.optExtraOrDefault(-1) { myUidProvider() }
-            if (senderUid < 0) return false
-            if (!isDebuggable && !policy.allowExternalBroadcastsInRelease) {
-                if (senderUid != myUid) return false
-            } else if (senderUid != myUid && senderUid != Process.SHELL_UID && senderUid != Process.ROOT_UID) {
-                return false
-            }
+        if (effectiveSdk >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !isCallerUidAllowed(isDebuggable, policy)) {
+            return false
         }
+        return isAuthTokenValid(intent, isDebuggable, effectiveSdk, policy)
+    }
 
+    private fun isCallerUidAllowed(
+        isDebuggable: Boolean,
+        policy: FlowDebugger.ReceiverPolicySnapshot
+    ): Boolean {
+        val senderUid = ReceiverIntentParser.optExtraOrDefault(-1) { sentFromUidProvider?.invoke(this) ?: sentFromUid }
+        if (senderUid < 0) return false
+        val myUid = ReceiverIntentParser.optExtraOrDefault(-1) { myUidProvider() }
+        if (!isDebuggable && !policy.allowExternalBroadcastsInRelease) {
+            return senderUid == myUid
+        }
+        return senderUid == myUid || senderUid == Process.SHELL_UID || senderUid == Process.ROOT_UID
+    }
+
+    private fun isAuthTokenValid(
+        intent: Intent,
+        isDebuggable: Boolean,
+        effectiveSdk: Int,
+        policy: FlowDebugger.ReceiverPolicySnapshot
+    ): Boolean {
         val expectedToken = policy.broadcastAuthToken
-        if (!isDebuggable && effectiveSdk in 1 until Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            if (expectedToken.isNullOrBlank()) {
-                return false
-            }
+        val requiresTokenOnLegacySdk = effectiveSdk in 1 until Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            (!isDebuggable || !policy.allowExternalBroadcastsInDebug)
+        if (requiresTokenOnLegacySdk && expectedToken.isNullOrBlank()) {
+            return false
         }
-        if (expectedToken != null) {
-            if (expectedToken.isBlank()) return false
-            val actualToken = ReceiverIntentParser.optString(intent, "auth_token") ?: return false
-            if (!MessageDigest.isEqual(
-                    expectedToken.toByteArray(Charsets.UTF_8),
-                    actualToken.toByteArray(Charsets.UTF_8)
-                )
-            ) {
-                return false
-            }
-        }
-        return true
+        if (expectedToken == null) return true
+        if (expectedToken.isBlank()) return false
+        val actualToken = ReceiverIntentParser.optString(intent, "auth_token") ?: return false
+        return MessageDigest.isEqual(
+            expectedToken.toByteArray(Charsets.UTF_8),
+            actualToken.toByteArray(Charsets.UTF_8)
+        )
     }
 
     private fun applyPositiveDelay(intent: Intent) {
@@ -416,13 +431,13 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
             launchTrackedHotReloadJob(mainDispatcher, pending) { currentJob, jobGeneration ->
                 FlowDebuggerController.mutex.withLock {
                     coroutineContext.ensureActive()
-                    val loaded = synchronized(hotReloadCommitLock) {
+                    synchronized(hotReloadCommitLock) {
                         coroutineContext.ensureActive()
-                        isCurrentHotReloadJob(currentJob, jobGeneration) &&
+                        if (isCurrentHotReloadJob(currentJob, jobGeneration) &&
                             loadManifestFromIntent(inlineRaw, isDebuggable)
-                    }
-                    if (loaded) {
-                        FlowDebuggerController.recordInlineHotReload()
+                        ) {
+                            FlowDebuggerController.recordInlineHotReload()
+                        }
                     }
                 }
             }
@@ -444,13 +459,13 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
                 withContext(mainDispatcher) {
                     FlowDebuggerController.mutex.withLock {
                         coroutineContext.ensureActive()
-                        val loaded = synchronized(hotReloadCommitLock) {
+                        synchronized(hotReloadCommitLock) {
                             coroutineContext.ensureActive()
-                            isCurrentHotReloadJob(currentJob, jobGeneration) &&
+                            if (isCurrentHotReloadJob(currentJob, jobGeneration) &&
                                 loadManifestFromIntent(content, isDebuggable, isSharedDefaultFile)
-                        }
-                        if (loaded) {
-                            FlowDebuggerController.recordHotReloadFile(file.path, modified)
+                            ) {
+                                FlowDebuggerController.recordHotReloadFile(file.path, modified)
+                            }
                         }
                     }
                 }

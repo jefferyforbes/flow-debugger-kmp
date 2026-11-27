@@ -1,4 +1,4 @@
-package com.jefferyforbes.flowdebugger.cli.compare.record
+package com.jefferyforbes.flowdebugger.cli.adb
 
 /** Injectable adb seam; args exclude the leading "adb" and any "-s serial". */
 internal interface AdbRunner {

@@ -1,11 +1,12 @@
 package com.jefferyforbes.flowdebugger.cli.compare.evidence
 
+import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.SafeJson
-import com.jefferyforbes.flowdebugger.cli.compare.CompareSpec
-import com.jefferyforbes.flowdebugger.cli.compare.record.Adb
-import com.jefferyforbes.flowdebugger.cli.compare.record.AdbAuditClient
+import com.jefferyforbes.flowdebugger.cli.compare.model.CompareSpec
+import com.jefferyforbes.flowdebugger.cli.adb.Adb
+import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
 import com.orion.nativeio.fs.PlatformFileSystem
 import kotlinx.serialization.json.JsonObject
 

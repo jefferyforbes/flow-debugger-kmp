@@ -1,7 +1,7 @@
 package com.jefferyforbes.flowdebugger.cli.capture
 
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 
 /**
  * Parsed CLI configuration for the `capture` command, including output path, overlay toggle flags,

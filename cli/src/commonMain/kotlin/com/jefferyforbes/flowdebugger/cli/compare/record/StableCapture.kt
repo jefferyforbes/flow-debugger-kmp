@@ -1,5 +1,6 @@
 package com.jefferyforbes.flowdebugger.cli.compare.record
 
+import com.jefferyforbes.flowdebugger.cli.adb.Adb
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
 
 /** Polls screencap until two consecutive frames are byte-identical (bounded). */

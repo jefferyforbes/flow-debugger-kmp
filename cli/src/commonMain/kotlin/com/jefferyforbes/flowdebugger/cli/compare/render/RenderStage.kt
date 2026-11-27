@@ -1,9 +1,10 @@
 package com.jefferyforbes.flowdebugger.cli.compare.render
 
+import com.jefferyforbes.flowdebugger.cli.ffmpeg.FfmpegColor
 import com.jefferyforbes.flowdebugger.cli.SafeJson
-import com.jefferyforbes.flowdebugger.cli.compare.CompareSpec
+import com.jefferyforbes.flowdebugger.cli.compare.model.CompareSpec
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.LayoutEvidence
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive

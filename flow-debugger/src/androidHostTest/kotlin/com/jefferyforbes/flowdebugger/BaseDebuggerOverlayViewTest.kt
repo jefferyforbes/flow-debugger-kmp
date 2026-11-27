@@ -8,6 +8,12 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.Window
+import com.jefferyforbes.flowdebugger.fixtures.BoundsRectContract
+import com.jefferyforbes.flowdebugger.fixtures.ComposeHostViewContract
+import com.jefferyforbes.flowdebugger.fixtures.SemanticsEntryContract
+import com.jefferyforbes.flowdebugger.fixtures.SemanticsKeyContract
+import com.jefferyforbes.flowdebugger.fixtures.SemanticsNodeContract
+import com.jefferyforbes.flowdebugger.fixtures.SemanticsOwnerContract
 import com.jefferyforbes.flowdebugger.fixtures.TestDebuggerOverlayView
 import com.jefferyforbes.flowdebugger.inspector.BaseDebuggerOverlayView
 import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
@@ -24,38 +30,6 @@ import org.junit.Before
 import org.junit.Test
 
 class BaseDebuggerOverlayViewTest {
-
-    private interface SemanticsOwnerContract {
-        fun getUnmergedRootSemanticsNode(): SemanticsNodeContract
-    }
-
-    private interface SemanticsNodeContract {
-        fun getId(): Int
-        fun getBoundsInRoot(): BoundsRectContract
-        fun getTouchBoundsInRoot(): BoundsRectContract?
-        fun getConfig(): Iterable<SemanticsEntryContract>
-        fun getReplacedChildren(): List<SemanticsNodeContract>
-    }
-
-    private interface BoundsRectContract {
-        fun getLeft(): Float
-        fun getTop(): Float
-        fun getRight(): Float
-        fun getBottom(): Float
-    }
-
-    private interface SemanticsEntryContract {
-        fun getKey(): SemanticsKeyContract
-        fun getValue(): Any?
-    }
-
-    private interface SemanticsKeyContract {
-        fun getName(): String
-    }
-
-    private abstract class ComposeHostViewContract(context: Context) : View(context) {
-        abstract fun getSemanticsOwner(): SemanticsOwnerContract
-    }
 
     private var currentTimeMs = 1_000L
 

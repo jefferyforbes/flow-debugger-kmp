@@ -1,9 +1,9 @@
-package com.jefferyforbes.flowdebugger.cli.compare.render
+package com.jefferyforbes.flowdebugger.cli.ffmpeg
 
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
+import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
 import kotlin.concurrent.Volatile
 
 /**

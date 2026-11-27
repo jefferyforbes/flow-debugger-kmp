@@ -1,4 +1,4 @@
-package com.jefferyforbes.flowdebugger.cli.compare.render
+package com.jefferyforbes.flowdebugger.cli.ffmpeg
 
 /** Greedy word wrap matching the Python renderer's 58-column description lines. */
 object TextWrap {

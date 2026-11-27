@@ -73,6 +73,7 @@ internal const val TAG_AUDIT_SUMMARY_CARD = "flow_debugger_audit_summary"
 
 private const val TEXT_APP_TITLE = "Flow Debugger"
 private const val TEXT_CLOSE = "Close"
+private const val TEXT_CLOSE_SCRIM = "Close Flow Debugger"
 private const val TEXT_DEBUG = "DEBUG"
 private const val TEXT_ERROR_TITLE = "Flow Execution Error"
 private const val TEXT_DISMISS = "Dismiss"
@@ -137,7 +138,7 @@ fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
                     .fillMaxSize()
                     .background(ScrimColor)
                     .testTag(TAG_DEBUGGER_SCRIM)
-                    .semantics { contentDescription = "Close Flow Debugger" }
+                    .semantics { contentDescription = TEXT_CLOSE_SCRIM }
                     .clickable(
                         interactionSource = scrimInteractionSource,
                         indication = null,

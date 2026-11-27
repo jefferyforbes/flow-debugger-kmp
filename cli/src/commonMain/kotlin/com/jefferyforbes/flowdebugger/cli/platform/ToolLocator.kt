@@ -1,6 +1,7 @@
-package com.jefferyforbes.flowdebugger.cli.compare.evidence
+package com.jefferyforbes.flowdebugger.cli.platform
 
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
+import com.jefferyforbes.flowdebugger.cli.HostOs
 
 /** Resolves executables from PATH first, then standard fallback locations. */
 object ToolLocator {
@@ -10,10 +11,21 @@ object ToolLocator {
     private var cachedHasDrawtext: Boolean? = null
 
     fun find(name: String, fallback: String? = null): String? {
+        val isWindows = CliRuntime.hostOs == HostOs.WINDOWS
+        val pathSeparator = if (isWindows) ";" else ":"
+        val dirSeparator = if (isWindows) "\\" else "/"
+        val candidateNames = if (isWindows && !name.endsWith(".exe", ignoreCase = true)) {
+            listOf("$name.exe", name)
+        } else {
+            listOf(name)
+        }
         val path = CliRuntime.getenv("PATH").orEmpty()
-        for (dir in path.split(":").filter { it.isNotEmpty() }) {
-            val candidate = "$dir/$name"
-            if (CliRuntime.isExecutable(candidate)) return candidate
+        for (dir in path.split(pathSeparator).filter { it.isNotEmpty() }) {
+            val cleanDir = dir.trimEnd('/', '\\')
+            for (candidateName in candidateNames) {
+                val candidate = "$cleanDir$dirSeparator$candidateName"
+                if (CliRuntime.isExecutable(candidate)) return candidate
+            }
         }
         val commonFallbacks = listOfNotNull(
             fallback,

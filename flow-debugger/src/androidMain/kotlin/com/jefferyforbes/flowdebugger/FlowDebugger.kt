@@ -33,6 +33,7 @@ object FlowDebugger {
     internal data class ReceiverPolicySnapshot(
         val isEnabledInRelease: Boolean,
         val allowExternalBroadcastsInRelease: Boolean,
+        val allowExternalBroadcastsInDebug: Boolean,
         val broadcastAuthToken: String?
     )
 
@@ -54,6 +55,13 @@ object FlowDebugger {
         }
 
     @field:Volatile
+    internal var allowExternalBroadcastsInDebug = true
+        set(value) {
+            field = value
+            refreshPolicySnapshot()
+        }
+
+    @field:Volatile
     internal var broadcastAuthToken: String? = null
         set(value) {
             field = value
@@ -64,6 +72,7 @@ object FlowDebugger {
     private var policySnapshot = ReceiverPolicySnapshot(
         isEnabledInRelease = false,
         allowExternalBroadcastsInRelease = false,
+        allowExternalBroadcastsInDebug = true,
         broadcastAuthToken = null
     )
 
@@ -71,6 +80,7 @@ object FlowDebugger {
         policySnapshot = ReceiverPolicySnapshot(
             isEnabledInRelease = isEnabledInRelease,
             allowExternalBroadcastsInRelease = allowExternalBroadcastsInRelease,
+            allowExternalBroadcastsInDebug = allowExternalBroadcastsInDebug,
             broadcastAuthToken = broadcastAuthToken
         )
     }
@@ -159,6 +169,7 @@ object FlowDebugger {
             isInitialized = false
             isEnabledInRelease = false
             allowExternalBroadcastsInRelease = false
+            allowExternalBroadcastsInDebug = true
             broadcastAuthToken = null
             sdkIntOverride = null
             intentFilterFactory = { FlowDebuggerBroadcastReceiver.createIntentFilter() }
@@ -192,48 +203,68 @@ object FlowDebugger {
         defaultManifestJson: String? = null,
         enableInRelease: Boolean = false,
         allowExternalBroadcastsInRelease: Boolean = false,
-        broadcastAuthToken: String? = null
+        broadcastAuthToken: String? = null,
+        allowExternalBroadcastsInDebug: Boolean = true
     ) {
         if (!isInitializationAllowed(application, enableInRelease)) return
 
-        val initEpoch: ManifestEpoch
-        val expectedGeneration: Long
-        val job: Job
+        var jobToLaunch: Job? = null
         synchronized(initLock) {
             if (hasRegisteredCallbacks && hasRegisteredReceiver) return
-            val firstInit = !hasRegisteredCallbacks
+            val firstInit = !hasRegisteredCallbacks && !isInitialized
+            val isDebuggable = isAppDebuggable(application)
             if (!hasRegisteredReceiver) {
                 isEnabledInRelease = enableInRelease
                 this.allowExternalBroadcastsInRelease = allowExternalBroadcastsInRelease
+                this.allowExternalBroadcastsInDebug = allowExternalBroadcastsInDebug
                 this.broadcastAuthToken = broadcastAuthToken
                 refreshPolicySnapshot()
             }
-            expectedGeneration = ++initGeneration
-            FlowDebuggerController.setTargetAppId(application.packageName)
-            initEpoch = FlowDebuggerController.snapshotManifestEpoch()
-            initJob?.cancel()
-            job = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
-                loadInitialManifestAsync(
-                    application = application,
-                    defaultManifestJson = defaultManifestJson,
-                    initEpoch = initEpoch,
-                    expectedGeneration = expectedGeneration
-                )
+            val expectedGeneration = ++initGeneration
+            if (firstInit) {
+                jobToLaunch = createInitialManifestLoadJobLocked(application, defaultManifestJson, expectedGeneration)
             }
-            initJob = job
             if (initGeneration == expectedGeneration) {
-                if (firstInit) {
-                    hasRegisteredCallbacks = registerLifecycleBridgeSafely(application)
-                }
-                if (!hasRegisteredReceiver) {
-                    hasRegisteredReceiver = registerBroadcastReceiverSafely(application, allowExternalBroadcastsInRelease)
-                }
-                isInitialized = true
+                completePlatformRegistrationsLocked(application, isDebuggable)
             }
         }
-        if (!job.start()) {
+        startInitialManifestJobIfPresent(jobToLaunch)
+    }
+
+    private fun createInitialManifestLoadJobLocked(
+        application: Application,
+        defaultManifestJson: String?,
+        expectedGeneration: Long
+    ): Job {
+        FlowDebuggerController.setTargetAppId(application.packageName)
+        val initEpoch = FlowDebuggerController.snapshotManifestEpoch()
+        initJob?.cancel()
+        return scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+            loadInitialManifestAsync(
+                application = application,
+                defaultManifestJson = defaultManifestJson,
+                initEpoch = initEpoch,
+                expectedGeneration = expectedGeneration
+            )
+        }.also { initJob = it }
+    }
+
+    private fun completePlatformRegistrationsLocked(application: Application, isDebuggable: Boolean) {
+        if (!hasRegisteredCallbacks) {
+            hasRegisteredCallbacks = registerLifecycleBridgeSafely(application)
+        }
+        if (!hasRegisteredReceiver) {
+            val exportReceiver = if (isDebuggable) allowExternalBroadcastsInDebug else allowExternalBroadcastsInRelease
+            hasRegisteredReceiver = registerBroadcastReceiverSafely(application, exportReceiver)
+        }
+        isInitialized = hasRegisteredCallbacks || hasRegisteredReceiver
+    }
+
+    private fun startInitialManifestJobIfPresent(jobToLaunch: Job?) {
+        val launched = jobToLaunch ?: return
+        if (!launched.start()) {
             synchronized(initLock) {
-                if (initJob === job) {
+                if (initJob === launched) {
                     initJob = null
                 }
             }
@@ -295,11 +326,10 @@ object FlowDebugger {
 
     private fun registerBroadcastReceiverSafely(
         application: Application,
-        allowExternalBroadcastsInRelease: Boolean
+        exportReceiver: Boolean
     ): Boolean {
         val receiver = FlowDebuggerBroadcastReceiver()
         val filter = intentFilterFactory()
-        val exportReceiver = isAppDebuggable(application) || allowExternalBroadcastsInRelease
         val effectiveSdk = sdkIntOverride ?: Build.VERSION.SDK_INT
         return try {
             if (effectiveSdk >= Build.VERSION_CODES.TIRAMISU) {

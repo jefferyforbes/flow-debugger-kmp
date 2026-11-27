@@ -1,4 +1,4 @@
-package com.jefferyforbes.flowdebugger.cli.compare
+package com.jefferyforbes.flowdebugger.cli.compare.model
 
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.SafeJson

@@ -6,7 +6,6 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
-import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.model.ComponentBounds
 import com.jefferyforbes.flowdebugger.model.DeficitDp
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
@@ -17,6 +16,7 @@ import java.io.File
 import java.util.IdentityHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.Volatile
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -91,11 +91,21 @@ object LayoutAuditor {
             tagStr.startsWith("TAG_LAYOUT_BOUNDS")
     }
 
-    fun audit(activity: Activity, minTouchTargetDp: Int = 48): String {
+    @Volatile
+    internal var reportSink: ((LayoutAuditReport) -> Unit)? = null
+
+    internal fun audit(
+        activity: Activity,
+        minTouchTargetDp: Int = 48,
+        publishToController: Boolean
+    ): String {
         return runOnMainThreadIfNeeded {
-            auditInternal(activity, minTouchTargetDp)
+            auditInternal(activity, minTouchTargetDp, publishToController)
         }
     }
+
+    fun audit(activity: Activity, minTouchTargetDp: Int = 48): String =
+        audit(activity, minTouchTargetDp, publishToController = true)
 
     private fun runOnMainThreadIfNeeded(block: () -> String): String {
         val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull() ?: return block()
@@ -140,7 +150,11 @@ object LayoutAuditor {
         }.toString()
     }
 
-    private fun auditInternal(activity: Activity, minTouchTargetDp: Int): String {
+    private fun auditInternal(
+        activity: Activity,
+        minTouchTargetDp: Int,
+        publishToController: Boolean = true
+    ): String {
         val primaryDecor = activity.window.decorView as? ViewGroup
             ?: return buildJsonObject { put("error", "DecorView is not a ViewGroup") }.toString()
 
@@ -183,7 +197,9 @@ object LayoutAuditor {
             views = viewList
         )
 
-        FlowDebuggerController.updateLastAuditReport(report)
+        if (publishToController) {
+            reportSink?.invoke(report)
+        }
         val jsonString = jsonSerializer.encodeToString(report)
         AuditReportWriter.dispatchAuditOutputAsync(activity, jsonString)
         return jsonString

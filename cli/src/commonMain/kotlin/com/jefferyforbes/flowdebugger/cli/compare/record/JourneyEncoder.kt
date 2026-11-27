@@ -1,7 +1,7 @@
 package com.jefferyforbes.flowdebugger.cli.compare.record
 
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
+import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
 
 internal object JourneyEncoder {
     fun encode(frames: List<String>, stepDuration: Double, out: String) {

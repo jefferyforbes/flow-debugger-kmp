@@ -1,15 +1,15 @@
 package com.jefferyforbes.flowdebugger.cli
 
 import com.jefferyforbes.flowdebugger.cli.capture.CaptureCommandOptions
-import com.jefferyforbes.flowdebugger.cli.compare.FakeAdbRunner
-import com.jefferyforbes.flowdebugger.cli.compare.FakeProcessExecutor
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
+import com.jefferyforbes.flowdebugger.cli.fixtures.FakeAdbRunner
+import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
+import com.jefferyforbes.flowdebugger.cli.platform.ArgvProcess
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
-import com.jefferyforbes.flowdebugger.cli.compare.record.AdbAuditClient
-import com.jefferyforbes.flowdebugger.cli.compare.record.AdbResult
-import com.jefferyforbes.flowdebugger.cli.compare.render.DrawGraph
+import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
+import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
+import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
+import com.jefferyforbes.flowdebugger.cli.ffmpeg.DrawGraph
 import com.orion.nativeio.fs.PlatformFileSystem
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -653,30 +653,26 @@ class FlowDebuggerCliCommandTest {
             val pngMagic = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A) + ByteArray(30_000)
             ToolLocator.ffmpegOverride = "/fake/ffmpeg"
             ToolLocator.ffprobeOverride = "/fake/ffprobe"
-            val recorded = mutableListOf<List<String>>()
-            CliRuntime.sleeperOverride = {}
-            CliRuntime.processExecutorOverride = object : ProcessExecutor {
-                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
-                    recorded += argv
+            val fakeExecutor = FakeProcessExecutor(
+                onRun = { _, stdoutFile, _ ->
                     if (stdoutFile != null) {
                         PlatformFileSystem.writeBytes(stdoutFile, pngMagic)
                     }
-                    return 0
-                }
-                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
-                    recorded += argv
-                    return when {
+                    0
+                },
+                onCapture = { argv, _ ->
+                    when {
                         argv.any { it.contains("layout_audit.json") } -> 0 to """{"activity":"Main","touch_target_violations_count":1,"interactive_elements":[]}"""
                         else -> 0 to ""
                     }
                 }
-                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-                override fun await(handle: Int): Int = 0
-            }
+            )
+            CliRuntime.sleeperOverride = {}
+            CliRuntime.processExecutorOverride = fakeExecutor
 
             // -P ios -> 44 passed to AUDIT_LAYOUT; --assert-touch fails when violations > 0
             assertEquals(1, runGlobal("compare", "record", "--config", specPath, "-s", "emu-7", "-P", "ios", "--assert-touch"))
-            val iosAudit = recorded.last { it.contains("com.jefferyforbes.flowdebugger.AUDIT_LAYOUT") }
+            val iosAudit = fakeExecutor.calls.last { it.contains("com.jefferyforbes.flowdebugger.AUDIT_LAYOUT") }
             assertEquals("44", iosAudit[iosAudit.indexOf("min_touch_target") + 1])
 
             // Strict validation rejects unknown -P platform, non-positive --min-touch-target, unknown flags, and missing -c

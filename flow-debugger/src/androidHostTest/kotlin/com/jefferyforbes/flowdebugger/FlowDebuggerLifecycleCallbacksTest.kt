@@ -299,7 +299,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         every { activity.onBackInvokedDispatcher } returns dispatcher
         every {
             dispatcher.registerOnBackInvokedCallback(
-                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                OnBackInvokedDispatcher.PRIORITY_OVERLAY,
                 capture(callbackSlot)
             )
         } returns Unit
@@ -316,7 +316,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         testDispatcher.scheduler.advanceUntilIdle()
         assertThat(callbackSlot.isCaptured).isTrue()
         verify(exactly = 1) {
-            dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, any())
+            dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_OVERLAY, any())
         }
 
         // 3. Invoking callback closes drawer
@@ -339,7 +339,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         every { activity.onBackInvokedDispatcher } returns dispatcher
         every {
             dispatcher.registerOnBackInvokedCallback(
-                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                OnBackInvokedDispatcher.PRIORITY_OVERLAY,
                 capture(callbackSlot)
             )
         } returns Unit
@@ -367,7 +367,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         every { activity.onBackInvokedDispatcher } returns dispatcher
         every {
             dispatcher.registerOnBackInvokedCallback(
-                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                OnBackInvokedDispatcher.PRIORITY_OVERLAY,
                 capture(callbackSlot)
             )
         } returns Unit
@@ -395,7 +395,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         every { activityA.onBackInvokedDispatcher } returns dispatcherA
         every {
             dispatcherA.registerOnBackInvokedCallback(
-                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                OnBackInvokedDispatcher.PRIORITY_OVERLAY,
                 capture(callbackSlotA)
             )
         } returns Unit
@@ -406,7 +406,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         every { activityB.onBackInvokedDispatcher } returns dispatcherB
         every {
             dispatcherB.registerOnBackInvokedCallback(
-                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                OnBackInvokedDispatcher.PRIORITY_OVERLAY,
                 capture(callbackSlotB)
             )
         } returns Unit
@@ -570,7 +570,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         every { instance2.onBackInvokedDispatcher } returns dispatcher2
         every {
             dispatcher2.registerOnBackInvokedCallback(
-                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                OnBackInvokedDispatcher.PRIORITY_OVERLAY,
                 capture(callbackSlot2)
             )
         } returns Unit
@@ -2409,7 +2409,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         callbacks.onActivityResumed(activity)
         testDispatcher.scheduler.advanceUntilIdle()
         verify(exactly = 1) {
-            backDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, any())
+            backDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_OVERLAY, any())
         }
         assertThat(decorView.activeAttachListeners).hasSize(1)
 
@@ -2433,7 +2433,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         callbacks.onActivityResumed(activity)
         testDispatcher.scheduler.advanceUntilIdle()
         verify(exactly = 3) {
-            backDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, any())
+            backDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_OVERLAY, any())
         }
         callbacks.onActivityStopped(activity)
         callbacks.onActivityDestroyed(activity)

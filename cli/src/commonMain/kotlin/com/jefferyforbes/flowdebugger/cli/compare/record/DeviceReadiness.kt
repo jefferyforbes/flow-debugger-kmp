@@ -1,5 +1,6 @@
 package com.jefferyforbes.flowdebugger.cli.compare.record
 
+import com.jefferyforbes.flowdebugger.cli.adb.AdbRunner
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
 
 /** Ensures the device is awake and unlocked before any capture; never capture a lock screen. */

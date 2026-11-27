@@ -20,8 +20,8 @@ import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.inspector.LayoutBoundsOverlayView
 import com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView
-import com.jefferyforbes.flowdebugger.receiver.FlowDebuggerBroadcastReceiver
 import com.jefferyforbes.flowdebugger.receiver.HotReloadCoordinator
+import com.jefferyforbes.flowdebugger.receiver.HotReloadPolicyHolder
 import com.jefferyforbes.flowdebugger.ui.FlowDebuggerOverlay
 import com.jefferyforbes.flowdebugger.ui.lifecycle.FallbackActivityLifecycleOwner as ExtractedFallbackActivityLifecycleOwner
 import com.jefferyforbes.flowdebugger.ui.window.ActivityWindowKeepScreenOnHelper
@@ -164,8 +164,8 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
     internal suspend fun checkAndApplyDeviceManifest(pkgName: String?, isDebuggable: Boolean) {
         if (!isDebuggable && (!FlowDebugger.isEnabledInRelease || !FlowDebugger.allowExternalBroadcastsInRelease)) return
         if (FlowDebugger.broadcastAuthToken != null) return
-        val allowedDir = FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory
-        val defaultHotReloadPath = FlowDebuggerBroadcastReceiver.defaultHotReloadPath
+        val allowedDir = HotReloadPolicyHolder.allowedHotReloadDirectory
+        val defaultHotReloadPath = HotReloadPolicyHolder.defaultHotReloadPath
         val canonicalFile = HotReloadCoordinator.resolveCandidateFile(
             allowedDirectory = allowedDir,
             explicitFile = null,
@@ -193,12 +193,14 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
                         lastRejectedModifiedMs
                     )
                 if (!shouldApply) return@withLock
-                val accepted = synchronized(FlowDebuggerBroadcastReceiver.hotReloadCommitLock) {
-                    HotReloadCoordinator.loadValidatedManifest(content, isDebuggable, isSharedDefaultFile)
+                val accepted = synchronized(HotReloadPolicyHolder.hotReloadCommitLock) {
+                    HotReloadCoordinator.loadValidatedManifest(content, isDebuggable, isSharedDefaultFile).also { loaded ->
+                        if (loaded) {
+                            FlowDebuggerController.recordHotReloadFile(canonicalPath, modified)
+                        }
+                    }
                 }
-                if (accepted) {
-                    FlowDebuggerController.recordHotReloadFile(canonicalPath, modified)
-                } else {
+                if (!accepted) {
                     synchronized(rejectedPathsLock) {
                         rejectedModifiedByPath[canonicalPath] = modified
                     }
@@ -389,19 +391,21 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
             attachComposeOverlayNow(decorView, activity)
             return
         }
+        registerPendingAttachListener(decorView, activity, session)
+    }
 
+    private fun registerPendingAttachListener(
+        decorView: ViewGroup,
+        activity: Activity,
+        session: ActivitySession
+    ) {
         clearPendingAttachListener(session)
         val activityRef = WeakReference(activity)
         val decorViewRef = WeakReference(decorView)
         val listener = object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) {
                 removeAttachListenerSafely(v, this)
-                synchronized(sessionsLock) {
-                    if (session.pendingAttachListener === this) {
-                        session.pendingAttachListener = null
-                        session.pendingAttachDecorViewRef = null
-                    }
-                }
+                clearSessionPendingListenerIfMatches(session, this)
                 val attachedDecor = decorViewRef.get() ?: return
                 val targetActivity = activityRef.get() ?: return
                 attachedDecor.post {
@@ -411,7 +415,6 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
 
             override fun onViewDetachedFromWindow(v: View) = Unit
         }
-
         val registered = synchronized(sessionsLock) {
             if (session.isDestroyed) {
                 false
@@ -427,11 +430,18 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
             decorView.addOnAttachStateChangeListener(listener)
         } catch (t: Throwable) {
             if (t is VirtualMachineError || t is CancellationException) throw t
-            synchronized(sessionsLock) {
-                if (session.pendingAttachListener === listener) {
-                    session.pendingAttachListener = null
-                    session.pendingAttachDecorViewRef = null
-                }
+            clearSessionPendingListenerIfMatches(session, listener)
+        }
+    }
+
+    private fun clearSessionPendingListenerIfMatches(
+        session: ActivitySession,
+        listener: View.OnAttachStateChangeListener
+    ) {
+        synchronized(sessionsLock) {
+            if (session.pendingAttachListener === listener) {
+                session.pendingAttachListener = null
+                session.pendingAttachDecorViewRef = null
             }
         }
     }

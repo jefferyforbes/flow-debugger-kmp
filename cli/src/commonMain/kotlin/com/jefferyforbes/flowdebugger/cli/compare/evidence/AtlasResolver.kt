@@ -1,5 +1,9 @@
 package com.jefferyforbes.flowdebugger.cli.compare.evidence
 
+import com.jefferyforbes.flowdebugger.cli.platform.ArgvProcess
+import com.jefferyforbes.flowdebugger.cli.platform.ProcessResult
+import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
+
 /** Optional Atlas lookup: resolves a screen name to a source file; silent on any failure. */
 object AtlasResolver {
     private val pathRegex = Regex("""[\w./-]+\.(?:kt|java|xml|swift)""")

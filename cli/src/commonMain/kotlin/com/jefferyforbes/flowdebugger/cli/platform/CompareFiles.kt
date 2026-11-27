@@ -1,4 +1,4 @@
-package com.jefferyforbes.flowdebugger.cli.compare.evidence
+package com.jefferyforbes.flowdebugger.cli.platform
 
 import com.orion.nativeio.fs.PlatformFileSystem
 

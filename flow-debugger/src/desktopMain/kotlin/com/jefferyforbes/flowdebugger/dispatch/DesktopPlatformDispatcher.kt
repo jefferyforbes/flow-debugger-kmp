@@ -9,6 +9,15 @@ import kotlin.concurrent.Volatile
 actual object PlatformDispatcher {
 
     @Volatile
+    private var controllerBridge: PlatformDispatchBridge? = null
+
+    internal actual fun setControllerBridge(bridge: PlatformDispatchBridge?) {
+        controllerBridge = bridge
+    }
+
+    internal actual fun <T> withControllerAuditScope(block: () -> T): T = block()
+
+    @Volatile
     var isKeepScreenOn: Boolean = false
         private set
 

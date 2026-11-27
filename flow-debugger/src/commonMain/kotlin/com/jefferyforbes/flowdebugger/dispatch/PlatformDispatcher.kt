@@ -7,6 +7,8 @@ import com.jefferyforbes.flowdebugger.model.FlowStep
  * and performing platform-specific layout and accessibility audits.
  */
 expect object PlatformDispatcher {
+    internal fun setControllerBridge(bridge: PlatformDispatchBridge?)
+    internal fun <T> withControllerAuditScope(block: () -> T): T
     fun dispatchStep(step: FlowStep)
     fun auditLayout(): String
     fun auditLayout(minTouchTargetDp: Int): String

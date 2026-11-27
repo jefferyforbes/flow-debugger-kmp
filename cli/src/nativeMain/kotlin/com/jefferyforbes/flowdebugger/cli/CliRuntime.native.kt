@@ -2,8 +2,8 @@
 
 package com.jefferyforbes.flowdebugger.cli
 
-import com.jefferyforbes.flowdebugger.cli.compare.record.Proc
-import com.jefferyforbes.flowdebugger.cli.compare.record.cinterop.fd_create_temp_dir
+import com.jefferyforbes.flowdebugger.cli.platform.Proc
+import com.jefferyforbes.flowdebugger.cli.platform.cinterop.fd_create_temp_dir
 import com.orion.nativeio.fs.PlatformFileSystem
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.ExperimentalForeignApi
@@ -84,9 +84,11 @@ internal actual object CliRuntime {
         return CliPlatformUtils.replaceFileWithBackup(
             sourcePath = sourcePath,
             targetPath = targetPath,
-            exists = ::fileExists,
-            rename = { from, to -> rename(from, to) == 0 },
-            remove = ::removeFile,
+            ops = CliPlatformUtils.BackupFileOps(
+                exists = ::fileExists,
+                rename = { from, to -> rename(from, to) == 0 },
+                remove = ::removeFile
+            ),
             processId = processId(),
             nextSeq = { nextBackupSeq.incrementAndFetch() }
         )

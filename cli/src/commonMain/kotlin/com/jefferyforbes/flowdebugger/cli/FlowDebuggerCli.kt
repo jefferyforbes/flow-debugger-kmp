@@ -5,9 +5,9 @@ import com.jefferyforbes.flowdebugger.cli.capture.CaptureAnnotationResolver
 import com.jefferyforbes.flowdebugger.cli.capture.CaptureAnnotationSpec
 import com.jefferyforbes.flowdebugger.cli.capture.CaptureCommandOptions
 import com.jefferyforbes.flowdebugger.cli.compare.CompareCommand
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.CompareFiles
-import com.jefferyforbes.flowdebugger.cli.compare.record.Adb
-import com.jefferyforbes.flowdebugger.cli.compare.record.AdbAuditClient
+import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.adb.Adb
+import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
 import com.jefferyforbes.flowdebugger.cli.crawl.CrawlCommand
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject

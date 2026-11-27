@@ -809,4 +809,28 @@ class FlowDebuggerTest {
         bridge.resetForTesting()
         verify(exactly = 1) { app.unregisterActivityLifecycleCallbacks(any()) }
     }
+
+    @Test
+    fun `allowExternalBroadcastsInDebug false registers RECEIVER_NOT_EXPORTED on API 33 and total registration failure keeps isInitialized false`() {
+        val debugApp = createDebuggableApplication()
+        FlowDebugger.sdkIntOverride = 33
+        FlowDebugger.init(debugApp, allowExternalBroadcastsInDebug = false)
+        verify(exactly = 1) { debugApp.registerReceiver(any(), any(), Context.RECEIVER_NOT_EXPORTED) }
+        assertThat(FlowDebugger.allowExternalBroadcastsInDebug).isFalse()
+
+        FlowDebugger.resetForTesting()
+
+        val failingApp = createDebuggableApplication()
+        every { failingApp.registerReceiver(any(), any(), any()) } throws SecurityException("Denied")
+        FlowDebugger.lifecycleBridge = object : FlowDebuggerLifecycleBridge {
+            override fun register(application: Application) {
+                throw RuntimeException("Bridge init failed")
+            }
+
+            override fun resetForTesting() = Unit
+        }
+        FlowDebugger.sdkIntOverride = 33
+        FlowDebugger.init(failingApp)
+        assertThat(FlowDebugger.isInitialized).isFalse()
+    }
 }

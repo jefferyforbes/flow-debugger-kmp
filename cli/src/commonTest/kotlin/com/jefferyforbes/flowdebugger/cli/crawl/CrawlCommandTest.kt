@@ -1,8 +1,9 @@
 package com.jefferyforbes.flowdebugger.cli.crawl
 
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
-import com.jefferyforbes.flowdebugger.cli.compare.FakeAdbRunner
-import com.jefferyforbes.flowdebugger.cli.compare.record.AdbResult
+import com.jefferyforbes.flowdebugger.cli.fixtures.FakeAdbRunner
+import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
+import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
 import com.orion.nativeio.fs.PlatformFileSystem
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -252,13 +253,11 @@ class CrawlCommandTest {
             )
 
             // Top-level CrawlCommand.run entry point exercises Adb(device)
-            CliRuntime.processExecutorOverride = object : com.jefferyforbes.flowdebugger.cli.ProcessExecutor {
-                override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 0
-                override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> =
+            CliRuntime.processExecutorOverride = FakeProcessExecutor(
+                onCapture = { argv, _ ->
                     if (argv.joinToString(" ").contains("cat files/layout_audit.json")) 0 to sampleAuditJson(0) else 0 to ""
-                override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int = 1
-                override fun await(handle: Int): Int = 0
-            }
+                }
+            )
             assertEquals(0, CrawlCommand.run(listOf("--max-depth", "0", "--max-states", "1", "--delay", "0"), "emu-1", "com.example.app"))
             CliRuntime.processExecutorOverride = null
         } finally {

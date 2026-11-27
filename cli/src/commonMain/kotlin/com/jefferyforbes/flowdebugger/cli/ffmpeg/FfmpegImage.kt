@@ -1,7 +1,7 @@
-package com.jefferyforbes.flowdebugger.cli.compare.render
+package com.jefferyforbes.flowdebugger.cli.ffmpeg
 
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ArgvProcess
-import com.jefferyforbes.flowdebugger.cli.compare.evidence.ToolLocator
+import com.jefferyforbes.flowdebugger.cli.platform.ArgvProcess
+import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
 
 /** Renders a single 1920x1080 PNG by applying a drawbox/drawtext graph to a lavfi color source. */
 object FfmpegImage {

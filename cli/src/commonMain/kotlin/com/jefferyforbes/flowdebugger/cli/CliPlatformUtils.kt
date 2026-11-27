@@ -354,26 +354,34 @@ internal object CliPlatformUtils {
         return if (hostOs == HostOs.WINDOWS) "." else "/tmp"
     }
 
+    internal data class BackupFileOps(
+        val exists: (String) -> Boolean,
+        val rename: (String, String) -> Boolean,
+        val remove: (String) -> Boolean
+    )
+
     internal fun replaceFileWithBackup(
         sourcePath: String,
         targetPath: String,
-        exists: (String) -> Boolean,
-        rename: (String, String) -> Boolean,
-        remove: (String) -> Boolean,
+        ops: BackupFileOps,
         processId: Int,
         nextSeq: () -> Long
     ): Boolean {
-        if (!exists(sourcePath)) return false
+        if (!ops.exists(sourcePath)) return false
         if (sourcePath == targetPath) return true
-        if (rename(sourcePath, targetPath)) return true
-        if (!exists(targetPath)) return false
+        if (ops.rename(sourcePath, targetPath)) return true
+        if (!ops.exists(targetPath)) return false
         val backupPath = "$targetPath.bak.${processId}_${nextSeq()}"
-        if (!rename(targetPath, backupPath)) return false
-        if (rename(sourcePath, targetPath)) {
-            remove(backupPath)
+        if (!ops.rename(targetPath, backupPath)) return false
+        if (ops.rename(sourcePath, targetPath)) {
+            if (!ops.remove(backupPath)) {
+                CliRuntime.printStderr("Warning: failed to remove backup file '$backupPath'")
+            }
             return true
         }
-        rename(backupPath, targetPath)
+        if (!ops.rename(backupPath, targetPath)) {
+            CliRuntime.printStderr("Error: failed to restore backup '$backupPath' to '$targetPath'")
+        }
         return false
     }
 

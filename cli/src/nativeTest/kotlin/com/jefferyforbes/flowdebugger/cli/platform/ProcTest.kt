@@ -4,7 +4,7 @@
     NativeRuntimeApi::class
 )
 
-package com.jefferyforbes.flowdebugger.cli.compare.record
+package com.jefferyforbes.flowdebugger.cli.platform
 
 import com.orion.nativeio.fs.PlatformFileSystem
 import kotlinx.cinterop.ExperimentalForeignApi

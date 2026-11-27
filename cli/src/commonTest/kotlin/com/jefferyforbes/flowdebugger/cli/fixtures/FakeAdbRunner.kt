@@ -1,7 +1,8 @@
-package com.jefferyforbes.flowdebugger.cli.compare
+package com.jefferyforbes.flowdebugger.cli.fixtures
 
-import com.jefferyforbes.flowdebugger.cli.compare.record.AdbResult
-import com.jefferyforbes.flowdebugger.cli.compare.record.AdbRunner
+import com.jefferyforbes.flowdebugger.cli.fixtures.FakeAdbRunner
+import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
+import com.jefferyforbes.flowdebugger.cli.adb.AdbRunner
 
 /** Reusable ADB test double: records every call, returns configurable responses. */
 internal class FakeAdbRunner(

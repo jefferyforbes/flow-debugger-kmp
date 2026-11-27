@@ -1,5 +1,9 @@
 package com.jefferyforbes.flowdebugger.cli.compare.render
 
+import com.jefferyforbes.flowdebugger.cli.ffmpeg.DrawGraph
+import com.jefferyforbes.flowdebugger.cli.ffmpeg.FfmpegColor
+import com.jefferyforbes.flowdebugger.cli.ffmpeg.FfmpegImage
+import com.jefferyforbes.flowdebugger.cli.ffmpeg.TextWrap
 import com.jefferyforbes.flowdebugger.cli.SafeJson
 import kotlinx.serialization.json.JsonObject
 
@@ -18,11 +22,13 @@ object StepOverlayRenderer {
         outputDir: String,
         input: StepOverlayInput
     ): Boolean {
-        val g = buildGraph(outputDir, input)
+        var graph: DrawGraph? = null
         return try {
-            FfmpegImage.render(g, "black@0.0", "$outputDir/overlay_step${input.index}.png")
+            val created = buildGraph(outputDir, input)
+            graph = created
+            FfmpegImage.render(created, "black@0.0", "$outputDir/overlay_step${input.index}.png")
         } finally {
-            g.cleanup()
+            graph?.cleanup()
         }
     }
 

@@ -1,4 +1,4 @@
-package com.jefferyforbes.flowdebugger.cli.compare.render
+package com.jefferyforbes.flowdebugger.cli.ffmpeg
 
 /** Parses "#RRGGBB" / "#RRGGBBAA" or named CSS/FFmpeg colors into "0xRRGGBB@a" strings. */
 object FfmpegColor {
