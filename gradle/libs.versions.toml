@@ -10,6 +10,7 @@ junit = "4.13.2"
 json = "20240303"
 pitest = "1.17.4"
 kover = "0.9.11"
+orion-native-io = "0.1.0"
 
 [libraries]
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
@@ -29,6 +30,8 @@ mockk = { module = "io.mockk:mockk", version.ref = "mockk" }
 assertj = { module = "org.assertj:assertj-core", version.ref = "assertj" }
 org-json = { module = "org.json:json", version.ref = "json" }
 pitest-command-line = { module = "org.pitest:pitest-command-line", version.ref = "pitest" }
+orion-native-io = { module = "com.orion:orion-native-io", version.ref = "orion-native-io" }
+orion-native-io-test-fixtures = { module = "com.orion:orion-native-io-test-fixtures", version.ref = "orion-native-io" }
 
 [plugins]
 androidLibrary = { id = "com.android.kotlin.multiplatform.library", version.ref = "agp" }

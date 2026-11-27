@@ -29,20 +29,20 @@ kotlin {
     val isAarch64 = System.getProperty("os.arch") in listOf("aarch64", "arm64")
     val osName = System.getProperty("os.name").lowercase()
     val hostTarget = when {
-        osName.contains("mac") || osName.contains("darwin") -> macosArm64("host")
+        osName.contains("mac") || osName.contains("darwin") -> {
+            if (isAarch64) macosArm64("host") else macosX64("host")
+        }
         osName.contains("linux") -> {
             if (isAarch64) linuxArm64("host") else linuxX64("host")
         }
-        else -> mingwX64("host")
+        else -> throw GradleException("Unsupported host OS '$osName' for POSIX native CLI build.")
     }
 
     hostTarget.apply {
-        if (!osName.contains("win")) {
-            compilations.getByName("main") {
-                cinterops {
-                    create("proc_spawn") {
-                        defFile(project.file("src/nativeInterop/cinterop/proc_spawn.def"))
-                    }
+        compilations.getByName("main") {
+            cinterops {
+                create("proc_spawn") {
+                    defFile(project.file("src/nativeInterop/cinterop/proc_spawn.def"))
                 }
             }
         }
@@ -71,12 +71,12 @@ kotlin {
             kotlin.srcDir(generateCliVersion)
             dependencies {
                 implementation(libs.kotlinx.serialization.json)
-                implementation("com.orion:orion-native-io:0.1.0")
+                implementation(libs.orion.native.io)
             }
         }
         commonTest.dependencies {
             implementation(kotlin("test"))
-            implementation("com.orion:orion-native-io-test-fixtures:0.1.0")
+            implementation(libs.orion.native.io.test.fixtures)
         }
         jvmTest.dependencies {
             implementation(libs.junit)
@@ -165,6 +165,7 @@ tasks.register<JavaExec>("pitest") {
         "--sourceDirs", "${projectDir}/src/commonMain/kotlin,${projectDir}/src/jvmMain/kotlin",
         "--avoidCallsTo", "java.util.logging,org.apache.log4j,org.apache.logging.log4j,org.slf4j,org.apache.commons.logging,org.jboss.logging",
         "--outputFormats", "HTML,XML,CSV",
+        "--threads", Runtime.getRuntime().availableProcessors().coerceIn(2, 4).toString(),
         "--timestampedReports=false"
     )
 }

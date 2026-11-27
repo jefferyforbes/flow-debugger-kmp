@@ -21,6 +21,21 @@ dependencyResolutionManagement {
                 includeGroup("com.orion")
             }
         }
+        maven {
+            name = "OrionGitHubPackages"
+            url = uri("https://maven.pkg.github.com/jefferyforbes/orion-native-io")
+            mavenContent {
+                includeGroup("com.orion")
+            }
+            credentials {
+                username = providers.gradleProperty("gpr.user")
+                    .orElse(providers.environmentVariable("GITHUB_ACTOR"))
+                    .orNull
+                password = providers.gradleProperty("gpr.key")
+                    .orElse(providers.environmentVariable("GITHUB_TOKEN"))
+                    .orNull
+            }
+        }
         google {
             mavenContent {
                 includeGroupAndSubgroups("androidx")
