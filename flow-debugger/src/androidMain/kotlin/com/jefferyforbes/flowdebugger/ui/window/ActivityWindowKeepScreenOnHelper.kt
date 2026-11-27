@@ -2,8 +2,10 @@ package com.jefferyforbes.flowdebugger.ui.window
 
 import android.app.Activity
 import android.os.Looper
+import android.view.Window
 import android.view.WindowManager
 import java.lang.ref.WeakReference
+import kotlinx.coroutines.CancellationException
 
 /**
  * Presentation helper that safely toggles [WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON]
@@ -118,41 +120,62 @@ internal object ActivityWindowKeepScreenOnHelper {
             }
         } ?: return
 
-        val window = runCatching { activity.window }.getOrNull() ?: return
-
+        val window = runSafeOrNull { activity.window } ?: return
         if (pending.desiredEngaged) {
-            if (pending.hostState == null) {
-                val currentFlags = runCatching { window.attributes?.flags ?: 0 }.getOrDefault(0)
-                val hadWindowFlag = (currentFlags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
-                val hadDecorKeepScreenOn = runCatching { window.decorView.keepScreenOn }.getOrDefault(false)
-                val capturedState = HostKeepScreenOnState(
-                    hadWindowFlag = hadWindowFlag,
-                    hadDecorKeepScreenOn = hadDecorKeepScreenOn
-                )
-                val stillEngaged = synchronized(lock) {
-                    pruneDeadEntriesLocked()
-                    val entry = findEntryLocked(activity)
-                    if (entry == null || !entry.desiredEngaged) {
-                        false
-                    } else {
-                        if (entry.hostState == null) {
-                            entry.hostState = capturedState
-                        }
-                        true
-                    }
-                }
-                if (!stillEngaged) return
-            }
-            runCatching { window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
-            runCatching { window.decorView.keepScreenOn = true }
+            captureAndApplyEngagedState(activity, window, pending.hostState)
         } else {
-            val hostState = pending.hostState ?: return
-            if (!hostState.hadWindowFlag) {
-                runCatching { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+            restoreHostWindowState(window, pending.hostState)
+        }
+    }
+
+    private fun captureAndApplyEngagedState(
+        activity: Activity,
+        window: Window,
+        existingHostState: HostKeepScreenOnState?
+    ) {
+        if (existingHostState == null) {
+            val capturedState = captureHostKeepScreenOnState(window)
+            val stillEngaged = synchronized(lock) {
+                pruneDeadEntriesLocked()
+                val entry = findEntryLocked(activity) ?: return@synchronized false
+                if (!entry.desiredEngaged) return@synchronized false
+                if (entry.hostState == null) {
+                    entry.hostState = capturedState
+                }
+                true
             }
-            if (!hostState.hadDecorKeepScreenOn) {
-                runCatching { window.decorView.keepScreenOn = false }
-            }
+            if (!stillEngaged) return
+        }
+        runSafeOrNull { window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        runSafeOrNull { window.decorView.keepScreenOn = true }
+    }
+
+    private fun captureHostKeepScreenOnState(window: Window): HostKeepScreenOnState {
+        val currentFlags = runSafeOrNull { window.attributes?.flags ?: 0 } ?: 0
+        val hadWindowFlag = (currentFlags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
+        val hadDecorKeepScreenOn = runSafeOrNull { window.decorView.keepScreenOn } ?: false
+        return HostKeepScreenOnState(
+            hadWindowFlag = hadWindowFlag,
+            hadDecorKeepScreenOn = hadDecorKeepScreenOn
+        )
+    }
+
+    private fun restoreHostWindowState(window: Window, hostState: HostKeepScreenOnState?) {
+        if (hostState == null) return
+        if (!hostState.hadWindowFlag) {
+            runSafeOrNull { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        }
+        if (!hostState.hadDecorKeepScreenOn) {
+            runSafeOrNull { window.decorView.keepScreenOn = false }
+        }
+    }
+
+    private inline fun <T> runSafeOrNull(block: () -> T): T? {
+        return try {
+            block()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            null
         }
     }
 
