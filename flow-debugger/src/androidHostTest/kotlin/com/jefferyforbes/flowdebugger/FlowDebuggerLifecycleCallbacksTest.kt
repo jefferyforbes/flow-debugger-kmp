@@ -39,6 +39,8 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.jefferyforbes.flowdebugger.FlowDebugger
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
+import com.jefferyforbes.flowdebugger.fixtures.FakeOpaqueWindowCallback
+import com.jefferyforbes.flowdebugger.fixtures.FakeThirdPartyWindowCallback
 import com.jefferyforbes.flowdebugger.inspector.LayoutBoundsOverlayView
 import com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView
 import com.jefferyforbes.flowdebugger.model.FlowDefinition
@@ -289,14 +291,6 @@ class FlowDebuggerLifecycleCallbacksTest {
         override val savedStateRegistry: SavedStateRegistry
             get() = savedStateController.savedStateRegistry
     }
-
-    internal class FakeThirdPartyWindowCallback(
-        val wrapped: Window.Callback
-    ) : Window.Callback by wrapped
-
-    internal class FakeOpaqueWindowCallback(
-        private val inner: Window.Callback
-    ) : Window.Callback by inner
 
     internal class FakeScreenOnDelegate : PlatformDispatcher.ScreenOnDelegate {
         val setKeepScreenOnCalls = mutableListOf<Pair<Activity, Boolean>>()
@@ -2893,6 +2887,92 @@ class FlowDebuggerLifecycleCallbacksTest {
             FlowDebuggerBroadcastReceiver.resetForTesting()
             FlowDebuggerLifecycleCallbacks.resetCompanionStateForTesting()
             tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `checkAndApplyDeviceManifest does not overwrite newer explicit reload when epoch advances mid-flight`() {
+        val tempRoot = Files.createTempDirectory("fd_epoch_race_").toFile()
+        val allowedDir = File(tempRoot, "allowed").apply { mkdirs() }
+        val ioDisp = StandardTestDispatcher()
+        val mainDisp = StandardTestDispatcher(ioDisp.scheduler)
+        val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
+        callbacks.ioDispatcher = ioDisp
+        callbacks.mainDispatcher = mainDisp
+        val prevAllowedDir = FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory
+        try {
+            FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory = allowedDir
+            FlowDebuggerController.resetForTesting()
+            FlowDebuggerLifecycleCallbacks.resetCompanionStateForTesting()
+            FlowDebuggerController.setTargetAppId("com.example.epoch")
+            File(allowedDir, "flows_com.example.epoch.json").apply {
+                writeText("""{"app_id":"com.example.epoch","flows":[{"id":"stale_disk","name":"Stale","steps":[]}]}""")
+                setLastModified(60_000L)
+            }
+
+            val decor = FakeDecorView.createSpy().apply { attachedToWindow = true }
+            val activity = createDecorActivity<TestActivityA>(decor).apply {
+                every { packageName } returns "com.example.epoch"
+                every { applicationInfo } returns ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+            }
+            callbacks.onActivityResumed(activity)
+            ioDisp.scheduler.runCurrent()
+
+            assertThat(
+                FlowDebuggerController.loadManifestJson(
+                    """{"app_id":"com.example.epoch","flows":[{"id":"newer_inline","name":"Newer","steps":[]}]}""",
+                    validateAppId = true
+                )
+            ).isTrue()
+            FlowDebuggerController.recordInlineHotReload()
+
+            ioDisp.scheduler.advanceUntilIdle()
+            assertThat(FlowDebuggerController.activePreset.value.id).isEqualTo("newer_inline")
+        } finally {
+            callbacks.mainDispatcher = Dispatchers.Main
+            FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory = prevAllowedDir
+            FlowDebugger.resetForTesting()
+            FlowDebuggerBroadcastReceiver.resetForTesting()
+            FlowDebuggerLifecycleCallbacks.resetCompanionStateForTesting()
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `cancelForTesting dispatches UI cleanups on mainDispatcher even when invoked off main thread`() {
+        val mainDisp = StandardTestDispatcher()
+        val ioDisp = StandardTestDispatcher(mainDisp.scheduler)
+        val callbacks = FlowDebuggerLifecycleCallbacks().apply {
+            ioDispatcher = ioDisp
+            mainDispatcher = mainDisp
+        }.also { currentCallbacks = it }
+        val capturedOwners = mutableListOf<Pair<View, LifecycleOwner?>>()
+        mockkStatic("androidx.lifecycle.ViewTreeLifecycleOwner")
+        try {
+            every { any<View>().findViewTreeLifecycleOwner() } answers { callOriginal() }
+            every { any<View>().setViewTreeLifecycleOwner(any()) } answers {
+                capturedOwners.add(firstArg<View>() to secondArg())
+                callOriginal()
+            }
+            val decor = FakeDecorView.createSpy().apply { attachedToWindow = true }
+            val activity = createDecorActivity<TestActivityA>(decor)
+            callbacks.onActivityResumed(activity)
+            ioDisp.scheduler.runCurrent()
+
+            val owner = capturedOwners.single().second!!
+            assertThat(owner.lifecycle.currentState).isEqualTo(Lifecycle.State.RESUMED)
+
+            val worker = Thread {
+                callbacks.cancelForTesting()
+            }
+            worker.start()
+            worker.join(3_000L)
+            assertThat(worker.isAlive).isFalse()
+
+            mainDisp.scheduler.advanceUntilIdle()
+            assertThat(owner.lifecycle.currentState).isEqualTo(Lifecycle.State.DESTROYED)
+        } finally {
+            unmockkAll()
         }
     }
 }

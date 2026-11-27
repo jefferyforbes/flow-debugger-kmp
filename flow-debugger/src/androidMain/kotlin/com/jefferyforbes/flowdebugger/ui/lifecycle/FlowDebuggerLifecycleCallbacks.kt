@@ -5,20 +5,14 @@ import android.app.Application
 import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.os.Bundle
+import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
-import android.window.OnBackInvokedCallback
-import android.window.OnBackInvokedDispatcher
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.findViewTreeLifecycleOwner
 import androidx.lifecycle.setViewTreeLifecycleOwner
-import androidx.savedstate.SavedStateRegistry
-import androidx.savedstate.SavedStateRegistryController
-import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.findViewTreeSavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.jefferyforbes.flowdebugger.FlowDebugger
@@ -27,9 +21,10 @@ import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.inspector.LayoutBoundsOverlayView
 import com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView
 import com.jefferyforbes.flowdebugger.receiver.FlowDebuggerBroadcastReceiver
+import com.jefferyforbes.flowdebugger.receiver.HotReloadCoordinator
 import com.jefferyforbes.flowdebugger.ui.FlowDebuggerOverlay
+import com.jefferyforbes.flowdebugger.ui.lifecycle.FallbackActivityLifecycleOwner as ExtractedFallbackActivityLifecycleOwner
 import com.jefferyforbes.flowdebugger.ui.window.ActivityWindowKeepScreenOnHelper
-import java.io.File
 import java.lang.ref.WeakReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -37,8 +32,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.concurrent.Volatile
 
 /**
  * Activity lifecycle observer that attaches Flow Debugger overlays, predictive back callbacks,
@@ -60,11 +58,17 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
         @Volatile
         internal var lastRejectedModifiedMs: Long = -1L
 
+        private val rejectedPathsLock = Any()
+        private val rejectedModifiedByPath = mutableMapOf<String, Long>()
+
         @JvmStatic
         internal fun resetCompanionStateForTesting() {
             lastResumedActivityClass = null
             sdkIntOverride = null
             lastRejectedModifiedMs = -1L
+            synchronized(rejectedPathsLock) {
+                rejectedModifiedByPath.clear()
+            }
         }
     }
 
@@ -93,10 +97,28 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
     private val sessionsLock = Any()
     private val sessions = mutableMapOf<Int, MutableList<ActivitySession>>()
 
+    @Volatile
     internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    @Volatile
     internal var mainDispatcher: CoroutineDispatcher = Dispatchers.Main
+    @Volatile
     internal var identityHashProvider: (Activity) -> Int = { System.identityHashCode(it) }
+    @Volatile
     internal var composeOverlayFactory: (Activity) -> View = ::createDefaultComposeOverlay
+
+    internal fun cancelForTesting() {
+        val cleanups = mutableListOf<SessionCleanup>()
+        synchronized(sessionsLock) {
+            sessions.values.forEach { bucket ->
+                bucket.forEach { session ->
+                    cleanups.add(snapshotAndDestroySessionLocked(session))
+                }
+            }
+            sessions.clear()
+        }
+        runCleanups(cleanups, detachFromSupervisor = true)
+        supervisorJob.cancel()
+    }
 
     override fun onActivityResumed(activity: Activity) {
         PlatformDispatcher.attachActivity(activity)
@@ -142,44 +164,47 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
     internal suspend fun checkAndApplyDeviceManifest(pkgName: String?, isDebuggable: Boolean) {
         if (!isDebuggable && (!FlowDebugger.isEnabledInRelease || !FlowDebugger.allowExternalBroadcastsInRelease)) return
         if (FlowDebugger.broadcastAuthToken != null) return
-        val targetFile = resolveAutoReloadCandidateFile(pkgName) ?: return
         val allowedDir = FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory
-        val canonicalFile = targetFile.canonicalFile
-        if (!FlowDebuggerBroadcastReceiver.isPathWithinAllowedDirectory(canonicalFile, allowedDir)) return
-        if (canonicalFile.length() > FlowDebuggerBroadcastReceiver.MAX_HOT_RELOAD_BYTES) return
+        val defaultHotReloadPath = FlowDebuggerBroadcastReceiver.defaultHotReloadPath
+        val canonicalFile = HotReloadCoordinator.resolveCandidateFile(
+            allowedDirectory = allowedDir,
+            explicitFile = null,
+            pkgName = pkgName,
+            defaultHotReloadPath = defaultHotReloadPath
+        ) ?: return
         val canonicalPath = canonicalFile.path
         val modified = canonicalFile.lastModified()
-        if (!FlowDebuggerController.shouldAutoReloadFile(canonicalPath, modified, lastRejectedModifiedMs)) {
+        val rejectedSnapshot = synchronized(rejectedPathsLock) { rejectedModifiedByPath.toMap() }
+        if (!FlowDebuggerController.shouldAutoReloadFile(canonicalPath, modified, rejectedSnapshot, lastRejectedModifiedMs)) {
             return
         }
-        val defaultCanonical = File(FlowDebuggerBroadcastReceiver.defaultHotReloadPath).canonicalFile
-        val sharedDefaultCanonical = File(FlowDebuggerController.DEFAULT_HOT_RELOAD_PATH).canonicalFile
-        val isSharedDefaultFile = canonicalFile == defaultCanonical || canonicalFile == sharedDefaultCanonical
+        val startEpoch = FlowDebuggerController.snapshotManifestEpoch()
+        val isSharedDefaultFile = HotReloadCoordinator.isSharedDefaultFile(canonicalFile, defaultHotReloadPath)
         val content = canonicalFile.readText()
         withContext(mainDispatcher) {
-            val accepted = if (!isDebuggable || isSharedDefaultFile) {
-                FlowDebuggerController.loadExternalManifestJson(content, requireExplicitAppId = true)
-            } else {
-                FlowDebuggerController.loadManifestJson(content, validateAppId = true)
+            FlowDebuggerController.mutex.withLock {
+                coroutineContext.ensureActive()
+                val latestRejected = synchronized(rejectedPathsLock) { rejectedModifiedByPath.toMap() }
+                val shouldApply = FlowDebuggerController.snapshotManifestEpoch() == startEpoch &&
+                    FlowDebuggerController.shouldAutoReloadFile(
+                        canonicalPath,
+                        modified,
+                        latestRejected,
+                        lastRejectedModifiedMs
+                    )
+                if (!shouldApply) return@withLock
+                val accepted = synchronized(FlowDebuggerBroadcastReceiver.hotReloadCommitLock) {
+                    HotReloadCoordinator.loadValidatedManifest(content, isDebuggable, isSharedDefaultFile)
+                }
+                if (accepted) {
+                    FlowDebuggerController.recordHotReloadFile(canonicalPath, modified)
+                } else {
+                    synchronized(rejectedPathsLock) {
+                        rejectedModifiedByPath[canonicalPath] = modified
+                    }
+                    lastRejectedModifiedMs = modified
+                }
             }
-            if (accepted) {
-                FlowDebuggerController.recordHotReloadFile(canonicalPath, modified)
-            } else {
-                lastRejectedModifiedMs = modified
-            }
-        }
-    }
-
-    private fun resolveAutoReloadCandidateFile(pkgName: String?): File? {
-        val allowedDir = FlowDebuggerBroadcastReceiver.allowedHotReloadDirectory
-        val packageSpecificFile = pkgName?.takeIf { it.isNotBlank() }?.let {
-            File(allowedDir, "flows_${it}.json")
-        }
-        val defaultFile = File(FlowDebuggerBroadcastReceiver.defaultHotReloadPath)
-        return when {
-            packageSpecificFile != null && packageSpecificFile.exists() && packageSpecificFile.isFile -> packageSpecificFile
-            defaultFile.exists() && defaultFile.isFile -> defaultFile
-            else -> null
         }
     }
 
@@ -236,7 +261,7 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
         val helper = Api33BackCallbackHelper(WeakReference(activity)) {
             FlowDebuggerController.close()
         }
-        val job = CoroutineScope(supervisorJob + Dispatchers.Main.immediate).launch {
+        val job = CoroutineScope(supervisorJob + mainDispatcher).launch {
             try {
                 FlowDebuggerController.isOpen.collect { isOpen ->
                     if (isOpen) {
@@ -450,7 +475,7 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
         }
         oldObserverJob?.cancel()
 
-        val job = CoroutineScope(supervisorJob + Dispatchers.Main.immediate).launch {
+        val job = CoroutineScope(supervisorJob + mainDispatcher).launch {
             launch {
                 FlowDebuggerController.isTouchTargetOverlayEnabled.collect { isEnabled ->
                     updateViewVisibilitySafely(targetRef?.get(), isEnabled)
@@ -721,14 +746,42 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
         }
     }
 
-    private fun runCleanups(cleanups: List<SessionCleanup>) {
+    private fun isOnMainThread(): Boolean {
+        return try {
+            val mainLooper = Looper.getMainLooper()
+            mainLooper == null || Looper.myLooper() == mainLooper
+        } catch (e: RuntimeException) {
+            true
+        }
+    }
+
+    private fun runCleanups(
+        cleanups: List<SessionCleanup>,
+        detachFromSupervisor: Boolean = false
+    ) {
+        if (cleanups.isEmpty()) return
         for (cleanup in cleanups) {
             cleanup.backJob?.cancel()
             cleanup.overlayObserverJob?.cancel()
-            cleanup.backCallbackHelper?.unregister()
             cleanup.windowCallbackWrapper?.isDetached = true
-            removeAttachListenerSafely(cleanup.pendingAttachDecorView, cleanup.pendingAttachListener)
-            cleanup.fallbackLifecycleOwner.moveToState(Lifecycle.State.DESTROYED)
+        }
+        val applyUiCleanups: () -> Unit = {
+            for (cleanup in cleanups) {
+                cleanup.backCallbackHelper?.unregister()
+                removeAttachListenerSafely(cleanup.pendingAttachDecorView, cleanup.pendingAttachListener)
+                cleanup.fallbackLifecycleOwner.moveToState(Lifecycle.State.DESTROYED)
+            }
+        }
+        if (isOnMainThread()) {
+            applyUiCleanups()
+        } else if (detachFromSupervisor) {
+            CoroutineScope(SupervisorJob() + mainDispatcher).launch {
+                applyUiCleanups()
+            }
+        } else {
+            ioScope.launch(mainDispatcher) {
+                applyUiCleanups()
+            }
         }
     }
 
@@ -745,42 +798,7 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
         }
     }
 
-    internal class FallbackActivityLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner {
-        private val stateLock = Any()
-        private val registry = LifecycleRegistry.createUnsafe(this)
-        private val savedStateController = SavedStateRegistryController.create(this)
-
-        init {
-            savedStateController.performAttach()
-            savedStateController.performRestore(null)
-        }
-
-        override val lifecycle: Lifecycle
-            get() = registry
-
-        override val savedStateRegistry: SavedStateRegistry
-            get() = savedStateController.savedStateRegistry
-
-        fun moveToState(target: Lifecycle.State) {
-            synchronized(stateLock) {
-                if (target == Lifecycle.State.INITIALIZED) return
-                val current = registry.currentState
-                if (current == Lifecycle.State.DESTROYED || current == target) return
-                if (current == Lifecycle.State.INITIALIZED && target == Lifecycle.State.DESTROYED) {
-                    registry.currentState = Lifecycle.State.CREATED
-                }
-                registry.currentState = target
-            }
-        }
-
-        fun moveToStateIfAtLeast(minState: Lifecycle.State, target: Lifecycle.State) {
-            synchronized(stateLock) {
-                if (registry.currentState.isAtLeast(minState)) {
-                    moveToState(target)
-                }
-            }
-        }
-    }
+    internal typealias FallbackActivityLifecycleOwner = ExtractedFallbackActivityLifecycleOwner
 
     private class ActivitySession(
         val activityRef: WeakReference<Activity>,
@@ -804,44 +822,5 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
         val pendingAttachDecorView: ViewGroup?,
         val fallbackLifecycleOwner: FallbackActivityLifecycleOwner
     )
-
-    private class Api33BackCallbackHelper(
-        private val activityRef: WeakReference<Activity>,
-        private val onBack: () -> Unit
-    ) {
-        private var isRegistered = false
-        private val callback = OnBackInvokedCallback { onBack() }
-
-        fun register() {
-            val activity = activityRef.get() ?: return
-            if (!isRegistered && !activity.isFinishing && !activity.isDestroyed) {
-                try {
-                    activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(
-                        OnBackInvokedDispatcher.PRIORITY_DEFAULT,
-                        callback
-                    )
-                    isRegistered = true
-                } catch (t: Throwable) {
-                    if (t is VirtualMachineError || t is CancellationException) throw t
-                    // Ignored on mock/unsupported environments
-                }
-            }
-        }
-
-        fun unregister() {
-            if (isRegistered) {
-                val activity = activityRef.get()
-                if (activity != null) {
-                    try {
-                        activity.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback)
-                    } catch (t: Throwable) {
-                        if (t is VirtualMachineError || t is CancellationException) throw t
-                        // Ignored if dispatcher was already released
-                    }
-                }
-                isRegistered = false
-            }
-        }
-    }
 }
 

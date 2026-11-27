@@ -98,6 +98,7 @@ internal class WindowCallbackWrapper(
 
         val isDismissKey = isDismissKeyEvent(event)
         val isShortcutKey = !isDismissKey && isShortcutKeyEvent(event)
+        val isShortcutUpKey = !isDismissKey && isShortcutKeyCode(event.keyCode)
 
         val consumed = when (event.action) {
             KeyEvent.ACTION_DOWN -> handleKeyDown(event.safeRepeatCount, isDismissKey, isShortcutKey)
@@ -106,7 +107,7 @@ internal class WindowCallbackWrapper(
                     resetConsumedFlags()
                     false
                 } else {
-                    handleKeyUp(isDismissKey, isShortcutKey)
+                    handleKeyUp(isDismissKey, isShortcutUpKey)
                 }
             }
             else -> false
@@ -116,6 +117,14 @@ internal class WindowCallbackWrapper(
 
     private fun isDismissKeyEvent(event: KeyEvent): Boolean {
         return event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_ESCAPE
+    }
+
+    private fun isShortcutKeyCode(keyCode: Int): Boolean {
+        return keyCode == KeyEvent.KEYCODE_MENU ||
+            keyCode == KeyEvent.KEYCODE_F12 ||
+            keyCode == KeyEvent.KEYCODE_F2 ||
+            keyCode == KeyEvent.KEYCODE_D ||
+            keyCode == KeyEvent.KEYCODE_M
     }
 
     private fun isShortcutKeyEvent(event: KeyEvent): Boolean {

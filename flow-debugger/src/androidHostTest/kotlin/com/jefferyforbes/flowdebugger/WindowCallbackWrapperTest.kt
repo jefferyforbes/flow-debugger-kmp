@@ -12,6 +12,8 @@ import android.view.Window
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.fixtures.FakeOpaqueWindowCallback
+import com.jefferyforbes.flowdebugger.fixtures.FakeThirdPartyWindowCallback
 import com.jefferyforbes.flowdebugger.ui.lifecycle.WindowCallbackWrapper
 import io.mockk.every
 import io.mockk.mockk
@@ -198,14 +200,6 @@ class WindowCallbackWrapperTest {
             invokedMethods.add("onProvideKeyboardShortcuts:$deviceId")
         }
     }
-
-    internal class FakeThirdPartyWindowCallback(
-        val wrapped: Window.Callback
-    ) : Window.Callback by wrapped
-
-    internal class FakeOpaqueWindowCallback(
-        private val inner: Window.Callback
-    ) : Window.Callback by inner
 
     internal class FakeCyclicWindowCallback : Window.Callback by FakeWindowCallback() {
         var next: Window.Callback? = null
@@ -671,5 +665,27 @@ class WindowCallbackWrapperTest {
             .isInstanceOf(CancellationException::class.java)
         assertThatThrownBy { WindowCallbackWrapper.isWrapperInChain(oomCallback, wrapper) }
             .isInstanceOf(OutOfMemoryError::class.java)
+    }
+
+    @Test
+    fun `shortcut ACTION_UP is still consumed when Ctrl or Meta modifier is released before letter key`() {
+        val keyDown = mockk<KeyEvent>(relaxed = true).apply {
+            every { action } returns KeyEvent.ACTION_DOWN
+            every { keyCode } returns KeyEvent.KEYCODE_D
+            every { isCtrlPressed } returns true
+            every { isMetaPressed } returns false
+            every { repeatCount } returns 0
+        }
+        val keyUpModifierReleased = mockk<KeyEvent>(relaxed = true).apply {
+            every { action } returns KeyEvent.ACTION_UP
+            every { keyCode } returns KeyEvent.KEYCODE_D
+            every { isCtrlPressed } returns false
+            every { isMetaPressed } returns false
+        }
+
+        assertThat(wrapper.dispatchKeyEvent(keyDown)).isTrue()
+        assertThat(FlowDebuggerController.isOpen.value).isTrue()
+        assertThat(wrapper.dispatchKeyEvent(keyUpModifierReleased)).isTrue()
+        assertThat(wrapped.callCount).isEqualTo(0)
     }
 }
