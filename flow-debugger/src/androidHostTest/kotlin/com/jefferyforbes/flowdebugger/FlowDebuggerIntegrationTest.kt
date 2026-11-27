@@ -838,10 +838,24 @@ class FlowDebuggerIntegrationTest {
         PlatformDispatcher.attachActivity(activity)
         FlowDebuggerController.updateScenarioState(scenarioId = "dl_sc")
         mockkConstructor(Intent::class)
+        every { anyConstructed<Intent>().setPackage(any()) } returns mockk(relaxed = true)
+        every { anyConstructed<Intent>().resolveActivity(any()) } returns null
         every { anyConstructed<Intent>().putExtra(any<String>(), any<String>()) } returns mockk(relaxed = true)
         PlatformDispatcher.dispatchStep(FlowStep("DL_OK", StepType.DEEPLINK, "app://ok"))
+        verify(exactly = 1) { anyConstructed<Intent>().setPackage("com.example.host") }
         verify(exactly = 1) { activity.startActivity(any()) }
         verify(exactly = 1) { anyConstructed<Intent>().putExtra("scenario_id", "dl_sc") }
+
+        FlowDebuggerController.clearError()
+        PlatformDispatcher.dispatchStep(FlowStep("DL_UNSAFE", StepType.DEEPLINK, "file:///etc/hosts"))
+        assertThat(FlowDebuggerController.lastError.value).contains("Blocked unsafe deeplink scheme")
+
+        val evilComponent = mockk<ComponentName> { every { packageName } returns "com.evil.other" }
+        every { anyConstructed<Intent>().resolveActivity(any()) } returns evilComponent
+        FlowDebuggerController.clearError()
+        PlatformDispatcher.dispatchStep(FlowStep("DL_CROSS_PKG", StepType.DEEPLINK, "app://ok"))
+        assertThat(FlowDebuggerController.lastError.value).contains("resolved to package 'com.evil.other'")
+        every { anyConstructed<Intent>().resolveActivity(any()) } returns null
         every { activity.startActivity(any()) } throws RuntimeException()
         every { activity.sendBroadcast(any()) } throws IllegalStateException("bcast fail")
 

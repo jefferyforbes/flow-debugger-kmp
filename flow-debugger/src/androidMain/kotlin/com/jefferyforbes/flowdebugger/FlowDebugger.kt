@@ -52,6 +52,9 @@ object FlowDebugger {
     private var hasRegisteredCallbacks = false
 
     @Volatile
+    private var hasRegisteredReceiver = false
+
+    @Volatile
     private var registeredApplicationRef: WeakReference<Application>? = null
 
     @Volatile
@@ -125,6 +128,7 @@ object FlowDebugger {
             sdkIntOverride = null
             intentFilterFactory = { FlowDebuggerBroadcastReceiver.createIntentFilter() }
             hasRegisteredCallbacks = false
+            hasRegisteredReceiver = false
             ioDispatcher = defaultIoDispatcher()
             mainDispatcher = defaultMainDispatcher()
             lifecycleBridge.resetForTesting()
@@ -162,14 +166,15 @@ object FlowDebugger {
         val job: Job
         synchronized(initLock) {
             isInitialized = true
-            if (hasRegisteredCallbacks) return
-            hasRegisteredCallbacks = true
+            if (hasRegisteredCallbacks && hasRegisteredReceiver) return
+            val firstInit = !hasRegisteredCallbacks
             isEnabledInRelease = enableInRelease
             this.allowExternalBroadcastsInRelease = allowExternalBroadcastsInRelease
             this.broadcastAuthToken = broadcastAuthToken
             expectedGeneration = ++initGeneration
             FlowDebuggerController.setTargetAppId(application.packageName)
             initEpoch = FlowDebuggerController.snapshotManifestEpoch()
+            initJob?.cancel()
             job = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
                 loadInitialManifestAsync(
                     application = application,
@@ -180,8 +185,12 @@ object FlowDebugger {
             }
             initJob = job
             if (isInitialized && initGeneration == expectedGeneration) {
-                registerLifecycleBridgeSafely(application)
-                registerBroadcastReceiverSafely(application, allowExternalBroadcastsInRelease)
+                if (firstInit) {
+                    hasRegisteredCallbacks = registerLifecycleBridgeSafely(application)
+                }
+                if (!hasRegisteredReceiver) {
+                    hasRegisteredReceiver = registerBroadcastReceiverSafely(application, allowExternalBroadcastsInRelease)
+                }
             }
         }
         if (!job.start()) {
@@ -235,23 +244,26 @@ object FlowDebugger {
         }
     }
 
-    private fun registerLifecycleBridgeSafely(application: Application) {
-        try {
+    private fun registerLifecycleBridgeSafely(application: Application): Boolean {
+        return try {
             lifecycleBridge.register(application)
+            true
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
-            // Best effort registration
+            false
         }
     }
 
     private fun registerBroadcastReceiverSafely(
         application: Application,
         allowExternalBroadcastsInRelease: Boolean
-    ) {
+    ): Boolean {
         val receiver = FlowDebuggerBroadcastReceiver()
         val filter = intentFilterFactory()
         val exportReceiver = isAppDebuggable(application) || allowExternalBroadcastsInRelease
         val effectiveSdk = sdkIntOverride ?: Build.VERSION.SDK_INT
-        try {
+        return try {
             if (effectiveSdk >= Build.VERSION_CODES.TIRAMISU) {
                 val flags = if (exportReceiver) Context.RECEIVER_EXPORTED else Context.RECEIVER_NOT_EXPORTED
                 application.registerReceiver(receiver, filter, flags)
@@ -261,10 +273,11 @@ object FlowDebugger {
             }
             registeredApplicationRef = WeakReference(application)
             registeredReceiver = receiver
+            true
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            // Best effort registration
+            false
         }
     }
 }

@@ -766,4 +766,15 @@ class FlowDebuggerTest {
         FlowDebugger.init(app, enableInRelease = true)
         assertThat(FlowDebugger.isEnabledInRelease).isFalse()
     }
+
+    @Test
+    fun `DefaultFlowDebuggerLifecycleBridge unregisters registered callbacks on resetForTesting`() {
+        val app = createDebuggableApplication()
+        val bridge = DefaultFlowDebuggerLifecycleBridge()
+        bridge.register(app)
+        verify(exactly = 1) { app.registerActivityLifecycleCallbacks(any()) }
+
+        bridge.resetForTesting()
+        verify(exactly = 1) { app.unregisterActivityLifecycleCallbacks(any()) }
+    }
 }

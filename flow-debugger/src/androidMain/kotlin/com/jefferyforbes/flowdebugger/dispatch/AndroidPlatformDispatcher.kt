@@ -10,6 +10,7 @@ import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.StepType
 import java.lang.ref.WeakReference
 import kotlin.concurrent.Volatile
+import kotlinx.coroutines.CancellationException
 
 /**
  * Android implementation of [PlatformDispatcher] handling Activity intents, deep links,
@@ -131,6 +132,8 @@ actual object PlatformDispatcher {
             }
             putStepExtras(intent, step)
             activity.startActivity(intent)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             logDispatchFailure(step, e)
         }
@@ -138,9 +141,36 @@ actual object PlatformDispatcher {
 
     private fun dispatchDeeplinkStep(activity: Activity, step: FlowStep) {
         try {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(step.target))
+            val scheme = step.target.substringBefore(':', "")
+                .takeIf { step.target.contains(':') }
+                ?.trim()
+                ?.lowercase()
+            if (scheme == "file" || scheme == "content" || scheme == "intent" || scheme == "javascript") {
+                throw SecurityException("Blocked unsafe deeplink scheme '$scheme' for target '${step.target}'")
+            }
+            val uri = Uri.parse(step.target)
+            val parsedScheme = uri?.scheme?.lowercase()
+            if (parsedScheme == "file" || parsedScheme == "content" || parsedScheme == "intent" || parsedScheme == "javascript") {
+                throw SecurityException("Blocked unsafe deeplink scheme '$parsedScheme' for target '${step.target}'")
+            }
+            val intent = Intent(Intent.ACTION_VIEW, uri)
+            val packageName = activity.packageName
+            if (packageName.isNullOrBlank()) {
+                throw SecurityException("Cannot dispatch deeplink '${step.target}' without a host packageName")
+            }
+            intent.setPackage(packageName)
+            val resolvedPackage = activity.packageManager?.let { pm ->
+                intent.resolveActivity(pm)?.packageName
+            }
+            if (resolvedPackage != null && resolvedPackage != packageName) {
+                throw SecurityException(
+                    "Deeplink '${step.target}' resolved to package '$resolvedPackage' instead of '$packageName'"
+                )
+            }
             putStepExtras(intent, step)
             activity.startActivity(intent)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             logDispatchFailure(step, e)
         }
@@ -160,6 +190,8 @@ actual object PlatformDispatcher {
             }
             putStepExtras(intent, step)
             activity.sendBroadcast(intent)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             logDispatchFailure(step, e)
         }
