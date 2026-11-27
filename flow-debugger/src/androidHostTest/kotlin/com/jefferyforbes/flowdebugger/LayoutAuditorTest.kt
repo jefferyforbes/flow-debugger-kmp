@@ -28,6 +28,7 @@ import com.jefferyforbes.flowdebugger.fixtures.AppCompatEditText
 import com.jefferyforbes.flowdebugger.fixtures.CustomStoreField
 import com.jefferyforbes.flowdebugger.fixtures.CustomStoreSubclassView
 import com.jefferyforbes.flowdebugger.fixtures.FakeComposeBaseView
+import com.jefferyforbes.flowdebugger.fixtures.FakeWindowManagerGlobal
 import com.jefferyforbes.flowdebugger.fixtures.TextInputEditText
 import com.jefferyforbes.flowdebugger.inspector.BaseDebuggerOverlayView
 import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
@@ -2931,12 +2932,6 @@ class LayoutAuditorTest {
         val roots = LayoutAuditor.getActiveRootViews(activity)
         assertThat(roots).containsExactly(decor)
     }
-
-    class FakeWindowManagerGlobal(
-        val mLock: Any = Any(),
-        val mViews: List<View> = emptyList(),
-        val mParams: List<WindowManager.LayoutParams?> = emptyList()
-    )
 
     @Test
     fun `getActiveRootViews enumerates and filters root views via custom WindowManagerGlobal seam`() {

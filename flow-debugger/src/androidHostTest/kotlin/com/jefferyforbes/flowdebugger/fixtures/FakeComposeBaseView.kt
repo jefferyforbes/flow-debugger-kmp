@@ -1,7 +1,7 @@
 package com.jefferyforbes.flowdebugger.fixtures
 
+import android.content.Context
 import android.view.View
-import io.mockk.mockk
 
 /** Standalone test fixture simulating Android Compose base view hierarchy. */
-open class FakeComposeBaseView : View(mockk(relaxed = true))
+open class FakeComposeBaseView(context: Context? = null) : View(context)

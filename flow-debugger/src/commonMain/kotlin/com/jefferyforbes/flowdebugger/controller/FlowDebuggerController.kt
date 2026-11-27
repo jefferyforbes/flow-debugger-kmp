@@ -267,7 +267,9 @@ object FlowDebuggerController {
     }
 
     internal fun updateLastAuditReport(report: LayoutAuditReport?) {
-        _lastAuditReport.value = report
+        manifestLock.withLock {
+            _lastAuditReport.value = report
+        }
     }
 
     private fun cancelPlaybackLocked(): Pair<Long, Job?> {
@@ -277,7 +279,7 @@ object FlowDebuggerController {
         return nextGen to jobToCancel
     }
 
-    fun resetForTesting() {
+    internal fun resetForTesting() {
         val detachedJob = manifestLock.withLock {
             val (_, jobToCancel) = cancelPlaybackLocked()
             playbackDispatcherOverride = null
@@ -387,10 +389,12 @@ object FlowDebuggerController {
      * metadata into controller state without altering the preset playback cursor.
      */
     fun dispatchStep(step: FlowStep) {
-        manifestLock.withLock {
-            mergeScenarioMetadataLocked(step.scenarioId, step.stateToggles, step.extras)
+        stateBroadcastDispatchLock.withLock {
+            manifestLock.withLock {
+                mergeScenarioMetadataLocked(step.scenarioId, step.stateToggles, step.extras)
+            }
+            executeStep(step)
         }
-        executeStep(step)
     }
 
     private fun dispatchStateUpdateBroadcast(step: FlowStep) {
@@ -436,27 +440,30 @@ object FlowDebuggerController {
     }
 
     fun auditLayout(minTouchTargetDp: Int = manifestLock.withLock { _minTouchTargetDp.value }): String {
-        if (minTouchTargetDp > 0) {
-            manifestLock.withLock {
+        val startEpochVersion = manifestLock.withLock {
+            if (minTouchTargetDp > 0) {
                 _minTouchTargetDp.value = minTouchTargetDp
             }
+            manifestEpoch.version
         }
         val resultJson = PlatformDispatcher.auditLayout(minTouchTargetDp)
-        try {
-            val parsed = json.decodeFromString<LayoutAuditReport>(resultJson)
-            if (parsed.activityName.isNotBlank()) {
-                _lastAuditReport.value = parsed
-                return resultJson
-            }
+        val parsed = try {
+            json.decodeFromString<LayoutAuditReport>(resultJson)
+                .takeIf { it.activityName.isNotBlank() }
         } catch (_: SerializationException) {
-            // Check for stubbed or error JSON payload below
+            null
         } catch (_: IllegalArgumentException) {
-            // Check for stubbed or error JSON payload below
+            null
         }
-        if (resultJson.contains("\"status\"") && resultJson.contains("\"stubbed\"")) {
-            _lastError.value = "Layout auditing is not yet supported on this platform"
-        } else if (resultJson.contains("\"error\"")) {
-            _lastError.value = resultJson
+        manifestLock.withLock {
+            if (manifestEpoch.version != startEpochVersion) return@withLock
+            if (parsed != null) {
+                _lastAuditReport.value = parsed
+            } else if (resultJson.contains("\"status\"") && resultJson.contains("\"stubbed\"")) {
+                _lastError.value = "Layout auditing is not yet supported on this platform"
+            } else if (resultJson.contains("\"error\"")) {
+                _lastError.value = resultJson
+            }
         }
         return resultJson
     }
@@ -513,16 +520,20 @@ object FlowDebuggerController {
     }
 
     internal fun applyManifest(manifest: FlowManifest) {
-        runApplyEffects(manifestLock.withLock { applyManifestLocked(manifest, markExplicitOverride = true) })
+        stateBroadcastDispatchLock.withLock {
+            runApplyEffects(manifestLock.withLock { applyManifestLocked(manifest, markExplicitOverride = true) })
+        }
     }
 
     internal fun applyInitialManifestIfUnmodified(manifest: FlowManifest, expectedEpoch: ManifestEpoch): Boolean {
-        val effects = manifestLock.withLock {
-            if (hasExplicitHotReload || manifestEpoch.hasExplicitOverride || manifestEpoch != expectedEpoch) return@withLock null
-            applyManifestLocked(manifest, markExplicitOverride = false)
-        } ?: return false
-        runApplyEffects(effects)
-        return true
+        return stateBroadcastDispatchLock.withLock {
+            val effects = manifestLock.withLock {
+                if (hasExplicitHotReload || manifestEpoch.hasExplicitOverride || manifestEpoch != expectedEpoch) return@withLock null
+                applyManifestLocked(manifest, markExplicitOverride = false)
+            } ?: return@withLock false
+            runApplyEffects(effects)
+            true
+        }
     }
 
     fun loadManifestJson(manifestJson: String, validateAppId: Boolean = true): Boolean {
@@ -681,7 +692,7 @@ object FlowDebuggerController {
     private suspend fun runPlaybackLoop(generation: Long, wasIdleOrCompleted: Boolean) {
         if (!prepareInitialPlaybackStep(generation, wasIdleOrCompleted)) return
         while (coroutineContext.isActive && manifestLock.withLock { playbackGeneration == generation && _playbackState.value == PlaybackState.PLAYING && _currentStepIndex.value < _activePreset.value.steps.size }) {
-            runStepCountdown()
+            if (!runStepCountdown(generation)) break
             if (!coroutineContext.isActive || !advanceOrCompletePlayback(generation)) break
         }
     }
@@ -707,15 +718,26 @@ object FlowDebuggerController {
         return result.first
     }
 
-    private suspend fun runStepCountdown() {
+    private suspend fun runStepCountdown(generation: Long): Boolean {
         var elapsedSeconds = 0
-        while (elapsedSeconds < resolveCurrentStepInterval()) {
-            val remaining = (resolveCurrentStepInterval() - elapsedSeconds).coerceAtLeast(1)
-            _remainingCountdown.value = remaining
+        while (true) {
+            val shouldContinue = manifestLock.withLock {
+                if (playbackGeneration != generation || _playbackState.value != PlaybackState.PLAYING) {
+                    return@withLock false
+                }
+                val totalInterval = resolveCurrentStepIntervalLocked()
+                if (elapsedSeconds >= totalInterval) {
+                    _remainingCountdown.value = 0
+                    return@withLock null
+                }
+                _remainingCountdown.value = (totalInterval - elapsedSeconds).coerceAtLeast(1)
+                true
+            }
+            if (shouldContinue == false) return false
+            if (shouldContinue == null) return true
             delay(1000L)
             elapsedSeconds++
         }
-        _remainingCountdown.value = 0
     }
 
     private fun advanceOrCompletePlayback(generation: Long): Boolean {
@@ -737,7 +759,7 @@ object FlowDebuggerController {
         return outcome.first
     }
 
-    private fun resolveCurrentStepInterval(): Int {
+    private fun resolveCurrentStepIntervalLocked(): Int {
         val stepInterval = _activePreset.value.steps.getOrNull(_currentStepIndex.value)?.delaySec
         val totalSeconds = if (_isUserDelayOverride.value) {
             _delaySeconds.value

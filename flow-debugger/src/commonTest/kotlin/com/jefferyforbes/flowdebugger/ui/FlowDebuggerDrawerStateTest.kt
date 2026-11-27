@@ -467,6 +467,11 @@ class FlowDebuggerDrawerStateTest {
 
         assertEquals("checkout_2_Confirm", formatPlayerStepKey("checkout", 2, "Confirm"))
         assertEquals("4_login_flow", formatPresetItemKey(4, "login_flow"))
+        val p1 = FlowDefinition(id = "checkout", name = "Checkout", steps = emptyList())
+        val p2 = FlowDefinition(id = "login", name = "Login", steps = emptyList())
+        val p3 = FlowDefinition(id = "checkout", name = "Checkout 2", steps = emptyList())
+        assertEquals(listOf("checkout", "login", "checkout#2"), buildStablePresetKeys(listOf(p1, p2, p3)))
+        assertEquals(listOf("login"), buildStablePresetKeys(listOf(p2)))
         assertEquals("No presets found matching 'abc'", formatEmptyPresetsMessage("abc"))
         assertEquals("No presets found matching ''", formatEmptyPresetsMessage(""))
         assertEquals("Screen: CartActivity", formatActiveScreenLabel("CartActivity"))

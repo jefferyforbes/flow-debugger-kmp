@@ -31,6 +31,7 @@ import androidx.compose.material.Text
 import androidx.compose.material.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -39,6 +40,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -213,8 +216,16 @@ private fun DelaySelectorRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(text = TEXT_DELAY, fontSize = 11.sp, color = DarkText)
-        DelayStepChip(label = TEXT_MINUS, onClick = { onSetDelaySeconds(stepDelaySeconds(delaySeconds, -1)) })
-        DelayStepChip(label = TEXT_PLUS, onClick = { onSetDelaySeconds(stepDelaySeconds(delaySeconds, 1)) })
+        DelayStepChip(
+            label = TEXT_MINUS,
+            a11yLabel = "Decrease delay seconds",
+            onClick = { onSetDelaySeconds(stepDelaySeconds(delaySeconds, -1)) }
+        )
+        DelayStepChip(
+            label = TEXT_PLUS,
+            a11yLabel = "Increase delay seconds",
+            onClick = { onSetDelaySeconds(stepDelaySeconds(delaySeconds, 1)) }
+        )
         DelayPresetChip(label = TEXT_DEFAULT, isSelected = !isUserOverride, onClick = onResetDelay)
         DELAY_PRESET_SECONDS.forEach { sec ->
             DelayPresetChip(
@@ -227,12 +238,13 @@ private fun DelaySelectorRow(
 }
 
 @Composable
-private fun DelayStepChip(label: String, onClick: () -> Unit) {
+private fun DelayStepChip(label: String, a11yLabel: String, onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             .background(color = Color.White, shape = RoundedCornerShape(4.dp))
             .border(width = 1.dp, color = BorderColor, shape = RoundedCornerShape(4.dp))
+            .semantics { contentDescription = a11yLabel }
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
@@ -336,15 +348,19 @@ private fun MetadataBadgePill(text: String, tintColor: Color) {
 internal fun PresetsTabContent(
     allPresets: List<FlowDefinition>,
     activePresetId: String,
-    onSelectPreset: (FlowDefinition) -> Unit
+    onSelectPreset: (FlowDefinition) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     var searchQuery by rememberSaveable { mutableStateOf("") }
     val filteredPresets = remember(allPresets, searchQuery) {
         filterPresetsByQuery(allPresets, searchQuery)
     }
+    val stableKeys = remember(filteredPresets) {
+        buildStablePresetKeys(filteredPresets)
+    }
 
     LazyColumn(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxSize()
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -364,7 +380,7 @@ internal fun PresetsTabContent(
         }
         itemsIndexed(
             items = filteredPresets,
-            key = { index, preset -> formatPresetItemKey(index, preset.id) }
+            key = { index, _ -> stableKeys[index] }
         ) { _, preset ->
             PresetItemCard(
                 name = preset.name,
@@ -546,8 +562,20 @@ private fun AuditSummaryReportCard(report: LayoutAuditReport) {
             Text(text = formatAuditMetricsSummary(uiState), fontSize = 11.sp, color = SubtitleText)
             if (uiState.failingElements.isNotEmpty()) {
                 Divider(color = BorderColor)
-                uiState.failingElements.forEach { element ->
-                    FailingElementRow(element = element)
+                val maxInlineViolations = 25
+                val visibleViolations = uiState.failingElements.take(maxInlineViolations)
+                visibleViolations.forEachIndexed { idx, element ->
+                    key(element.elementId, element.className, idx) {
+                        FailingElementRow(element = element)
+                    }
+                }
+                val hiddenCount = uiState.failingElements.size - visibleViolations.size
+                if (hiddenCount > 0) {
+                    Text(
+                        text = "+$hiddenCount more violations (see JSON audit report)",
+                        fontSize = 10.sp,
+                        color = SubtitleText
+                    )
                 }
             }
         }

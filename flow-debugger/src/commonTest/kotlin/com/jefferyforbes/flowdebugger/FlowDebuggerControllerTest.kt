@@ -1305,4 +1305,23 @@ class FlowDebuggerControllerTest {
         FlowDebuggerController.stepNext()
         assertEquals("step boom", FlowDebuggerController.lastError.value)
     }
+
+    @Test
+    fun `stale playback countdown does not overwrite remainingCountdown after pause or reset`() = runTest(testDispatcher) {
+        val steps = listOf(
+            FlowStep("Zero", StepType.ROUTE, "r0", delaySec = 3),
+            FlowStep("One", StepType.ROUTE, "r1", delaySec = 3)
+        )
+        FlowDebuggerController.loadPreset(FlowDefinition("p_race", "Race", steps = steps), autoExecuteFirstStep = false)
+        FlowDebuggerController.play()
+        testDispatcher.scheduler.runCurrent()
+        assertEquals(3, FlowDebuggerController.remainingCountdown.value)
+
+        FlowDebuggerController.pause()
+        assertEquals(0, FlowDebuggerController.remainingCountdown.value)
+        testDispatcher.scheduler.advanceTimeBy(5_000L)
+        testDispatcher.scheduler.runCurrent()
+        assertEquals(0, FlowDebuggerController.remainingCountdown.value)
+        assertEquals(PlaybackState.PAUSED, FlowDebuggerController.playbackState.value)
+    }
 }

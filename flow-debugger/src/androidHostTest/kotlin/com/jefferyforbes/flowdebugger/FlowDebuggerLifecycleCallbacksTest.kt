@@ -39,7 +39,11 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.jefferyforbes.flowdebugger.FlowDebugger
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
+import com.jefferyforbes.flowdebugger.fixtures.FakeDecorView
+import com.jefferyforbes.flowdebugger.fixtures.FakeHostLifecycleOwner
 import com.jefferyforbes.flowdebugger.fixtures.FakeOpaqueWindowCallback
+import com.jefferyforbes.flowdebugger.fixtures.FakeOverlayView
+import com.jefferyforbes.flowdebugger.fixtures.FakeScreenOnDelegate
 import com.jefferyforbes.flowdebugger.fixtures.FakeThirdPartyWindowCallback
 import com.jefferyforbes.flowdebugger.inspector.LayoutBoundsOverlayView
 import com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView
@@ -139,185 +143,12 @@ class FlowDebuggerLifecycleCallbacksTest {
         val overlay: FakeOverlayView?
     )
 
-    internal class FakeOverlayView(context: Context) : View(context) {
-        private val tagsByKey = mutableMapOf<Int, Any?>()
-        private var viewTag: Any? = null
-
-        override fun getTag(): Any? = viewTag
-        override fun setTag(tag: Any?) {
-            viewTag = tag
+    private fun createSpyDecorView(): FakeDecorView {
+        val instance = spyk(FakeDecorView())
+        every { instance.findViewWithTag<View>(any()) } answers {
+            instance.findAddedViewByTag(firstArg())
         }
-        override fun getTag(key: Int): Any? = tagsByKey[key]
-        override fun setTag(key: Int, tag: Any?) {
-            tagsByKey[key] = tag
-        }
-    }
-
-    internal open class FakeDecorView : ViewGroup(null) {
-        companion object {
-            fun createSpy(): FakeDecorView {
-                val instance = spyk(FakeDecorView())
-                every { instance.findViewWithTag<View>(any()) } answers {
-                    instance.findAddedViewByTag(firstArg())
-                }
-                return instance
-            }
-        }
-
-        private val tagsByKey = mutableMapOf<Int, Any?>()
-        private var viewTag: Any? = null
-        val addedViews = mutableListOf<View>()
-        val removedViews = mutableListOf<View>()
-        val activeAttachListeners = mutableListOf<OnAttachStateChangeListener>()
-        val postedRunnables = mutableListOf<Runnable>()
-        var attachedToWindow: Boolean = false
-        var addViewThrows: Throwable? = null
-        var addAttachListenerThrows: Throwable? = null
-        var removeAttachListenerThrows: Throwable? = null
-        var addViewCallCount: Int = 0
-        var removeViewCallCount: Int = 0
-        var callCount: Int = 0
-
-        override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) = Unit
-
-        override fun isAttachedToWindow(): Boolean = attachedToWindow
-
-        override fun getTag(): Any? = viewTag
-
-        override fun setTag(tag: Any?) {
-            viewTag = tag
-        }
-
-        override fun getTag(key: Int): Any? = tagsByKey[key]
-
-        override fun setTag(key: Int, tag: Any?) {
-            tagsByKey[key] = tag
-        }
-
-        override fun addView(child: View?) {
-            synchronized(this) {
-                callCount++
-                addViewCallCount++
-                addViewThrows?.let { throw it }
-                if (child != null) {
-                    addedViews.add(child)
-                }
-            }
-        }
-
-        override fun removeView(view: View?) {
-            synchronized(this) {
-                callCount++
-                removeViewCallCount++
-                if (view != null) {
-                    addedViews.remove(view)
-                    removedViews.add(view)
-                }
-            }
-        }
-
-        fun findAddedViewByTag(tag: Any?): View? {
-            if (tag == null) return null
-            synchronized(this) {
-                return addedViews.firstOrNull { child ->
-                    child.tag == tag || when (tag) {
-                        "TAG_TOUCH_TARGET_OVERLAY" -> child is TouchTargetOverlayView
-                        "TAG_LAYOUT_BOUNDS_OVERLAY" -> child is LayoutBoundsOverlayView
-                        "TAG_FLOW_DEBUGGER_COMPOSE_OVERLAY" -> child is ComposeView || child is FakeOverlayView
-                        else -> false
-                    }
-                }
-            }
-        }
-
-        override fun addOnAttachStateChangeListener(listener: OnAttachStateChangeListener?) {
-            synchronized(this) {
-                callCount++
-                addAttachListenerThrows?.let { throw it }
-                if (listener != null) {
-                    activeAttachListeners.add(listener)
-                }
-            }
-        }
-
-        override fun removeOnAttachStateChangeListener(listener: OnAttachStateChangeListener?) {
-            synchronized(this) {
-                callCount++
-                removeAttachListenerThrows?.let { throw it }
-                if (listener != null) {
-                    activeAttachListeners.remove(listener)
-                }
-            }
-        }
-
-        override fun post(action: Runnable?): Boolean {
-            synchronized(this) {
-                callCount++
-                if (action != null) {
-                    postedRunnables.add(action)
-                }
-                return true
-            }
-        }
-
-        fun dispatchAttachedToWindow() {
-            attachedToWindow = true
-            val snapshot = activeAttachListeners.toList()
-            snapshot.forEach { it.onViewAttachedToWindow(this) }
-        }
-
-        fun drainPostedRunnables() {
-            while (postedRunnables.isNotEmpty()) {
-                val batch = postedRunnables.toList()
-                postedRunnables.clear()
-                batch.forEach { it.run() }
-            }
-        }
-    }
-
-    internal class FakeHostLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner {
-        private val registry = LifecycleRegistry.createUnsafe(this)
-        private val savedStateController = SavedStateRegistryController.create(this)
-
-        init {
-            savedStateController.performAttach()
-            savedStateController.performRestore(null)
-            registry.currentState = Lifecycle.State.RESUMED
-        }
-
-        override val lifecycle: Lifecycle
-            get() = registry
-
-        override val savedStateRegistry: SavedStateRegistry
-            get() = savedStateController.savedStateRegistry
-    }
-
-    internal class FakeScreenOnDelegate : PlatformDispatcher.ScreenOnDelegate {
-        val setKeepScreenOnCalls = mutableListOf<Pair<Activity, Boolean>>()
-        val removedActivities = mutableListOf<Activity>()
-        var disableAllCallCount: Int = 0
-        var clearCallCount: Int = 0
-        var callCount: Int = 0
-
-        override fun setKeepScreenOn(activity: Activity, enabled: Boolean) {
-            callCount++
-            setKeepScreenOnCalls.add(activity to enabled)
-        }
-
-        override fun disableAll() {
-            callCount++
-            disableAllCallCount++
-        }
-
-        override fun removeActivity(activity: Activity) {
-            callCount++
-            removedActivities.add(activity)
-        }
-
-        override fun clear() {
-            callCount++
-            clearCallCount++
-        }
+        return instance
     }
 
     internal class KeepScreenOnHarness(
@@ -1645,7 +1476,7 @@ class FlowDebuggerLifecycleCallbacksTest {
     @Test
     fun `attached decorView immediately adds ComposeView with fallback lifecycle owners without mutating host decorView`() {
         // Arrange
-        val decorView = FakeDecorView.createSpy().apply { attachedToWindow = true }
+        val decorView = createSpyDecorView().apply { attachedToWindow = true }
         val activity = createDecorActivity<TestActivityA>(decorView)
         val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
         val capturedOwners = mutableListOf<Pair<View, LifecycleOwner?>>()
@@ -1690,7 +1521,7 @@ class FlowDebuggerLifecycleCallbacksTest {
     @Test
     fun `cold start unattached decorView defers ComposeView creation until window attach and post`() {
         // Arrange
-        val decorView = FakeDecorView.createSpy().apply { attachedToWindow = false }
+        val decorView = createSpyDecorView().apply { attachedToWindow = false }
         val activity = createDecorActivity<TestActivityA>(decorView)
         val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
         val capturedOwners = mutableListOf<Pair<View, LifecycleOwner?>>()
@@ -1752,7 +1583,7 @@ class FlowDebuggerLifecycleCallbacksTest {
     @Test
     fun `existing host ViewTreeLifecycleOwner and SavedStateRegistryOwner are preserved and not set on composeOverlay`() {
         // Arrange
-        val decorView = FakeDecorView.createSpy().apply { attachedToWindow = true }
+        val decorView = createSpyDecorView().apply { attachedToWindow = true }
         val hostOwner = FakeHostLifecycleOwner()
         decorView.setViewTreeLifecycleOwner(hostOwner)
         decorView.setViewTreeSavedStateRegistryOwner(hostOwner)
@@ -1779,7 +1610,7 @@ class FlowDebuggerLifecycleCallbacksTest {
     fun `FallbackActivityLifecycleOwner tracks lifecycle states without Looper and handles INITIALIZED to DESTROYED`() {
         // Arrange
         assertThat(Looper.getMainLooper()).isNull()
-        val decorView = FakeDecorView.createSpy().apply { attachedToWindow = true }
+        val decorView = createSpyDecorView().apply { attachedToWindow = true }
         val activity = createDecorActivity<TestActivityA>(decorView)
         val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
         val createdOverlays = mutableListOf<FakeOverlayView>()
@@ -1839,7 +1670,7 @@ class FlowDebuggerLifecycleCallbacksTest {
             FlowDebuggerController.resetForTesting()
             var isFinishingFlag = false
             var isDestroyedFlag = false
-            val decorView = FakeDecorView.createSpy().apply { attachedToWindow = false }
+            val decorView = createSpyDecorView().apply { attachedToWindow = false }
             val activity = createDecorActivity<TestActivityA>(
                 decorView = decorView,
                 isFinishingProvider = { isFinishingFlag },
@@ -1876,7 +1707,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         }
 
         // Re-resuming while listener is still pending replaces prior listener without leaking
-        val decorView = FakeDecorView.createSpy().apply { attachedToWindow = false }
+        val decorView = createSpyDecorView().apply { attachedToWindow = false }
         val activity = createDecorActivity<TestActivityA>(decorView)
         val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
         callbacks.onActivityResumed(activity)
@@ -1889,7 +1720,7 @@ class FlowDebuggerLifecycleCallbacksTest {
     @Test
     fun `attachComposeOverlayNow catches RuntimeException but rethrows CancellationException and VirtualMachineError`() {
         // Arrange — RuntimeException is swallowed safely
-        val runtimeDecor = FakeDecorView.createSpy().apply {
+        val runtimeDecor = createSpyDecorView().apply {
             attachedToWindow = true
             addViewThrows = IllegalStateException("window token invalid")
         }
@@ -1902,7 +1733,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         assertThat(runtimeDecor.addedViews).isEmpty()
 
         // Arrange & Act & Assert 2 — CancellationException rethrown
-        val cancelDecor = FakeDecorView.createSpy().apply {
+        val cancelDecor = createSpyDecorView().apply {
             attachedToWindow = true
             addViewThrows = CancellationException("cancelled")
         }
@@ -1911,7 +1742,7 @@ class FlowDebuggerLifecycleCallbacksTest {
             .isInstanceOf(CancellationException::class.java)
 
         // Arrange & Act & Assert 3 — VirtualMachineError rethrown
-        val vmErrorDecor = FakeDecorView.createSpy().apply {
+        val vmErrorDecor = createSpyDecorView().apply {
             attachedToWindow = true
             addViewThrows = OutOfMemoryError("oom")
         }
@@ -1924,8 +1755,8 @@ class FlowDebuggerLifecycleCallbacksTest {
     fun `multi-activity ActivitySession scopes overlayObserverJob to stopped and backCallbackHelper to paused`() {
         // Arrange
         FlowDebuggerLifecycleCallbacks.sdkIntOverride = Build.VERSION_CODES.TIRAMISU
-        val decorA = FakeDecorView.createSpy().apply { attachedToWindow = true }
-        val decorB = FakeDecorView.createSpy().apply { attachedToWindow = true }
+        val decorA = createSpyDecorView().apply { attachedToWindow = true }
+        val decorB = createSpyDecorView().apply { attachedToWindow = true }
         val activityA = createDecorActivity<TestActivityA>(decorA)
         val activityB = createDecorActivity<TestActivityB>(decorB)
         val dispatcherA = mockk<OnBackInvokedDispatcher>(relaxed = true)
@@ -1993,8 +1824,8 @@ class FlowDebuggerLifecycleCallbacksTest {
     fun `out-of-order resume B before pause A and identityHashCode collisions preserve B session`() {
         // Arrange
         FlowDebuggerLifecycleCallbacks.sdkIntOverride = Build.VERSION_CODES.TIRAMISU
-        val decorA = FakeDecorView.createSpy().apply { attachedToWindow = true }
-        val decorB = FakeDecorView.createSpy().apply { attachedToWindow = true }
+        val decorA = createSpyDecorView().apply { attachedToWindow = true }
+        val decorB = createSpyDecorView().apply { attachedToWindow = true }
         val activityA = createDecorActivity<TestActivityA>(decorA)
         val activityB = createDecorActivity<TestActivityB>(decorB)
         val dispatcherB = mockk<OnBackInvokedDispatcher>(relaxed = true)
@@ -2029,7 +1860,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         callbacks: FlowDebuggerLifecycleCallbacks,
         attached: Boolean = true
     ): GcDisposableArtifacts {
-        val decorView = FakeDecorView.createSpy().apply { attachedToWindow = attached }
+        val decorView = createSpyDecorView().apply { attachedToWindow = attached }
         val resources = mockk<Resources>(relaxed = true)
         val displayMetrics = DisplayMetrics().apply {
             density = 2.0f
@@ -2101,7 +1932,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         // Arrange & Act B1: prune via getOrCreateSession() (kills L601, L606)
         val gcForGetOrCreate = resumeDisposableActivity(callbacks, attached = false)
         awaitGarbageCollection(gcForGetOrCreate.activityRef)
-        val liveActivity = createDecorActivity<TestActivityA>(FakeDecorView.createSpy().apply { attachedToWindow = true })
+        val liveActivity = createDecorActivity<TestActivityA>(createSpyDecorView().apply { attachedToWindow = true })
         callbacks.onActivityResumed(liveActivity)
         assertThat(gcForGetOrCreate.wrapper.isDetached).isTrue()
         assertThat(gcForGetOrCreate.decorView.activeAttachListeners).isEmpty()
@@ -2110,7 +1941,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         // Arrange & Act B2: prune via findSession() (kills L614, L617)
         val gcForFind = resumeDisposableActivity(callbacks, attached = false)
         awaitGarbageCollection(gcForFind.activityRef)
-        val untrackedActivity = createDecorActivity<TestActivityB>(FakeDecorView.createSpy())
+        val untrackedActivity = createDecorActivity<TestActivityB>(createSpyDecorView())
         callbacks.onActivityPaused(untrackedActivity)
         assertThat(gcForFind.wrapper.isDetached).isTrue()
         assertThat(gcForFind.decorView.activeAttachListeners).isEmpty()
@@ -2127,7 +1958,7 @@ class FlowDebuggerLifecycleCallbacksTest {
     fun `onActivityDestroyed without prior pause or stop cancels backJob overlayJob and unregisters backCallback immediately`() {
         // Arrange (kills L696, L697, L698)
         FlowDebuggerLifecycleCallbacks.sdkIntOverride = Build.VERSION_CODES.TIRAMISU
-        val decorView = FakeDecorView.createSpy().apply { attachedToWindow = true }
+        val decorView = createSpyDecorView().apply { attachedToWindow = true }
         val activity = createDecorActivity<TestActivityA>(decorView)
         val dispatcher = mockk<OnBackInvokedDispatcher>(relaxed = true)
         every { activity.onBackInvokedDispatcher } returns dispatcher
@@ -2182,7 +2013,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         assertThat(owner.lifecycle.currentState).isEqualTo(Lifecycle.State.CREATED)
 
         // onActivityPaused while CREATED leaves fallback owner in CREATED
-        val decorView = FakeDecorView.createSpy().apply { attachedToWindow = true }
+        val decorView = createSpyDecorView().apply { attachedToWindow = true }
         val activity = createDecorActivity<TestActivityA>(decorView)
         val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
         callbacks.onActivityCreated(activity, null)
@@ -2241,7 +2072,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
         val poolSize = 6
         val activities = (0 until poolSize).map { idx ->
-            val decor = FakeDecorView.createSpy().apply { attachedToWindow = (idx % 2 == 0) }
+            val decor = createSpyDecorView().apply { attachedToWindow = (idx % 2 == 0) }
             val resources = mockk<Resources>(relaxed = true)
             val displayMetrics = DisplayMetrics().apply {
                 density = 2.0f
@@ -2300,7 +2131,7 @@ class FlowDebuggerLifecycleCallbacksTest {
     fun `consecutive onActivityResumed on API 33 cancels prior backJob and unregisters prior callback`() {
         // Arrange (kills L207-208)
         FlowDebuggerLifecycleCallbacks.sdkIntOverride = Build.VERSION_CODES.TIRAMISU
-        val decorView = FakeDecorView.createSpy().apply { attachedToWindow = true }
+        val decorView = createSpyDecorView().apply { attachedToWindow = true }
         val activity = createDecorActivity<TestActivityA>(decorView)
         val dispatcher = mockk<OnBackInvokedDispatcher>(relaxed = true)
         every { activity.onBackInvokedDispatcher } returns dispatcher
@@ -2330,7 +2161,7 @@ class FlowDebuggerLifecycleCallbacksTest {
     @Test
     fun `re-resume re-wraps when detached existingWrapper remains in window callback chain`() {
         // Arrange (kills L167)
-        val decorView = FakeDecorView.createSpy().apply { attachedToWindow = true }
+        val decorView = createSpyDecorView().apply { attachedToWindow = true }
         val activity = createDecorActivity<TestActivityA>(decorView)
         val original = mockk<Window.Callback>(relaxed = true)
         var currentCallback: Window.Callback? = original
@@ -2361,7 +2192,7 @@ class FlowDebuggerLifecycleCallbacksTest {
     @Test
     fun `ensureComposeOverlayAttached clears pending attach listener when decorView attaches before re-resume`() {
         // Arrange (kills L337)
-        val decorView = FakeDecorView.createSpy().apply { attachedToWindow = false }
+        val decorView = createSpyDecorView().apply { attachedToWindow = false }
         val activity = createDecorActivity<TestActivityA>(decorView)
         val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
 
@@ -2381,7 +2212,7 @@ class FlowDebuggerLifecycleCallbacksTest {
     @Test
     fun `WindowCallbackWrapper behind third-party and opaque decorators never double-toggles and detaches on destroy`() {
         // Arrange 1: Transparent third-party decorator exposing getWrapped()
-        val decorA = FakeDecorView.createSpy().apply { attachedToWindow = true }
+        val decorA = createSpyDecorView().apply { attachedToWindow = true }
         val activityA = createDecorActivity<TestActivityA>(decorA)
         val originalA = mockk<Window.Callback>(relaxed = true)
         var callbackA: Window.Callback? = originalA
@@ -2414,7 +2245,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         verify(exactly = 1) { originalA.dispatchKeyEvent(menuDown) }
 
         // Arrange 2: Opaque third-party decorator hiding inner wrapper
-        val decorB = FakeDecorView.createSpy().apply { attachedToWindow = true }
+        val decorB = createSpyDecorView().apply { attachedToWindow = true }
         val activityB = createDecorActivity<TestActivityB>(decorB)
         val originalB = mockk<Window.Callback>(relaxed = true)
         var callbackB: Window.Callback? = originalB
@@ -2443,7 +2274,7 @@ class FlowDebuggerLifecycleCallbacksTest {
     @Test
     fun `onActivityDestroyed detaches extra WindowCallbackWrapper behind third-party outer decorator`() {
         // Arrange (kills L561: detachAllInChain on destroy)
-        val decorView = FakeDecorView.createSpy().apply { attachedToWindow = true }
+        val decorView = createSpyDecorView().apply { attachedToWindow = true }
         val activity = createDecorActivity<TestActivityA>(decorView)
         val original = mockk<Window.Callback>(relaxed = true)
         var currentCallback: Window.Callback? = original
@@ -2507,7 +2338,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         FlowDebuggerController.setTouchTargetOverlayEnabled(false)
         FlowDebuggerController.setLayoutBoundsEnabled(false)
 
-        val decorA = FakeDecorView.createSpy().apply { attachedToWindow = true }
+        val decorA = createSpyDecorView().apply { attachedToWindow = true }
         val activityA = createDecorActivity<TestActivityA>(decorA)
         val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
 
@@ -2551,7 +2382,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         }
 
         // New activity while overlays are enabled starts with View.VISIBLE immediately before observer ticks
-        val decorB = FakeDecorView.createSpy().apply { attachedToWindow = true }
+        val decorB = createSpyDecorView().apply { attachedToWindow = true }
         val activityB = createDecorActivity<TestActivityB>(decorB)
         callbacks.onActivityResumed(activityB)
         verify(exactly = 3) {
@@ -2566,7 +2397,7 @@ class FlowDebuggerLifecycleCallbacksTest {
     @Test
     fun `onActivityCreated, onActivityPaused, onActivityStopped, and onActivityDestroyed manage session cleanup once`() {
         FlowDebuggerLifecycleCallbacks.sdkIntOverride = Build.VERSION_CODES.TIRAMISU
-        val decorView = FakeDecorView.createSpy().apply { attachedToWindow = false }
+        val decorView = createSpyDecorView().apply { attachedToWindow = false }
         val activity = createDecorActivity<TestActivityA>(decorView)
         val backDispatcher = mockk<OnBackInvokedDispatcher>(relaxed = true)
         every { activity.onBackInvokedDispatcher } returns backDispatcher
@@ -2615,7 +2446,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         verify(exactly = 3) { backDispatcher.unregisterOnBackInvokedCallback(any()) }
 
         // cancelScopeForTesting runs session cleanups and cancels active coroutine jobs
-        val decorC = FakeDecorView.createSpy().apply { attachedToWindow = false }
+        val decorC = createSpyDecorView().apply { attachedToWindow = false }
         val activityC = createDecorActivity<TestActivityB>(decorC)
         every { activityC.onBackInvokedDispatcher } returns backDispatcher
         callbacks.onActivityResumed(activityC)
@@ -2643,7 +2474,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         every { anyConstructed<ComposeView>().setViewCompositionStrategy(any()) } just Runs
         every { anyConstructed<ComposeView>().setContent(any()) } just Runs
 
-        val decorA = FakeDecorView.createSpy().apply { attachedToWindow = true }
+        val decorA = createSpyDecorView().apply { attachedToWindow = true }
         val activityA = createDecorActivity<TestActivityA>(decorA)
         val callbacks = FlowDebuggerLifecycleCallbacks().also { currentCallbacks = it }
 
@@ -2660,7 +2491,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         }
 
         // addOnAttachStateChangeListener throwing clears pendingAttachListener so retry succeeds
-        val decorB = FakeDecorView.createSpy().apply {
+        val decorB = createSpyDecorView().apply {
             attachedToWindow = false
             addAttachListenerThrows = RuntimeException("attach failed")
         }
@@ -2705,7 +2536,7 @@ class FlowDebuggerLifecycleCallbacksTest {
         }
 
         fun createResumableActivity(pkgName: String?, flagsValue: Int?): Activity {
-            val decor = FakeDecorView.createSpy().apply { attachedToWindow = true }
+            val decor = createSpyDecorView().apply { attachedToWindow = true }
             return createDecorActivity<TestActivityA>(decor).apply {
                 every { packageName } returns pkgName
                 every { applicationInfo } returns flagsValue?.let { v -> ApplicationInfo().apply { flags = v } }
@@ -2872,7 +2703,7 @@ class FlowDebuggerLifecycleCallbacksTest {
             }
             assertThat(pkgFile.exists()).isTrue()
 
-            val decor = FakeDecorView.createSpy().apply { attachedToWindow = true }
+            val decor = createSpyDecorView().apply { attachedToWindow = true }
             val activity = createDecorActivity<TestActivityA>(decor).apply {
                 every { packageName } returns "com.example.maindisp"
                 every { applicationInfo } returns ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
@@ -2910,7 +2741,7 @@ class FlowDebuggerLifecycleCallbacksTest {
                 setLastModified(60_000L)
             }
 
-            val decor = FakeDecorView.createSpy().apply { attachedToWindow = true }
+            val decor = createSpyDecorView().apply { attachedToWindow = true }
             val activity = createDecorActivity<TestActivityA>(decor).apply {
                 every { packageName } returns "com.example.epoch"
                 every { applicationInfo } returns ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
@@ -2954,7 +2785,7 @@ class FlowDebuggerLifecycleCallbacksTest {
                 capturedOwners.add(firstArg<View>() to secondArg())
                 callOriginal()
             }
-            val decor = FakeDecorView.createSpy().apply { attachedToWindow = true }
+            val decor = createSpyDecorView().apply { attachedToWindow = true }
             val activity = createDecorActivity<TestActivityA>(decor)
             callbacks.onActivityResumed(activity)
             ioDisp.scheduler.runCurrent()

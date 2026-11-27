@@ -143,7 +143,7 @@ object FlowDebugger {
     private fun createDefaultLifecycleBridge(): FlowDebuggerLifecycleBridge =
         FlowDebuggerLifecycleBridge.provider()
 
-    fun resetForTesting() {
+    internal fun resetForTesting() {
         val jobToCancel: Job?
         val appToUnregister: Application?
         val receiverToUnregister: FlowDebuggerBroadcastReceiver?

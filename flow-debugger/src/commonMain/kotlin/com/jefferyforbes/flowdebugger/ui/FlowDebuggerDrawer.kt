@@ -15,13 +15,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,6 +47,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -131,6 +137,7 @@ fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
                     .fillMaxSize()
                     .background(ScrimColor)
                     .testTag(TAG_DEBUGGER_SCRIM)
+                    .semantics { contentDescription = "Close Flow Debugger" }
                     .clickable(
                         interactionSource = scrimInteractionSource,
                         indication = null,
@@ -219,7 +226,11 @@ private fun FlowDebuggerDrawer(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .windowInsetsPadding(
+                        WindowInsets.navigationBars
+                            .union(WindowInsets.displayCutout)
+                            .only(WindowInsetsSides.Bottom + WindowInsetsSides.End)
+                    )
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
                     if (shouldShowErrorBanner(lastError) && lastError != null) {
@@ -249,7 +260,12 @@ private fun DrawerHeader(activeScreen: String, onClose: () -> Unit) {
         modifier = Modifier
             .fillMaxWidth()
             .background(BrandBlue)
-            .windowInsetsPadding(WindowInsets.statusBars)
+            .windowInsetsPadding(
+                WindowInsets.statusBars
+                    .union(WindowInsets.displayCutout)
+                    .only(WindowInsetsSides.Top + WindowInsetsSides.End)
+                    .union(WindowInsets.navigationBars.only(WindowInsetsSides.End))
+            )
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween

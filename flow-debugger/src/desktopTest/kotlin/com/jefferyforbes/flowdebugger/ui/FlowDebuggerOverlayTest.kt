@@ -17,6 +17,7 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -645,6 +646,13 @@ class FlowDebuggerOverlayTest {
         waitForIdle()
         onNodeWithText("Touch Target Bounds (44dp)").assertIsDisplayed()
         onNodeWithText("Green: >=44dp | Red: <44dp").assertIsDisplayed()
+
+        // Verify Player delay chips expose accessibility content descriptions
+        onNodeWithText("Player").performClick()
+        waitForIdle()
+        onNodeWithContentDescription("Decrease delay seconds").assertIsDisplayed()
+        onNodeWithContentDescription("Increase delay seconds").assertIsDisplayed()
+        onNodeWithContentDescription("Close Flow Debugger").assertIsDisplayed()
     }
 
     @Test

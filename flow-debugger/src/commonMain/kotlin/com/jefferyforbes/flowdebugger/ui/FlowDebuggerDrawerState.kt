@@ -214,6 +214,15 @@ internal fun formatPresetItemKey(index: Int, presetId: String): String {
     return "${index}_${presetId}"
 }
 
+internal fun buildStablePresetKeys(presets: List<FlowDefinition>): List<String> {
+    val seenCounts = HashMap<String, Int>(presets.size)
+    return presets.map { preset ->
+        val count = (seenCounts[preset.id] ?: 0) + 1
+        seenCounts[preset.id] = count
+        if (count == 1) preset.id else "${preset.id}#$count"
+    }
+}
+
 internal fun formatToggleActionLabel(isEnabled: Boolean): String {
     return if (isEnabled) TEXT_DISABLE else TEXT_ENABLE
 }
