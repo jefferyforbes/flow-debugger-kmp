@@ -41,5 +41,8 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Run Verification Check & All Tests
-        run: ./gradlew check test --no-daemon
+      - name: Run Verification Check, Tests & Coverage Gate
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./gradlew check test koverVerify --no-daemon

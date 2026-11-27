@@ -46,8 +46,8 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Verify, test, and assemble CLI binary
-        run: ./gradlew check test :cli:assemble --no-daemon
+      - name: Verify, test, enforce coverage/mutation gates, and assemble CLI binary
+        run: ./gradlew check test :cli:assemble koverVerify pitestVerify --no-daemon
 
       - name: Publish Flow Debugger KMP publications to GitHub Packages
         env:
