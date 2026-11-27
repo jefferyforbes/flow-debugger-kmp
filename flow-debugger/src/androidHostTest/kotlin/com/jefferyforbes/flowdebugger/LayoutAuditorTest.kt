@@ -27,6 +27,7 @@ import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.fixtures.AppCompatEditText
 import com.jefferyforbes.flowdebugger.fixtures.CustomStoreField
 import com.jefferyforbes.flowdebugger.fixtures.CustomStoreSubclassView
+import com.jefferyforbes.flowdebugger.fixtures.FakeComposeBaseView
 import com.jefferyforbes.flowdebugger.fixtures.TextInputEditText
 import com.jefferyforbes.flowdebugger.inspector.BaseDebuggerOverlayView
 import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
@@ -39,6 +40,7 @@ import io.mockk.mockkConstructor
 import io.mockk.mockkStatic
 import io.mockk.spyk
 import io.mockk.unmockkAll
+import io.mockk.unmockkConstructor
 import io.mockk.verify
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -4550,6 +4552,65 @@ class LayoutAuditorTest {
             intDir.deleteRecursively()
             roParentDir.deleteRecursively()
         }
+    }
+
+    interface WindowOnlySemanticsNodeContract {
+        fun getId(): Int
+        fun getBoundsInRoot(): BoundsRectContract?
+        fun getBoundsInWindow(): BoundsRectContract
+        fun getTouchBoundsInRoot(): BoundsRectContract?
+        fun getConfig(): Iterable<Any>
+        fun getReplacedChildren(): List<Any>
+    }
+
+    @Test
+    fun `extractComposeNodes does not double-count ComposeView offset on getBoundsInWindow fallback`() {
+        val windowRect = mockk<BoundsRectContract>().apply {
+            every { getLeft() } returns 120f
+            every { getTop() } returns 240f
+            every { getRight() } returns 220f
+            every { getBottom() } returns 300f
+        }
+        val childNode = mockk<WindowOnlySemanticsNodeContract>().apply {
+            every { getId() } returns 77
+            every { getBoundsInRoot() } returns null
+            every { getBoundsInWindow() } returns windowRect
+            every { getTouchBoundsInRoot() } returns null
+            every { getConfig() } returns listOf(
+                RawSemanticsEntry(FallbackSemanticsKey("TestTag"), "win_fallback_btn"),
+                RawSemanticsEntry(FallbackSemanticsKey("OnClick"), "click")
+            )
+            every { getReplacedChildren() } returns emptyList()
+        }
+        val untypedRoot = mockk<WindowOnlySemanticsNodeContract>().apply {
+            every { getId() } returns 1
+            every { getBoundsInRoot() } returns null
+            every { getBoundsInWindow() } returns windowRect
+            every { getTouchBoundsInRoot() } returns null
+            every { getConfig() } returns emptyList()
+            every { getReplacedChildren() } returns listOf(childNode)
+        }
+        val owner = object {
+            @Suppress("unused")
+            fun getUnmergedRootSemanticsNode(): Any = untypedRoot
+        }
+        val composeHostView = object : FakeComposeBaseView() {
+            @Suppress("unused")
+            fun getSemanticsOwner(): Any = owner
+
+            override fun getLocationInWindow(outLocation: IntArray) {
+                outLocation[0] = 100
+                outLocation[1] = 200
+            }
+        }
+
+        val extracted = LayoutAuditor.extractComposeNodes(composeHostView, intArrayOf(0, 0))
+        assertThat(extracted).hasSize(1)
+        assertThat(extracted[0].id).isEqualTo("win_fallback_btn")
+        assertThat(extracted[0].leftPx).isEqualTo(120f)
+        assertThat(extracted[0].topPx).isEqualTo(240f)
+        assertThat(extracted[0].touchLeftPx).isEqualTo(120f)
+        assertThat(extracted[0].touchTopPx).isEqualTo(240f)
     }
 }
 

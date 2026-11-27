@@ -53,7 +53,8 @@ internal object FlowDebuggerDrawerState {
     data class DrawerInspectorState(
         val isTouchEnabled: Boolean,
         val isLayoutBoundsEnabled: Boolean,
-        val lastAuditReport: LayoutAuditReport?
+        val lastAuditReport: LayoutAuditReport?,
+        val minTouchTargetDp: Int = 48
     )
 
     @Immutable
