@@ -270,22 +270,29 @@ class LayoutBoundsOverlayView(
         for (j in siblings.indices) {
             if (j == selfIndex) continue
             val n2 = siblings[j]
-            val gap = if (horizontal) {
-                n2.leftPx - (n1.leftPx + n1.widthPx)
-            } else {
-                n2.topPx - (n1.topPx + n1.heightPx)
-            }
-            val overlaps = if (horizontal) {
-                hasOrthogonalOverlap(n1.topPx, n1.topPx + n1.heightPx, n2.topPx, n2.topPx + n2.heightPx)
-            } else {
-                hasOrthogonalOverlap(n1.leftPx, n1.leftPx + n1.widthPx, n2.leftPx, n2.leftPx + n2.widthPx)
-            }
-            if (gap in 2f..maxGap && overlaps && gap < minGap) {
+            val gap = measureSiblingGapIfValid(n1, n2, maxGap, horizontal) ?: continue
+            if (gap < minGap) {
                 minGap = gap
                 closest = n2
             }
         }
         return closest
+    }
+
+    private fun measureSiblingGapIfValid(
+        n1: LayoutAuditor.ComposeNodeSnapshot,
+        n2: LayoutAuditor.ComposeNodeSnapshot,
+        maxGap: Float,
+        horizontal: Boolean
+    ): Float? {
+        val gap = if (horizontal) n2.leftPx - (n1.leftPx + n1.widthPx) else n2.topPx - (n1.topPx + n1.heightPx)
+        if (gap !in 2f..maxGap) return null
+        val overlaps = if (horizontal) {
+            hasOrthogonalOverlap(n1.topPx, n1.topPx + n1.heightPx, n2.topPx, n2.topPx + n2.heightPx)
+        } else {
+            hasOrthogonalOverlap(n1.leftPx, n1.leftPx + n1.widthPx, n2.leftPx, n2.leftPx + n2.widthPx)
+        }
+        return if (overlaps) gap else null
     }
 
     private fun drawComposeNodeGap(

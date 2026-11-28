@@ -81,30 +81,32 @@ internal object WindowRootResolver {
             val handles = resolveWmgHandles(customWmgClass) ?: return listOfNotNull(primaryDecor)
             val wmgInstance = customWmgInstance ?: handles.getInstanceMethod?.invoke(null)
                 ?: return listOfNotNull(primaryDecor)
-            val lock = handles.lockField?.get(wmgInstance) ?: wmgInstance
-            val rawViews: List<*>?
-            val rawParams: List<*>?
-            synchronized(lock) {
-                rawViews = (handles.viewsField?.get(wmgInstance) as? List<*>)?.let { ArrayList(it) }
-                rawParams = (handles.paramsField?.get(wmgInstance) as? List<*>)?.let { ArrayList(it) }
-            }
+            val (rawViews, rawParams) = readWmgSnapshot(handles, wmgInstance)
             if (rawViews != null) {
                 return filterAndOrderRoots(rawViews, rawParams, activity, primaryDecor)
             }
-        } catch (e: InvocationTargetException) {
-            when (val cause = e.cause) {
-                is CancellationException -> throw cause
-                is VirtualMachineError -> throw cause
-                else -> Unit
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: VirtualMachineError) {
-            throw e
-        } catch (_: Throwable) {
-            // Fallback gracefully to primary decor view
+        } catch (t: Throwable) {
+            rethrowIfFatalWmgError(t)
         }
         return listOfNotNull(primaryDecor)
+    }
+
+    private fun readWmgSnapshot(
+        handles: WmgReflectionHandles,
+        wmgInstance: Any
+    ): Pair<List<*>?, List<*>?> {
+        val lock = handles.lockField?.get(wmgInstance) ?: wmgInstance
+        return synchronized(lock) {
+            val views = (handles.viewsField?.get(wmgInstance) as? List<*>)?.let { ArrayList(it) }
+            val params = (handles.paramsField?.get(wmgInstance) as? List<*>)?.let { ArrayList(it) }
+            views to params
+        }
+    }
+
+    private fun rethrowIfFatalWmgError(t: Throwable) {
+        val target = if (t is InvocationTargetException) t.cause else t
+        if (target is CancellationException) throw target
+        if (target is VirtualMachineError) throw target
     }
 
     private fun resolveWmgHandles(customWmgClass: Class<*>?): WmgReflectionHandles? {
@@ -136,21 +138,18 @@ internal object WindowRootResolver {
             if (view === primaryDecor) {
                 ordered.add(view)
                 sawPrimary = true
-                continue
-            }
-            if (!view.isShown || view.visibility != View.VISIBLE || LayoutAuditor.isDebuggerOverlayView(view)) {
-                continue
-            }
-            val params = rawParams?.getOrNull(i) as? WindowManager.LayoutParams
-            if (isWindowAssociatedWithActivity(view, params, activity, primaryDecor)) {
+            } else if (isVisibleNonOverlaySecondary(view) &&
+                isWindowAssociatedWithActivity(view, rawParams?.getOrNull(i) as? WindowManager.LayoutParams, activity, primaryDecor)
+            ) {
                 ordered.add(view)
             }
         }
-        if (primaryDecor != null && !sawPrimary) {
-            ordered.add(0, primaryDecor)
-        }
+        if (primaryDecor != null && !sawPrimary) ordered.add(0, primaryDecor)
         return ordered
     }
+
+    private fun isVisibleNonOverlaySecondary(view: View): Boolean =
+        view.isShown && view.visibility == View.VISIBLE && !LayoutAuditor.isDebuggerOverlayView(view)
 
     internal fun isWindowAssociatedWithActivity(
         view: View,
@@ -162,22 +161,20 @@ internal object WindowRootResolver {
         val appToken = activityDecor?.applicationWindowToken
         val windowToken = activityDecor?.windowToken
         val viewAppToken = view.applicationWindowToken
+        if (appToken != null && viewAppToken != null && viewAppToken != appToken) return false
+        if (hasMatchingActivityContext(view.context, activity)) return true
+        return matchesWindowTokens(viewAppToken, params, appToken, windowToken)
+    }
 
-        // Fail fast if the view carries a distinct non-null application window token.
-        if (appToken != null && viewAppToken != null && viewAppToken != appToken) {
-            return false
-        }
-        if (hasMatchingActivityContext(view.context, activity)) {
-            return true
-        }
-        if (appToken != null && viewAppToken == appToken) {
-            return true
-        }
-        if (params != null) {
-            if (windowToken != null && params.token == windowToken) return true
-            if (appToken != null && params.token == appToken) return true
-        }
-        return false
+    private fun matchesWindowTokens(
+        viewAppToken: android.os.IBinder?,
+        params: WindowManager.LayoutParams?,
+        appToken: android.os.IBinder?,
+        windowToken: android.os.IBinder?
+    ): Boolean {
+        if (appToken != null && viewAppToken == appToken) return true
+        val paramToken = params?.token ?: return false
+        return paramToken == windowToken || paramToken == appToken
     }
 
     private fun hasMatchingActivityContext(initialContext: Context?, activity: Activity): Boolean {
@@ -185,9 +182,8 @@ internal object WindowRootResolver {
         var fast = initialContext
         var depth = 0
         while (fast is ContextWrapper && depth++ < MAX_CONTEXT_WRAPPER_DEPTH) {
-            if (fast === activity) return true
             val step1 = fast.baseContext
-            if (step1 === activity) return true
+            if (fast === activity || step1 === activity) return true
             val step2 = (step1 as? ContextWrapper)?.baseContext ?: return false
             if (step2 === activity) return true
             slow = (slow as? ContextWrapper)?.baseContext

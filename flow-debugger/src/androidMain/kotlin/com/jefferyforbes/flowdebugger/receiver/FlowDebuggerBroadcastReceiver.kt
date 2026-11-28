@@ -476,12 +476,24 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
     private fun handleCompositeAction(intent: Intent, isDebuggable: Boolean) {
         if (!applyInlineManifestIfPresent(intent, isDebuggable)) return
         val action = (ReceiverIntentParser.optString(intent, "action") ?: "toggle").trim().lowercase()
-        val presetId = ReceiverIntentParser.optString(intent, "preset")
-        if (!presetId.isNullOrBlank()) {
-            val preset = FlowDebuggerController.allPresets.value.firstOrNull { it.id.equals(presetId, ignoreCase = true) }
-                ?: return Unit.also { ReceiverIntentParser.reportSanitizedError("Preset '${presetId.take(64)}' not found") }
-            FlowDebuggerController.loadPreset(preset, autoExecuteFirstStep = action != "play")
+        if (!applyCompositePresetIfRequested(intent, action)) return
+        applyCompositeOverlayExtras(intent)
+        applyPositiveDelay(intent)
+        dispatchCompositeSubAction(intent, action)
+    }
+
+    private fun applyCompositePresetIfRequested(intent: Intent, action: String): Boolean {
+        val presetId = ReceiverIntentParser.optString(intent, "preset")?.takeIf { it.isNotBlank() } ?: return true
+        val preset = FlowDebuggerController.allPresets.value.firstOrNull { it.id.equals(presetId, ignoreCase = true) }
+        if (preset == null) {
+            ReceiverIntentParser.reportSanitizedError("Preset '${presetId.take(64)}' not found")
+            return false
         }
+        FlowDebuggerController.loadPreset(preset, autoExecuteFirstStep = action != "play")
+        return true
+    }
+
+    private fun applyCompositeOverlayExtras(intent: Intent) {
         val resolvedMinTarget = ReceiverIntentParser.resolveMinTouchTargetOrNull(intent)
         if (resolvedMinTarget != null) {
             FlowDebuggerController.setMinTouchTargetDp(resolvedMinTarget)
@@ -497,7 +509,9 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
                 ReceiverIntentParser.optBooleanOrNull(intent, "layout_bounds") ?: false
             )
         }
-        applyPositiveDelay(intent)
+    }
+
+    private fun dispatchCompositeSubAction(intent: Intent, action: String) {
         when (action) {
             "state_toggle", "state-toggle", "scenario" -> handleStateMutation(intent)
             "dispatch_step" -> handleDispatchStep(intent)

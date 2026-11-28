@@ -41,18 +41,18 @@ internal class Api33BackCallbackHelper(
 
     fun unregister() {
         synchronized(lock) {
-            if (isRegistered) {
-                val activity = activityRef.get()
-                if (activity != null) {
-                    try {
-                        activity.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback)
-                    } catch (t: Throwable) {
-                        if (t is VirtualMachineError || t is CancellationException) throw t
-                        // Ignored if dispatcher was already released
-                    }
-                }
-                isRegistered = false
-            }
+            if (!isRegistered) return
+            activityRef.get()?.let(::unregisterFromDispatcher)
+            isRegistered = false
+        }
+    }
+
+    private fun unregisterFromDispatcher(activity: Activity) {
+        try {
+            activity.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback)
+        } catch (t: Throwable) {
+            if (t is VirtualMachineError || t is CancellationException) throw t
+            // Ignored if dispatcher was already released
         }
     }
 }

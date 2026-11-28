@@ -494,21 +494,26 @@ object FlowDebuggerController {
         return try {
             val manifest = json.decodeFromString<FlowManifest>(manifestJson)
             val expected = manifestLock.withLock { _targetAppId.value }
-            if (validateAppId) {
-                if (requireExplicitAppId) {
-                    if (expected.isNullOrBlank() || manifest.appId.isBlank() || manifest.appId != expected) {
-                        return null
-                    }
-                } else if (!expected.isNullOrBlank() && manifest.appId.isNotBlank() && manifest.appId != expected) {
-                    return null
-                }
+            if (validateAppId && !isAppIdValidForTarget(manifest.appId, expected, requireExplicitAppId)) {
+                return null
             }
-            if (manifest.flows.isNotEmpty()) manifest else null
+            manifest.takeIf { it.flows.isNotEmpty() }
         } catch (_: SerializationException) {
             null
         } catch (_: IllegalArgumentException) {
             null
         }
+    }
+
+    private fun isAppIdValidForTarget(
+        manifestAppId: String,
+        expectedAppId: String?,
+        requireExplicitAppId: Boolean
+    ): Boolean {
+        if (requireExplicitAppId) {
+            return !expectedAppId.isNullOrBlank() && manifestAppId.isNotBlank() && manifestAppId == expectedAppId
+        }
+        return expectedAppId.isNullOrBlank() || manifestAppId.isBlank() || manifestAppId == expectedAppId
     }
 
     internal fun parseAndValidateManifest(manifestJson: String, validateAppId: Boolean = true): FlowManifest? =
