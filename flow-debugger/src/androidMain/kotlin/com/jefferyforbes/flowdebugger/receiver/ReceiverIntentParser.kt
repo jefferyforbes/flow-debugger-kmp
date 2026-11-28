@@ -80,13 +80,16 @@ internal object ReceiverIntentParser {
         if (!optHasExtra(intent, name)) return null
         val f = optExtraOrDefault<Boolean?>(null) { intent.getBooleanExtra(name, false) }
         val t = optExtraOrDefault<Boolean?>(null) { intent.getBooleanExtra(name, true) }
-        return when {
-            f != null && t != null -> if (f == t) f else when (optInt(intent, name, Int.MIN_VALUE)) {
-                1 -> true
-                0 -> false
-                else -> null
-            }
-            else -> f ?: t
+        return resolveNativeBooleanPair(intent, name, f, t)
+    }
+
+    private fun resolveNativeBooleanPair(intent: Intent, name: String, f: Boolean?, t: Boolean?): Boolean? {
+        if (f == null || t == null) return f ?: t
+        if (f == t) return f
+        return when (optInt(intent, name, Int.MIN_VALUE)) {
+            1 -> true
+            0 -> false
+            else -> null
         }
     }
 
@@ -212,43 +215,61 @@ internal object ReceiverIntentParser {
         val rawKey = toggleKey ?: optString(intent, "state_key")
         if (rawKey == null && !optHasExtra(intent, "toggle_key") && !optHasExtra(intent, "state_key")) return true
         val key = rawKey?.let(::trimSpaces)?.takeIf(::isValidKey)
-            ?: run { reportSanitizedError("Invalid toggle key '${rawKey.orEmpty().take(64)}'"); return false }
+            ?: return failSanitized("Invalid toggle key '${rawKey.orEmpty().take(64)}'")
         val strictKey = listOf("toggle_value", "enabled").firstOrNull { hasExtraKey(intent, it) }
-        if (strictKey != null) {
-            optString(intent, strictKey)?.let {
-                if (CONTROL_CHAR_REGEX.containsMatchIn(it)) {
-                    reportSanitizedError("Invalid control characters in '$strictKey'")
-                    return false
-                }
-            }
-            builder.toggles[key] = optBooleanOrNull(intent, strictKey)
-                ?: run { reportSanitizedError("Invalid boolean for '$strictKey'"); return false }
-            builder.hasMutation = true
-            return true
-        }
+        if (strictKey != null) return parseStrictToggleExtra(intent, key, strictKey, builder)
         val flexKey = listOf("state_value", "value").firstOrNull { hasExtraKey(intent, it) }
-            ?: run { reportSanitizedError("Missing value for toggle key '${key.take(64)}'"); return false }
+            ?: return failSanitized("Missing value for toggle key '${key.take(64)}'")
+        return parseFlexibleToggleExtra(intent, key, flexKey, toggleKey == null, builder)
+    }
+
+    private fun parseStrictToggleExtra(
+        intent: Intent,
+        key: String,
+        strictKey: String,
+        builder: StateMutationBuilder
+    ): Boolean {
+        val raw = optString(intent, strictKey)
+        if (raw != null && CONTROL_CHAR_REGEX.containsMatchIn(raw)) {
+            return failSanitized("Invalid control characters in '$strictKey'")
+        }
+        val parsed = optBooleanOrNull(intent, strictKey)
+            ?: return failSanitized("Invalid boolean for '$strictKey'")
+        builder.toggles[key] = parsed
+        builder.hasMutation = true
+        return true
+    }
+
+    private fun parseFlexibleToggleExtra(
+        intent: Intent,
+        key: String,
+        flexKey: String,
+        allowStringExtra: Boolean,
+        builder: StateMutationBuilder
+    ): Boolean {
         val rawFlex = optString(intent, flexKey)
         if (rawFlex != null && CONTROL_CHAR_REGEX.containsMatchIn(rawFlex)) {
-            reportSanitizedError("Invalid control characters in '$flexKey'")
-            return false
+            return failSanitized("Invalid control characters in '$flexKey'")
         }
         optBooleanOrNull(intent, flexKey)?.let {
             builder.toggles[key] = it
             builder.hasMutation = true
             return true
         }
-        if (toggleKey == null && rawFlex != null) {
+        if (allowStringExtra && rawFlex != null) {
             val v = trimSpaces(rawFlex)
             if (v.isEmpty() || v.length > MAX_VALUE_LENGTH) {
-                reportSanitizedError("Invalid value length for '${key.take(64)}'")
-                return false
+                return failSanitized("Invalid value length for '${key.take(64)}'")
             }
             builder.extras[key] = v
             builder.hasMutation = true
             return true
         }
-        reportSanitizedError("Invalid boolean for '$flexKey'")
+        return failSanitized("Invalid boolean for '$flexKey'")
+    }
+
+    private fun failSanitized(message: String): Boolean {
+        reportSanitizedError(message)
         return false
     }
 
@@ -373,32 +394,32 @@ internal object ReceiverIntentParser {
 
     private fun parseDispatchStepFromExtras(intent: Intent): FlowStep? {
         val rawType = optString(intent, "step_type") ?: optString(intent, "type")
-            ?: run { reportSanitizedError("Missing 'step_type'"); return null }
-        if (CONTROL_CHAR_REGEX.containsMatchIn(rawType)) {
-            reportSanitizedError("Invalid 'step_type'")
-            return null
-        }
+            ?: return failDispatchStep("Missing 'step_type'")
+        if (CONTROL_CHAR_REGEX.containsMatchIn(rawType)) return failDispatchStep("Invalid 'step_type'")
         val stepType = parseStepType(rawType)
-            ?: run { reportSanitizedError("Unknown step_type '${rawType.take(64)}'"); return null }
-        val rawTarget = optString(intent, "target")
-        val rawName = optString(intent, "name")
-        if (rawTarget != null && CONTROL_CHAR_REGEX.containsMatchIn(rawTarget)) {
-            reportSanitizedError("Invalid control characters in 'target'")
-            return null
-        }
-        if (rawName != null && CONTROL_CHAR_REGEX.containsMatchIn(rawName)) {
-            reportSanitizedError("Invalid control characters in 'name'")
-            return null
-        }
+            ?: return failDispatchStep("Unknown step_type '${rawType.take(64)}'")
+        val rawTarget = readCleanDispatchExtra(intent, "target") ?: return null
+        val rawName = readCleanDispatchExtra(intent, "name") ?: return null
         val stateBuilder = parseStateMutation(intent) ?: return null
         return FlowStep(
-            name = rawName?.let(::trimSpaces)?.takeIf { it.isNotEmpty() } ?: "dispatch_step",
+            name = rawName.ifEmpty { "dispatch_step" },
             type = stepType,
-            target = rawTarget?.let(::trimSpaces) ?: "",
+            target = rawTarget,
             extras = stateBuilder.extras.toMap(),
             scenarioId = stateBuilder.scenarioId,
             stateToggles = stateBuilder.toggles.toMap()
         )
+    }
+
+    private fun readCleanDispatchExtra(intent: Intent, key: String): String? {
+        val raw = optString(intent, key) ?: return ""
+        if (CONTROL_CHAR_REGEX.containsMatchIn(raw)) return failDispatchStep("Invalid control characters in '$key'")
+        return trimSpaces(raw)
+    }
+
+    private fun <T> failDispatchStep(message: String): T? {
+        reportSanitizedError(message)
+        return null
     }
 
     private fun validateStepHeader(step: FlowStep): Boolean {

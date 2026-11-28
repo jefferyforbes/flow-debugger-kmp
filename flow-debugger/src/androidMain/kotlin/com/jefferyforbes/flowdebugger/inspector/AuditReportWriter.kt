@@ -155,11 +155,7 @@ internal object AuditReportWriter {
         try {
             val parent = targetFile.parentFile ?: targetFile.absoluteFile.parentFile
             tempFile = createRestrictedTempFile(parent, atomicTempPrefix(targetFile.name), restrictToOwnerOnly)
-            tempFile.writeText(content)
-            if (isSymlink(targetFile)) return
-            if (!tempFile.renameTo(targetFile) && allowFallback) {
-                writeFallbackBestEffort(targetFile, content)
-            }
+            commitTempReportFile(tempFile, targetFile, content, allowFallback)
         } catch (e: CancellationException) {
             throw e
         } catch (_: IOException) {
@@ -167,9 +163,26 @@ internal object AuditReportWriter {
         } catch (_: SecurityException) {
             if (allowFallback) writeFallbackBestEffort(targetFile, content)
         } finally {
-            if (tempFile != null && tempFile.exists() && !tempFile.delete()) {
-                tempFile.deleteOnExit()
-            }
+            cleanupTempFile(tempFile)
+        }
+    }
+
+    private fun commitTempReportFile(
+        tempFile: File,
+        targetFile: File,
+        content: String,
+        allowFallback: Boolean
+    ) {
+        tempFile.writeText(content)
+        if (isSymlink(targetFile)) return
+        if (!tempFile.renameTo(targetFile) && allowFallback) {
+            writeFallbackBestEffort(targetFile, content)
+        }
+    }
+
+    private fun cleanupTempFile(tempFile: File?) {
+        if (tempFile != null && tempFile.exists() && !tempFile.delete()) {
+            tempFile.deleteOnExit()
         }
     }
 

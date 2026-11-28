@@ -36,39 +36,34 @@ internal object ActivityWindowKeepScreenOnHelper {
             synchronized(lock) { removeEntryLocked(activity) }
             return
         }
-
         val shouldDispatchUi = synchronized(lock) {
             pruneDeadEntriesLocked()
             val existing = findEntryLocked(activity)
-            if (enabled) {
-                if (existing != null) {
-                    existing.desiredEngaged = true
-                } else {
-                    trackedEntries.add(
-                        TrackedEntry(
-                            activityRef = WeakReference(activity),
-                            desiredEngaged = true
-                        )
-                    )
-                }
-                true
-            } else {
-                when {
-                    existing == null -> false
-                    existing.hostState == null -> {
-                        trackedEntries.remove(existing)
-                        false
-                    }
-                    else -> {
-                        existing.desiredEngaged = false
-                        true
-                    }
-                }
-            }
+            if (enabled) enableEntryLocked(activity, existing) else disableEntryLocked(existing)
         }
-
         if (shouldDispatchUi) {
             runOnActivityUiThread(activity) { syncEntryOnUiThread(activity) }
+        }
+    }
+
+    private fun enableEntryLocked(activity: Activity, existing: TrackedEntry?): Boolean {
+        if (existing != null) {
+            existing.desiredEngaged = true
+        } else {
+            trackedEntries.add(TrackedEntry(activityRef = WeakReference(activity), desiredEngaged = true))
+        }
+        return true
+    }
+
+    private fun disableEntryLocked(existing: TrackedEntry?): Boolean = when {
+        existing == null -> false
+        existing.hostState == null -> {
+            trackedEntries.remove(existing)
+            false
+        }
+        else -> {
+            existing.desiredEngaged = false
+            true
         }
     }
 

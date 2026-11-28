@@ -95,24 +95,27 @@ internal class WindowCallbackWrapper(
             return wrapped.dispatchKeyEvent(event)
         }
         if (event == null) return wrapped.dispatchKeyEvent(null)
+        val consumed = dispatchAttachedKeyEvent(event)
+        return if (consumed) true else wrapped.dispatchKeyEvent(event)
+    }
 
+    private fun dispatchAttachedKeyEvent(event: KeyEvent): Boolean {
         val isDismissKey = isDismissKeyEvent(event)
         val isShortcutKey = !isDismissKey && isShortcutKeyEvent(event)
         val isShortcutUpKey = !isDismissKey && isShortcutKeyCode(event.keyCode)
-
-        val consumed = when (event.action) {
+        return when (event.action) {
             KeyEvent.ACTION_DOWN -> handleKeyDown(event.safeRepeatCount, isDismissKey, isShortcutKey)
-            KeyEvent.ACTION_UP -> {
-                if (event.safeIsCanceled) {
-                    resetConsumedFlags()
-                    false
-                } else {
-                    handleKeyUp(isDismissKey, isShortcutUpKey)
-                }
-            }
+            KeyEvent.ACTION_UP -> handleAttachedKeyUp(event, isDismissKey, isShortcutUpKey)
             else -> false
         }
-        return if (consumed) true else wrapped.dispatchKeyEvent(event)
+    }
+
+    private fun handleAttachedKeyUp(event: KeyEvent, isDismissKey: Boolean, isShortcutUpKey: Boolean): Boolean {
+        if (event.safeIsCanceled) {
+            resetConsumedFlags()
+            return false
+        }
+        return handleKeyUp(isDismissKey, isShortcutUpKey)
     }
 
     private fun isDismissKeyEvent(event: KeyEvent): Boolean {

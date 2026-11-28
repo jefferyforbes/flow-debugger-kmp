@@ -213,37 +213,41 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
     private fun wrapWindowCallbackIfNeeded(activity: Activity, session: ActivitySession) {
         try {
             val currentCallback = activity.window?.callback ?: return
-            val existingWrapper = synchronized(sessionsLock) {
-                session.windowCallbackWrapperRef?.get()
-            }
-            if (existingWrapper != null &&
-                !existingWrapper.isDetached &&
-                WindowCallbackWrapper.isWrapperInChain(currentCallback, existingWrapper)
-            ) {
-                return
-            }
-            if (WindowCallbackWrapper.hasActiveWrapperInChain(currentCallback)) {
-                return
-            }
+            val existingWrapper = synchronized(sessionsLock) { session.windowCallbackWrapperRef?.get() }
+            if (isWrapperAlreadyActive(currentCallback, existingWrapper)) return
             existingWrapper?.isDetached = true
             val newWrapper = WindowCallbackWrapper(currentCallback)
-            val wasDestroyed = synchronized(sessionsLock) {
-                if (session.isDestroyed) {
-                    true
-                } else {
-                    session.windowCallbackWrapperRef = WeakReference(newWrapper)
-                    false
-                }
-            }
-            if (wasDestroyed) {
-                newWrapper.isDetached = true
-                return
-            }
+            if (!registerNewWindowWrapper(session, newWrapper)) return
             activity.window.callback = newWrapper
         } catch (t: Throwable) {
             if (t is VirtualMachineError || t is CancellationException) throw t
             // Ignored if window callback is unavailable in mocks
         }
+    }
+
+    private fun isWrapperAlreadyActive(
+        currentCallback: android.view.Window.Callback,
+        existingWrapper: WindowCallbackWrapper?
+    ): Boolean {
+        val matchesExisting = existingWrapper != null &&
+            !existingWrapper.isDetached &&
+            WindowCallbackWrapper.isWrapperInChain(currentCallback, existingWrapper)
+        return matchesExisting || WindowCallbackWrapper.hasActiveWrapperInChain(currentCallback)
+    }
+
+    private fun registerNewWindowWrapper(
+        session: ActivitySession,
+        newWrapper: WindowCallbackWrapper
+    ): Boolean {
+        val wasDestroyed = synchronized(sessionsLock) {
+            if (session.isDestroyed) true
+            else {
+                session.windowCallbackWrapperRef = WeakReference(newWrapper)
+                false
+            }
+        }
+        if (wasDestroyed) newWrapper.isDetached = true
+        return !wasDestroyed
     }
 
     private fun setupPredictiveBackNavigation(activity: Activity, session: ActivitySession) {
@@ -449,14 +453,18 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
     private fun attachComposeOverlayNow(decorView: ViewGroup, activity: Activity) {
         if (activity.isFinishing || activity.isDestroyed || !decorView.isAttachedToWindow) return
         val session = findSession(activity)?.takeIf { !it.isDestroyed } ?: return
-        val existing = try {
-            decorView.findViewWithTag<View>(TAG_FLOW_OVERLAY)
-        } catch (t: Throwable) {
-            if (t is VirtualMachineError || t is CancellationException) throw t
-            null
-        }
-        if (existing != null) return
+        if (findExistingComposeOverlay(decorView) != null) return
+        addComposeOverlayWithOwners(decorView, activity, session)
+    }
 
+    private fun findExistingComposeOverlay(decorView: ViewGroup): View? = try {
+        decorView.findViewWithTag<View>(TAG_FLOW_OVERLAY)
+    } catch (t: Throwable) {
+        if (t is VirtualMachineError || t is CancellationException) throw t
+        null
+    }
+
+    private fun addComposeOverlayWithOwners(decorView: ViewGroup, activity: Activity, session: ActivitySession) {
         try {
             val composeOverlay = composeOverlayFactory(activity)
             if (decorView.findViewTreeLifecycleOwner() == null) {

@@ -1324,4 +1324,18 @@ class FlowDebuggerControllerTest {
         assertEquals(0, FlowDebuggerController.remainingCountdown.value)
         assertEquals(PlaybackState.PAUSED, FlowDebuggerController.playbackState.value)
     }
+
+    @Test
+    fun `manifest validation checks target app id and empty flow lists`() {
+        FlowDebuggerController.setTargetAppId("com.example.host")
+        val blankFlows = """{"version":1,"app_id":"com.example.host","flows":[]}"""
+        assertFalse(FlowDebuggerController.loadManifestJson(blankFlows))
+
+        val mismatched = """{"version":1,"app_id":"com.other.app","flows":[{"id":"f1","name":"F1","steps":[]}]}"""
+        assertFalse(FlowDebuggerController.loadManifestJson(mismatched, validateAppId = true))
+        assertTrue(FlowDebuggerController.loadManifestJson(mismatched, validateAppId = false))
+
+        val blankAppId = """{"version":1,"app_id":"","flows":[{"id":"f2","name":"F2","steps":[]}]}"""
+        assertTrue(FlowDebuggerController.loadManifestJson(blankAppId, validateAppId = true))
+    }
 }

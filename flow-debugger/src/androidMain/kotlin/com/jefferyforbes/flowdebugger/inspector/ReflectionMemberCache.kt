@@ -101,29 +101,26 @@ internal object ReflectionMemberCache {
     }
 
     private fun findZeroArgMethod(clazz: Class<*>, methodName: String): Method? {
-        try {
-            findMatchingZeroArgMethod(clazz.methods, methodName)?.let { return it }
+        findMethodSafely(methodName) { clazz.methods }?.let { return it }
+        var current: Class<*>? = clazz
+        while (current != null && current != Any::class.java) {
+            val targetClass = current
+            findMethodSafely(methodName) { targetClass.declaredMethods }?.let { return it }
+            current = current.superclass
+        }
+        return null
+    }
+
+    private inline fun findMethodSafely(methodName: String, methodsProvider: () -> Array<Method>): Method? {
+        return try {
+            findMatchingZeroArgMethod(methodsProvider(), methodName)
         } catch (e: CancellationException) {
             throw e
         } catch (e: VirtualMachineError) {
             throw e
         } catch (_: Throwable) {
-            // Ignore NoClassDefFoundError / LinkageError / SecurityException on clazz.methods
+            null
         }
-        var current: Class<*>? = clazz
-        while (current != null && current != Any::class.java) {
-            try {
-                findMatchingZeroArgMethod(current.declaredMethods, methodName)?.let { return it }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: VirtualMachineError) {
-                throw e
-            } catch (_: Throwable) {
-                // Ignore NoClassDefFoundError / LinkageError / SecurityException on declaredMethods
-            }
-            current = current.superclass
-        }
-        return null
     }
 
     private fun findMatchingZeroArgMethod(methods: Array<Method>, methodName: String): Method? {
