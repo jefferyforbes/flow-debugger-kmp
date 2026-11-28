@@ -593,11 +593,11 @@ class FlowDebuggerOverlayTest {
         assertFalse(FlowDebuggerController.isTouchTargetOverlayEnabled.value)
         assertFalse(FlowDebuggerController.isLayoutBoundsEnabled.value)
 
-        // Run Audit on desktop triggers stubbed error banner -> Dismiss
+        // Run Audit on desktop without an attached root/window triggers error banner -> Dismiss
         onNodeWithText("Run Audit").performClick()
         waitForIdle()
         onNodeWithTag("flow_debugger_error_banner").assertIsDisplayed()
-        onNodeWithText("Layout auditing is not yet supported on this platform").assertIsDisplayed()
+        onNodeWithText("""{"error": "No active desktop window or root component"}""").assertIsDisplayed()
         onNodeWithText("Dismiss").performClick()
         waitForIdle()
         onNodeWithTag("flow_debugger_error_banner").assertDoesNotExist()
@@ -666,12 +666,24 @@ class FlowDebuggerOverlayTest {
         FlowDebuggerController.close()
         assertFalse(PlatformDispatcher.isKeepScreenOn)
 
+        val noWindowAudit = PlatformDispatcher.auditLayout()
+        assertTrue(noWindowAudit.contains("\"error\""))
+
+        val rootPanel = javax.swing.JPanel(null).apply {
+            name = "TestDesktopRoot"
+            setBounds(0, 0, 200, 200)
+            add(javax.swing.JButton("Small").apply {
+                name = "small_btn"
+                setBounds(0, 0, 20, 20)
+            })
+        }
+        PlatformDispatcher.setRootComponent(rootPanel)
         val defaultAudit = PlatformDispatcher.auditLayout()
-        assertTrue(defaultAudit.contains("\"platform\": \"desktop\""))
-        assertTrue(defaultAudit.contains("\"target_threshold_dp\": 24"))
+        assertTrue(defaultAudit.contains("\"activity\":\"TestDesktopRoot\""))
+        assertTrue(defaultAudit.contains("\"target_threshold_dp\":24"))
 
         val customAudit = PlatformDispatcher.auditLayout(48)
-        assertTrue(customAudit.contains("\"target_threshold_dp\": 48"))
+        assertTrue(customAudit.contains("\"target_threshold_dp\":48"))
 
         PlatformDispatcher.dispatchStep(FlowStep(name = "Noop", target = "com.example.Main"))
         PlatformDispatcher.setKeepScreenOn(true)
