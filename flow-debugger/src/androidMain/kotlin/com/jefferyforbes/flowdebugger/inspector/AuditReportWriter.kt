@@ -1,6 +1,7 @@
 package com.jefferyforbes.flowdebugger.inspector
 
 import android.app.Activity
+import android.content.Context
 import android.util.Log
 import java.io.File
 import java.io.IOException
@@ -26,6 +27,9 @@ internal object AuditReportWriter {
 
     private const val TAG = "FLOW_DEBUGGER_AUDIT"
     private const val AUDIT_FILE_PATH = "/data/local/tmp/layout_audit.json"
+    private const val REQ_AUDIT_FILE_PREFIX = "fd_audit_"
+    private const val STALE_REQ_AUDIT_MAX_AGE_MS = 60_000L
+    private val REQ_ID_SAFE_REGEX = Regex("^[A-Za-z0-9_-]{4,64}$")
 
     private val auditIoSupervisor = SupervisorJob()
     private val auditIoScope = CoroutineScope(Dispatchers.IO + auditIoSupervisor)
@@ -39,7 +43,11 @@ internal object AuditReportWriter {
     @Volatile
     private var lastAuditIoJob: Job? = null
 
-    fun dispatchAuditOutputAsync(activity: Activity, jsonString: String) {
+    fun dispatchAuditOutputAsync(
+        activity: Activity,
+        jsonString: String,
+        emitLogcat: Boolean = true
+    ) {
         val externalDir = try {
             activity.getExternalFilesDir(null)
         } catch (e: CancellationException) {
@@ -58,9 +66,63 @@ internal object AuditReportWriter {
         lastAuditIoJob = auditIoScope.launch(auditIoDispatcher) {
             auditIoMutex.withLock {
                 if (seq != auditSeq.get()) return@withLock
-                logAuditJsonChunked(jsonString)
+                if (emitLogcat) {
+                    logAuditJsonChunked(jsonString)
+                }
                 if (seq != auditSeq.get()) return@withLock
                 writeAuditReportToDisk(externalDir, internalDir, jsonString)
+            }
+        }
+    }
+
+    internal fun writeReqScopedAuditFile(
+        context: Context,
+        reqId: String,
+        jsonString: String
+    ): File? {
+        if (!REQ_ID_SAFE_REGEX.matches(reqId)) return null
+        val filesDir = try {
+            context.filesDir
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        val fileName = "$REQ_AUDIT_FILE_PREFIX$reqId.json"
+        val target = File(filesDir, fileName)
+        if (isSymlink(target)) return null
+        pruneStaleReqScopedFiles(filesDir)
+        writeAtomicallySafely(
+            targetFile = target,
+            content = jsonString,
+            restrictToOwnerOnly = true,
+            allowFallback = false
+        )
+        return target.takeIf { isSafeExistingRegularTarget(it) }
+    }
+
+    private fun pruneStaleReqScopedFiles(filesDir: File) {
+        val cutoff = System.currentTimeMillis() - STALE_REQ_AUDIT_MAX_AGE_MS
+        val children = try {
+            filesDir.listFiles()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } ?: return
+        for (child in children) {
+            if (child.name.startsWith(REQ_AUDIT_FILE_PREFIX) && child.name.endsWith(".json")) {
+                if (child.lastModified() in 1L until cutoff && !isSymlink(child)) {
+                    try {
+                        if (!child.delete()) {
+                            Log.w(TAG, "Failed to prune stale audit spillover file: ${child.name}")
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Ignore deletion failures during best-effort cleanup
+                    }
+                }
             }
         }
     }
@@ -131,17 +193,17 @@ internal object AuditReportWriter {
     }
 
     private fun createRestrictedTempFile(parent: File?, prefix: String, restrictToOwnerOnly: Boolean): File {
-        return File.createTempFile(prefix, ".tmp", parent).apply {
-            if (restrictToOwnerOnly) {
-                val permsApplied = setReadable(false, false) &&
-                    setReadable(true, true) &&
-                    setWritable(false, false) &&
-                    setWritable(true, true)
-                if (!permsApplied) {
-                    runCatching { Log.w(TAG, "Unable to restrict audit temp file permissions") }
-                }
+        val tempFile = File.createTempFile(prefix, ".tmp", parent)
+        if (restrictToOwnerOnly) {
+            val permsApplied = tempFile.setReadable(false, false) &&
+                tempFile.setReadable(true, true) &&
+                tempFile.setWritable(false, false) &&
+                tempFile.setWritable(true, true)
+            if (!permsApplied) {
+                runCatching { Log.w(TAG, "Unable to restrict audit temp file permissions") }
             }
         }
+        return tempFile
     }
 
     fun writeAtomicallySafely(

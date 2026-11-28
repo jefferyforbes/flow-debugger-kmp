@@ -1,19 +1,20 @@
 package com.jefferyforbes.flowdebugger.receiver
 
+import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.ApplicationInfo
-import android.os.Build
+import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.util.Log
+import android.view.Choreographer
 import com.jefferyforbes.flowdebugger.FlowDebugger
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.inspector.AuditReportWriter
 import com.jefferyforbes.flowdebugger.model.PlaybackState
 import java.io.File
-import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.Volatile
 import kotlinx.coroutines.CancellationException
@@ -31,6 +32,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 internal fun PlaybackState.toWireName(): String = when (this) {
     PlaybackState.IDLE -> "IDLE"
@@ -57,12 +60,13 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
         private const val DEFAULT_ALLOWED_TMP_DIR = "/data/local/tmp"
         internal const val MAX_HOT_RELOAD_BYTES = HotReloadCoordinator.MAX_HOT_RELOAD_BYTES
         private const val HOT_RELOAD_TIMEOUT_MS = 8_000L
+        internal const val BINDER_INLINE_LIMIT_BYTES = 49_152
 
         internal val SUPPORTED_ACTIONS: List<String> = listOf(
             "TOGGLE", "PLAY", "PAUSE", "STOP", "TOGGLE_TOUCH_BOUNDS", "TOUCH_BOUNDS_ON", "TOUCH_BOUNDS_OFF",
             "TOGGLE_LAYOUT_BOUNDS", "LAYOUT_BOUNDS_ON", "LAYOUT_BOUNDS_OFF", "STEP_NEXT", "STEP_PREV",
             "SET_DELAY", "AUDIT_LAYOUT", "HOT_RELOAD", "STATUS", "ACTION", "STATE_TOGGLE",
-            "SCENARIO", "DISPATCH_STEP", "CLEAR_TOGGLES"
+            "SCENARIO", "DISPATCH_STEP", "CLEAR_TOGGLES", "SUPPRESS_UI", "RESTORE_UI"
         ).map { "$ACTION_PREFIX$it" }
 
         internal fun createIntentFilter(): IntentFilter = IntentFilter().apply {
@@ -161,10 +165,12 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
             val activeScenario: String?,
             val activeStateToggles: Map<String, Boolean>,
             val activeStateExtras: Map<String, String>,
-            val minTouchTargetDp: Int
+            val minTouchTargetDp: Int,
+            val isPullTabSuppressed: Boolean = false,
+            val reqId: String? = null
         )
 
-        internal fun buildStatusJson(): String {
+        internal fun buildStatusJson(reqId: String? = null): String {
             val preset = FlowDebuggerController.activePreset.value
             val violations = FlowDebuggerController.lastAuditReport.value?.touchTargetViolationsCount ?: -1
             val payload = StatusPayload(
@@ -186,7 +192,9 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
                 activeScenario = FlowDebuggerController.activeScenario.value,
                 activeStateToggles = FlowDebuggerController.stateToggles.value,
                 activeStateExtras = FlowDebuggerController.stateExtras.value,
-                minTouchTargetDp = FlowDebuggerController.minTouchTargetDp.value
+                minTouchTargetDp = FlowDebuggerController.minTouchTargetDp.value,
+                isPullTabSuppressed = FlowDebuggerController.isPullTabSuppressed.value,
+                reqId = reqId
             )
             return statusJsonEncoder.encodeToString(StatusPayload.serializer(), payload)
         }
@@ -253,79 +261,54 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
     override fun onReceive(context: Context, intent: Intent?) {
         val rawAction = intent?.action ?: return
         if (!rawAction.startsWith(ACTION_PREFIX) || !FlowDebugger.isInitialized) return
-        val isDebuggable = resolveIsDebuggable(context) ?: return
-        if (!isAllowedToProcess(intent, isDebuggable)) return
+        val isDebuggable = BroadcastAuthGuard.resolveIsDebuggable(context) ?: return
+        val caller = BroadcastAuthGuard.CallerPolicyContext(
+            receiver = this,
+            intent = intent,
+            isDebuggable = isDebuggable,
+            sdkIntOverride = sdkIntOverride,
+            sentFromUidProvider = sentFromUidProvider,
+            myUidProvider = myUidProvider
+        )
+        if (!BroadcastAuthGuard.isAllowedToProcess(caller)) return
 
         val command = rawAction.removePrefix(ACTION_PREFIX)
+        if (!dispatchSpecialCommand(command, context, intent, isDebuggable)) {
+            simpleActionCommands[command]?.execute(intent)
+        }
+    }
+
+    private fun dispatchSpecialCommand(
+        command: String,
+        context: Context,
+        intent: Intent,
+        isDebuggable: Boolean
+    ): Boolean {
         when (command) {
             "SET_DELAY" -> applyPositiveDelay(intent)
-            "STATUS" -> logStatusJson()
+            "STATUS" -> handleStatusCommand(intent)
+            "AUDIT_LAYOUT" -> handleAuditLayoutCommand(context, intent)
+            "SUPPRESS_UI" -> handleSuppressUiCommand(intent)
+            "RESTORE_UI" -> handleRestoreUiCommand(intent)
             "HOT_RELOAD" -> handleHotReload(context, intent, isDebuggable)
             "ACTION" -> handleCompositeAction(intent, isDebuggable)
             "STATE_TOGGLE", "SCENARIO" -> handleStateMutation(intent)
             "DISPATCH_STEP" -> handleDispatchStep(intent)
             "CLEAR_TOGGLES" -> FlowDebuggerController.clearScenarioState()
-            else -> simpleActionCommands[command]?.execute(intent)
+            else -> return false
         }
+        return true
     }
 
-    private fun resolveIsDebuggable(context: Context): Boolean? {
-        val appInfo = context.applicationInfo ?: return null
-        return (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-    }
-
-    private fun isAllowedToProcess(intent: Intent, isDebuggable: Boolean): Boolean {
-        val policy = FlowDebugger.currentPolicySnapshot()
-        if (!isDebuggable && !policy.isEnabledInRelease) return false
-
-        val effectiveSdk = sdkIntOverride ?: Build.VERSION.SDK_INT
-        if (effectiveSdk >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !isCallerUidAllowed(isDebuggable, policy)) {
-            return false
+    private fun handleStatusCommand(intent: Intent) {
+        val reqId = ReceiverIntentParser.optReqId(intent)
+        val statusJson = buildStatusJson(reqId)
+        val isOrdered = ReceiverIntentParser.optExtraOrDefault(false) { isOrderedBroadcast }
+        if (isOrdered) {
+            ReceiverIntentParser.optExtraOrDefault(Unit) {
+                setResult(Activity.RESULT_OK, statusJson, null)
+            }
         }
-        return isAuthTokenValid(intent, isDebuggable, effectiveSdk, policy)
-    }
-
-    private fun isCallerUidAllowed(
-        isDebuggable: Boolean,
-        policy: FlowDebugger.ReceiverPolicySnapshot
-    ): Boolean {
-        val senderUid = ReceiverIntentParser.optExtraOrDefault(-1) { sentFromUidProvider?.invoke(this) ?: sentFromUid }
-        if (senderUid < 0) return false
-        val myUid = ReceiverIntentParser.optExtraOrDefault(-1) { myUidProvider() }
-        if (!isDebuggable && !policy.allowExternalBroadcastsInRelease) {
-            return senderUid == myUid
-        }
-        return senderUid == myUid || senderUid == Process.SHELL_UID || senderUid == Process.ROOT_UID
-    }
-
-    private fun isAuthTokenValid(
-        intent: Intent,
-        isDebuggable: Boolean,
-        effectiveSdk: Int,
-        policy: FlowDebugger.ReceiverPolicySnapshot
-    ): Boolean {
-        val expectedToken = policy.broadcastAuthToken
-        val requiresTokenOnLegacySdk = effectiveSdk in 1 until Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
-            (!isDebuggable || !policy.allowExternalBroadcastsInDebug)
-        if (requiresTokenOnLegacySdk && expectedToken.isNullOrBlank()) {
-            return false
-        }
-        if (expectedToken == null) return true
-        if (expectedToken.isBlank()) return false
-        val actualToken = ReceiverIntentParser.optString(intent, "auth_token") ?: return false
-        return MessageDigest.isEqual(
-            expectedToken.toByteArray(Charsets.UTF_8),
-            actualToken.toByteArray(Charsets.UTF_8)
-        )
-    }
-
-    private fun applyPositiveDelay(intent: Intent) {
-        val delaySeconds = ReceiverIntentParser.optInt(intent, "delay", -1)
-        if (delaySeconds > 0) FlowDebuggerController.setDelaySeconds(delaySeconds)
-    }
-
-    private fun logStatusJson() {
-        val statusJson = buildStatusJson()
         try {
             Log.i("FLOW_DEBUGGER_STATUS", statusJson)
         } catch (e: CancellationException) {
@@ -333,6 +316,119 @@ class FlowDebuggerBroadcastReceiver @JvmOverloads constructor(
         } catch (_: Throwable) {
             println(statusJson)
         }
+    }
+
+    private fun handleAuditLayoutCommand(context: Context, intent: Intent) {
+        val minTarget = ReceiverIntentParser.resolveMinTouchTargetOrNull(intent)
+        val reqId = ReceiverIntentParser.optReqId(intent)
+        val isOrdered = ReceiverIntentParser.optExtraOrDefault(false) { isOrderedBroadcast }
+        if (!isOrdered && reqId == null) {
+            simpleActionCommands["AUDIT_LAYOUT"]?.execute(intent)
+            return
+        }
+        val auditJson = minTarget?.let { FlowDebuggerController.auditLayout(it) }
+            ?: FlowDebuggerController.auditLayout()
+        val replyPayload = buildAuditReplyPayload(context, reqId, auditJson)
+        if (isOrdered) {
+            ReceiverIntentParser.optExtraOrDefault(Unit) {
+                setResult(Activity.RESULT_OK, replyPayload, null)
+            }
+        }
+    }
+
+    private fun buildAuditReplyPayload(context: Context, reqId: String?, auditJson: String): String {
+        val utf8Bytes = auditJson.encodeToByteArray().size
+        if (utf8Bytes <= BINDER_INLINE_LIMIT_BYTES) {
+            return auditJson
+        }
+        val effectiveReqId = reqId ?: "latest"
+        val written = AuditReportWriter.writeReqScopedAuditFile(context, effectiveReqId, auditJson)
+        return if (written != null) {
+            buildJsonObject {
+                put("fd_transport", "file")
+                put("path", "files/${written.name}")
+                put("req_id", effectiveReqId)
+                put("bytes", utf8Bytes)
+            }.toString()
+        } else {
+            buildJsonObject {
+                put("fd_transport", "error")
+                put("reason", "spill_write_failed")
+                put("req_id", effectiveReqId)
+                put("bytes", utf8Bytes)
+            }.toString()
+        }
+    }
+
+    private fun handleSuppressUiCommand(intent: Intent) {
+        val token = ReceiverIntentParser.optString(intent, "token")?.trim()?.ifEmpty { null } ?: "default_capture"
+        val ttlMs = ReceiverIntentParser.optLong(intent, "ttl_ms", 10_000L)
+        FlowDebuggerController.beginPullTabSuppression(token, ttlMs)
+        val ackJson = buildJsonObject {
+            put("suppressed", true)
+            put("token", token)
+        }.toString()
+        val isOrdered = ReceiverIntentParser.optExtraOrDefault(false) { isOrderedBroadcast }
+        if (!isOrdered) return
+        val pending = ReceiverIntentParser.optExtraOrDefault(null) { goAsync() } ?: return
+        awaitNextChoreographerFrame(pending, ackJson)
+    }
+
+    private fun handleRestoreUiCommand(intent: Intent) {
+        val token = ReceiverIntentParser.optString(intent, "token")?.trim()?.ifEmpty { null } ?: "default_capture"
+        FlowDebuggerController.endPullTabSuppression(token)
+        val isOrdered = ReceiverIntentParser.optExtraOrDefault(false) { isOrderedBroadcast }
+        if (isOrdered) {
+            val ackJson = buildJsonObject {
+                put("suppressed", false)
+                put("token", token)
+            }.toString()
+            ReceiverIntentParser.optExtraOrDefault(Unit) {
+                setResult(Activity.RESULT_OK, ackJson, null)
+            }
+        }
+    }
+
+    private fun awaitNextChoreographerFrame(pending: PendingResult, ackJson: String) {
+        val finished = AtomicBoolean(false)
+        val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+        val handler = mainLooper?.let { Handler(it) }
+        lateinit var fallbackRunnable: Runnable
+        fun completeOnce() {
+            if (finished.compareAndSet(false, true)) {
+                handler?.removeCallbacks(fallbackRunnable)
+                ReceiverIntentParser.optExtraOrDefault(Unit) {
+                    pending.setResultCode(Activity.RESULT_OK)
+                    pending.setResultData(ackJson)
+                    pending.finish()
+                }
+            }
+        }
+        fallbackRunnable = Runnable { completeOnce() }
+        if (handler == null) {
+            completeOnce()
+            return
+        }
+        val fallbackPosted = handler.postDelayed(fallbackRunnable, 350L)
+        val posted = handler.post {
+            val scheduled = try {
+                Choreographer.getInstance().postFrameCallback {
+                    Choreographer.getInstance().postFrameCallback { completeOnce() }
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+            if (!scheduled) completeOnce()
+        }
+        if (!posted && !fallbackPosted) {
+            completeOnce()
+        }
+    }
+
+    private fun applyPositiveDelay(intent: Intent) {
+        val delaySeconds = ReceiverIntentParser.optInt(intent, "delay", -1)
+        if (delaySeconds > 0) FlowDebuggerController.setDelaySeconds(delaySeconds)
     }
 
     private fun cancelActiveHotReloadJob() {
