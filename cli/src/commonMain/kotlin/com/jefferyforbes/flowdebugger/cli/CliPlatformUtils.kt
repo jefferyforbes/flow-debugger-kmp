@@ -336,22 +336,21 @@ internal object CliPlatformUtils {
         hostOs: HostOs = CliRuntime.hostOs,
         getenv: (String) -> String? = CliRuntime::getenv
     ): String {
-        val keys = if (hostOs == HostOs.WINDOWS) {
-            listOf("TMPDIR", "TEMP", "TMP")
-        } else {
-            listOf("TMPDIR", "TMP", "TEMP")
-        }
+        val isWindows = hostOs == HostOs.WINDOWS
+        val keys = if (isWindows) listOf("TMPDIR", "TEMP", "TMP") else listOf("TMPDIR", "TMP", "TEMP")
         for (key in keys) {
             val raw = getenv(key)?.trim()?.takeIf { it.isNotEmpty() } ?: continue
-            if (raw == "/") return "/"
-            val stripped = raw.trimEnd { ch -> ch == '/' || (hostOs == HostOs.WINDOWS && ch == '\\') }
-            if (stripped.isEmpty()) return "/"
-            if (hostOs == HostOs.WINDOWS && stripped.length == 2 && stripped[1] == ':') {
-                return "$stripped\\"
-            }
-            return stripped
+            return normalizeTempDirCandidate(raw, isWindows)
         }
-        return if (hostOs == HostOs.WINDOWS) "." else "/tmp"
+        return if (isWindows) "." else "/tmp"
+    }
+
+    private fun normalizeTempDirCandidate(raw: String, isWindows: Boolean): String {
+        if (raw == "/") return "/"
+        val stripped = raw.trimEnd { ch -> ch == '/' || (isWindows && ch == '\\') }
+        if (stripped.isEmpty()) return "/"
+        if (isWindows && stripped.length == 2 && stripped[1] == ':') return "$stripped\\"
+        return stripped
     }
 
     internal data class BackupFileOps(

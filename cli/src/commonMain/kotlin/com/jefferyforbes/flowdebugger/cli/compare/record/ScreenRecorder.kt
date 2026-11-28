@@ -17,7 +17,6 @@ internal object ScreenRecorder {
         onStart: () -> Unit
     ): List<String> {
         val totalSeconds = (spec.stepsCount * spec.stepDuration).toInt()
-        val outDir = spec.outputDir
         val chunkFiles = mutableListOf<String>()
         var remaining = totalSeconds.coerceAtLeast(1)
         var n = 0
@@ -26,40 +25,67 @@ internal object ScreenRecorder {
             val chunk = minOf(remaining, MAX_CHUNK)
             val remote = "/sdcard/${mode}_raw_$n.mp4"
             val escapedRemote = CliPlatformUtils.escapeAdbShellArg(remote)
-            adb.run("shell", "rm", "-f", escapedRemote)
-            val pid = adb.spawn("shell", "screenrecord", "--time-limit", chunk.toString(), "--bit-rate", "8000000", escapedRemote)
-            if (pid <= 0) {
-                println("[-] Warning: Failed to spawn screenrecord chunk $n on device")
-                break
-            }
-            var completedNormally = false
-            try {
-                if (!started) {
-                    CliRuntime.sleepMs(2000)
-                    onStart()
-                    started = true
-                }
-                completedNormally = true
-            } finally {
-                if (completedNormally) {
-                    adb.await(pid)
-                } else {
-                    adb.killAndAwait(pid)
-                    adb.run("shell", "pkill", "-INT", "screenrecord")
-                }
-            }
-            val local = "$outDir/${mode}_raw_$n.mp4"
-            val pullOk = adb.run("pull", remote, local) == 0 && CompareFiles.fileExists(local)
-            adb.run("shell", "rm", "-f", escapedRemote)
-            if (pullOk) {
-                println("Saved raw recording chunk $local")
-                chunkFiles += local
-            } else {
-                println("[-] Warning: Failed to pull recording chunk $remote to $local")
-            }
+            if (!runChunkCapture(adb, n, chunk, escapedRemote, started, onStart)) break
+            started = true
+            pullChunkFile(adb, spec.outputDir, mode, n, remote, escapedRemote)?.let { chunkFiles += it }
             remaining -= chunk
             n++
         }
         return chunkFiles
+    }
+
+    private fun runChunkCapture(
+        adb: Adb,
+        chunkIndex: Int,
+        chunkSeconds: Int,
+        escapedRemote: String,
+        alreadyStarted: Boolean,
+        onStart: () -> Unit
+    ): Boolean {
+        adb.run("shell", "rm", "-f", escapedRemote)
+        val pid = adb.spawn("shell", "screenrecord", "--time-limit", chunkSeconds.toString(), "--bit-rate", "8000000", escapedRemote)
+        if (pid <= 0) {
+            println("[-] Warning: Failed to spawn screenrecord chunk $chunkIndex on device")
+            return false
+        }
+        var completedNormally = false
+        try {
+            if (!alreadyStarted) {
+                CliRuntime.sleepMs(2000)
+                onStart()
+            }
+            completedNormally = true
+            return true
+        } finally {
+            awaitOrKillScreenrecord(adb, pid, completedNormally)
+        }
+    }
+
+    private fun awaitOrKillScreenrecord(adb: Adb, pid: Int, completedNormally: Boolean) {
+        if (completedNormally) {
+            adb.await(pid)
+        } else {
+            adb.killAndAwait(pid)
+            adb.run("shell", "pkill", "-INT", "screenrecord")
+        }
+    }
+
+    private fun pullChunkFile(
+        adb: Adb,
+        outDir: String,
+        mode: String,
+        chunkIndex: Int,
+        remote: String,
+        escapedRemote: String
+    ): String? {
+        val local = "$outDir/${mode}_raw_$chunkIndex.mp4"
+        val pullOk = adb.run("pull", remote, local) == 0 && CompareFiles.fileExists(local)
+        adb.run("shell", "rm", "-f", escapedRemote)
+        if (pullOk) {
+            println("Saved raw recording chunk $local")
+            return local
+        }
+        println("[-] Warning: Failed to pull recording chunk $remote to $local")
+        return null
     }
 }

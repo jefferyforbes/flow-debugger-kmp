@@ -9,13 +9,7 @@ internal object StatusFormatter {
 
     fun formatParsedStatusLines(root: JsonObject): List<String> {
         val lines = mutableListOf<String>()
-        val presetObj = SafeJson.objOrNull(root["activePreset"])
-        val presetName = presetObj?.strField("name", "Unknown") ?: "Unknown"
-        val presetId = presetObj?.strField("id", "Unknown") ?: "Unknown"
-        val currentStepZeroBased = presetObj?.intField("currentStep", 0) ?: 0
-        val totalSteps = presetObj?.intField("totalSteps", 0) ?: 0
-        val stepLabel = CliPlatformUtils.formatStepProgressLabel(currentStepZeroBased, totalSteps)
-
+        val (presetName, presetId, stepLabel) = extractPresetSummary(root)
         val drawerOpen = SafeJson.boolOrNull(root["isOpen"])?.toString() ?: "unknown"
         val keepScreenOn = SafeJson.boolOrNull(root["isKeepScreenOn"]) ?: false
         val touchOverlay = SafeJson.boolOrNull(root["touchBoundsOverlay"]) ?: false
@@ -30,26 +24,31 @@ internal object StatusFormatter {
         lines.add("Delay Interval:         ${root.intField("delaySeconds", 3)}s")
         lines.add("Touch Bounds Overlay:   $touchOverlay")
         lines.add("Layout Bounds Overlay:  $layoutOverlay")
+        appendOptionalStatusDetails(lines, root)
+        return lines
+    }
 
+    private fun extractPresetSummary(root: JsonObject): Triple<String, String, String> {
+        val presetObj = SafeJson.objOrNull(root["activePreset"])
+        val presetName = presetObj?.strField("name", "Unknown") ?: "Unknown"
+        val presetId = presetObj?.strField("id", "Unknown") ?: "Unknown"
+        val currentStepZeroBased = presetObj?.intField("currentStep", 0) ?: 0
+        val totalSteps = presetObj?.intField("totalSteps", 0) ?: 0
+        val stepLabel = CliPlatformUtils.formatStepProgressLabel(currentStepZeroBased, totalSteps)
+        return Triple(presetName, presetId, stepLabel)
+    }
+
+    private fun appendOptionalStatusDetails(lines: MutableList<String>, root: JsonObject) {
         val violations = root.intField("lastAuditViolations", -1)
-        if (violations >= 0) {
-            lines.add("Last Audit Violations:  $violations")
-        }
-
-        val activeScenario = SafeJson.strOrNull(root["activeScenario"])
-        if (!activeScenario.isNullOrBlank()) {
-            lines.add("Active Scenario:        $activeScenario")
-        }
-
+        if (violations >= 0) lines.add("Last Audit Violations:  $violations")
+        SafeJson.strOrNull(root["activeScenario"])
+            ?.takeIf { it.isNotBlank() }
+            ?.let { lines.add("Active Scenario:        $it") }
         formatTogglesLine(root)?.let { lines.add(it) }
         formatExtrasLine(root)?.let { lines.add(it) }
-
-        val lastError = SafeJson.strOrNull(root["lastError"])
-        if (!lastError.isNullOrBlank()) {
-            lines.add("Last Error:             $lastError")
-        }
-
-        return lines
+        SafeJson.strOrNull(root["lastError"])
+            ?.takeIf { it.isNotBlank() }
+            ?.let { lines.add("Last Error:             $it") }
     }
 
     private fun formatTogglesLine(root: JsonObject): String? {

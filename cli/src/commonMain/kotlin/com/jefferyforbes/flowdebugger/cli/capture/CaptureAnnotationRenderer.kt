@@ -24,19 +24,35 @@ object CaptureAnnotationRenderer {
         spec: CaptureAnnotationSpec
     ): Boolean {
         if (!spec.hasAnnotations()) return true
-        if (imagePath.isBlank() || imagePath.endsWith('/') || imagePath.endsWith('\\')) return false
+        if (isInvalidImagePath(imagePath)) return false
         val ffmpeg = ToolLocator.ffmpeg() ?: return false
         val (imgW, imgH) = probeDimensions(imagePath)
+        val (workRoot, fileName) = resolveWorkRootAndFileName(imagePath)
+        return executeAnnotationRender(ffmpeg, imagePath, workRoot, fileName, spec, ImageSize(imgW, imgH))
+    }
+
+    private fun isInvalidImagePath(imagePath: String): Boolean =
+        imagePath.isBlank() || imagePath.endsWith('/') || imagePath.endsWith('\\')
+
+    private fun resolveWorkRootAndFileName(imagePath: String): Pair<String, String> {
         val parentDir = CliPlatformUtils.resolveParentDir(imagePath)
         val fileName = if (CliRuntime.hostOs == HostOs.WINDOWS) {
             imagePath.substringAfterLast('/').substringAfterLast('\\')
         } else {
             imagePath.substringAfterLast('/')
         }
-        val workRoot = when {
-            parentDir == "." || parentDir.isEmpty() -> "."
-            else -> parentDir
-        }
+        val workRoot = if (parentDir == "." || parentDir.isEmpty()) "." else parentDir
+        return workRoot to fileName
+    }
+
+    private fun executeAnnotationRender(
+        ffmpeg: String,
+        imagePath: String,
+        workRoot: String,
+        fileName: String,
+        spec: CaptureAnnotationSpec,
+        size: ImageSize
+    ): Boolean {
         var workTempDir: String? = null
         var tempOut: String? = null
         var textDir: String? = null
@@ -51,18 +67,11 @@ object CaptureAnnotationRenderer {
             textDir = allocatedTextDir
             val createdGraph = DrawGraph(allocatedTextDir, "cap")
             graph = createdGraph
-            populateGraph(createdGraph, spec, GraphBuildContext(imgW, imgH, allocatedTextDir))
+            populateGraph(createdGraph, spec, GraphBuildContext(size.width, size.height, allocatedTextDir))
             val filterStr = createdGraph.build()
             if (filterStr == "null") return true
-
-            val argv = listOf(
-                ffmpeg, "-y", "-v", "error",
-                "-i", imagePath,
-                "-vf", filterStr,
-                "-frames:v", "1", allocatedTempOut
-            )
-            val res = ArgvProcess.run(argv)
-            if (!res.ok) return false
+            val argv = listOf(ffmpeg, "-y", "-v", "error", "-i", imagePath, "-vf", filterStr, "-frames:v", "1", allocatedTempOut)
+            if (!ArgvProcess.run(argv).ok) return false
             return replaceImageFile(allocatedTempOut, imagePath)
         } finally {
             graph?.cleanup()

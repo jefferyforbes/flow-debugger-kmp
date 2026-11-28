@@ -286,14 +286,26 @@ internal class AdbAuditClient(
     }
 
     private fun processAsciiChar(ch: Char, chunk: StringBuilder): Boolean = when {
-        ch == '\n' -> flushAsciiChunk(chunk) && adb.run(listOf("shell", "input", "keyevent", "KEYCODE_ENTER")).exitCode == 0
-        ch == '\t' -> flushAsciiChunk(chunk) && adb.run(listOf("shell", "input", "keyevent", "KEYCODE_TAB")).exitCode == 0
+        ch == '\n' -> sendAsciiControlKey("KEYCODE_ENTER", chunk)
+        ch == '\t' -> sendAsciiControlKey("KEYCODE_TAB", chunk)
         ch == '\r' || ch < ' ' || ch == '\u007F' -> true
-        else -> {
-            val token = if (ch == ' ') "%s" else if (ch in MKSH_META_CHARS) "\\$ch" else ch.toString()
-            if (chunk.length + token.length > MAX_ASCII_CHUNK_LEN && !flushAsciiChunk(chunk)) false
-            else { chunk.append(token); true }
-        }
+        else -> appendAsciiToken(ch, chunk)
+    }
+
+    private fun sendAsciiControlKey(keyCode: String, chunk: StringBuilder): Boolean =
+        flushAsciiChunk(chunk) && adb.run(listOf("shell", "input", "keyevent", keyCode)).exitCode == 0
+
+    private fun appendAsciiToken(ch: Char, chunk: StringBuilder): Boolean {
+        val token = encodeAsciiChar(ch)
+        if (chunk.length + token.length > MAX_ASCII_CHUNK_LEN && !flushAsciiChunk(chunk)) return false
+        chunk.append(token)
+        return true
+    }
+
+    private fun encodeAsciiChar(ch: Char): String = when {
+        ch == ' ' -> "%s"
+        ch in MKSH_META_CHARS -> "\\$ch"
+        else -> ch.toString()
     }
 
     private fun flushAsciiChunk(chunk: StringBuilder): Boolean {
@@ -314,22 +326,27 @@ internal class AdbAuditClient(
             val marker = "$tag:"
             var inTaggedBlock = false
             for (rawLine in logcatOutput.lines()) {
-                if (rawLine.startsWith("---------")) {
-                    inTaggedBlock = false
-                    continue
-                }
-                val markerIdx = rawLine.indexOf(marker)
-                if (markerIdx >= 0) {
-                    val after = rawLine.substring(markerIdx + marker.length)
-                    lines.add(if (after.startsWith(" ")) after.substring(1) else after)
-                    inTaggedBlock = true
-                } else if (inTaggedBlock && LOGCAT_HEADER_REGEX.matches(rawLine)) {
-                    inTaggedBlock = false
-                } else if (inTaggedBlock && rawLine.isNotBlank()) {
-                    lines.add(rawLine)
-                }
+                inTaggedBlock = processLogcatLine(rawLine, marker, inTaggedBlock, lines)
             }
             return lines
+        }
+
+        private fun processLogcatLine(
+            rawLine: String,
+            marker: String,
+            inTaggedBlock: Boolean,
+            lines: MutableList<String>
+        ): Boolean {
+            if (rawLine.startsWith("---------")) return false
+            val markerIdx = rawLine.indexOf(marker)
+            if (markerIdx >= 0) {
+                val after = rawLine.substring(markerIdx + marker.length)
+                lines.add(after.removePrefix(" "))
+                return true
+            }
+            if (inTaggedBlock && LOGCAT_HEADER_REGEX.matches(rawLine)) return false
+            if (inTaggedBlock && rawLine.isNotBlank()) lines.add(rawLine)
+            return inTaggedBlock
         }
 
         internal fun extractLastValidJsonObject(lines: List<String>, requireAuditRoot: Boolean): String? {

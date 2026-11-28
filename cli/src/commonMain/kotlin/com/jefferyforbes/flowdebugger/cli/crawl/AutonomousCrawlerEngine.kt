@@ -123,22 +123,11 @@ internal object AutonomousCrawlerEngine {
         var totalSteps = 0
         var inputAttemptIndex = 0
         val baseline = baseContext.adbClient.captureDisplayBaseline()
-
         try {
             for ((envIndex, env) in testEnvironments.withIndex()) {
-                if (envIndex > 0) {
-                    if (!baseContext.adbClient.restoreDisplayBaseline(baseContext.pkg, baseline)) logWarn("Failed restoring display baseline before row $envIndex")
-                    val launch = baseContext.adb.run(
-                        listOf("shell", "monkey", "-p", baseContext.pkg, "-c", "android.intent.category.LAUNCHER", "1")
-                    )
-                    if (launch.exitCode != 0) logWarn("Failed resetting app activity before matrix row $envIndex")
-                }
+                if (envIndex > 0) resetAppBeforeMatrixRow(baseContext, envIndex, baseline)
                 applyEnvironment(baseContext, env)
-                val remainingEnvs = testEnvironments.size - envIndex
-                val remainingBudget = (baseContext.config.maxStates - currentGraph.totalStates()).coerceAtLeast(0)
-                val envQuota = if (baseContext.config.maxStates <= 0) 0 else ((remainingBudget + remainingEnvs - 1) / remainingEnvs).coerceAtLeast(1)
-                val envMaxStates = (currentGraph.totalStates() + envQuota).coerceAtMost(baseContext.config.maxStates)
-                val envContext = baseContext.copy(config = baseContext.config.copy(maxStates = envMaxStates), environment = env)
+                val envContext = buildMatrixEnvContext(baseContext, env, testEnvironments.size - envIndex, currentGraph.totalStates())
                 val session = CrawlSessionState(currentGraph, totalSteps, inputAttemptIndex)
                 val subResult = exploreStateSpace(envContext, session)
                 currentGraph = subResult.graph
@@ -150,6 +139,33 @@ internal object AutonomousCrawlerEngine {
             if (!baseContext.adbClient.restoreDisplayBaseline(baseContext.pkg, baseline)) logWarn("Failed restoring final display baseline")
         }
         return buildCrawlResult(currentGraph, totalSteps)
+    }
+
+    private fun resetAppBeforeMatrixRow(
+        baseContext: ExplorationContext,
+        envIndex: Int,
+        baseline: AdbAuditClient.DisplayBaseline
+    ) {
+        if (!baseContext.adbClient.restoreDisplayBaseline(baseContext.pkg, baseline)) {
+            logWarn("Failed restoring display baseline before row $envIndex")
+        }
+        val launch = baseContext.adb.run(
+            listOf("shell", "monkey", "-p", baseContext.pkg, "-c", "android.intent.category.LAUNCHER", "1")
+        )
+        if (launch.exitCode != 0) logWarn("Failed resetting app activity before matrix row $envIndex")
+    }
+
+    private fun buildMatrixEnvContext(
+        baseContext: ExplorationContext,
+        env: Map<String, String>,
+        remainingEnvs: Int,
+        currentStates: Int
+    ): ExplorationContext {
+        val maxStates = baseContext.config.maxStates
+        val remainingBudget = (maxStates - currentStates).coerceAtLeast(0)
+        val envQuota = if (maxStates <= 0) 0 else ((remainingBudget + remainingEnvs - 1) / remainingEnvs).coerceAtLeast(1)
+        val envMaxStates = (currentStates + envQuota).coerceAtMost(maxStates)
+        return baseContext.copy(config = baseContext.config.copy(maxStates = envMaxStates), environment = env)
     }
 
     private fun resolveTestEnvironments(config: CrawlCommandConfig): List<Map<String, String>> {
@@ -274,27 +290,38 @@ internal object AutonomousCrawlerEngine {
         val activePkg = ctx.adbClient.resolveActivePackage()
         val isExternal = activePkg != null && activePkg != ctx.pkg
         val snapshot = if (!isExternal) captureAuditSnapshot(ctx) else null
-
         if (isExternal || snapshot == null) {
-            return if (recoverToTargetPackage(ctx, session, isExternal, consecutiveRecoveryAttempts)) {
-                IterationOutcome(nextRecoveryAttempts = consecutiveRecoveryAttempts + 1, recoveredStep = true)
-            } else {
-                IterationOutcome(nextRecoveryAttempts = consecutiveRecoveryAttempts, shouldBreak = true)
-            }
+            return recoveryIterationOutcome(ctx, session, isExternal, consecutiveRecoveryAttempts)
         }
+        return exploreCapturedSnapshot(ctx, session, snapshot, consecutiveRecoveryAttempts > 0, explorationSteps)
+    }
 
-        val wasRecovering = consecutiveRecoveryAttempts > 0
+    private fun exploreCapturedSnapshot(
+        ctx: ExplorationContext,
+        session: CrawlSessionState,
+        snapshot: ParsedAuditSnapshot,
+        wasRecovering: Boolean,
+        explorationSteps: Int
+    ): IterationOutcome {
         session.currentStateHash = resolveAndRecordCurrentState(ctx, session, snapshot)
-        if (wasRecovering) {
-            unwindHistoryStackTo(session.historyStack, session.currentStateHash)
-        }
+        if (wasRecovering) unwindHistoryStackTo(session.historyStack, session.currentStateHash)
         val reachedLimit = session.graph.totalStates() >= ctx.config.maxStates &&
             (ctx.config.maxStates > 1 || explorationSteps > 0)
-        if (reachedLimit || !dispatchStepAction(ctx, session, snapshot)) {
-            return IterationOutcome(nextRecoveryAttempts = 0, shouldBreak = true)
-        }
-        return IterationOutcome(nextRecoveryAttempts = 0)
+        val shouldBreak = reachedLimit || !dispatchStepAction(ctx, session, snapshot)
+        return IterationOutcome(nextRecoveryAttempts = 0, shouldBreak = shouldBreak)
     }
+
+    private fun recoveryIterationOutcome(
+        ctx: ExplorationContext,
+        session: CrawlSessionState,
+        isExternal: Boolean,
+        consecutiveRecoveryAttempts: Int
+    ): IterationOutcome =
+        if (recoverToTargetPackage(ctx, session, isExternal, consecutiveRecoveryAttempts)) {
+            IterationOutcome(nextRecoveryAttempts = consecutiveRecoveryAttempts + 1, recoveredStep = true)
+        } else {
+            IterationOutcome(nextRecoveryAttempts = consecutiveRecoveryAttempts, shouldBreak = true)
+        }
 
     private fun recoverToTargetPackage(
         ctx: ExplorationContext,
@@ -312,23 +339,28 @@ internal object AutonomousCrawlerEngine {
             return true
         }
         session.stepCount++
-        val backResult = ctx.adb.run(listOf("shell", "input", "keyevent", "4"))
-        if (backResult.exitCode != 0) {
-            logWarn("Recovery KEYCODE_BACK failed (exit=${backResult.exitCode})")
-        }
+        sendBackForRecovery(ctx)
         if (isExternal && consecutiveRecoveryAttempts == MAX_RECOVERY_ATTEMPTS - 1) {
-            val postBackPkg = ctx.adbClient.resolveActivePackage()
-            if (postBackPkg != null && postBackPkg != ctx.pkg) {
-                val launch = ctx.adb.run(
-                    listOf("shell", "monkey", "-p", ctx.pkg, "-c", "android.intent.category.LAUNCHER", "1")
-                )
-                if (launch.exitCode != 0) {
-                    logWarn("Recovery foreground relaunch failed for ${ctx.pkg} (exit=${launch.exitCode})")
-                }
-            }
+            relaunchTargetIfStillExternal(ctx)
         }
         ctx.sleepFn(ctx.config.delayMs)
         return true
+    }
+
+    private fun sendBackForRecovery(ctx: ExplorationContext) {
+        val backResult = ctx.adb.run(listOf("shell", "input", "keyevent", "4"))
+        if (backResult.exitCode != 0) logWarn("Recovery KEYCODE_BACK failed (exit=${backResult.exitCode})")
+    }
+
+    private fun relaunchTargetIfStillExternal(ctx: ExplorationContext) {
+        val postBackPkg = ctx.adbClient.resolveActivePackage() ?: return
+        if (postBackPkg == ctx.pkg) return
+        val launch = ctx.adb.run(
+            listOf("shell", "monkey", "-p", ctx.pkg, "-c", "android.intent.category.LAUNCHER", "1")
+        )
+        if (launch.exitCode != 0) {
+            logWarn("Recovery foreground relaunch failed for ${ctx.pkg} (exit=${launch.exitCode})")
+        }
     }
 
     private fun resolveAndRecordCurrentState(ctx: ExplorationContext, session: CrawlSessionState, snapshot: ParsedAuditSnapshot): String {
@@ -493,55 +525,55 @@ internal object AutonomousCrawlerEngine {
         return PendingAction(session.currentStateHash, null, ACTION_TAP, element.id)
     }
 
+    private data class ScrollSwipeEndpoints(val cx: Int, val startY: Int, val endY: Int)
+
     private fun executeScrollAction(
         ctx: ExplorationContext,
         session: CrawlSessionState,
         snapshot: ParsedAuditSnapshot,
         element: CrawlElement
     ): PendingAction {
+        val swipe = computeScrollSwipeEndpoints(snapshot, element)
+        val attempts = (session.scrollAttemptsPerState[session.currentStateHash] ?: 0) + 1
+        session.scrollAttemptsPerState[session.currentStateHash] = attempts
+
+        val res = ctx.adb.run(
+            listOf("shell", "input", "swipe", swipe.cx.toString(), swipe.startY.toString(), swipe.cx.toString(), swipe.endY.toString(), "300")
+        )
+        if (res.exitCode != 0) {
+            logWarn("Scroll swipe failed (exit=${res.exitCode}) on '${element.id}' at (${swipe.cx},${swipe.startY})->(${swipe.cx},${swipe.endY})")
+            return PendingAction(session.currentStateHash, null, ACTION_SCROLL_FAILED, element.id)
+        }
+        return PendingAction(session.currentStateHash, null, ACTION_SCROLL, element.id)
+    }
+
+    private fun computeScrollSwipeEndpoints(snapshot: ParsedAuditSnapshot, element: CrawlElement): ScrollSwipeEndpoints {
         val safeDensity = normalizeDensity(snapshot.density)
         val maxWidthPx = screenPx(snapshot.screenWidthDp, safeDensity)
         val maxHeightPx = screenPx(snapshot.screenHeightDp, safeDensity)
         val cx = element.centerX(safeDensity, maxWidthPx)
-
-        val rawTopPx = (element.topDp * safeDensity).roundToInt()
-        val rawBottomPx = ((element.topDp + element.heightDp) * safeDensity).roundToInt()
-        val containerTopPx = if (maxHeightPx != null && maxHeightPx > 0) {
-            rawTopPx.coerceIn(0, (maxHeightPx - 1).coerceAtLeast(0))
-        } else {
-            rawTopPx.coerceAtLeast(0)
-        }
-        val containerBottomPx = if (maxHeightPx != null && maxHeightPx > 0) {
-            rawBottomPx.coerceIn(containerTopPx + 1, maxHeightPx)
-        } else {
-            rawBottomPx.coerceAtLeast(containerTopPx + 1)
-        }
+        val (containerTopPx, containerBottomPx) = clampVerticalBounds(element, safeDensity, maxHeightPx)
         val containerHeightPx = (containerBottomPx - containerTopPx).coerceAtLeast(1)
         var startY = (containerTopPx + (containerHeightPx * 0.8f)).roundToInt()
         var endY = (containerTopPx + (containerHeightPx * 0.2f)).roundToInt()
         if (startY == endY) {
-            val safeBottom = if (maxHeightPx != null && maxHeightPx > 0) {
-                minOf(containerBottomPx, maxHeightPx - 1)
-            } else {
-                containerBottomPx
-            }
-            startY = safeBottom
+            startY = if (maxHeightPx != null && maxHeightPx > 0) minOf(containerBottomPx, maxHeightPx - 1) else containerBottomPx
             endY = containerTopPx
         }
         if (maxHeightPx != null && maxHeightPx > 0) {
             startY = startY.coerceIn(0, maxHeightPx - 1)
             endY = endY.coerceIn(0, maxHeightPx - 1)
         }
+        return ScrollSwipeEndpoints(cx, startY, endY)
+    }
 
-        val attempts = (session.scrollAttemptsPerState[session.currentStateHash] ?: 0) + 1
-        session.scrollAttemptsPerState[session.currentStateHash] = attempts
-
-        val res = ctx.adb.run(listOf("shell", "input", "swipe", cx.toString(), startY.toString(), cx.toString(), endY.toString(), "300"))
-        if (res.exitCode != 0) {
-            logWarn("Scroll swipe failed (exit=${res.exitCode}) on '${element.id}' at ($cx,$startY)->($cx,$endY)")
-            return PendingAction(session.currentStateHash, null, ACTION_SCROLL_FAILED, element.id)
-        }
-        return PendingAction(session.currentStateHash, null, ACTION_SCROLL, element.id)
+    private fun clampVerticalBounds(element: CrawlElement, safeDensity: Float, maxHeightPx: Int?): Pair<Int, Int> {
+        val rawTopPx = (element.topDp * safeDensity).roundToInt()
+        val rawBottomPx = ((element.topDp + element.heightDp) * safeDensity).roundToInt()
+        val hasHeightCap = maxHeightPx != null && maxHeightPx > 0
+        val topPx = if (hasHeightCap) rawTopPx.coerceIn(0, (maxHeightPx!! - 1).coerceAtLeast(0)) else rawTopPx.coerceAtLeast(0)
+        val bottomPx = if (hasHeightCap) rawBottomPx.coerceIn(topPx + 1, maxHeightPx!!) else rawBottomPx.coerceAtLeast(topPx + 1)
+        return topPx to bottomPx
     }
 
     private fun screenPx(dp: Int, density: Float): Int? =
@@ -628,11 +660,7 @@ internal object AutonomousCrawlerEngine {
         val elemH = obj.intField("height_dp")
         SafeJson.objOrNull(obj["bounds_dp"])?.let { direct ->
             val parsed = parseDirectBounds(direct, elemW, elemH)
-            val matchedIdx = viewPool.indexOfFirst {
-                it.id == id && (it.className == null || it.className == className) &&
-                    it.left == parsed.left && it.top == parsed.top
-            }
-            if (matchedIdx >= 0) viewPool.removeAt(matchedIdx)
+            removeMatchedViewEntry(viewPool, id, className, parsed)
             return parsed
         }
         val preferredSize = if (elemW != null && elemH != null) elemW to elemH else null
@@ -642,6 +670,19 @@ internal object AutonomousCrawlerEngine {
             width = elemW ?: pooled?.width ?: DEFAULT_ELEMENT_SIZE_DP,
             height = elemH ?: pooled?.height ?: DEFAULT_ELEMENT_SIZE_DP
         )
+    }
+
+    private fun removeMatchedViewEntry(
+        viewPool: MutableList<ViewBoundsEntry>,
+        id: String,
+        className: String,
+        parsed: ElementBounds
+    ) {
+        val matchedIdx = viewPool.indexOfFirst {
+            it.id == id && (it.className == null || it.className == className) &&
+                it.left == parsed.left && it.top == parsed.top
+        }
+        if (matchedIdx >= 0) viewPool.removeAt(matchedIdx)
     }
 
     private fun consumeMatchingViewEntry(
