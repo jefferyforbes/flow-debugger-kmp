@@ -85,6 +85,7 @@ private const val TEXT_DISMISS = "Dismiss"
 @Composable
 fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
     val isOpen by FlowDebuggerController.isOpen.collectAsStateWithLifecycle()
+    val isPullTabSuppressed by FlowDebuggerController.isPullTabSuppressed.collectAsStateWithLifecycle()
     val activeScreen by FlowDebuggerController.activeScreenName.collectAsStateWithLifecycle()
     val lastError by FlowDebuggerController.lastError.collectAsStateWithLifecycle()
     val activePreset by FlowDebuggerController.activePreset.collectAsStateWithLifecycle()
@@ -122,6 +123,7 @@ fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
     Box(modifier = modifier.fillMaxSize()) {
         if (!isOpen) {
             DebuggerPullTab(
+                suppressed = isPullTabSuppressed,
                 modifier = Modifier.align(Alignment.CenterEnd),
                 onOpen = { FlowDebuggerController.open() }
             )
@@ -180,13 +182,18 @@ fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun DebuggerPullTab(onOpen: () -> Unit, modifier: Modifier = Modifier) {
+private fun DebuggerPullTab(
+    suppressed: Boolean,
+    onOpen: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     Box(
         modifier = modifier
+            .pullTabSuppressed(suppressed)
             .defaultMinSize(minWidth = 48.dp, minHeight = 72.dp)
             .background(color = BrandBlue, shape = RoundedCornerShape(topStart = 8.dp, bottomStart = 8.dp))
             .testTag(TAG_DEBUGGER_PULL_TAB)
-            .clickable(onClick = onOpen)
+            .clickable(enabled = !suppressed, onClick = onOpen)
             .padding(vertical = 12.dp, horizontal = 4.dp),
         contentAlignment = Alignment.Center
     ) {

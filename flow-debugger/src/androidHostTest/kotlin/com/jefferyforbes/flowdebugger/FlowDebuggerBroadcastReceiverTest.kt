@@ -912,7 +912,7 @@ class FlowDebuggerBroadcastReceiverTest {
     }
 
     @Test
-    fun `AndroidManifest removes static receiver and SUPPORTED_ACTIONS exposes all 21 actions without APPLY_STATE`() {
+    fun `AndroidManifest removes static receiver and SUPPORTED_ACTIONS exposes all 23 actions without APPLY_STATE`() {
         val manifestFile = listOf(
             File("src/androidMain/AndroidManifest.xml"),
             File("flow-debugger/src/androidMain/AndroidManifest.xml")
@@ -922,12 +922,14 @@ class FlowDebuggerBroadcastReceiverTest {
         assertThat(manifestXml).doesNotContain("<receiver")
         assertThat(manifestXml).doesNotContain("android:exported")
         assertThat(manifestXml).doesNotContain("FlowDebuggerBroadcastReceiver")
-        assertThat(FlowDebuggerBroadcastReceiver.SUPPORTED_ACTIONS).hasSize(21)
+        assertThat(FlowDebuggerBroadcastReceiver.SUPPORTED_ACTIONS).hasSize(23)
         assertThat(FlowDebuggerBroadcastReceiver.SUPPORTED_ACTIONS).contains(
             "com.jefferyforbes.flowdebugger.STATE_TOGGLE",
             "com.jefferyforbes.flowdebugger.SCENARIO",
             "com.jefferyforbes.flowdebugger.DISPATCH_STEP",
-            "com.jefferyforbes.flowdebugger.CLEAR_TOGGLES"
+            "com.jefferyforbes.flowdebugger.CLEAR_TOGGLES",
+            "com.jefferyforbes.flowdebugger.SUPPRESS_UI",
+            "com.jefferyforbes.flowdebugger.RESTORE_UI"
         )
         assertThat(FlowDebuggerBroadcastReceiver.SUPPORTED_ACTIONS)
             .doesNotContain("com.jefferyforbes.flowdebugger.APPLY_STATE")

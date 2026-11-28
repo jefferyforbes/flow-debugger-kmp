@@ -691,6 +691,27 @@ class FlowDebuggerOverlayTest {
         assertFalse(PlatformDispatcher.isKeepScreenOn)
     }
 
+    @Test
+    fun pullTabCollapsesToZeroSizeWhenSuppressedAndRestoresCleanly() = runComposeUiTest {
+        setContent {
+            FlowDebuggerOverlay()
+        }
+
+        onNodeWithTag(TAG_DEBUGGER_PULL_TAB).assertIsDisplayed()
+        FlowDebuggerController.beginPullTabSuppression("capture_1", ttlMs = 5_000L)
+        waitForIdle()
+
+        val suppressedBounds = onNodeWithTag(TAG_DEBUGGER_PULL_TAB, useUnmergedTree = true)
+            .fetchSemanticsNode()
+            .boundsInRoot
+        assertEquals(0f, suppressedBounds.width)
+        assertEquals(0f, suppressedBounds.height)
+
+        FlowDebuggerController.endPullTabSuppression("capture_1")
+        waitForIdle()
+        onNodeWithTag(TAG_DEBUGGER_PULL_TAB).assertIsDisplayed()
+    }
+
     internal data class DelayChipBoundaryCase(
         val label: String,
         val expectedDelaySeconds: Int,
