@@ -63,7 +63,7 @@ Modern mobile teams and autonomous AI agents face two pervasive workflow bottlen
 * **Zero-Mouse Developer Shortcuts**: Slide-out Compose drawer dismissable with `Back` / gesture and toggleable via `Cmd+M` / `Ctrl+M` (`KEYCODE_MENU`), `F12`, or `F2`.
 
 ### 4. 🤖 Autonomous Agent & Headless Native CLI
-* **Standalone Native Host CLI (`tools/flow_debugger`)**: High-performance Kotlin/Native binary compiled ahead-of-time for macOS (ARM64/x64), Linux (ARM64/x64), and Windows, providing sub-15ms startup and zero-dependency execution.
+* **Standalone Native Host CLI (`tools/flow_debugger`)**: High-performance Kotlin/Native binary compiled ahead-of-time for POSIX hosts — macOS (ARM64/x64) and Linux (ARM64/x64) — providing sub-15ms startup and zero-dependency execution.
 * **Headless CI Assertion Gate**: Run `./tools/flow_debugger audit --assert-touch` in CI pipelines to automatically fail builds with exit code 1 if $<48\times 48\text{dp}$ touch target violations exist on the active screen.
 * **Automated Screen Capture**: `./tools/flow_debugger capture -o screen.png` automatically turns on overlays, captures an annotated screenshot, and cleanly reverts the overlay state.
 * **Companion Agent Skill**: Pre-integrated with the Antigravity Agent Skill `flow-debugger` for autonomous agent visual regression testing, $48\times 48\text{dp}$ touch target gating, and mobile UI journey playback.
@@ -83,12 +83,12 @@ flow-debugger-kmp/
 │   ├── src/desktopMain/           # Phase 2 stub: DesktopPlatformDispatcher & PlatformLock
 │   └── src/desktopTest/           # Desktop Compose UI & PlatformDispatcher tests
 ├── cli/                           # Kotlin Multiplatform & Native CLI Module
-│   ├── src/commonMain/            # Shared CLI parser, SafeJson, ADB bridge, capture, compare, and crawler engine
+│   ├── src/commonMain/            # Shared CLI parser, SafeJson, ADB bridge, capture, compare, FFmpeg helpers, and crawler engine
 │   ├── src/commonTest/            # Shared CLI unit tests (executed on both JVM & Native)
 │   ├── src/jvmMain/               # JVM CliRuntime implementation (Kover & Pitest target)
 │   ├── src/jvmTest/               # JVM-specific output & CLI tests
 │   ├── src/nativeInterop/cinterop/# POSIX fd_proc_spawn process launcher interop
-│   ├── src/nativeMain/            # Kotlin/Native entry point, POSIX runtime, and video/FFmpeg utilities
+│   ├── src/nativeMain/            # Kotlin/Native entry point and POSIX runtime / process launcher
 │   └── src/nativeTest/            # Native CLI unit tests
 └── tools/                         # Pre-compiled macOS ARM64 host binaries (built via ./gradlew :cli:assemble)
     ├── flow_debugger              # Standalone native CLI binary
@@ -150,14 +150,16 @@ class MyApplication : Application() {
         if (BuildConfig.DEBUG) {
             FlowDebugger.init(this)
         }
-        // For non-debuggable internal UAT/staging builds:
+        // For non-debuggable internal UAT/staging builds (or debug builds with allowExternalBroadcastsInDebug = false):
         // - Receiver is dynamically registered as RECEIVER_NOT_EXPORTED unless allowExternalBroadcastsInRelease = true.
-        // - Pass a non-blank broadcastAuthToken to require `--es auth_token <token>` on incoming broadcasts (API 34+ also verifies sentFromUid).
+        // - Pass a non-blank broadcastAuthToken to require `--es auth_token <token>` on incoming broadcasts
+        //   (required on API 1-33 for release builds or when allowExternalBroadcastsInDebug = false; API 34+ also verifies sentFromUid).
         // FlowDebugger.init(
         //     application = this,
         //     enableInRelease = true,
         //     allowExternalBroadcastsInRelease = true,
-        //     broadcastAuthToken = BuildConfig.FLOW_DEBUGGER_TOKEN
+        //     broadcastAuthToken = BuildConfig.FLOW_DEBUGGER_TOKEN,
+        //     allowExternalBroadcastsInDebug = true
         // )
     }
 }
@@ -245,9 +247,9 @@ The repository includes a compiled Kotlin/Native CLI binary (`tools/flow_debugge
 
 | Command | Syntax | Description |
 |---|---|---|
-| **Audit Layout** | `audit [--json] [-o <path>] [--assert-touch] [--min-touch-target <dp>] [-P, --platform <name>]` | Run full layout & touch target audit on the active screen (`android` 48dp, `ios` 44dp, `desktop`/`web` 24dp) |
-| **Set Overlays** | `overlay <on\|off> [-t <bounds\|touch\|all>] [--min-touch-target <dp>] [-P, --platform <name>]` | Programmatically toggle visual bounding box and touch target overlays |
-| **Capture Screen** | `capture [-o <path>] [--keep-overlays] [--no-bounds] [--no-touch] [--no-overlays\|--clean] [--min-touch-target <dp>] [-P, --platform <name>] [-b, --banner <spec>] [--highlight <spec>] [--callout <spec>] [-a, --annotations <file>]` | Auto-enable overlays, capture annotated PNG screenshot with optional banners/highlights/callouts, and revert overlays |
+| **Audit Layout** | `audit [--json] [-o, --output <path>] [--assert-touch] [--min-touch-target <dp>\|--target-dp <dp>] [-P, --platform <name>]` | Run full layout & touch target audit on the active screen (`android` 48dp, `ios` 44dp, `desktop`/`web` 24dp) |
+| **Set Overlays** | `overlay <on\|off> [-t, --type <bounds\|touch\|all>] [--min-touch-target <dp>\|--target-dp <dp>] [-P, --platform <name>]` | Programmatically toggle visual bounding box and touch target overlays |
+| **Capture Screen** | `capture [-o, --output <path>] [--keep-overlays] [--no-bounds] [--no-touch] [--no-overlays\|--clean] [--min-touch-target <dp>\|--target-dp <dp>] [-P, --platform <name>] [-b, --banner <spec>] [--highlight <spec>] [--callout <spec>] [-a, --annotations <file>]` | Auto-enable overlays, capture annotated PNG screenshot with optional banners/highlights/callouts, and revert overlays |
 | **Flow Status** | `status [--json]` | Query flow debugger status and active journey state |
 | **Push Manifest** | `push <manifest-path>` | Push flow manifest JSON to device via ADB file transfer |
 | **Play Flow** | `play` | Start or resume automated journey playback |
@@ -258,12 +260,12 @@ The repository includes a compiled Kotlin/Native CLI binary (`tools/flow_debugge
 | **Toggle Drawer** | `toggle` | Toggle in-app Compose debugger drawer open / closed |
 | **Load Preset** | `preset <flow_id> [--play]` | Load specific flow preset by ID (optionally begin playback immediately) |
 | **Set Delay** | `delay <seconds>` | Set playback interval countdown in seconds |
-| **State Toggle** | `state-toggle <key> <value>` | Set scenario boolean toggle or extra state |
-| **Set Scenario** | `scenario <scenario_id>` | Set active flow scenario |
-| **Dispatch Step** | `dispatch-step <json>` | Dispatch a single step action directly to the runtime |
+| **State Toggle** | `state-toggle <key> <value> [--reset]` *(also `key=value`, `-k`/`--key`, `-v`/`--value`, `--es`/`--ez`/`--ei`)* | Set scenario boolean toggle or extra state |
+| **Set Scenario** | `scenario <scenario_id> [--reset]` *(also `-s, --scenario <id>`)* | Set active flow scenario |
+| **Dispatch Step** | `dispatch-step <json>` *(or `--step <json>`, `--type`, `--target`, `--name`)* | Dispatch a single step action directly to the runtime |
 | **Clear Toggles** | `clear-toggles` | Clear active scenario and all state toggles |
-| **Visual Comparison** | `compare <stage> --config <spec.json> [--skip-record] [--serial <serial>] [--assert-touch]` | Side-by-side UI video comparison pipeline (`record`, `render`, `compose`, `all`) |
-| **UI Crawler** | `crawl [--max-depth <n>] [--max-states <n>] [--t-way <2\|3>] [--matrix <path>] [--assert-touch] [--min-touch-target <dp>] [-P, --platform <name>] [-o <path>]` | Autonomous UI semantics crawler and combinatorial explorer |
+| **Visual Comparison** | `compare <stage> -c, --config <spec.json> [--skip-record] [-s, --serial <serial>] [--assert-touch] [--min-touch-target <dp>\|--target-dp <dp>] [-P, --platform <name>]` | Side-by-side UI video comparison pipeline (`record`, `render`, `compose`, `all`) |
+| **UI Crawler** | `crawl\|explore [--max-depth <n>] [--max-states <n>] [--t-way\|--strength <1\|2\|3>] [--delay\|--delay-ms <ms>] [--matrix <path>] [--assert-touch] [--min-touch-target <dp>\|--target-dp <dp>] [-P, --platform <name>] [-o, --output <path>]` | Autonomous UI semantics crawler and combinatorial explorer |
 
 ### CLI Usage Examples
 
@@ -286,10 +288,10 @@ The repository includes a compiled Kotlin/Native CLI binary (`tools/flow_debugge
 ./tools/flow_debugger overlay on -t touch --min-touch-target 44
 ./tools/flow_debugger overlay off
 
-# 5. Capture annotated layout bounding box screenshot (auto-enables overlays, captures, reverts)
+# 6. Capture annotated layout bounding box screenshot (auto-enables overlays, captures, reverts)
 ./tools/flow_debugger capture -o /tmp/screen_audit.png
 
-# 6. Journey Playback & Hot-Reload Automation via CLI
+# 7. Journey Playback & Hot-Reload Automation via CLI
 ./tools/flow_debugger push sample_flows.json  # Push updated flow manifest to device via ADB
 ./tools/flow_debugger status                 # Query live debugger state and active preset
 ./tools/flow_debugger status --json          # Query debugger state as raw JSON
@@ -302,7 +304,7 @@ The repository includes a compiled Kotlin/Native CLI binary (`tools/flow_debugge
 ./tools/flow_debugger preset checkout --play # Load preset and start playback
 ./tools/flow_debugger delay 2                # Update playback delay to 2 seconds
 
-# 7. Side-by-side UI Verification & Comparison Video Pipeline
+# 8. Side-by-side UI Verification & Comparison Video Pipeline
 ./tools/flow_debugger compare all --config spec.json          # Run full record, render, compose pipeline
 ./tools/flow_debugger compare render --config spec.json       # Re-render canvas and overlays only
 ./tools/flow_debugger compare compose --config spec.json      # Compose side-by-side MP4 video only
@@ -316,6 +318,7 @@ Pass global flags **before** `<command>`:
 * `-s, --device <serial>`: Target specific ADB device or emulator.
 * `-p, --package <pkg>`: Target application package (auto-detected from top resumed activity if omitted).
 * `-v, --version`: Print CLI version (`flow_debugger 1.1.0`) and exit.
+* `-h, --help`: Print CLI usage summary and exit.
 
 ### GitHub Actions CI Accessibility Gate
 
@@ -347,13 +350,14 @@ Control the debugger programmatically from shell scripts, CI runners, or agent l
 | **Enable Layout Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.LAYOUT_BOUNDS_ON -p <package>` | Show cyan bounding boxes & spacing |
 | **Disable Layout Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.LAYOUT_BOUNDS_OFF -p <package>` | Hide cyan bounding boxes |
 | **Toggle Layout Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOGGLE_LAYOUT_BOUNDS -p <package>` | Toggle layout bounds overlay |
-| **Enable Touch Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_ON -p <package>` | Show green/red touch target badges |
+| **Enable Touch Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_ON [--ei min_touch_target 44 \| --es target_platform ios] -p <package>` | Show green/red touch target badges (with optional dp/platform threshold) |
 | **Disable Touch Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOUCH_BOUNDS_OFF -p <package>` | Hide touch target badges |
 | **Toggle Touch Bounds** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.TOGGLE_TOUCH_BOUNDS -p <package>` | Toggle touch bounds overlay |
 | **Run Layout Audit** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.AUDIT_LAYOUT [--ei min_touch_target 44 \| --es target_platform ios] -p <package>` | Run audit (with optional dp/platform threshold) & write report to storage / Logcat |
 | **Query Status** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.STATUS -p <package>` | Emit current state JSON to Logcat (`FLOW_DEBUGGER_STATUS`) |
 | **Hot Reload Flows** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.HOT_RELOAD -p <package>` | Reload `/data/local/tmp/flows.json` |
-| **State Toggle / Scenario** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.STATE_TOGGLE --es scenario <id> --es state_key <k> --es state_value <true\|false> -p <package>` | Update scenario ID and runtime state toggles/extras (`SCENARIO`, `toggle_key`/`toggle_value`, `state_toggles` also supported) |
+| **State Toggle / Scenario** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.STATE_TOGGLE --es scenario <id> --es state_key <k> --es state_value <true\|false> -p <package>` | Update scenario ID and runtime state toggles/extras (`toggle_key`/`toggle_value`, `state_toggles` also supported) |
+| **Set Scenario** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.SCENARIO --es scenario <id> -p <package>` | Set active scenario ID (and optional `--ez reset_existing true`) |
 | **Dispatch Single Step** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.DISPATCH_STEP --es step_type route --es target <dest> -p <package>` | Dispatch a single step action directly |
 | **Clear Toggles** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.CLEAR_TOGGLES -p <package>` | Clear active scenario and all state toggles |
 | **Atomic Action Dispatch** | `adb shell am broadcast -a com.jefferyforbes.flowdebugger.ACTION --es action play --es preset checkout_flow --ei delay 2 -p <package>` | Unified parameter dispatch |
@@ -363,7 +367,7 @@ Control the debugger programmatically from shell scripts, CI runners, or agent l
 
 ### Atomic `ACTION` Parameters
 
-* `--es action <play|pause|stop|step_next|next|step_prev|prev|open|open_drawer|close|close_drawer|toggle|toggle_touch_bounds|toggle_layout_bounds|touch_bounds_on|audit_layout|state_toggle|scenario|dispatch_step|clear_toggles|reset_toggles>`
+* `--es action <play|pause|stop|step_next|next|step_prev|prev|open|open_drawer|close|close_drawer|toggle|touch_bounds_on|touch_bounds_off|toggle_touch_bounds|layout_bounds_on|layout_bounds_off|toggle_layout_bounds|audit_layout|state_toggle|scenario|dispatch_step|clear_toggles|reset_toggles>`
 * `--es preset <flow_id>`: Loads specified flow by ID before executing action.
 * `--ei delay <seconds>`: Updates playback interval in seconds.
 * `--ez touch_bounds <true|false>`: Explicitly enables or disables touch target overlay.
@@ -382,7 +386,8 @@ The `AUDIT_LAYOUT` action outputs structured JSON to Logcat (`FLOW_DEBUGGER_AUDI
   "density": 2.625,
   "screen_width_dp": 412,
   "screen_height_dp": 892,
-  "touch_target_violations_count": 1,
+  "target_threshold_dp": 48,
+  "touch_target_violations_count": 2,
   "total_interactive_elements": 12,
   "total_views_inspected": 62,
   "interactive_elements": [
@@ -391,7 +396,11 @@ The `AUDIT_LAYOUT` action outputs structured JSON to Logcat (`FLOW_DEBUGGER_AUDI
       "class": "MaterialButton",
       "width_dp": 139,
       "height_dp": 48,
-      "passes_48dp": true
+      "passes_48dp": true,
+      "target_threshold_dp": 48,
+      "bounds_dp": { "left": 16, "top": 64, "right": 155, "bottom": 112, "width": 139, "height": 48 },
+      "is_editable": false,
+      "actions": ["click"]
     },
     {
       "id": "dismiss_icon",
@@ -399,11 +408,15 @@ The `AUDIT_LAYOUT` action outputs structured JSON to Logcat (`FLOW_DEBUGGER_AUDI
       "width_dp": 32,
       "height_dp": 32,
       "passes_48dp": false,
+      "target_threshold_dp": 48,
       "deficit_dp": {
         "width_deficit": 16,
         "height_deficit": 16
       },
-      "suggested_remediation": "android:minWidth=\"48dp\" android:minHeight=\"48dp\""
+      "suggested_remediation": "android:minWidth=\"48dp\" android:minHeight=\"48dp\"",
+      "bounds_dp": { "left": 364, "top": 64, "right": 396, "bottom": 96, "width": 32, "height": 32 },
+      "is_editable": false,
+      "actions": ["click"]
     },
     {
       "id": "filter_chip",
@@ -411,11 +424,15 @@ The `AUDIT_LAYOUT` action outputs structured JSON to Logcat (`FLOW_DEBUGGER_AUDI
       "width_dp": 36,
       "height_dp": 32,
       "passes_48dp": false,
+      "target_threshold_dp": 48,
       "deficit_dp": {
         "width_deficit": 12,
         "height_deficit": 16
       },
-      "suggested_remediation": "Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)"
+      "suggested_remediation": "Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)",
+      "bounds_dp": { "left": 16, "top": 124, "right": 52, "bottom": 156, "width": 36, "height": 32 },
+      "is_editable": false,
+      "actions": ["OnClick"]
     }
   ],
   "views": [
@@ -474,7 +491,7 @@ atlas audit --project flow-debugger-kmp
 
 1. Update `VERSION_NAME` in `gradle.properties` (single source of truth for `:flow-debugger`, `:cli`, and `flow_debugger --version`) and update the dependency snippet above, then merge to `main`.
 2. Tag `main` with `v<VERSION_NAME>` (for example `git tag -a v1.1.0 -m "Release 1.1.0" && git push origin v1.1.0`).
-3. [Release Workflow](.github/workflows/release.yml) verifies tag parity, runs `./gradlew check test :cli:assemble`, publishes all KMP publications to GitHub Packages, and creates the GitHub Release with the macOS ARM64 `flow_debugger` tarball + SHA-256 checksum.
+3. [Release Workflow](.github/workflows/release.yml) verifies tag parity, runs `./gradlew check test :cli:assemble koverVerify pitestVerify --no-daemon`, publishes all KMP publications to GitHub Packages, and creates the GitHub Release with the macOS ARM64 `flow_debugger` tarball + SHA-256 checksum.
 
 ---
 
