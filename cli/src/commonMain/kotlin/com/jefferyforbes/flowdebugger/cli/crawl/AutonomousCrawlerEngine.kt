@@ -174,27 +174,52 @@ internal object AutonomousCrawlerEngine {
 
     private fun applyEnvironment(ctx: ExplorationContext, env: Map<String, String>) {
         if (env.isEmpty()) return
-        for ((key, value) in env) {
-            when (key.lowercase()) {
-                "font_scale" -> {
-                    val scale = value.trim().toFloatOrNull()?.takeIf { it.isFinite() && it in 0.5f..2.0f }
-                    if (scale == null || !ctx.adbClient.applyFontScale(scale)) logWarn("Invalid/failed font_scale=$value")
-                }
-                "night_mode", "ui_mode", "dark_mode", "theme" -> {
-                    val night = normalizeNightModeValue(value).takeIf { it in VALID_NIGHT_MODES }
-                    if (night == null || !ctx.adbClient.applyNightMode(night)) logWarn("Invalid/failed night_mode=$value")
-                }
-                "scenario", "active_scenario" ->
-                    if (ctx.adbClient.sendActionBroadcast(ctx.pkg, "SCENARIO", listOf("--es", "scenario", value)).exitCode != 0) {
-                        logWarn("Scenario broadcast failed ($value)")
-                    }
-                else ->
-                    if (ctx.adbClient.sendActionBroadcast(ctx.pkg, "ACTION", listOf("--es", "action", "state_toggle", "--es", "scenario", "$key=$value")).exitCode != 0) {
-                        logWarn("State toggle broadcast failed ($key=$value)")
-                    }
-            }
-        }
+        env.forEach { (key, value) -> applyEnvironmentEntry(ctx, key, value) }
         ctx.sleepFn(ENVIRONMENT_SETTLE_DELAY_MS)
+    }
+
+    private fun applyEnvironmentEntry(ctx: ExplorationContext, key: String, value: String) {
+        when (key.lowercase()) {
+            "font_scale" -> applyFontScaleEntry(ctx, value)
+            "night_mode", "ui_mode", "dark_mode", "theme" -> applyNightModeEntry(ctx, value)
+            "scenario", "active_scenario" -> sendEnvironmentBroadcast(
+                ctx,
+                action = "SCENARIO",
+                extras = listOf("--es", "scenario", value),
+                failureMessage = "Scenario broadcast failed ($value)"
+            )
+            else -> sendEnvironmentBroadcast(
+                ctx,
+                action = "ACTION",
+                extras = listOf("--es", "action", "state_toggle", "--es", "scenario", "$key=$value"),
+                failureMessage = "State toggle broadcast failed ($key=$value)"
+            )
+        }
+    }
+
+    private fun applyFontScaleEntry(ctx: ExplorationContext, value: String) {
+        val scale = value.trim().toFloatOrNull()?.takeIf { it.isFinite() && it in 0.5f..2.0f }
+        if (scale == null || !ctx.adbClient.applyFontScale(scale)) {
+            logWarn("Invalid/failed font_scale=$value")
+        }
+    }
+
+    private fun applyNightModeEntry(ctx: ExplorationContext, value: String) {
+        val night = normalizeNightModeValue(value).takeIf { it in VALID_NIGHT_MODES }
+        if (night == null || !ctx.adbClient.applyNightMode(night)) {
+            logWarn("Invalid/failed night_mode=$value")
+        }
+    }
+
+    private fun sendEnvironmentBroadcast(
+        ctx: ExplorationContext,
+        action: String,
+        extras: List<String>,
+        failureMessage: String
+    ) {
+        if (ctx.adbClient.sendActionBroadcast(ctx.pkg, action, extras).exitCode != 0) {
+            logWarn(failureMessage)
+        }
     }
 
     private fun normalizeNightModeValue(raw: String): String = when (raw.trim().lowercase()) {

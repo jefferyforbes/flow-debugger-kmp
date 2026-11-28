@@ -19,6 +19,18 @@ internal object CompareCommand {
         val minTouchTarget: Int = 48
     )
 
+    private class CompareOptionsState(
+        var sub: String? = null,
+        var config: String? = null,
+        var serial: String? = null,
+        var skipRecord: Boolean = false,
+        var assertTouch: Boolean = false,
+        var minTouchTarget: Int = 48
+    ) {
+        fun toOptions(): CompareCliOptions =
+            CompareCliOptions(sub, config, serial, skipRecord, assertTouch, minTouchTarget)
+    }
+
     private fun parsePlatformMinTouchTarget(platform: String?): Int? = when (platform?.trim()?.lowercase()) {
         "android" -> 48
         "ios" -> 44
@@ -27,71 +39,85 @@ internal object CompareCommand {
     }
 
     private fun parseOptions(args: List<String>, deviceFromGlobal: String?): Pair<CompareCliOptions?, String?> {
-        var sub: String? = null
-        var config: String? = null
-        var serial: String? = deviceFromGlobal
-        var skipRecord = false
-        var assertTouch = false
-        var minTouchTarget = 48
-
+        val state = CompareOptionsState(serial = deviceFromGlobal)
         var i = 0
         while (i < args.size) {
-            when (val arg = args[i]) {
-                "-c", "--config" -> {
-                    val value = CliPlatformUtils.readNextFlagValue(args, i)
-                        ?: return null to "Missing config file path after '$arg'."
-                    config = value
-                    i += 2
-                }
-                "-s", "--serial" -> {
-                    val value = CliPlatformUtils.readNextFlagValue(args, i)
-                        ?: return null to "Missing device serial after '$arg'."
-                    serial = value
-                    i += 2
-                }
-                "--skip-record" -> {
-                    skipRecord = true
-                    i++
-                }
-                "--assert-touch" -> {
-                    assertTouch = true
-                    i++
-                }
-                "--min-touch-target", "--target-dp" -> {
-                    val raw = CliPlatformUtils.readNextFlagValue(args, i)
-                        ?: return null to "Missing minimum touch target dp value after '$arg'."
-                    val parsed = raw.toIntOrNull()
-                    if (parsed == null || parsed <= 0) {
-                        return null to "Invalid minimum touch target dp '$raw'. Must be a positive integer."
-                    }
-                    minTouchTarget = parsed
-                    i += 2
-                }
-                "-P", "--platform" -> {
-                    val raw = CliPlatformUtils.readNextFlagValue(args, i)
-                        ?: return null to "Missing platform name after '$arg'."
-                    val resolved = parsePlatformMinTouchTarget(raw)
-                        ?: return null to "Unknown platform '$raw'. Valid platforms are: android (48dp), ios (44dp), desktop/web (24dp)."
-                    minTouchTarget = resolved
-                    i += 2
-                }
-                else -> {
-                    if (arg.startsWith("-")) {
-                        return null to "Unknown compare option '$arg'."
-                    }
-                    if (sub == null) {
-                        if (arg !in VALID_SUBCOMMANDS) {
-                            return null to "Unknown compare subcommand '$arg'."
-                        }
-                        sub = arg
-                    } else {
-                        return null to "Unexpected positional argument '$arg'."
-                    }
-                    i++
-                }
-            }
+            val (advance, error) = parseOptionStep(args, i, state)
+            if (error != null) return null to error
+            i += advance
         }
-        return CompareCliOptions(sub, config, serial, skipRecord, assertTouch, minTouchTarget) to null
+        return state.toOptions() to null
+    }
+
+    private fun parseOptionStep(
+        args: List<String>,
+        index: Int,
+        state: CompareOptionsState
+    ): Pair<Int, String?> {
+        val arg = args[index]
+        return when (arg) {
+            "--skip-record" -> {
+                state.skipRecord = true
+                1 to null
+            }
+            "--assert-touch" -> {
+                state.assertTouch = true
+                1 to null
+            }
+            "-c", "--config", "-s", "--serial", "--min-touch-target", "--target-dp", "-P", "--platform" ->
+                parseValueFlagStep(arg, args, index, state)
+            else -> 1 to applyPositionalOrUnknown(arg, state)
+        }
+    }
+
+    private fun parseValueFlagStep(
+        flag: String,
+        args: List<String>,
+        index: Int,
+        state: CompareOptionsState
+    ): Pair<Int, String?> {
+        val raw = CliPlatformUtils.readNextFlagValue(args, index)
+            ?: return 0 to missingFlagValueMessage(flag)
+        val error = applyValueFlag(flag, raw, state)
+        return 2 to error
+    }
+
+    private fun missingFlagValueMessage(flag: String): String = when (flag) {
+        "-c", "--config" -> "Missing config file path after '$flag'."
+        "-s", "--serial" -> "Missing device serial after '$flag'."
+        "--min-touch-target", "--target-dp" -> "Missing minimum touch target dp value after '$flag'."
+        else -> "Missing platform name after '$flag'."
+    }
+
+    private fun applyValueFlag(flag: String, raw: String, state: CompareOptionsState): String? = when (flag) {
+        "-c", "--config" -> {
+            state.config = raw
+            null
+        }
+        "-s", "--serial" -> {
+            state.serial = raw
+            null
+        }
+        "--min-touch-target", "--target-dp" -> {
+            val parsed = raw.toIntOrNull()?.takeIf { it > 0 }
+                ?: return "Invalid minimum touch target dp '$raw'. Must be a positive integer."
+            state.minTouchTarget = parsed
+            null
+        }
+        else -> {
+            val resolved = parsePlatformMinTouchTarget(raw)
+                ?: return "Unknown platform '$raw'. Valid platforms are: android (48dp), ios (44dp), desktop/web (24dp)."
+            state.minTouchTarget = resolved
+            null
+        }
+    }
+
+    private fun applyPositionalOrUnknown(arg: String, state: CompareOptionsState): String? {
+        if (arg.startsWith("-")) return "Unknown compare option '$arg'."
+        if (state.sub != null) return "Unexpected positional argument '$arg'."
+        if (arg !in VALID_SUBCOMMANDS) return "Unknown compare subcommand '$arg'."
+        state.sub = arg
+        return null
     }
 
     fun run(

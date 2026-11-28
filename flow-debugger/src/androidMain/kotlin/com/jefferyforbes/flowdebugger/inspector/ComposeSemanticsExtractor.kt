@@ -216,49 +216,83 @@ internal object ComposeSemanticsExtractor {
         }
     }
 
+    private data class ResolvedComposeBounds(
+        val visualLeftPx: Float,
+        val visualTopPx: Float,
+        val visualWidthPx: Float,
+        val visualHeightPx: Float,
+        val touchLeftPx: Float,
+        val touchTopPx: Float,
+        val touchWidthPx: Float,
+        val touchHeightPx: Float
+    )
+
+    private fun SemanticsTraversalState.resolveOffsets(isRootRelative: Boolean): Pair<Float, Float> =
+        if (isRootRelative) offsetX to offsetY else windowOriginOffsetX to windowOriginOffsetY
+
+    private fun readVisualBounds(node: Any): Pair<ComposeRectPx?, Boolean> {
+        val rootBoundsObj = ReflectionMemberCache.invokeNoArg(node, "getBoundsInRoot")
+        val isRootRelative = rootBoundsObj != null
+        val rawVisual = readRectPx(rootBoundsObj ?: ReflectionMemberCache.invokeNoArg(node, "getBoundsInWindow"))
+        val visualRect = rawVisual?.takeIf { it.width > 0f && it.height > 0f }
+        return visualRect to isRootRelative
+    }
+
+    private fun resolveComposeBounds(
+        node: Any,
+        state: SemanticsTraversalState,
+        isInteractive: Boolean
+    ): ResolvedComposeBounds? {
+        val (visualRect, isRootRelative) = readVisualBounds(node)
+        val explicitTouch = readRectPx(ReflectionMemberCache.invokeNoArg(node, "getTouchBoundsInRoot"))
+        val hasPositiveTouchSpan = explicitTouch != null && (explicitTouch.width > 0f || explicitTouch.height > 0f)
+        if (visualRect == null && (!isInteractive || !hasPositiveTouchSpan)) return null
+
+        val touchRect = resolveComposeTouchPx(explicitTouch, visualRect) ?: return null
+        val (touchOffsetX, touchOffsetY) = state.resolveOffsets(explicitTouch != null || isRootRelative)
+        val (visualOffsetX, visualOffsetY) = if (visualRect != null) {
+            state.resolveOffsets(isRootRelative)
+        } else {
+            touchOffsetX to touchOffsetY
+        }
+        val baseVisual = visualRect ?: ComposeRectPx(touchRect.left, touchRect.top, 0f, 0f)
+        return ResolvedComposeBounds(
+            visualLeftPx = visualOffsetX + baseVisual.left,
+            visualTopPx = visualOffsetY + baseVisual.top,
+            visualWidthPx = baseVisual.width,
+            visualHeightPx = baseVisual.height,
+            touchLeftPx = touchOffsetX + touchRect.left,
+            touchTopPx = touchOffsetY + touchRect.top,
+            touchWidthPx = touchRect.width,
+            touchHeightPx = touchRect.height
+        )
+    }
+
     private fun buildComposeNodeSnapshot(
         node: Any,
         parentNodeId: Int,
         semanticsProps: Map<String, Any?>,
         state: SemanticsTraversalState
     ): LayoutAuditor.ComposeNodeSnapshot? {
-        val nodeIdNum = readRawNodeId(node)
         val isEditable = isEditableSemantics(semanticsProps)
         val isInteractive = isEditable || isInteractiveSemantics(semanticsProps)
-        val rootBoundsObj = ReflectionMemberCache.invokeNoArg(node, "getBoundsInRoot")
-        val isRootRelative = rootBoundsObj != null
-        val rawVisual = readRectPx(rootBoundsObj ?: ReflectionMemberCache.invokeNoArg(node, "getBoundsInWindow"))
-        val visualRect = rawVisual?.takeIf { it.width > 0f && it.height > 0f }
-        val explicitTouch = readRectPx(ReflectionMemberCache.invokeNoArg(node, "getTouchBoundsInRoot"))
-        val hasPositiveTouchSpan = explicitTouch != null && (explicitTouch.width > 0f || explicitTouch.height > 0f)
-        if (visualRect == null && (!isInteractive || !hasPositiveTouchSpan)) return null
-
-        val resolvedId = resolveComposeNodeId(node, semanticsProps, nodeIdNum, isInteractive) ?: return null
-        val touchRect = resolveComposeTouchPx(explicitTouch, visualRect) ?: return null
-        val visualOffsetX = if (isRootRelative) state.offsetX else state.windowOriginOffsetX
-        val visualOffsetY = if (isRootRelative) state.offsetY else state.windowOriginOffsetY
-        val touchIsRootRelative = explicitTouch != null || isRootRelative
-        val touchOffsetX = if (touchIsRootRelative) state.offsetX else state.windowOriginOffsetX
-        val touchOffsetY = if (touchIsRootRelative) state.offsetY else state.windowOriginOffsetY
-        val baseVisual = visualRect ?: ComposeRectPx(touchRect.left, touchRect.top, 0f, 0f)
-        val baseVisualOffsetX = if (visualRect != null) visualOffsetX else touchOffsetX
-        val baseVisualOffsetY = if (visualRect != null) visualOffsetY else touchOffsetY
-        val interactiveActions = semanticsProps.keys.filter { it in INTERACTIVE_SEMANTICS_KEYS }
+        val bounds = resolveComposeBounds(node, state, isInteractive) ?: return null
+        val resolvedId = resolveComposeNodeId(node, semanticsProps, readRawNodeId(node), isInteractive) ?: return null
         return LayoutAuditor.ComposeNodeSnapshot(
             id = resolvedId,
             className = formatComposeRoleClassName(semanticsProps["Role"]),
             parentNodeId = parentNodeId,
-            leftPx = baseVisualOffsetX + baseVisual.left,
-            topPx = baseVisualOffsetY + baseVisual.top,
-            widthPx = baseVisual.width,
-            heightPx = baseVisual.height,
-            touchLeftPx = touchOffsetX + touchRect.left,
-            touchTopPx = touchOffsetY + touchRect.top,
-            touchWidthPx = touchRect.width,
-            touchHeightPx = touchRect.height,
+            leftPx = bounds.visualLeftPx,
+            topPx = bounds.visualTopPx,
+            widthPx = bounds.visualWidthPx,
+            heightPx = bounds.visualHeightPx,
+            touchLeftPx = bounds.touchLeftPx,
+            touchTopPx = bounds.touchTopPx,
+            touchWidthPx = bounds.touchWidthPx,
+            touchHeightPx = bounds.touchHeightPx,
             isInteractive = isInteractive,
             isEditable = isEditable,
-            actions = interactiveActions
+            actions = semanticsProps.keys.filter { it in INTERACTIVE_SEMANTICS_KEYS }
         )
     }
 

@@ -567,7 +567,10 @@ private fun AuditSummaryReportCard(report: LayoutAuditReport) {
                 val visibleViolations = uiState.failingElements.take(maxInlineViolations)
                 visibleViolations.forEachIndexed { idx, element ->
                     key(element.elementId, element.className, idx) {
-                        FailingElementRow(element = element)
+                        FailingElementRow(
+                            title = formatFailingElementTitle(element),
+                            details = formatFailingElementDetails(element)
+                        )
                     }
                 }
                 val hiddenCount = uiState.failingElements.size - visibleViolations.size
@@ -584,14 +587,14 @@ private fun AuditSummaryReportCard(report: LayoutAuditReport) {
 }
 
 @Composable
-private fun FailingElementRow(element: FailingElementUiState) {
+private fun FailingElementRow(title: String, details: String) {
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
-            text = formatFailingElementTitle(element),
+            text = title,
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
             color = BrandRed
         )
-        Text(text = formatFailingElementDetails(element), fontSize = 10.sp, color = DarkText)
+        Text(text = details, fontSize = 10.sp, color = DarkText)
     }
 }

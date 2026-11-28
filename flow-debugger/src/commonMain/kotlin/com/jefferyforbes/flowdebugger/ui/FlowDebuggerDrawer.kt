@@ -220,7 +220,10 @@ private fun FlowDebuggerDrawer(
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             DrawerHeader(activeScreen = activeScreen, onClose = actions.onClose)
-            DrawerTabBar(activeTab = activeTab, onSelectTab = { activeTab = it })
+            DrawerTabBar(
+                selectedTabIndex = activeTab.ordinal,
+                onSelectTabIndex = { activeTab = DebuggerTab.entries[it] }
+            )
             Divider(color = BorderColor)
 
             Box(
@@ -293,26 +296,26 @@ private fun DrawerHeader(activeScreen: String, onClose: () -> Unit) {
 }
 
 @Composable
-private fun DrawerTabBar(activeTab: DebuggerTab, onSelectTab: (DebuggerTab) -> Unit) {
+private fun DrawerTabBar(selectedTabIndex: Int, onSelectTabIndex: (Int) -> Unit) {
     ScrollableTabRow(
-        selectedTabIndex = activeTab.ordinal,
+        selectedTabIndex = selectedTabIndex,
         backgroundColor = Color.White,
         contentColor = BrandBlue,
         edgePadding = 12.dp,
         indicator = { tabPositions ->
-            if (activeTab.ordinal < tabPositions.size) {
+            if (selectedTabIndex in tabPositions.indices) {
                 TabRowDefaults.Indicator(
-                    modifier = Modifier.tabIndicatorOffset(tabPositions[activeTab.ordinal]),
+                    modifier = Modifier.tabIndicatorOffset(tabPositions[selectedTabIndex]),
                     color = BrandBlue
                 )
             }
         }
     ) {
-        DebuggerTab.entries.forEach { tab ->
-            val isSelected = activeTab == tab
+        DebuggerTab.entries.forEachIndexed { index, tab ->
+            val isSelected = selectedTabIndex == index
             Tab(
                 selected = isSelected,
-                onClick = { onSelectTab(tab) },
+                onClick = { onSelectTabIndex(index) },
                 modifier = Modifier.defaultMinSize(minHeight = 48.dp),
                 text = {
                     Text(
