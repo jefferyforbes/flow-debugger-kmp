@@ -31,27 +31,22 @@ internal object StableCapture {
         var lastValid = false
         try {
             repeat(maxAttempts) { attempt ->
-                CliRuntime.removeFile(tmpPng)
-                val exitCode = adb.runTo(tmpPng, "exec-out", "screencap", "-p")
-                val bytes = if (exitCode == 0) CliRuntime.readFileBytes(tmpPng) else null
-                if (exitCode == 0 && isValidPng(bytes)) {
-                    lastValid = true
-                    val h = hash(bytes!!)
-                    if (h == prev) {
-                        return CliRuntime.renameFile(tmpPng, outPng)
-                    }
-                    prev = h
-                } else {
-                    lastValid = false
-                    prev = null
-                }
-                if (attempt < maxAttempts - 1) {
-                    CliRuntime.sleepMs(intervalMs)
-                }
+                val frameHash = captureValidFrameHash(adb, tmpPng)
+                if (frameHash != null && frameHash == prev) return CliRuntime.renameFile(tmpPng, outPng)
+                lastValid = frameHash != null
+                prev = frameHash
+                if (attempt < maxAttempts - 1) CliRuntime.sleepMs(intervalMs)
             }
             return if (lastValid) CliRuntime.renameFile(tmpPng, outPng) else false
         } finally {
             CliRuntime.removeFile(tmpPng)
         }
+    }
+
+    private fun captureValidFrameHash(adb: Adb, tmpPng: String): Long? {
+        CliRuntime.removeFile(tmpPng)
+        val exitCode = adb.runTo(tmpPng, "exec-out", "screencap", "-p")
+        val bytes = if (exitCode == 0) CliRuntime.readFileBytes(tmpPng) else null
+        return if (bytes != null && isValidPng(bytes)) hash(bytes) else null
     }
 }

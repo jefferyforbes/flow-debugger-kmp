@@ -54,14 +54,22 @@ internal class StepDriver(
     fun goTo(step: Int) {
         require(step >= 0) { "step must be >= 0, got $step" }
         if (step == 0) {
-            if (atPreparedStepZero) {
-                atPreparedStepZero = false
-                return
-            }
-            rewindToStart()
+            advanceToStepZero()
             return
         }
         atPreparedStepZero = false
+        advanceToNonZeroStep(step)
+    }
+
+    private fun advanceToStepZero() {
+        if (atPreparedStepZero) {
+            atPreparedStepZero = false
+            return
+        }
+        rewindToStart()
+    }
+
+    private fun advanceToNonZeroStep(step: Int) {
         val pkg = spec.packageName
         if (spec.flow != null && pkg != null) {
             adb.broadcast(action + "STEP_NEXT", pkg)

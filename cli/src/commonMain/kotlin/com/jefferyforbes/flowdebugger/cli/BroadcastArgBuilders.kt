@@ -14,29 +14,39 @@ internal object BroadcastArgBuilders {
         "--name" to "name"
     )
 
+    private data class ParsedStateToggleFlags(
+        val key: String? = null,
+        val value: String? = null,
+        val reset: Boolean = false,
+        val positional: MutableList<String> = mutableListOf()
+    )
+
     fun buildStateToggleArgs(commandArgs: List<String>): List<String>? {
         if (commandArgs.isEmpty()) return null
         if (commandArgs.any { it in RAW_ADB_EXTRA_FLAGS }) {
             return parseValidatedRawExtraTriples(commandArgs)
         }
+        val parsed = parseStateToggleFlags(commandArgs) ?: return null
+        val (key, value) = resolveToggleKeyAndValue(parsed)
+        if (key.isNullOrBlank()) return null
+        return encodeStateToggleExtras(key, value, parsed.reset)
+    }
+
+    private fun parseStateToggleFlags(commandArgs: List<String>): ParsedStateToggleFlags? {
         var key: String? = null
         var value: String? = null
         val reset = commandArgs.contains("--reset")
         val positional = mutableListOf<String>()
-
         var i = 0
         while (i < commandArgs.size) {
-            val arg = commandArgs[i]
-            when (arg) {
+            when (val arg = commandArgs[i]) {
                 "--reset" -> i++
                 "--key", "-k" -> {
-                    val v = CliPlatformUtils.readNextFlagValue(commandArgs, i) ?: return null
-                    key = v
+                    key = CliPlatformUtils.readNextFlagValue(commandArgs, i) ?: return null
                     i += 2
                 }
                 "--value", "-v" -> {
-                    val v = CliPlatformUtils.readNextFlagValue(commandArgs, i) ?: return null
-                    value = v
+                    value = CliPlatformUtils.readNextFlagValue(commandArgs, i) ?: return null
                     i += 2
                 }
                 else -> {
@@ -45,15 +55,18 @@ internal object BroadcastArgBuilders {
                 }
             }
         }
+        return ParsedStateToggleFlags(key, value, reset, positional)
+    }
 
-        if (key == null && positional.isNotEmpty()) {
-            val resolved = resolvePositionalToggle(positional)
+    private fun resolveToggleKeyAndValue(parsed: ParsedStateToggleFlags): Pair<String?, String?> {
+        var key = parsed.key
+        var value = parsed.value
+        if (key == null && parsed.positional.isNotEmpty()) {
+            val resolved = resolvePositionalToggle(parsed.positional)
             key = resolved.first
             if (value == null) value = resolved.second
         }
-        if (key.isNullOrBlank()) return null
-
-        return encodeStateToggleExtras(key, value, reset)
+        return key to value
     }
 
     private fun resolvePositionalToggle(positional: List<String>): Pair<String, String?> {

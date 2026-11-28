@@ -217,27 +217,33 @@ internal object FlowDebuggerCli {
         config: OverlayCommandConfig
     ): Int {
         val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
-
         val normalizedState = config.state.lowercase()
         val normalizedType = config.type.lowercase()
-        val stateUpper = normalizedState.uppercase()
-        var exitStatus = 0
-
-        if (normalizedType in listOf("bounds", "all")) {
-            if (cmdBroadcast("LAYOUT_BOUNDS_$stateUpper", device, pkg) != 0) exitStatus = 1
+        val exitStatus = dispatchOverlayBroadcasts(normalizedState.uppercase(), normalizedType, config.minTouchTargetDp, device, pkg)
+        if (exitStatus == 0) {
+            println("[+] Overlay '$normalizedType' set to '$normalizedState' for $pkg.")
         }
+        return exitStatus
+    }
 
+    private fun dispatchOverlayBroadcasts(
+        stateUpper: String,
+        normalizedType: String,
+        minTouchTargetDp: Int,
+        device: String?,
+        pkg: String
+    ): Int {
+        var exitStatus = 0
+        if (normalizedType in listOf("bounds", "all") && cmdBroadcast("LAYOUT_BOUNDS_$stateUpper", device, pkg) != 0) {
+            exitStatus = 1
+        }
         if (normalizedType in listOf("touch", "all")) {
-            val extraArgs = if (config.minTouchTargetDp != 48) {
-                listOf("--ei", "min_touch_target", config.minTouchTargetDp.toString())
+            val extraArgs = if (minTouchTargetDp != 48) {
+                listOf("--ei", "min_touch_target", minTouchTargetDp.toString())
             } else {
                 emptyList()
             }
             if (cmdBroadcast("TOUCH_BOUNDS_$stateUpper", device, pkg, extraArgs) != 0) exitStatus = 1
-        }
-
-        if (exitStatus == 0) {
-            println("[+] Overlay '$normalizedType' set to '$normalizedState' for $pkg.")
         }
         return exitStatus
     }
@@ -729,26 +735,35 @@ internal object FlowDebuggerCli {
     internal fun buildDispatchStepBroadcastArgs(commandArgs: List<String>): List<String>? =
         BroadcastArgBuilders.buildDispatchStepArgs(commandArgs)
     
-    internal fun resolveCommandRoute(command: String): String? {
-        val normalized = command.lowercase()
-        return when (normalized) {
-            "play", "pause", "stop", "next", "prev", "toggle" -> "playback"
-            "audit" -> "audit"
-            "overlay" -> "overlay"
-            "capture" -> "capture"
-            "delay" -> "delay"
-            "preset" -> "preset"
-            "push" -> "push"
-            "status" -> "status"
-            "compare" -> "compare"
-            "crawl", "explore" -> "crawl"
-            "state-toggle", "state_toggle", "state_toggles" -> "state_toggle"
-            "scenario" -> "scenario"
-            "dispatch-step", "dispatch_step" -> "dispatch_step"
-            "clear-toggles", "clear_toggles" -> "clear_toggles"
-            else -> null
-        }
-    }
+    private val COMMAND_ROUTES = mapOf(
+        "play" to "playback",
+        "pause" to "playback",
+        "stop" to "playback",
+        "next" to "playback",
+        "prev" to "playback",
+        "toggle" to "playback",
+        "audit" to "audit",
+        "overlay" to "overlay",
+        "capture" to "capture",
+        "delay" to "delay",
+        "preset" to "preset",
+        "push" to "push",
+        "status" to "status",
+        "compare" to "compare",
+        "crawl" to "crawl",
+        "explore" to "crawl",
+        "state-toggle" to "state_toggle",
+        "state_toggle" to "state_toggle",
+        "state_toggles" to "state_toggle",
+        "scenario" to "scenario",
+        "dispatch-step" to "dispatch_step",
+        "dispatch_step" to "dispatch_step",
+        "clear-toggles" to "clear_toggles",
+        "clear_toggles" to "clear_toggles"
+    )
+
+    internal fun resolveCommandRoute(command: String): String? =
+        COMMAND_ROUTES[command.lowercase()]
     
     internal fun dispatchStateToggleCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
         val extraArgs = buildStateToggleBroadcastArgs(commandArgs)
@@ -862,42 +877,52 @@ internal object FlowDebuggerCli {
     ): Int {
         val normalized = command.lowercase()
         val route = resolveCommandRoute(normalized)
-        if (route != null) {
-            val stray = findStrayGlobalFlag(route, commandArgs)
-            if (stray != null) {
-                printError("[-] Error: Global option '$stray' must be placed before '$command' (e.g., flow_debugger $stray <value> $command ...).")
-                return 1
-            }
+        if (route == null) {
+            printError("[-] Error: Unknown command '$command'.")
+            printUsage()
+            return 1
+        }
+        val stray = findStrayGlobalFlag(route, commandArgs)
+        if (stray != null) {
+            printError("[-] Error: Global option '$stray' must be placed before '$command' (e.g., flow_debugger $stray <value> $command ...).")
+            return 1
         }
         dispatchSimplePlaybackCommand(normalized, device, targetPackage)?.let { return it }
+        return dispatchRoutedCommand(route, device, targetPackage, commandArgs)
+    }
 
-        return when (route) {
-            "audit" -> dispatchAuditCommand(device, targetPackage, commandArgs)
-            "overlay" -> dispatchOverlayCommand(device, targetPackage, commandArgs)
-            "capture" -> dispatchCaptureCommand(device, targetPackage, commandArgs)
-            "delay" -> dispatchDelayCommand(device, targetPackage, commandArgs)
-            "preset" -> dispatchPresetCommand(device, targetPackage, commandArgs)
-            "push" -> cmdPush(device, targetPackage, commandArgs.firstOrNull { !it.startsWith("-") })
-            "status" -> cmdStatus(device, targetPackage, commandArgs.contains("--json"))
-            "compare" -> CompareCommand.run(commandArgs, device, ::resolveTargetDevice)
-            "crawl" -> {
-                val (_, parseError) = CrawlCommand.parseCrawlArgs(commandArgs)
-                if (parseError != null) {
-                    printError("[-] Error: $parseError")
-                    1
-                } else {
-                    CrawlCommand.run(commandArgs, resolveTargetDevice(device), resolveValidatedPackage(targetPackage, device))
-                }
-            }
-            "state_toggle" -> dispatchStateToggleCommand(device, targetPackage, commandArgs)
-            "scenario" -> dispatchScenarioCommand(device, targetPackage, commandArgs)
-            "dispatch_step" -> dispatchStepCommand(device, targetPackage, commandArgs)
-            "clear_toggles" -> dispatchClearTogglesCommand(device, targetPackage)
-            else -> {
-                printError("[-] Error: Unknown command '$command'.")
-                printUsage()
-                1
-            }
+    private fun dispatchRoutedCommand(
+        route: String,
+        device: String?,
+        targetPackage: String?,
+        commandArgs: List<String>
+    ): Int {
+        val handler: ((String?, String?, List<String>) -> Int) = ROUTED_HANDLERS[route] ?: return 1
+        return handler(device, targetPackage, commandArgs)
+    }
+
+    private val ROUTED_HANDLERS: Map<String, (String?, String?, List<String>) -> Int> = mapOf(
+        "audit" to { d, p, args -> dispatchAuditCommand(d, p, args) },
+        "overlay" to { d, p, args -> dispatchOverlayCommand(d, p, args) },
+        "capture" to { d, p, args -> dispatchCaptureCommand(d, p, args) },
+        "delay" to { d, p, args -> dispatchDelayCommand(d, p, args) },
+        "preset" to { d, p, args -> dispatchPresetCommand(d, p, args) },
+        "push" to { d, p, args -> cmdPush(d, p, args.firstOrNull { !it.startsWith("-") }) },
+        "status" to { d, p, args -> cmdStatus(d, p, args.contains("--json")) },
+        "compare" to { d, _, args -> CompareCommand.run(args, d, ::resolveTargetDevice) },
+        "crawl" to { d, p, args -> dispatchCrawlCommand(d, p, args) },
+        "state_toggle" to { d, p, args -> dispatchStateToggleCommand(d, p, args) },
+        "scenario" to { d, p, args -> dispatchScenarioCommand(d, p, args) },
+        "dispatch_step" to { d, p, args -> dispatchStepCommand(d, p, args) },
+        "clear_toggles" to { d, p, _ -> dispatchClearTogglesCommand(d, p) }
+    )
+
+    private fun dispatchCrawlCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
+        val (_, parseError) = CrawlCommand.parseCrawlArgs(commandArgs)
+        if (parseError != null) {
+            printError("[-] Error: $parseError")
+            return 1
         }
+        return CrawlCommand.run(commandArgs, resolveTargetDevice(device), resolveValidatedPackage(targetPackage, device))
     }
 }

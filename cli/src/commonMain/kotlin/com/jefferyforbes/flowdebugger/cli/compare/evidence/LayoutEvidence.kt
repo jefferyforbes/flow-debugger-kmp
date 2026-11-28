@@ -39,30 +39,34 @@ object LayoutEvidence {
         outputPath: String,
         minTouchTargetDp: Int = 48
     ): Int? {
-        val explicitPkg = spec.packageName?.takeIf { it.isNotBlank() }
-        val pkg = if (explicitPkg != null) {
-            if (!CliPlatformUtils.isValidPackageName(explicitPkg)) {
-                warn("Invalid packageName '${explicitPkg}' in CompareSpec; skipping layout audit.")
-                return null
-            }
-            explicitPkg
-        } else {
-            client.resolveActivePackage() ?: return null
-        }
-
+        val pkg = resolveTargetPackage(client, spec) ?: return null
         val payload = client.captureAuditJson(pkg, minTouchTargetDp) ?: return null
         val trimmed = payload.trim()
         val obj = SafeJson.parseObjectOrNull(trimmed) ?: return null
+        if (!writeAuditPayload(outputPath, trimmed)) return null
+        return SafeJson.intOrNull(obj["touch_target_violations_count"]) ?: 0
+    }
+
+    private fun resolveTargetPackage(client: AdbAuditClient, spec: CompareSpec): String? {
+        val explicitPkg = spec.packageName?.takeIf { it.isNotBlank() } ?: return client.resolveActivePackage()
+        if (!CliPlatformUtils.isValidPackageName(explicitPkg)) {
+            warn("Invalid packageName '$explicitPkg' in CompareSpec; skipping layout audit.")
+            return null
+        }
+        return explicitPkg
+    }
+
+    private fun writeAuditPayload(outputPath: String, trimmedPayload: String): Boolean {
         val parentDir = outputPath.substringBeforeLast('/', "")
         if (parentDir.isNotEmpty() && !CompareFiles.fileExists(parentDir) && !PlatformFileSystem.mkdirs(parentDir)) {
             warn("Failed to create layout output directory '$parentDir'.")
-            return null
+            return false
         }
-        if (!CompareFiles.write(outputPath, trimmed)) {
+        if (!CompareFiles.write(outputPath, trimmedPayload)) {
             warn("Failed to write layout audit JSON to '$outputPath'.")
-            return null
+            return false
         }
-        return SafeJson.intOrNull(obj["touch_target_violations_count"]) ?: 0
+        return true
     }
 
     fun summarize(outputDir: String, index: Int): StepEvidence {

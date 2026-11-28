@@ -806,4 +806,22 @@ class CliTest {
         assertEquals("Step 1 of 1", CliPlatformUtils.formatStepProgressLabel(0, 1))
         assertEquals("Step 3 of 5", CliPlatformUtils.formatStepProgressLabel(2, 5))
     }
+
+    @Test
+    fun `resolveTempDir normalizes posix and windows environment candidates`() {
+        assertEquals("/tmp", CliPlatformUtils.resolveTempDir(HostOs.MACOSX) { null })
+        assertEquals(".", CliPlatformUtils.resolveTempDir(HostOs.WINDOWS) { null })
+        assertEquals("/", CliPlatformUtils.resolveTempDir(HostOs.LINUX) { if (it == "TMPDIR") "///" else null })
+        assertEquals("C:\\", CliPlatformUtils.resolveTempDir(HostOs.WINDOWS) { if (it == "TEMP") "C:\\\\" else null })
+        assertEquals("/var/tmp", CliPlatformUtils.resolveTempDir(HostOs.MACOSX) { if (it == "TMP") "/var/tmp/" else null })
+    }
+
+    @Test
+    fun `resolveCommandRoute and dispatchCommand reject unknown commands cleanly`() {
+        assertEquals("playback", FlowDebuggerCli.resolveCommandRoute("PLAY"))
+        assertEquals("crawl", FlowDebuggerCli.resolveCommandRoute("explore"))
+        assertEquals("state_toggle", FlowDebuggerCli.resolveCommandRoute("state-toggle"))
+        assertNull(FlowDebuggerCli.resolveCommandRoute("nonexistent_cmd"))
+        assertEquals(1, FlowDebuggerCli.dispatchCommand("nonexistent_cmd", null, null, emptyList()))
+    }
 }

@@ -10,7 +10,10 @@ object ToolLocator {
     internal var ffprobeOverride: String? = null
     private var cachedHasDrawtext: Boolean? = null
 
-    fun find(name: String, fallback: String? = null): String? {
+    fun find(name: String, fallback: String? = null): String? =
+        findOnPath(name) ?: findInFallbacks(name, fallback)
+
+    private fun findOnPath(name: String): String? {
         val isWindows = CliRuntime.hostOs == HostOs.WINDOWS
         val pathSeparator = if (isWindows) ";" else ":"
         val dirSeparator = if (isWindows) "\\" else "/"
@@ -20,13 +23,14 @@ object ToolLocator {
             listOf(name)
         }
         val path = CliRuntime.getenv("PATH").orEmpty()
-        for (dir in path.split(pathSeparator).filter { it.isNotEmpty() }) {
-            val cleanDir = dir.trimEnd('/', '\\')
-            for (candidateName in candidateNames) {
-                val candidate = "$cleanDir$dirSeparator$candidateName"
-                if (CliRuntime.isExecutable(candidate)) return candidate
-            }
-        }
+        return path.splitToSequence(pathSeparator)
+            .filter { it.isNotEmpty() }
+            .map { it.trimEnd('/', '\\') }
+            .flatMap { cleanDir -> candidateNames.asSequence().map { "$cleanDir$dirSeparator$it" } }
+            .firstOrNull { CliRuntime.isExecutable(it) }
+    }
+
+    private fun findInFallbacks(name: String, fallback: String?): String? {
         val commonFallbacks = listOfNotNull(
             fallback,
             "/opt/homebrew/bin/$name",
@@ -36,10 +40,7 @@ object ToolLocator {
             "./build/bin/host/releaseExecutable/$name",
             "./build/bin/host/debugExecutable/$name"
         )
-        for (cand in commonFallbacks) {
-            if (CliRuntime.isExecutable(cand)) return cand
-        }
-        return null
+        return commonFallbacks.firstOrNull { CliRuntime.isExecutable(it) }
     }
 
     fun ffmpeg(): String? {

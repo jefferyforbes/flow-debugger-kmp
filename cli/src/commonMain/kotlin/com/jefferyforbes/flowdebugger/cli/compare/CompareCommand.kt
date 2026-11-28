@@ -129,24 +129,32 @@ internal object CompareCommand {
             printUsage()
             return 0
         }
+        val options = parseAndValidateOptions(args, deviceFromGlobal) ?: return 1
+        val effectiveOptions = resolveSerialIfRecording(options, deviceResolver)
+        return executeStages(effectiveOptions)
+    }
 
+    private fun parseAndValidateOptions(args: List<String>, deviceFromGlobal: String?): CompareCliOptions? {
         val (options, error) = parseOptions(args, deviceFromGlobal)
         if (error != null || options == null) {
             println("[-] Error: ${error ?: "Invalid compare options."}")
             printUsage()
-            return 1
+            return null
         }
         if (options.sub == null || options.config == null) {
             println("[-] Error: Missing subcommand or --config spec.json")
             printUsage()
-            return 1
+            return null
         }
-        val effectiveOptions = if (options.sub == "record" || (options.sub == "all" && !options.skipRecord)) {
-            options.copy(serial = deviceResolver(options.serial))
-        } else {
-            options
-        }
-        return executeStages(effectiveOptions)
+        return options
+    }
+
+    private fun resolveSerialIfRecording(
+        options: CompareCliOptions,
+        deviceResolver: (String?) -> String?
+    ): CompareCliOptions {
+        val needsDevice = options.sub == "record" || (options.sub == "all" && !options.skipRecord)
+        return if (needsDevice) options.copy(serial = deviceResolver(options.serial)) else options
     }
 
     fun printUsage() {
