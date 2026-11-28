@@ -3,9 +3,13 @@ package com.jefferyforbes.flowdebugger.dispatch
 import com.jefferyforbes.flowdebugger.inspector.IosLayoutAuditor
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
+import com.jefferyforbes.flowdebugger.model.PlatformAuditOutcome
+import com.jefferyforbes.flowdebugger.model.PlatformCapabilities
+import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.model.StepType
 import kotlin.concurrent.AtomicInt
 import kotlin.concurrent.Volatile
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import platform.Foundation.NSNotificationCenter
 import platform.Foundation.NSURL
@@ -18,7 +22,18 @@ import platform.UIKit.UIView
 actual object PlatformDispatcher {
 
     private val BLOCKED_DEEPLINK_SCHEMES = setOf("file", "javascript", "data", "vbscript")
-    private val json = Json { encodeDefaults = true }
+    private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
+    private val IOS_CAPABILITIES = PlatformCapabilities(
+        platformName = "ios",
+        supportsLayoutAudit = true,
+        supportsActionSteps = false,
+        supportsTouchTargetOverlay = false,
+        supportsLayoutBoundsOverlay = false,
+        supportsCaptureSuppression = true,
+        supportsKeepScreenOn = true,
+        defaultMinTouchTargetDp = IosLayoutAuditor.DEFAULT_MIN_TOUCH_TARGET_DP,
+        note = "UIKit hierarchy inspection supported; UI action steps require a registered step handler."
+    )
     private val controllerAuditDepth = AtomicInt(0)
 
     @Volatile
@@ -73,31 +88,57 @@ actual object PlatformDispatcher {
         broadcastHandler = handler
     }
 
+    actual fun capabilities(): PlatformCapabilities = IOS_CAPABILITIES
+
     actual fun dispatchStep(step: FlowStep) {
-        when (step.type) {
+        dispatchStepOutcome(step)
+    }
+
+    actual fun dispatchStepOutcome(step: FlowStep): PlatformDispatchOutcome {
+        return when (step.type) {
             StepType.DEEPLINK -> dispatchDeeplink(step)
             StepType.BROADCAST -> dispatchBroadcast(step)
             StepType.ROUTE, StepType.ACTIVITY -> dispatchRouteOrActivity(step)
+            StepType.TAP, StepType.INPUT, StepType.SCROLL, StepType.WAIT_FOR, StepType.ASSERT ->
+                dispatchActionStep(step)
         }
     }
 
-    private fun dispatchDeeplink(step: FlowStep) {
+    private fun dispatchActionStep(step: FlowStep): PlatformDispatchOutcome {
+        val handler = stepHandler
+        if (handler != null) {
+            return invokeGuarded(step, "step handler") {
+                handler(step)
+                PlatformDispatchOutcome.Dispatched
+            }
+        }
+        val reason = "Action step '${step.type}' is unsupported on iOS without a registered step handler"
+        controllerBridge?.reportError(reason)
+        return PlatformDispatchOutcome.Unsupported(step.type, IOS_CAPABILITIES, reason)
+    }
+
+    private fun dispatchDeeplink(step: FlowStep): PlatformDispatchOutcome {
         val target = step.target.trim()
         if (target.isEmpty()) {
-            controllerBridge?.reportError("Cannot dispatch deeplink '${step.name}': target URL must not be blank")
-            return
+            val msg = "Cannot dispatch deeplink '${step.name}': target URL must not be blank"
+            controllerBridge?.reportError(msg)
+            return PlatformDispatchOutcome.Failed(step.type, msg)
         }
-        val scheme = extractValidScheme(target) ?: return
+        val scheme = extractValidScheme(target)
+            ?: return PlatformDispatchOutcome.Failed(step.type, "Invalid deeplink URL '$target'")
         if (scheme in BLOCKED_DEEPLINK_SCHEMES) {
-            controllerBridge?.reportError("Blocked unsafe deeplink scheme '$scheme' for target '$target'")
-            return
+            val msg = "Blocked unsafe deeplink scheme '$scheme' for target '$target'"
+            controllerBridge?.reportError(msg)
+            return PlatformDispatchOutcome.Failed(step.type, msg)
         }
-        val opened = runCatching { urlOpener(target) }.getOrElse { error ->
-            controllerBridge?.reportError("Failed to open deeplink '$target': ${error.message ?: "unknown error"}")
-            return
-        }
-        if (!opened) {
-            controllerBridge?.reportError("Unable to open iOS deeplink '$target'")
+        return invokeGuarded(step, "open deeplink '$target'") {
+            if (!urlOpener(target)) {
+                val msg = "Unable to open iOS deeplink '$target'"
+                controllerBridge?.reportError(msg)
+                PlatformDispatchOutcome.Failed(step.type, msg)
+            } else {
+                PlatformDispatchOutcome.Dispatched
+            }
         }
     }
 
@@ -114,7 +155,7 @@ actual object PlatformDispatcher {
         return scheme
     }
 
-    private fun dispatchBroadcast(step: FlowStep) {
+    private fun dispatchBroadcast(step: FlowStep): PlatformDispatchOutcome {
         val bridge = controllerBridge
         val mergedExtras = (bridge?.stateExtras() ?: emptyMap()) + step.extras
         val mergedToggles = (bridge?.stateToggles() ?: emptyMap()) + step.stateToggles
@@ -123,50 +164,102 @@ actual object PlatformDispatcher {
 
         val customBroadcast = broadcastHandler
         if (customBroadcast != null) {
-            customBroadcast(step, mergedExtras, mergedToggles, effectiveScenario)
-            return
+            return invokeGuarded(step, "broadcast handler") {
+                customBroadcast(step, mergedExtras, mergedToggles, effectiveScenario)
+                PlatformDispatchOutcome.Dispatched
+            }
         }
 
         val name = step.target.trim()
         if (name.isEmpty()) {
-            if (stepHandler != null) stepHandler?.invoke(step)
-            return
+            val handler = stepHandler
+            return if (handler != null) {
+                invokeGuarded(step, "step handler") {
+                    handler(step)
+                    PlatformDispatchOutcome.Dispatched
+                }
+            } else {
+                PlatformDispatchOutcome.Dispatched
+            }
         }
         val userInfo = buildMap<Any?, Any> {
             mergedExtras.forEach { (k, v) -> put(k, v) }
             mergedToggles.forEach { (k, v) -> put("toggle_$k", v) }
             if (effectiveScenario != null) put("scenario_id", effectiveScenario)
         }
-        notificationPoster(name, userInfo)
+        return invokeGuarded(step, "post notification '$name'") {
+            notificationPoster(name, userInfo)
+            PlatformDispatchOutcome.Dispatched
+        }
     }
 
-    private fun dispatchRouteOrActivity(step: FlowStep) {
+    private fun dispatchRouteOrActivity(step: FlowStep): PlatformDispatchOutcome {
         val handler = stepHandler
         if (handler != null) {
-            handler(step)
-            return
+            return invokeGuarded(step, "step handler") {
+                handler(step)
+                PlatformDispatchOutcome.Dispatched
+            }
         }
         if (controllerBridge?.hasStepDispatchedListener() != true) {
-            controllerBridge?.reportError("No iOS step handler registered for ${step.type} '${step.target}'")
+            val msg = "No iOS step handler registered for ${step.type} '${step.target}'"
+            controllerBridge?.reportError(msg)
+            return PlatformDispatchOutcome.Unsupported(step.type, IOS_CAPABILITIES, msg)
+        }
+        return PlatformDispatchOutcome.Dispatched
+    }
+
+    private inline fun invokeGuarded(
+        step: FlowStep,
+        operation: String,
+        block: () -> PlatformDispatchOutcome
+    ): PlatformDispatchOutcome {
+        return try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val msg = "Failed to $operation for '${step.name}': ${e.message ?: "unknown error"}"
+            controllerBridge?.reportError(msg)
+            PlatformDispatchOutcome.Failed(step.type, msg)
         }
     }
 
     actual fun auditLayout(): String = auditLayout(IosLayoutAuditor.DEFAULT_MIN_TOUCH_TARGET_DP)
 
-    actual fun auditLayout(minTouchTargetDp: Int): String {
+    actual fun auditLayout(minTouchTargetDp: Int): String =
+        when (val outcome = auditLayoutOutcome(minTouchTargetDp)) {
+            is PlatformAuditOutcome.Supported -> outcome.rawJson
+            is PlatformAuditOutcome.Unsupported -> outcome.rawJson
+            is PlatformAuditOutcome.Error -> outcome.rawJson
+        }
+
+    actual fun auditLayoutOutcome(minTouchTargetDp: Int): PlatformAuditOutcome {
         val effectiveMin = minTouchTargetDp.coerceAtLeast(1)
         val resolvedRoot = rootView ?: IosLayoutAuditor.findKeyWindow()
-            ?: return """{"error": "No active iOS window or root view"}"""
+        if (resolvedRoot == null) {
+            val raw = """{"error": "No active iOS window or root view"}"""
+            return PlatformAuditOutcome.Error("No active iOS window or root view", raw)
+        }
         val report = IosLayoutAuditor.audit(resolvedRoot, effectiveMin)
         if (controllerAuditDepth.value == 0) {
             controllerBridge?.updateLastAuditReport(report)
         }
-        return json.encodeToString(LayoutAuditReport.serializer(), report)
+        return PlatformAuditOutcome.Supported(
+            report = report,
+            rawJson = json.encodeToString(LayoutAuditReport.serializer(), report)
+        )
     }
 
     actual fun setKeepScreenOn(enabled: Boolean) {
         isKeepScreenOn = enabled
-        runCatching { idleTimerSetter(enabled) }
+        try {
+            idleTimerSetter(enabled)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Headless / test environment without UIApplication
+        }
     }
 
     internal fun resetForTesting() {

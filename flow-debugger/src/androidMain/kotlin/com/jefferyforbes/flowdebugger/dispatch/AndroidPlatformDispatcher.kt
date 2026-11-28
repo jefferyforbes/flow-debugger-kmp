@@ -6,10 +6,19 @@ import android.net.Uri
 import android.util.Log
 import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
 import com.jefferyforbes.flowdebugger.model.FlowStep
+import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
+import com.jefferyforbes.flowdebugger.model.PlatformAuditOutcome
+import com.jefferyforbes.flowdebugger.model.PlatformCapabilities
+import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.model.StepType
 import java.lang.ref.WeakReference
 import kotlin.concurrent.Volatile
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * Android implementation of [PlatformDispatcher] handling Activity intents, deep links,
@@ -27,6 +36,18 @@ actual object PlatformDispatcher {
     private const val TAG = "FlowDebugger"
     internal const val APPLY_STATE_ACTION = "com.jefferyforbes.flowdebugger.APPLY_STATE"
     internal const val NAVIGATE_ROUTE_ACTION = "com.jefferyforbes.flowdebugger.NAVIGATE_ROUTE"
+    private val json = Json { ignoreUnknownKeys = true }
+    private val ANDROID_CAPABILITIES = PlatformCapabilities(
+        platformName = "android",
+        supportsLayoutAudit = true,
+        supportsActionSteps = false,
+        supportsTouchTargetOverlay = true,
+        supportsLayoutBoundsOverlay = true,
+        supportsCaptureSuppression = true,
+        supportsKeepScreenOn = true,
+        defaultMinTouchTargetDp = 48,
+        note = "Layout audit supported; UI action steps await UiActionExecutor wiring."
+    )
 
     private val keepScreenOnLock = Any()
 
@@ -106,15 +127,23 @@ actual object PlatformDispatcher {
         }
     }
 
+    actual fun capabilities(): PlatformCapabilities = ANDROID_CAPABILITIES
+
     actual fun dispatchStep(step: FlowStep) {
+        dispatchStepOutcome(step)
+    }
+
+    actual fun dispatchStepOutcome(step: FlowStep): PlatformDispatchOutcome {
         val activity = currentActivityRef?.get()
         if (activity == null || activity.isFinishing || activity.isDestroyed) {
             if (!(step.type == StepType.BROADCAST && step.target.isBlank())) {
-                controllerBridge?.reportError("Cannot dispatch step '${step.name}': no active Activity")
+                val msg = "Cannot dispatch step '${step.name}': no active Activity"
+                controllerBridge?.reportError(msg)
+                return PlatformDispatchOutcome.Failed(step.type, msg)
             }
-            return
+            return PlatformDispatchOutcome.Dispatched
         }
-        when (step.type) {
+        return when (step.type) {
             StepType.ACTIVITY -> dispatchActivityStep(activity, step)
             StepType.DEEPLINK -> dispatchDeeplinkStep(activity, step)
             StepType.BROADCAST -> dispatchPackageBroadcast(
@@ -129,12 +158,19 @@ actual object PlatformDispatcher {
                     action = NAVIGATE_ROUTE_ACTION,
                     routeTarget = step.target
                 )
+            } else {
+                PlatformDispatchOutcome.Dispatched
+            }
+            StepType.TAP, StepType.INPUT, StepType.SCROLL, StepType.WAIT_FOR, StepType.ASSERT -> {
+                val msg = "Action step '${step.type}' on '${step.name}' awaits UiActionExecutor wiring"
+                controllerBridge?.reportError(msg)
+                PlatformDispatchOutcome.Unsupported(step.type, ANDROID_CAPABILITIES, msg)
             }
         }
     }
 
-    private fun dispatchActivityStep(activity: Activity, step: FlowStep) {
-        try {
+    private fun dispatchActivityStep(activity: Activity, step: FlowStep): PlatformDispatchOutcome {
+        return try {
             val classLoader = activity.classLoader ?: PlatformDispatcher::class.java.classLoader
             val targetClass = Class.forName(step.target, false, classLoader)
             if (!Activity::class.java.isAssignableFrom(targetClass)) {
@@ -153,10 +189,11 @@ actual object PlatformDispatcher {
             }
             putStepExtras(intent, step)
             activity.startActivity(intent)
+            PlatformDispatchOutcome.Dispatched
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            logDispatchFailure(step, e)
+            PlatformDispatchOutcome.Failed(step.type, logDispatchFailure(step, e))
         }
     }
 
@@ -164,8 +201,8 @@ actual object PlatformDispatcher {
         "file", "content", "intent", "javascript", "data", "android-app"
     )
 
-    private fun dispatchDeeplinkStep(activity: Activity, step: FlowStep) {
-        try {
+    private fun dispatchDeeplinkStep(activity: Activity, step: FlowStep): PlatformDispatchOutcome {
+        return try {
             if (step.target.isBlank()) {
                 throw IllegalArgumentException("Deeplink target must not be blank")
             }
@@ -197,10 +234,11 @@ actual object PlatformDispatcher {
             }
             putStepExtras(intent, step)
             activity.startActivity(intent)
+            PlatformDispatchOutcome.Dispatched
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            logDispatchFailure(step, e)
+            PlatformDispatchOutcome.Failed(step.type, logDispatchFailure(step, e))
         }
     }
 
@@ -209,8 +247,8 @@ actual object PlatformDispatcher {
         step: FlowStep,
         action: String,
         routeTarget: String? = null
-    ) {
-        try {
+    ): PlatformDispatchOutcome {
+        return try {
             val intent = Intent(action)
             intent.setPackage(activity.packageName)
             if (routeTarget != null) {
@@ -218,23 +256,54 @@ actual object PlatformDispatcher {
             }
             putStepExtras(intent, step)
             activity.sendBroadcast(intent)
+            PlatformDispatchOutcome.Dispatched
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            logDispatchFailure(step, e)
+            PlatformDispatchOutcome.Failed(step.type, logDispatchFailure(step, e))
         }
     }
 
     actual fun auditLayout(): String = auditLayout(48)
 
-    actual fun auditLayout(minTouchTargetDp: Int): String {
+    actual fun auditLayout(minTouchTargetDp: Int): String =
+        when (val outcome = auditLayoutOutcome(minTouchTargetDp)) {
+            is PlatformAuditOutcome.Supported -> outcome.rawJson
+            is PlatformAuditOutcome.Unsupported -> outcome.rawJson
+            is PlatformAuditOutcome.Error -> outcome.rawJson
+        }
+
+    actual fun auditLayoutOutcome(minTouchTargetDp: Int): PlatformAuditOutcome {
         val publishToController = (controllerAuditDepth.get() ?: 0) == 0
         val activity = currentActivityRef?.get()
-        return if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
-            LayoutAuditor.audit(activity, minTouchTargetDp, publishToController = publishToController)
-        } else {
-            """{"error": "No active activity"}"""
+        if (activity == null || activity.isFinishing || activity.isDestroyed) {
+            val raw = """{"error": "No active activity"}"""
+            return PlatformAuditOutcome.Error("No active activity", raw)
         }
+        val rawJson = LayoutAuditor.audit(activity, minTouchTargetDp, publishToController = publishToController)
+        val parsed = try {
+            json.decodeFromString<LayoutAuditReport>(rawJson).takeIf { it.activityName.isNotBlank() }
+        } catch (_: SerializationException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+        return if (parsed != null) {
+            PlatformAuditOutcome.Supported(parsed, rawJson)
+        } else {
+            PlatformAuditOutcome.Error(parseJsonErrorField(rawJson) ?: rawJson, rawJson)
+        }
+    }
+
+    private fun parseJsonErrorField(rawJson: String): String? {
+        val element = try {
+            json.parseToJsonElement(rawJson) as? JsonObject
+        } catch (_: SerializationException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+        return element?.get("error")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
     }
 
     private fun isReservedExtraKey(key: String): Boolean {
@@ -258,7 +327,7 @@ actual object PlatformDispatcher {
         }
     }
 
-    private fun logDispatchFailure(step: FlowStep, error: Exception) {
+    private fun logDispatchFailure(step: FlowStep, error: Exception): String {
         val msg = "Failed to dispatch step '${step.name}' (${step.type}: ${step.target}): ${error.message ?: error.javaClass.simpleName}"
         controllerBridge?.reportError(msg)
         try {
@@ -266,5 +335,6 @@ actual object PlatformDispatcher {
         } catch (_: Throwable) {
             // Ignored in JVM host unit tests without Android Log stub
         }
+        return msg
     }
 }
