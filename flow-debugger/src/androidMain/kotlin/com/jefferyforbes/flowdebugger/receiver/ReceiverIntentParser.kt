@@ -26,6 +26,7 @@ internal object ReceiverIntentParser {
 
     private val KEY_REGEX = Regex("^[a-zA-Z0-9_.-]{1,64}$")
     private val SCENARIO_REGEX = Regex("^[a-zA-Z0-9_.:/-]{1,128}$")
+    private val REQ_ID_REGEX = Regex("^[a-zA-Z0-9_-]{8,64}$")
     private val CONTROL_CHAR_REGEX = Regex("[\\r\\n\\u0000-\\u001F\\u007F]")
 
     private val STATE_MUTATION_INTENT_KEYS = listOf(
@@ -68,6 +69,15 @@ internal object ReceiverIntentParser {
 
     fun optInt(intent: Intent, name: String, default: Int = -1): Int =
         optExtraOrDefault(default) { intent.getIntExtra(name, default) }
+
+    fun optLong(intent: Intent, name: String, default: Long = -1L): Long =
+        optExtraOrDefault(default) { intent.getLongExtra(name, default) }
+
+    fun optReqId(intent: Intent): String? {
+        val raw = optString(intent, "req_id")?.trim() ?: return null
+        if (CONTROL_CHAR_REGEX.containsMatchIn(raw)) return null
+        return raw.takeIf { REQ_ID_REGEX.matchEntire(it) != null }
+    }
 
     fun optHasExtra(intent: Intent, name: String): Boolean =
         optExtraOrDefault(false) { intent.hasExtra(name) }
@@ -423,18 +433,16 @@ internal object ReceiverIntentParser {
     }
 
     private fun validateStepHeader(step: FlowStep): Boolean {
-        if (step.name.isBlank() || CONTROL_CHAR_REGEX.containsMatchIn(step.name) || step.name.length > MAX_VALUE_LENGTH) {
+        if (!hasValidStepText(step.name, allowBlank = false)) {
             reportSanitizedError("Invalid step name"); return false
         }
-        if (CONTROL_CHAR_REGEX.containsMatchIn(step.target) || step.target.length > MAX_VALUE_LENGTH) {
+        if (!hasValidStepText(step.target, allowBlank = true)) {
             reportSanitizedError("Invalid step target"); return false
         }
-        if (step.type != StepType.BROADCAST && step.target.isBlank()) {
-            reportSanitizedError("Target is required for step type '${step.type}'"); return false
+        if (isMissingTargetAndSelector(step)) {
+            reportSanitizedError("Target or selector is required for step type '${step.type}'"); return false
         }
-        if (step.type == StepType.BROADCAST && step.target.startsWith(ACTION_PREFIX) &&
-            step.target != PlatformDispatcher.APPLY_STATE_ACTION
-        ) {
+        if (isReservedBroadcastTarget(step)) {
             reportSanitizedError("Broadcast target '${step.target.take(64)}' cannot invoke receiver actions")
             return false
         }
@@ -442,6 +450,22 @@ internal object ReceiverIntentParser {
             reportSanitizedError("Invalid scenario_id in step"); return false
         }
         return true
+    }
+
+    private fun hasValidStepText(value: String, allowBlank: Boolean): Boolean {
+        if (!allowBlank && value.isBlank()) return false
+        return !CONTROL_CHAR_REGEX.containsMatchIn(value) && value.length <= MAX_VALUE_LENGTH
+    }
+
+    private fun isMissingTargetAndSelector(step: FlowStep): Boolean {
+        if (step.type == StepType.BROADCAST || step.type == StepType.SCROLL) return false
+        return step.target.isBlank() && step.selector == null
+    }
+
+    private fun isReservedBroadcastTarget(step: FlowStep): Boolean {
+        return step.type == StepType.BROADCAST &&
+            step.target.startsWith(ACTION_PREFIX) &&
+            step.target != PlatformDispatcher.APPLY_STATE_ACTION
     }
 
     private fun validateScenarioId(raw: String, fieldName: String): String? {
@@ -472,6 +496,11 @@ internal object ReceiverIntentParser {
         "route" -> StepType.ROUTE
         "deeplink", "deep_link", "deep-link" -> StepType.DEEPLINK
         "broadcast", "action", "scenario", "state_toggle", "state-toggle" -> StepType.BROADCAST
+        "tap" -> StepType.TAP
+        "input" -> StepType.INPUT
+        "scroll" -> StepType.SCROLL
+        "wait_for", "wait-for" -> StepType.WAIT_FOR
+        "assert" -> StepType.ASSERT
         else -> null
     }
 }

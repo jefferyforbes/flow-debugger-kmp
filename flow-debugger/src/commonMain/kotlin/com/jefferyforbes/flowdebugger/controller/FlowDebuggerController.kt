@@ -104,6 +104,11 @@ object FlowDebuggerController {
     private val _isOpen = MutableStateFlow(false)
     val isOpen: StateFlow<Boolean> = _isOpen.asStateFlow()
 
+    private val _isPullTabSuppressed = MutableStateFlow(false)
+    val isPullTabSuppressed: StateFlow<Boolean> = _isPullTabSuppressed.asStateFlow()
+
+    private val suppressionTokens = LinkedHashMap<String, Job>()
+
     private val _isEngaged = MutableStateFlow(false)
     val isEngaged: StateFlow<Boolean> = _isEngaged.asStateFlow()
 
@@ -302,8 +307,13 @@ object FlowDebuggerController {
     }
 
     internal fun resetForTesting() {
+        val jobsToCancel = mutableListOf<Job>()
         val detachedJob = manifestLock.withLock {
             val (_, jobToCancel) = cancelPlaybackLocked()
+            jobToCancel?.let { jobsToCancel.add(it) }
+            jobsToCancel.addAll(suppressionTokens.values)
+            suppressionTokens.clear()
+            _isPullTabSuppressed.value = false
             playbackDispatcherOverride = null
             onStepDispatchedListener = null
             _isOpen.value = false
@@ -328,10 +338,47 @@ object FlowDebuggerController {
             hasExplicitHotReload = false
             stepDispatchedOnLoad = false
             manifestEpoch = ManifestEpoch(manifestEpoch.version + 1L, hasExplicitOverride = false)
-            jobToCancel
+            jobsToCancel
         }
-        detachedJob?.cancel()
+        detachedJob.forEach { it.cancel() }
         onEngagedChanged()
+    }
+
+    fun beginPullTabSuppression(token: String, ttlMs: Long = 10_000L) {
+        val cleanToken = token.trim().ifEmpty { return }
+        val clampedTtl = ttlMs.coerceIn(500L, 30_000L)
+        val dispatcher = playbackDispatcherOverride ?: Dispatchers.Default
+        var previousJob: Job? = null
+        val watchdog = CoroutineScope(supervisorJob + dispatcher + exceptionHandler).launch(start = CoroutineStart.LAZY) {
+            delay(clampedTtl)
+            endPullTabSuppression(cleanToken, coroutineContext[Job])
+        }
+        manifestLock.withLock {
+            previousJob = suppressionTokens.put(cleanToken, watchdog)
+            _isPullTabSuppressed.value = true
+        }
+        previousJob?.cancel()
+        if (!watchdog.start()) {
+            endPullTabSuppression(cleanToken, watchdog)
+        }
+    }
+
+    fun endPullTabSuppression(token: String) {
+        endPullTabSuppression(token, expectedJob = null)
+    }
+
+    private fun endPullTabSuppression(token: String, expectedJob: Job?) {
+        val cleanToken = token.trim().ifEmpty { return }
+        val removed = manifestLock.withLock {
+            val current = suppressionTokens[cleanToken]
+            if (current == null || (expectedJob != null && current !== expectedJob)) {
+                return@withLock null
+            }
+            suppressionTokens.remove(cleanToken)
+            _isPullTabSuppressed.value = suppressionTokens.isNotEmpty()
+            current
+        }
+        removed?.cancel()
     }
 
     private fun mergeScenarioMetadataLocked(
