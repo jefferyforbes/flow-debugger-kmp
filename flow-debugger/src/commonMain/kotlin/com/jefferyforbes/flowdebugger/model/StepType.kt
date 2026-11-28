@@ -18,5 +18,15 @@ enum class StepType {
     @JsonNames("deep_link", "deep-link", "DEEPLINK", "DEEP_LINK")
     @SerialName("deeplink") DEEPLINK,
     @JsonNames("action", "scenario", "state_toggle", "state-toggle", "ACTION", "SCENARIO", "STATE_TOGGLE", "BROADCAST")
-    @SerialName("broadcast") BROADCAST
+    @SerialName("broadcast") BROADCAST,
+    @JsonNames("tap", "TAP")
+    @SerialName("tap") TAP,
+    @JsonNames("input", "INPUT")
+    @SerialName("input") INPUT,
+    @JsonNames("scroll", "SCROLL")
+    @SerialName("scroll") SCROLL,
+    @JsonNames("wait_for", "wait-for", "WAIT_FOR")
+    @SerialName("wait_for") WAIT_FOR,
+    @JsonNames("assert", "ASSERT")
+    @SerialName("assert") ASSERT
 }

@@ -3,11 +3,15 @@ package com.jefferyforbes.flowdebugger.dispatch
 import com.jefferyforbes.flowdebugger.inspector.DesktopLayoutAuditor
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
+import com.jefferyforbes.flowdebugger.model.PlatformAuditOutcome
+import com.jefferyforbes.flowdebugger.model.PlatformCapabilities
+import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.model.StepType
 import java.awt.Component
 import java.awt.Desktop
 import java.net.URI
 import kotlin.concurrent.Volatile
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 
 /**
@@ -16,7 +20,18 @@ import kotlinx.serialization.json.Json
 actual object PlatformDispatcher {
 
     private val BLOCKED_DEEPLINK_SCHEMES = setOf("file", "javascript", "data", "vbscript")
-    private val json = Json { encodeDefaults = true }
+    private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
+    private val DESKTOP_CAPABILITIES = PlatformCapabilities(
+        platformName = "desktop",
+        supportsLayoutAudit = true,
+        supportsActionSteps = false,
+        supportsTouchTargetOverlay = false,
+        supportsLayoutBoundsOverlay = false,
+        supportsCaptureSuppression = true,
+        supportsKeepScreenOn = false,
+        defaultMinTouchTargetDp = DesktopLayoutAuditor.DEFAULT_MIN_TOUCH_TARGET_DP,
+        note = "AWT/Swing hierarchy inspection supported; UI action steps require a registered step handler."
+    )
 
     @Volatile
     private var controllerBridge: PlatformDispatchBridge? = null
@@ -67,32 +82,61 @@ actual object PlatformDispatcher {
         broadcastHandler = handler
     }
 
+    actual fun capabilities(): PlatformCapabilities = DESKTOP_CAPABILITIES
+
     actual fun dispatchStep(step: FlowStep) {
-        when (step.type) {
+        dispatchStepOutcome(step)
+    }
+
+    actual fun dispatchStepOutcome(step: FlowStep): PlatformDispatchOutcome {
+        return when (step.type) {
             StepType.DEEPLINK -> dispatchDeeplink(step)
             StepType.BROADCAST -> dispatchBroadcast(step)
             StepType.ROUTE, StepType.ACTIVITY -> dispatchRouteOrActivity(step)
+            StepType.TAP, StepType.INPUT, StepType.SCROLL, StepType.WAIT_FOR, StepType.ASSERT ->
+                dispatchActionStep(step)
         }
     }
 
-    private fun dispatchDeeplink(step: FlowStep) {
+    private fun dispatchActionStep(step: FlowStep): PlatformDispatchOutcome {
+        val handler = stepHandler
+        if (handler != null) {
+            return invokeGuarded(step, "step handler") {
+                handler(step)
+                PlatformDispatchOutcome.Dispatched
+            }
+        }
+        val reason = "Action step '${step.type}' is unsupported on desktop without a registered step handler"
+        controllerBridge?.reportError(reason)
+        return PlatformDispatchOutcome.Unsupported(step.type, DESKTOP_CAPABILITIES, reason)
+    }
+
+    private fun dispatchDeeplink(step: FlowStep): PlatformDispatchOutcome {
         val target = step.target.trim()
         if (target.isEmpty()) {
-            controllerBridge?.reportError("Cannot dispatch deeplink '${step.name}': target URI must not be blank")
-            return
+            val msg = "Cannot dispatch deeplink '${step.name}': target URI must not be blank"
+            controllerBridge?.reportError(msg)
+            return PlatformDispatchOutcome.Failed(step.type, msg)
         }
-        val uri = parseAllowedUri(target) ?: return
-        val launched = runCatching { urlLauncher(uri) }.getOrElse { error ->
-            controllerBridge?.reportError("Failed to open deeplink '$target': ${error.message ?: "unknown error"}")
-            return
-        }
-        if (!launched) {
-            controllerBridge?.reportError("Desktop browser/URI launcher unavailable for deeplink '$target'")
+        val uri = parseAllowedUri(target)
+            ?: return PlatformDispatchOutcome.Failed(step.type, "Invalid or blocked deeplink URI '$target'")
+        return invokeGuarded(step, "open deeplink '$target'") {
+            if (!urlLauncher(uri)) {
+                val msg = "Desktop browser/URI launcher unavailable for deeplink '$target'"
+                controllerBridge?.reportError(msg)
+                PlatformDispatchOutcome.Failed(step.type, msg)
+            } else {
+                PlatformDispatchOutcome.Dispatched
+            }
         }
     }
 
     private fun parseAllowedUri(target: String): URI? {
-        val uri = runCatching { URI(target) }.getOrElse {
+        val uri = try {
+            URI(target)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
             controllerBridge?.reportError("Invalid deeplink URI '$target'")
             return null
         }
@@ -104,7 +148,7 @@ actual object PlatformDispatcher {
         return uri
     }
 
-    private fun dispatchBroadcast(step: FlowStep) {
+    private fun dispatchBroadcast(step: FlowStep): PlatformDispatchOutcome {
         val bridge = controllerBridge
         val mergedExtras = (bridge?.stateExtras() ?: emptyMap()) + step.extras
         val mergedToggles = (bridge?.stateToggles() ?: emptyMap()) + step.stateToggles
@@ -113,41 +157,82 @@ actual object PlatformDispatcher {
 
         val customBroadcast = broadcastHandler
         if (customBroadcast != null) {
-            customBroadcast(step, mergedExtras, mergedToggles, effectiveScenario)
-            return
+            return invokeGuarded(step, "broadcast handler") {
+                customBroadcast(step, mergedExtras, mergedToggles, effectiveScenario)
+                PlatformDispatchOutcome.Dispatched
+            }
         }
         val customStep = stepHandler
         if (customStep != null) {
-            customStep(step)
-            return
+            return invokeGuarded(step, "step handler") {
+                customStep(step)
+                PlatformDispatchOutcome.Dispatched
+            }
         }
         if (bridge?.hasStepDispatchedListener() != true && step.target.isNotBlank()) {
-            bridge?.reportError("No desktop broadcast handler registered for '${step.target}'")
+            val msg = "No desktop broadcast handler registered for '${step.target}'"
+            bridge?.reportError(msg)
+            return PlatformDispatchOutcome.Unsupported(step.type, DESKTOP_CAPABILITIES, msg)
         }
+        return PlatformDispatchOutcome.Dispatched
     }
 
-    private fun dispatchRouteOrActivity(step: FlowStep) {
+    private fun dispatchRouteOrActivity(step: FlowStep): PlatformDispatchOutcome {
         val handler = stepHandler
         if (handler != null) {
-            handler(step)
-            return
+            return invokeGuarded(step, "step handler") {
+                handler(step)
+                PlatformDispatchOutcome.Dispatched
+            }
         }
         if (controllerBridge?.hasStepDispatchedListener() != true) {
-            controllerBridge?.reportError("No desktop step handler registered for ${step.type} '${step.target}'")
+            val msg = "No desktop step handler registered for ${step.type} '${step.target}'"
+            controllerBridge?.reportError(msg)
+            return PlatformDispatchOutcome.Unsupported(step.type, DESKTOP_CAPABILITIES, msg)
+        }
+        return PlatformDispatchOutcome.Dispatched
+    }
+
+    private inline fun invokeGuarded(
+        step: FlowStep,
+        operation: String,
+        block: () -> PlatformDispatchOutcome
+    ): PlatformDispatchOutcome {
+        return try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val msg = "Failed to $operation for '${step.name}': ${e.message ?: "unknown error"}"
+            controllerBridge?.reportError(msg)
+            PlatformDispatchOutcome.Failed(step.type, msg)
         }
     }
 
     actual fun auditLayout(): String = auditLayout(DesktopLayoutAuditor.DEFAULT_MIN_TOUCH_TARGET_DP)
 
-    actual fun auditLayout(minTouchTargetDp: Int): String {
+    actual fun auditLayout(minTouchTargetDp: Int): String =
+        when (val outcome = auditLayoutOutcome(minTouchTargetDp)) {
+            is PlatformAuditOutcome.Supported -> outcome.rawJson
+            is PlatformAuditOutcome.Unsupported -> outcome.rawJson
+            is PlatformAuditOutcome.Error -> outcome.rawJson
+        }
+
+    actual fun auditLayoutOutcome(minTouchTargetDp: Int): PlatformAuditOutcome {
         val effectiveMin = minTouchTargetDp.coerceAtLeast(1)
         val resolvedRoot = rootComponent ?: DesktopLayoutAuditor.findActiveWindow()
-            ?: return """{"error": "No active desktop window or root component"}"""
+        if (resolvedRoot == null) {
+            val raw = """{"error": "No active desktop window or root component"}"""
+            return PlatformAuditOutcome.Error("No active desktop window or root component", raw)
+        }
         val report = DesktopLayoutAuditor.audit(resolvedRoot, effectiveMin)
         if ((controllerAuditDepth.get() ?: 0) == 0) {
             controllerBridge?.updateLastAuditReport(report)
         }
-        return json.encodeToString(LayoutAuditReport.serializer(), report)
+        return PlatformAuditOutcome.Supported(
+            report = report,
+            rawJson = json.encodeToString(LayoutAuditReport.serializer(), report)
+        )
     }
 
     actual fun setKeepScreenOn(enabled: Boolean) {

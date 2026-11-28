@@ -6,6 +6,9 @@ import com.jefferyforbes.flowdebugger.model.FlowDefinition
 import com.jefferyforbes.flowdebugger.model.FlowManifest
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
+import com.jefferyforbes.flowdebugger.model.PlatformAuditOutcome
+import com.jefferyforbes.flowdebugger.model.PlatformCapabilities
+import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.model.PlaybackState
 import com.jefferyforbes.flowdebugger.model.StepType
 import kotlinx.coroutines.CancellationException
@@ -28,6 +31,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.concurrent.Volatile
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.coroutineContext
@@ -455,6 +461,8 @@ object FlowDebuggerController {
         }
     }
 
+    fun platformCapabilities(): PlatformCapabilities = PlatformDispatcher.capabilities()
+
     fun auditLayout(minTouchTargetDp: Int = manifestLock.withLock { _minTouchTargetDp.value }): String {
         val startEpochVersion = manifestLock.withLock {
             if (minTouchTargetDp > 0) {
@@ -462,28 +470,48 @@ object FlowDebuggerController {
             }
             manifestEpoch.version
         }
+        val capabilities = PlatformDispatcher.capabilities()
         val resultJson = PlatformDispatcher.withControllerAuditScope {
             PlatformDispatcher.auditLayout(minTouchTargetDp)
         }
-        val parsed = try {
-            json.decodeFromString<LayoutAuditReport>(resultJson)
+        val parsed = decodeAuditReportOrNull(resultJson)
+        val rawObject = if (parsed == null) decodeJsonObjectOrNull(resultJson) else null
+        manifestLock.withLock {
+            if (manifestEpoch.version != startEpochVersion) return@withLock
+            if (parsed != null) {
+                _lastAuditReport.value = parsed
+            } else if (!capabilities.supportsLayoutAudit || rawObject?.get("status")?.jsonPrimitive?.contentOrNull == "stubbed") {
+                _lastError.value = if (!capabilities.supportsLayoutAudit && capabilities.note != null) {
+                    capabilities.note
+                } else {
+                    "Layout auditing is not yet supported on this platform"
+                }
+            } else if (rawObject?.get("error") != null) {
+                _lastError.value = resultJson
+            }
+        }
+        return resultJson
+    }
+
+    private fun decodeAuditReportOrNull(rawJson: String): LayoutAuditReport? {
+        return try {
+            json.decodeFromString<LayoutAuditReport>(rawJson)
                 .takeIf { it.activityName.isNotBlank() }
         } catch (_: SerializationException) {
             null
         } catch (_: IllegalArgumentException) {
             null
         }
-        manifestLock.withLock {
-            if (manifestEpoch.version != startEpochVersion) return@withLock
-            if (parsed != null) {
-                _lastAuditReport.value = parsed
-            } else if (resultJson.contains("\"status\"") && resultJson.contains("\"stubbed\"")) {
-                _lastError.value = "Layout auditing is not yet supported on this platform"
-            } else if (resultJson.contains("\"error\"")) {
-                _lastError.value = resultJson
-            }
+    }
+
+    private fun decodeJsonObjectOrNull(rawJson: String): JsonObject? {
+        return try {
+            json.parseToJsonElement(rawJson) as? JsonObject
+        } catch (_: SerializationException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
         }
-        return resultJson
     }
 
     private fun parseAndValidateManifestInternal(
