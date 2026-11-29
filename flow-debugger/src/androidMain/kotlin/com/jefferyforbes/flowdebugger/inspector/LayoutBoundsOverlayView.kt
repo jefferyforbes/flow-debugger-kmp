@@ -60,9 +60,14 @@ class LayoutBoundsOverlayView(
     private val siblingLocation1 = IntArray(2)
     private val siblingLocation2 = IntArray(2)
     private val tempRect = rectFFactory()
+    private val tempBounds1 = BoundsRect(0f, 0f, 0f, 0f)
+    private val tempBounds2 = BoundsRect(0f, 0f, 0f, 0f)
     private val siblingChildrenBuffer = mutableListOf<View>()
-    private val cachedComposeSiblingGroups = mutableListOf<List<LayoutAuditor.ComposeNodeSnapshot>>()
     private val hostSiblingGroupsBuffer = HashMap<Int, MutableList<LayoutAuditor.ComposeNodeSnapshot>>()
+    private val composeSpacingTable = PrimitiveBoundsTable()
+    private val composeSpacingNodes = mutableListOf<LayoutAuditor.ComposeNodeSnapshot>()
+    private val cachedComposeGaps = mutableListOf<SweepLineLayoutAnalyzer.SiblingGap>()
+    private var composeHostCounter = 0
 
     companion object {
         private const val COLOR_BOUNDS = 0xFF00BCD4.toInt()
@@ -108,11 +113,11 @@ class LayoutBoundsOverlayView(
         view.getLocationInWindow(viewLocation)
         val left = (viewLocation[0] - rootLocation[0]).toFloat()
         val top = (viewLocation[1] - rootLocation[1]).toFloat()
-        val bounds = BoundsRect(left, top, left + view.width, top + view.height)
+        tempBounds1.set(left, top, left + view.width, top + view.height)
 
-        canvas.drawRect(bounds.left, bounds.top, bounds.right, bounds.bottom, boundsPaint)
-        drawViewPaddingInset(canvas, view, bounds)
-        drawViewDimensionBadgeIfEligible(canvas, view, bounds, density)
+        canvas.drawRect(tempBounds1.left, tempBounds1.top, tempBounds1.right, tempBounds1.bottom, boundsPaint)
+        drawViewPaddingInset(canvas, view, tempBounds1)
+        drawViewDimensionBadgeIfEligible(canvas, view, tempBounds1, density)
 
         if (view is ViewGroup && view.childCount > 1) {
             drawSiblingSpacing(canvas, view, rootLocation, density)
@@ -159,24 +164,55 @@ class LayoutBoundsOverlayView(
     }
 
     internal override fun onBeforeComposeCacheRebuild() {
-        cachedComposeSiblingGroups.clear()
+        composeSpacingTable.clear()
+        composeSpacingNodes.clear()
+        cachedComposeGaps.clear()
+        composeHostCounter = 0
     }
 
     internal override fun onComposeHostNodesExtracted(hostNodes: List<LayoutAuditor.ComposeNodeSnapshot>) {
+        groupHostSiblingNodes(hostNodes)
+        composeSpacingTable.clear()
+        val baseOffset = composeSpacingNodes.size
+        populateSiblingTable(composeSpacingTable, composeHostCounter++)
+        appendComputedGaps(composeSpacingTable, baseOffset)
+    }
+
+    private fun groupHostSiblingNodes(hostNodes: List<LayoutAuditor.ComposeNodeSnapshot>) {
         hostSiblingGroupsBuffer.clear()
         for (node in hostNodes) {
-            if (node.parentNodeId < 0) continue
-            var group = hostSiblingGroupsBuffer[node.parentNodeId]
-            if (group == null) {
-                group = ArrayList()
-                hostSiblingGroupsBuffer[node.parentNodeId] = group
-            }
+            if (node.parentNodeId < 0 || node.widthPx <= 0f || node.heightPx <= 0f) continue
+            val group = hostSiblingGroupsBuffer.getOrPut(node.parentNodeId) { ArrayList() }
             group.add(node)
         }
-        for (group in hostSiblingGroupsBuffer.values) {
-            if (group.size >= 2) {
-                cachedComposeSiblingGroups.add(group)
+    }
+
+    private fun populateSiblingTable(groupTable: PrimitiveBoundsTable, hostKey: Int) {
+        for ((parentId, group) in hostSiblingGroupsBuffer) {
+            if (group.size < 2) continue
+            for (node in group) {
+                composeSpacingNodes.add(node)
+                val idx = groupTable.addRect(
+                    leftPx = node.leftPx,
+                    topPx = node.topPx,
+                    rightPx = node.leftPx + node.widthPx,
+                    bottomPx = node.topPx + node.heightPx
+                )
+                groupTable.attachMetadata(idx, parentKeyValue = parentId, windowIdValue = hostKey)
             }
+        }
+    }
+
+    private fun appendComputedGaps(groupTable: PrimitiveBoundsTable, baseOffset: Int) {
+        if (groupTable.size < 2) return
+        val gaps = SweepLineLayoutAnalyzer.findNearestSiblingGaps(groupTable, minGap = 2f, maxGap = Float.MAX_VALUE)
+        for (gap in gaps) {
+            cachedComposeGaps.add(
+                gap.copy(
+                    firstIndex = baseOffset + gap.firstIndex,
+                    secondIndex = baseOffset + gap.secondIndex
+                )
+            )
         }
     }
 
@@ -187,11 +223,11 @@ class LayoutBoundsOverlayView(
         for (composeNode in cachedComposeNodes) {
             val cLeft = composeNode.leftPx
             val cTop = composeNode.topPx
-            val bounds = BoundsRect(cLeft, cTop, cLeft + composeNode.widthPx, cTop + composeNode.heightPx)
-            canvas.drawRect(bounds.left, bounds.top, bounds.right, bounds.bottom, boundsPaint)
-            drawDimensionBadgeIfFits(canvas, bounds, density)
+            tempBounds1.set(cLeft, cTop, cLeft + composeNode.widthPx, cTop + composeNode.heightPx)
+            canvas.drawRect(tempBounds1.left, tempBounds1.top, tempBounds1.right, tempBounds1.bottom, boundsPaint)
+            drawDimensionBadgeIfFits(canvas, tempBounds1, density)
         }
-        if (cachedComposeSiblingGroups.isNotEmpty()) {
+        if (cachedComposeGaps.isNotEmpty()) {
             drawComposeSiblingSpacing(canvas, density)
         }
     }
@@ -214,10 +250,12 @@ class LayoutBoundsOverlayView(
             val left2 = (siblingLocation2[0] - rootLocation[0]).toFloat()
             val top2 = (siblingLocation2[1] - rootLocation[1]).toFloat()
 
+            tempBounds1.set(left1, top1, left1 + v1.width, top1 + v1.height)
+            tempBounds2.set(left2, top2, left2 + v2.width, top2 + v2.height)
             drawGapIfOrthogonal(
                 canvas = canvas,
-                first = BoundsRect(left1, top1, left1 + v1.width, top1 + v1.height),
-                second = BoundsRect(left2, top2, left2 + v2.width, top2 + v2.height),
+                first = tempBounds1,
+                second = tempBounds2,
                 density = density
             )
         }
@@ -242,79 +280,30 @@ class LayoutBoundsOverlayView(
     }
 
     private fun drawComposeSiblingSpacing(canvas: Canvas, density: Float) {
-        for (siblings in cachedComposeSiblingGroups) {
-            for (i in siblings.indices) {
-                val n1 = siblings[i]
-                val closestH = findClosestComposeSibling(n1, siblings, i, density, horizontal = true)
-                val closestV = findClosestComposeSibling(n1, siblings, i, density, horizontal = false)
-                if (closestH != null) {
-                    drawComposeNodeGap(canvas, n1, closestH, density)
-                }
-                if (closestV != null) {
-                    drawComposeNodeGap(canvas, n1, closestV, density)
-                }
-            }
+        val maxGapPx = 80f * density
+        for (gap in cachedComposeGaps) {
+            if (gap.gap > maxGapPx) continue
+            val n1 = composeSpacingNodes[gap.firstIndex]
+            val n2 = composeSpacingNodes[gap.secondIndex]
+            tempBounds1.set(n1.leftPx, n1.topPx, n1.leftPx + n1.widthPx, n1.topPx + n1.heightPx)
+            tempBounds2.set(n2.leftPx, n2.topPx, n2.leftPx + n2.widthPx, n2.topPx + n2.heightPx)
+            drawGapIfOrthogonal(canvas, tempBounds1, tempBounds2, density)
         }
-    }
-
-    private fun findClosestComposeSibling(
-        n1: LayoutAuditor.ComposeNodeSnapshot,
-        siblings: List<LayoutAuditor.ComposeNodeSnapshot>,
-        selfIndex: Int,
-        density: Float,
-        horizontal: Boolean
-    ): LayoutAuditor.ComposeNodeSnapshot? {
-        var closest: LayoutAuditor.ComposeNodeSnapshot? = null
-        var minGap = Float.MAX_VALUE
-        val maxGap = 80f * density
-        for (j in siblings.indices) {
-            if (j == selfIndex) continue
-            val n2 = siblings[j]
-            val gap = measureSiblingGapIfValid(n1, n2, maxGap, horizontal) ?: continue
-            if (gap < minGap) {
-                minGap = gap
-                closest = n2
-            }
-        }
-        return closest
-    }
-
-    private fun measureSiblingGapIfValid(
-        n1: LayoutAuditor.ComposeNodeSnapshot,
-        n2: LayoutAuditor.ComposeNodeSnapshot,
-        maxGap: Float,
-        horizontal: Boolean
-    ): Float? {
-        val gap = if (horizontal) n2.leftPx - (n1.leftPx + n1.widthPx) else n2.topPx - (n1.topPx + n1.heightPx)
-        if (gap !in 2f..maxGap) return null
-        val overlaps = if (horizontal) {
-            hasOrthogonalOverlap(n1.topPx, n1.topPx + n1.heightPx, n2.topPx, n2.topPx + n2.heightPx)
-        } else {
-            hasOrthogonalOverlap(n1.leftPx, n1.leftPx + n1.widthPx, n2.leftPx, n2.leftPx + n2.widthPx)
-        }
-        return if (overlaps) gap else null
-    }
-
-    private fun drawComposeNodeGap(
-        canvas: Canvas,
-        n1: LayoutAuditor.ComposeNodeSnapshot,
-        n2: LayoutAuditor.ComposeNodeSnapshot,
-        density: Float
-    ) {
-        drawGapIfOrthogonal(
-            canvas = canvas,
-            first = BoundsRect(n1.leftPx, n1.topPx, n1.leftPx + n1.widthPx, n1.topPx + n1.heightPx),
-            second = BoundsRect(n2.leftPx, n2.topPx, n2.leftPx + n2.widthPx, n2.topPx + n2.heightPx),
-            density = density
-        )
     }
 
     private data class BoundsRect(
-        val left: Float,
-        val top: Float,
-        val right: Float,
-        val bottom: Float
-    )
+        var left: Float,
+        var top: Float,
+        var right: Float,
+        var bottom: Float
+    ) {
+        fun set(l: Float, t: Float, r: Float, b: Float) {
+            left = l
+            top = t
+            right = r
+            bottom = b
+        }
+    }
 
     private fun drawGapIfOrthogonal(
         canvas: Canvas,

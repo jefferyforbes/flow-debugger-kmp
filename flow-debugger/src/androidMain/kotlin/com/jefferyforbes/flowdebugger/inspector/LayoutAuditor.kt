@@ -57,7 +57,15 @@ object LayoutAuditor {
         val touchHeightPx: Float,
         val isInteractive: Boolean,
         val isEditable: Boolean = false,
-        val actions: List<String> = emptyList()
+        val actions: List<String> = emptyList(),
+        val text: String? = null,
+        val contentDesc: String? = null,
+        val testTag: String? = null,
+        val nodePath: String? = null,
+        val isClipped: Boolean = false,
+        val insideScrollable: Boolean = false,
+        val entryOrder: Int = -1,
+        val exitOrder: Int = -1
     )
 
     internal fun isInteractiveView(view: View): Boolean {
