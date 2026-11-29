@@ -13,6 +13,9 @@ internal object ComposeSemanticsExtractor {
     private const val MAX_LABEL_DEPTH = 6
     private const val MAX_LABEL_NODES = 32
     private const val MAX_LABEL_CHARS = 128
+    private const val MAX_BREADCRUMB_HOPS = 6
+    private const val REDACTED_SECRET = "[REDACTED]"
+    private const val CLIP_TOLERANCE_PX = 2f
 
     private val EDITABLE_SEMANTICS_KEYS = setOf(
         "SetText",
@@ -37,6 +40,13 @@ internal object ComposeSemanticsExtractor {
         "HideFromAccessibility"
     )
 
+    private val DEBUGGER_TAG_PREFIXES = listOf(
+        "TAG_FLOW_DEBUGGER",
+        "TAG_TOUCH_TARGET",
+        "TAG_LAYOUT_BOUNDS",
+        "flow_debugger_"
+    )
+
     private class VisitedNodeTracker {
         private val refs = IdentityHashMap<Any, Boolean>()
         private val ids = mutableSetOf<Int>()
@@ -54,7 +64,9 @@ internal object ComposeSemanticsExtractor {
         val windowOriginOffsetX: Float = 0f,
         val windowOriginOffsetY: Float = 0f,
         val visited: VisitedNodeTracker = VisitedNodeTracker(),
-        val out: MutableList<LayoutAuditor.ComposeNodeSnapshot> = mutableListOf()
+        val out: MutableList<LayoutAuditor.ComposeNodeSnapshot> = mutableListOf(),
+        val breadcrumbs: ArrayDeque<String> = ArrayDeque(),
+        var orderCounter: Int = 0
     )
 
     private class DescendantLabelState(
@@ -99,8 +111,31 @@ internal object ComposeSemanticsExtractor {
             windowOriginOffsetX = windowOriginOffsetX,
             windowOriginOffsetY = windowOriginOffsetY
         )
-        traverseSemanticsNode(node = rootNode, parentNodeId = rootNodeId, isRoot = true, state = state)
+        val viewHostRect = resolveViewBoundsInWindow(view, hostLocation, rootLocation, windowOffsetX, windowOffsetY)
+        traverseSemanticsNode(
+            node = rootNode,
+            scope = TraversalScope(
+                parentNodeId = rootNodeId,
+                isRoot = true,
+                clipBoundsPx = viewHostRect,
+                insideScrollable = false
+            ),
+            state = state
+        )
         return state.out
+    }
+
+    private fun resolveViewBoundsInWindow(
+        view: View,
+        hostLocation: IntArray,
+        rootLocation: IntArray,
+        windowOffsetX: Float,
+        windowOffsetY: Float
+    ): ComposeRectPx? {
+        if (view.width <= 0 || view.height <= 0) return null
+        val left = (hostLocation[0] - rootLocation[0]).toFloat() + windowOffsetX
+        val top = (hostLocation[1] - rootLocation[1]).toFloat() + windowOffsetY
+        return ComposeRectPx(left, top, view.width.toFloat(), view.height.toFloat())
     }
 
     fun extractSemanticsProperties(config: Any?): Map<String, Any?> {
@@ -172,31 +207,100 @@ internal object ComposeSemanticsExtractor {
         }
     }
 
+    private data class TraversalScope(
+        val parentNodeId: Int,
+        val isRoot: Boolean,
+        val clipBoundsPx: ComposeRectPx?,
+        val insideScrollable: Boolean
+    )
+
     private fun traverseSemanticsNode(
         node: Any,
-        parentNodeId: Int,
-        isRoot: Boolean,
+        scope: TraversalScope,
         state: SemanticsTraversalState
     ) {
         if (!state.visited.tryVisit(node)) return
-        val nodeIdNum = readRawNodeId(node)
+        val semanticsProps = if (scope.isRoot) emptyMap() else extractSemanticsProperties(resolveSemanticsConfig(node))
+        if (!scope.isRoot && isExcludedNode(semanticsProps)) return
 
-        if (!isRoot) {
-            val semanticsProps = extractSemanticsProperties(resolveSemanticsConfig(node))
-            if (isHiddenSemantics(semanticsProps)) return
-            buildComposeNodeSnapshot(node, parentNodeId, semanticsProps, state)?.let { state.out.add(it) }
-        }
+        val entryOrder = state.orderCounter++
+        val built = if (scope.isRoot) null else buildNodeEntry(node, scope, semanticsProps, entryOrder, state)
+        val snapshotIndex = appendSnapshotEntry(built, state)
 
+        val childScope = deriveChildScope(readRawNodeId(node), semanticsProps, built?.visualBoxPx, scope)
+        traverseSemanticsChildren(node, childScope, built?.breadcrumb, state)
+
+        popBreadcrumbIfPresent(built?.breadcrumb, state)
+        finalizeExitOrder(snapshotIndex, state)
+    }
+
+    private fun appendSnapshotEntry(built: BuiltComposeEntry?, state: SemanticsTraversalState): Int {
+        val entry = built ?: return -1
+        state.out.add(entry.snapshot)
+        entry.breadcrumb?.let(state.breadcrumbs::addLast)
+        return state.out.size - 1
+    }
+
+    private fun traverseSemanticsChildren(
+        node: Any,
+        childScope: TraversalScope,
+        breadcrumb: String?,
+        state: SemanticsTraversalState
+    ) {
         for (child in resolveSemanticsChildren(node)) {
-            if (child != null) {
-                traverseSemanticsNode(
-                    node = child,
-                    parentNodeId = nodeIdNum,
-                    isRoot = false,
-                    state = state
-                )
-            }
+            if (child != null) traverseSemanticsNode(child, childScope, state)
         }
+    }
+
+    private fun popBreadcrumbIfPresent(breadcrumb: String?, state: SemanticsTraversalState) {
+        if (breadcrumb != null && state.breadcrumbs.isNotEmpty()) {
+            state.breadcrumbs.removeLast()
+        }
+    }
+
+    private fun finalizeExitOrder(snapshotIndex: Int, state: SemanticsTraversalState) {
+        val exitOrder = state.orderCounter++
+        if (snapshotIndex >= 0) {
+            state.out[snapshotIndex] = state.out[snapshotIndex].copy(exitOrder = exitOrder)
+        }
+    }
+
+    private fun isExcludedNode(props: Map<String, Any?>): Boolean {
+        if (isHiddenSemantics(props)) return true
+        val tag = props["TestTag"]?.toString()?.trim().orEmpty()
+        return DEBUGGER_TAG_PREFIXES.any { tag.startsWith(it, ignoreCase = true) }
+    }
+
+    private fun deriveChildScope(
+        nodeIdNum: Int,
+        props: Map<String, Any?>,
+        visualBoxPx: ComposeRectPx?,
+        parentScope: TraversalScope
+    ): TraversalScope {
+        val isScrollable = "ScrollBy" in props || "ScrollAxisRange" in props
+        val childScrollable = parentScope.insideScrollable || isScrollable
+        val explicitClip = props["IsClipped"] == true
+        val nextClip = when {
+            isScrollable -> null
+            parentScope.isRoot || explicitClip -> intersectRects(parentScope.clipBoundsPx, visualBoxPx)
+            else -> parentScope.clipBoundsPx
+        }
+        return TraversalScope(
+            parentNodeId = nodeIdNum,
+            isRoot = false,
+            clipBoundsPx = nextClip,
+            insideScrollable = childScrollable
+        )
+    }
+
+    private fun intersectRects(a: ComposeRectPx?, b: ComposeRectPx?): ComposeRectPx? {
+        if (a == null) return b
+        if (b == null) return a
+        val left = maxOf(a.left, b.left)
+        val top = maxOf(a.top, b.top)
+        val right = minOf(a.left + a.width, b.left + b.width)
+        val bottom = minOf(a.top + a.height, b.top + b.height)
+        return ComposeRectPx(left, top, (right - left).coerceAtLeast(0f), (bottom - top).coerceAtLeast(0f))
     }
 
     private fun readRawNodeId(node: Any): Int =
@@ -268,20 +372,41 @@ internal object ComposeSemanticsExtractor {
         )
     }
 
-    private fun buildComposeNodeSnapshot(
+    private data class BuiltComposeEntry(
+        val snapshot: LayoutAuditor.ComposeNodeSnapshot,
+        val visualBoxPx: ComposeRectPx?,
+        val breadcrumb: String?
+    )
+
+    private fun buildNodeEntry(
         node: Any,
-        parentNodeId: Int,
+        scope: TraversalScope,
         semanticsProps: Map<String, Any?>,
+        entryOrder: Int,
         state: SemanticsTraversalState
-    ): LayoutAuditor.ComposeNodeSnapshot? {
+    ): BuiltComposeEntry? {
         val isEditable = isEditableSemantics(semanticsProps)
         val isInteractive = isEditable || isInteractiveSemantics(semanticsProps)
         val bounds = resolveComposeBounds(node, state, isInteractive) ?: return null
-        val resolvedId = resolveComposeNodeId(node, semanticsProps, readRawNodeId(node), isInteractive) ?: return null
-        return LayoutAuditor.ComposeNodeSnapshot(
+        val isPassword = "Password" in semanticsProps
+        val nodeIdNum = readRawNodeId(node)
+        val rawTag = semanticsProps["TestTag"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
+        val resolvedId = resolveComposeNodeId(node, semanticsProps, nodeIdNum, isInteractive, isPassword)
+            ?: return null
+        val breadcrumb = resolveBreadcrumbSegment(semanticsProps, rawTag)
+        val nodePath = formatNodePath(state.breadcrumbs, breadcrumb)
+        val visualBox = if (bounds.visualWidthPx > 0f && bounds.visualHeightPx > 0f) {
+            ComposeRectPx(bounds.visualLeftPx, bounds.visualTopPx, bounds.visualWidthPx, bounds.visualHeightPx)
+        } else {
+            null
+        }
+        val clipped = isClippedAgainstAncestor(semanticsProps, visualBox, scope)
+        val textVal = extractRedactedText(semanticsProps, isPassword)
+        val descVal = extractRedactedContentDesc(semanticsProps, isPassword)
+        val snapshot = LayoutAuditor.ComposeNodeSnapshot(
             id = resolvedId,
             className = formatComposeRoleClassName(semanticsProps["Role"]),
-            parentNodeId = parentNodeId,
+            parentNodeId = scope.parentNodeId,
             leftPx = bounds.visualLeftPx,
             topPx = bounds.visualTopPx,
             widthPx = bounds.visualWidthPx,
@@ -292,8 +417,62 @@ internal object ComposeSemanticsExtractor {
             touchHeightPx = bounds.touchHeightPx,
             isInteractive = isInteractive,
             isEditable = isEditable,
-            actions = semanticsProps.keys.filter { it in INTERACTIVE_SEMANTICS_KEYS }
+            actions = semanticsProps.keys.filter { it in INTERACTIVE_SEMANTICS_KEYS },
+            text = textVal,
+            contentDesc = descVal,
+            testTag = rawTag,
+            nodePath = nodePath,
+            isClipped = clipped,
+            insideScrollable = scope.insideScrollable,
+            entryOrder = entryOrder,
+            exitOrder = entryOrder + 1
         )
+        return BuiltComposeEntry(snapshot, visualBox, breadcrumb)
+    }
+
+    private fun extractRedactedText(props: Map<String, Any?>, isPassword: Boolean): String? {
+        val raw = extractFirstStringItem(props["Text"]) ?: extractFirstStringItem(props["EditableText"]) ?: return null
+        return if (isPassword) REDACTED_SECRET else raw
+    }
+
+    private fun extractRedactedContentDesc(props: Map<String, Any?>, isPassword: Boolean): String? {
+        val raw = extractFirstStringItem(props["ContentDescription"]) ?: return null
+        return if (isPassword) REDACTED_SECRET else raw
+    }
+
+    private fun isClippedAgainstAncestor(
+        props: Map<String, Any?>,
+        visualBox: ComposeRectPx?,
+        scope: TraversalScope
+    ): Boolean {
+        if ((props["IsClipped"] as? Boolean) == true) return true
+        if (scope.insideScrollable || visualBox == null) return false
+        val parentClip = scope.clipBoundsPx ?: return false
+        return visualBox.left < parentClip.left - CLIP_TOLERANCE_PX ||
+            visualBox.top < parentClip.top - CLIP_TOLERANCE_PX ||
+            visualBox.left + visualBox.width > parentClip.left + parentClip.width + CLIP_TOLERANCE_PX ||
+            visualBox.top + visualBox.height > parentClip.top + parentClip.height + CLIP_TOLERANCE_PX
+    }
+
+    private fun resolveBreadcrumbSegment(props: Map<String, Any?>, rawTag: String?): String? {
+        if (rawTag != null) return rawTag
+        val role = props["Role"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
+        if (role != null) return role
+        if (props.isEmpty()) return null
+        return if ("ScrollBy" in props) "Scrollable" else null
+    }
+
+    private fun formatNodePath(ancestors: ArrayDeque<String>, current: String?): String? {
+        val segments = ArrayList<String>(ancestors.size + 1)
+        for (segment in ancestors) {
+            segments.add(segment)
+        }
+        if (current != null && segments.lastOrNull() != current) {
+            segments.add(current)
+        }
+        if (segments.isEmpty()) return null
+        val tailStart = maxOf(0, segments.size - MAX_BREADCRUMB_HOPS)
+        return segments.subList(tailStart, segments.size).joinToString(" > ")
     }
 
     private fun readRectPx(bounds: Any?): ComposeRectPx? {
@@ -352,9 +531,11 @@ internal object ComposeSemanticsExtractor {
         node: Any,
         semanticsProps: Map<String, Any?>,
         nodeIdNum: Int,
-        isInteractive: Boolean
+        isInteractive: Boolean,
+        isPassword: Boolean = false
     ): String? {
         val testTag = semanticsProps["TestTag"]?.toString()?.takeIf { it.isNotBlank() }
+        if (isPassword) return testTag ?: "password_field_$nodeIdNum"
         if (testTag == null && !isInteractive && semanticsProps.isEmpty()) return null
         val directLabel = testTag
             ?: extractFirstStringItem(semanticsProps["ContentDescription"])
@@ -410,7 +591,7 @@ internal object ComposeSemanticsExtractor {
         state.visitedCount < MAX_LABEL_NODES && state.charCount < MAX_LABEL_CHARS
 
     private fun isDescendantLabelBarrier(props: Map<String, Any?>): Boolean =
-        isInteractiveSemantics(props) || isHiddenSemantics(props)
+        isInteractiveSemantics(props) || isHiddenSemantics(props) || "Password" in props
 
     private fun appendLabelValues(value: Any?, state: DescendantLabelState) {
         for (item in extractStringItems(value)) {
