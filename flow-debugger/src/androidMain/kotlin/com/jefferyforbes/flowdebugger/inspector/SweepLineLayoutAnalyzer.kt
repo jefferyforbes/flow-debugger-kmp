@@ -351,7 +351,10 @@ internal object SweepLineLayoutAnalyzer {
         val va = if (a == SEARCH_SENTINEL) sentinelValue else values[a]
         val vb = if (b == SEARCH_SENTINEL) sentinelValue else values[b]
         val cmp = va.compareTo(vb)
-        if (cmp != 0) return cmp
+        return if (cmp != 0) cmp else tieBreakSentinel(a, b, sentinelFirst)
+    }
+
+    private fun tieBreakSentinel(a: Int, b: Int, sentinelFirst: Boolean): Int {
         if (a == SEARCH_SENTINEL) return if (sentinelFirst) -1 else 1
         if (b == SEARCH_SENTINEL) return if (sentinelFirst) 1 else -1
         return a.compareTo(b)

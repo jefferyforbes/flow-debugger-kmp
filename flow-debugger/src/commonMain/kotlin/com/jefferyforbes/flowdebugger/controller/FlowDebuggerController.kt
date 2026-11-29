@@ -527,17 +527,30 @@ object FlowDebuggerController {
             if (manifestEpoch.version != startEpochVersion) return@withLock
             if (parsed != null) {
                 _lastAuditReport.value = parsed
-            } else if (!capabilities.supportsLayoutAudit || rawObject?.get("status")?.jsonPrimitive?.contentOrNull == "stubbed") {
-                _lastError.value = if (!capabilities.supportsLayoutAudit && capabilities.note != null) {
-                    capabilities.note
-                } else {
-                    "Layout auditing is not yet supported on this platform"
-                }
-            } else if (rawObject?.get("error") != null) {
-                _lastError.value = resultJson
+                return@withLock
             }
+            recordAuditErrorState(capabilities, rawObject, resultJson)
         }
         return resultJson
+    }
+
+    private fun recordAuditErrorState(
+        capabilities: PlatformCapabilities,
+        rawObject: JsonObject?,
+        resultJson: String
+    ) {
+        val isStubbed = !capabilities.supportsLayoutAudit || rawObject?.get("status")?.jsonPrimitive?.contentOrNull == "stubbed"
+        if (isStubbed) {
+            _lastError.value = if (!capabilities.supportsLayoutAudit && capabilities.note != null) {
+                capabilities.note
+            } else {
+                "Layout auditing is not yet supported on this platform"
+            }
+            return
+        }
+        if (rawObject?.get("error") != null) {
+            _lastError.value = resultJson
+        }
     }
 
     private fun decodeAuditReportOrNull(rawJson: String): LayoutAuditReport? {

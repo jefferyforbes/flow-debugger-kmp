@@ -38,9 +38,16 @@ class SweepLineLayoutAnalyzerTest {
                 )
             }
 
-            val actual = SweepLineLayoutAnalyzer.findNonAncestorOverlaps(table, minOverlapSpan = 2f)
-                .map { it.indexA to it.indexB }
-                .toSet()
+            val actualPairs = SweepLineLayoutAnalyzer.findNonAncestorOverlaps(table, minOverlapSpan = 2f)
+            val actual = actualPairs.map { it.indexA to it.indexB }.toSet()
+            for (pair in actualPairs) {
+                val a = pair.indexA
+                val b = pair.indexB
+                assertThat(pair.intersectionLeft).isEqualTo(maxOf(table.left[a], table.left[b]))
+                assertThat(pair.intersectionTop).isEqualTo(maxOf(table.top[a], table.top[b]))
+                assertThat(pair.intersectionRight).isEqualTo(minOf(table.right[a], table.right[b]))
+                assertThat(pair.intersectionBottom).isEqualTo(minOf(table.bottom[a], table.bottom[b]))
+            }
 
             val expected = mutableSetOf<Pair<Int, Int>>()
             for (a in 0 until table.size) {
@@ -120,7 +127,15 @@ class SweepLineLayoutAnalyzerTest {
     }
 
     @Test
-    fun `sweep-line handles 4000 stacked and row nodes without ancestor false positives`() {
+    fun `sweep-line handles 4000 stacked and row nodes and empty or single-item edge tables cleanly`() {
+        assertThat(SweepLineLayoutAnalyzer.findNonAncestorOverlaps(PrimitiveBoundsTable(4))).isEmpty()
+        val single = PrimitiveBoundsTable(2).apply {
+            val idx = addRect(0f, 0f, 10f, 10f)
+            attachMetadata(idx, 0, 0, nodeFlags = PrimitiveBoundsTable.FLAG_OVERLAP_CANDIDATE)
+        }
+        assertThat(SweepLineLayoutAnalyzer.findNonAncestorOverlaps(single)).isEmpty()
+        assertThat(SweepLineLayoutAnalyzer.findNearestSiblingGaps(single)).isEmpty()
+
         val table = PrimitiveBoundsTable(4096)
         val rootIdx = table.addRect(0f, 0f, 50000f, 50000f)
         table.attachMetadata(rootIdx, parentKeyValue = -1, windowIdValue = 0, entryOrderValue = 0, exitOrderValue = 10000, nodeFlags = PrimitiveBoundsTable.FLAG_OVERLAP_CANDIDATE)
@@ -134,11 +149,8 @@ class SweepLineLayoutAnalyzerTest {
             table.attachMetadata(hIdx, parentKeyValue = 2, windowIdValue = 0, entryOrderValue = order++, exitOrderValue = order++, nodeFlags = PrimitiveBoundsTable.FLAG_OVERLAP_CANDIDATE)
         }
 
-        val overlaps = SweepLineLayoutAnalyzer.findNonAncestorOverlaps(table, minOverlapSpan = 1f)
-        assertThat(overlaps).isEmpty()
-
-        val gaps = SweepLineLayoutAnalyzer.findNearestSiblingGaps(table, minGap = 2f, maxGap = 80f)
-        assertThat(gaps).hasSize(3998)
+        assertThat(SweepLineLayoutAnalyzer.findNonAncestorOverlaps(table, minOverlapSpan = 1f)).isEmpty()
+        assertThat(SweepLineLayoutAnalyzer.findNearestSiblingGaps(table, minGap = 2f, maxGap = 80f)).hasSize(3998)
     }
 
     @Test
@@ -149,5 +161,68 @@ class SweepLineLayoutAnalyzerTest {
         val second = table.addRect(10f, 10f, 40f, 40f)
         table.attachMetadata(second, parentKeyValue = 0, windowIdValue = 0)
         assertThat(SweepLineLayoutAnalyzer.areAncestors(table, first, second)).isFalse()
+
+        // SweepLine edge cases: single element, identical X, zero area, and non-candidate flag excluded
+        val edgeTable = PrimitiveBoundsTable(8)
+        val zIdx = edgeTable.addRect(0f, 0f, 0f, 10f)
+        edgeTable.attachMetadata(zIdx, 1, 0, nodeFlags = PrimitiveBoundsTable.FLAG_OVERLAP_CANDIDATE)
+        val ncIdx = edgeTable.addRect(0f, 0f, 10f, 10f)
+        edgeTable.attachMetadata(ncIdx, 1, 0, nodeFlags = 0)
+        assertThat(SweepLineLayoutAnalyzer.findNonAncestorOverlaps(edgeTable)).isEmpty()
+        assertThat(SweepLineLayoutAnalyzer.findNearestSiblingGaps(edgeTable)).isEmpty()
+        val okIdx = edgeTable.addRect(0f, 0f, 10f, 10f)
+        edgeTable.attachMetadata(okIdx, 1, 0, nodeFlags = PrimitiveBoundsTable.FLAG_OVERLAP_CANDIDATE)
+        assertThat(SweepLineLayoutAnalyzer.findNonAncestorOverlaps(edgeTable)).hasSize(0)
+        assertThat(SweepLineLayoutAnalyzer.findNearestSiblingGaps(edgeTable)).isEmpty()
+
+        // Direct boundary checks on areAncestors (Euler tour strict containment vs equal exit edge)
+        val eulerTable = PrimitiveBoundsTable(8)
+        val e0 = eulerTable.addRect(0f, 0f, 100f, 100f)
+        eulerTable.attachMetadata(e0, -1, 0, entryOrderValue = 1, exitOrderValue = 6)
+        val e1 = eulerTable.addRect(0f, 0f, 50f, 50f)
+        eulerTable.attachMetadata(e1, 0, 0, entryOrderValue = 2, exitOrderValue = 5)
+        val e2 = eulerTable.addRect(0f, 0f, 50f, 50f)
+        eulerTable.attachMetadata(e2, 0, 0, entryOrderValue = 2, exitOrderValue = 6)
+        val e3 = eulerTable.addRect(0f, 0f, 50f, 50f)
+        eulerTable.attachMetadata(e3, 0, 0, entryOrderValue = 6, exitOrderValue = 9)
+        assertThat(SweepLineLayoutAnalyzer.areAncestors(eulerTable, 0, 1)).isTrue()
+        assertThat(SweepLineLayoutAnalyzer.areAncestors(eulerTable, 1, 0)).isTrue()
+        assertThat(SweepLineLayoutAnalyzer.areAncestors(eulerTable, 0, 2)).isFalse()
+        assertThat(SweepLineLayoutAnalyzer.areAncestors(eulerTable, 2, 0)).isFalse()
+        assertThat(SweepLineLayoutAnalyzer.areAncestors(eulerTable, 0, 3)).isFalse()
+    }
+
+    @Test
+    fun `PrimitiveBoundsTable resizes across exact capacity boundary resets sort order and clears`() {
+        val table = PrimitiveBoundsTable(initialCapacity = 2)
+        val i0 = table.addRect(0f, 0f, 10f, 10f).also {
+            table.attachMetadata(it, 1, 0, entryOrderValue = 1, exitOrderValue = 4, nodeFlags = 3)
+        }
+        assertThat(i0).isEqualTo(0)
+        val i1 = table.addRect(20f, 0f, 30f, 10f).also {
+            table.attachMetadata(it, 1, 0, entryOrderValue = 2, exitOrderValue = 3, nodeFlags = 1)
+        }
+        assertThat(i1).isEqualTo(1)
+        val i2 = table.addRect(40f, 0f, 50f, 10f).also {
+            table.attachMetadata(it, 2, 1, entryOrderValue = 5, exitOrderValue = 6, nodeFlags = 2)
+        }
+        assertThat(i2).isEqualTo(2)
+        assertThat(table.size).isEqualTo(3)
+        assertThat(table.left.size).isEqualTo(4)
+        assertThat(table.left[2]).isEqualTo(40f)
+        assertThat(table.top[2]).isEqualTo(0f)
+        assertThat(table.right[2]).isEqualTo(50f)
+        assertThat(table.bottom[2]).isEqualTo(10f)
+        assertThat(table.parentKey[2]).isEqualTo(2)
+        assertThat(table.windowId[2]).isEqualTo(1)
+        assertThat(table.entryOrder[2]).isEqualTo(5)
+        assertThat(table.exitOrder[2]).isEqualTo(6)
+        assertThat(table.flags[2]).isEqualTo(2)
+        table.sortOrder[0] = 99
+        assertThat(table.resetSortOrder()).isEqualTo(3)
+        assertThat(table.sortOrder[0]).isEqualTo(0)
+        assertThat(table.sortOrder[2]).isEqualTo(2)
+        table.clear()
+        assertThat(table.size).isEqualTo(0)
     }
 }

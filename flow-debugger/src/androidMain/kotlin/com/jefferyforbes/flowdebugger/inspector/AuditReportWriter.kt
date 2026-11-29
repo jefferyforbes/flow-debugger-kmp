@@ -111,19 +111,21 @@ internal object AuditReportWriter {
             null
         } ?: return
         for (child in children) {
-            if (child.name.startsWith(REQ_AUDIT_FILE_PREFIX) && child.name.endsWith(".json")) {
-                if (child.lastModified() in 1L until cutoff && !isSymlink(child)) {
-                    try {
-                        if (!child.delete()) {
-                            Log.w(TAG, "Failed to prune stale audit spillover file: ${child.name}")
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        // Ignore deletion failures during best-effort cleanup
-                    }
-                }
+            pruneSingleStaleReqFile(child, cutoff)
+        }
+    }
+
+    private fun pruneSingleStaleReqFile(child: File, cutoff: Long) {
+        val isReqJson = child.name.startsWith(REQ_AUDIT_FILE_PREFIX) && child.name.endsWith(".json")
+        if (!isReqJson || child.lastModified() !in 1L until cutoff || isSymlink(child)) return
+        try {
+            if (!child.delete()) {
+                Log.w(TAG, "Failed to prune stale audit spillover file: ${child.name}")
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Ignore deletion failures during best-effort cleanup
         }
     }
 

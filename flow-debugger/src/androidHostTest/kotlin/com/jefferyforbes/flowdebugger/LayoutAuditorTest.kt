@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.text.InputType
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.View
@@ -23,7 +24,9 @@ import android.view.WindowManager
 import android.widget.AutoCompleteTextView
 import android.widget.EditText
 import android.widget.MultiAutoCompleteTextView
+import android.widget.TextView
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.model.WindowLayerInfo.WindowLayer
 import com.jefferyforbes.flowdebugger.fixtures.AppCompatEditText
 import com.jefferyforbes.flowdebugger.fixtures.CustomStoreField
 import com.jefferyforbes.flowdebugger.fixtures.CustomStoreSubclassView
@@ -4719,6 +4722,94 @@ class LayoutAuditorTest {
         val defects = json.getJSONArray("defects")
         val defectTypes = (0 until defects.length()).map { defects.getJSONObject(it).getString("type") }
         assertThat(defectTypes).contains("overlap", "sibling_crowding")
+    }
+
+    @Test
+    fun `WindowRootResolver classifies all window layers and audit detects clipped Compose and password TextView`() {
+        assertThat(WindowRootResolver.classifyWindowLayer(null, isPrimary = true))
+            .isEqualTo(WindowLayer.PRIMARY)
+        assertThat(WindowRootResolver.classifyWindowLayer(null, isPrimary = false))
+            .isEqualTo(WindowLayer.DIALOG)
+        val imeParams = WindowManager.LayoutParams().apply { type = WindowManager.LayoutParams.TYPE_INPUT_METHOD }
+        val sysParams = WindowManager.LayoutParams().apply { type = WindowManager.LayoutParams.FIRST_SYSTEM_WINDOW + 1 }
+        val subParams = WindowManager.LayoutParams().apply { type = WindowManager.LayoutParams.FIRST_SUB_WINDOW + 1 }
+        assertThat(WindowRootResolver.classifyWindowLayer(imeParams, isPrimary = false))
+            .isEqualTo(WindowLayer.IME)
+        assertThat(WindowRootResolver.classifyWindowLayer(sysParams, isPrimary = false))
+            .isEqualTo(WindowLayer.SYSTEM_OVERLAY)
+        assertThat(WindowRootResolver.classifyWindowLayer(subParams, isPrimary = false))
+            .isEqualTo(WindowLayer.POPUP)
+
+        val clippedChild = mockSemanticsNode(
+            id = 401,
+            left = 0f,
+            top = 0f,
+            right = 300f,
+            bottom = 80f,
+            props = mapOf("TestTag" to "clipped_child", "Text" to "Overflow")
+        )
+        val parentCard = mockSemanticsNode(
+            id = 400,
+            left = 10f,
+            top = 10f,
+            right = 200f,
+            bottom = 100f,
+            props = mapOf("TestTag" to "parent_card", "IsClipped" to true),
+            children = listOf(clippedChild)
+        )
+        val root = mockSemanticsNode(id = 0, left = 0f, top = 0f, right = 720f, bottom = 1280f, props = emptyMap(), children = listOf(parentCard))
+        val activity = createComposeAuditActivity(root, density = 2f)
+        val json = JSONObject(LayoutAuditor.audit(activity))
+        val views = json.getJSONArray("views")
+        val clippedView = (0 until views.length()).map { views.getJSONObject(it) }.first { it.getString("id") == "clipped_child" }
+        assertThat(clippedView.getBoolean("is_clipped")).isTrue()
+        val defectTypes = (0 until json.getJSONArray("defects").length()).map {
+            json.getJSONArray("defects").getJSONObject(it).getString("type")
+        }
+        assertThat(defectTypes).contains("clipped")
+
+        // Also cover Android ViewGroup clipChildren + TextView password redaction + non-primary window metadata
+        val pwEdit = mockk<TextView>(relaxed = true)
+        every { pwEdit.isShown } returns true
+        every { pwEdit.tag } returns null
+        every { pwEdit.id } returns View.NO_ID
+        every { pwEdit.isClickable } returns true
+        every { pwEdit.width } returns 200
+        every { pwEdit.height } returns 80
+        every { pwEdit.text } returns "top_secret_pw"
+        every { pwEdit.contentDescription } returns "Secret PIN"
+        every { pwEdit.inputType } returns (InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        every { pwEdit.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 30
+            arr[1] = 20
+        }
+
+        val clipContainer = mockk<ViewGroup>(relaxed = true)
+        every { clipContainer.isShown } returns true
+        every { clipContainer.tag } returns null
+        every { clipContainer.id } returns View.NO_ID
+        every { clipContainer.width } returns 120
+        every { clipContainer.height } returns 100
+        every { clipContainer.clipChildren } returns true
+        every { clipContainer.childCount } returns 1
+        every { clipContainer.getChildAt(0) } returns pwEdit
+        every { clipContainer.getLocationInWindow(any()) } answers {
+            val arr = firstArg<IntArray>()
+            arr[0] = 20
+            arr[1] = 20
+        }
+
+        val viewActivity = createDecorAuditActivity(listOf(clipContainer), density = 1f)
+        val viewJson = JSONObject(LayoutAuditor.audit(viewActivity))
+        assertThat(viewJson.toString()).doesNotContain("top_secret_pw")
+        assertThat(viewJson.toString()).doesNotContain("Secret PIN")
+        val viewArray = viewJson.getJSONArray("views")
+        val pwViewObj = (0 until viewArray.length()).map { viewArray.getJSONObject(it) }
+            .first { it.optString("text") == "[REDACTED]" }
+        assertThat(pwViewObj.getBoolean("is_clipped")).isTrue()
+        assertThat(pwViewObj.getBoolean("is_clickable")).isTrue()
+        assertThat(pwViewObj.getString("window_layer")).isEqualTo("primary")
     }
 }
 

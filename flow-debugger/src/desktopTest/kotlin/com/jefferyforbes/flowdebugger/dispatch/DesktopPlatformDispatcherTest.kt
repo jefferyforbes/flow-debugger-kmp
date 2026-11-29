@@ -4,6 +4,8 @@ import com.jefferyforbes.flowdebugger.DesktopFlowDebugger
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
+import com.jefferyforbes.flowdebugger.model.PlatformAuditOutcome
+import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.model.StepType
 import java.net.URI
 import java.nio.file.Files
@@ -188,5 +190,55 @@ class DesktopPlatformDispatcherTest {
         } finally {
             tempDir.toFile().deleteRecursively()
         }
+    }
+
+    @Test
+    fun `dispatchStepOutcome and auditLayoutOutcome return typed outcomes and preserve capabilities`() {
+        val caps = PlatformDispatcher.capabilities()
+        assertEquals("desktop", caps.platformName)
+        assertTrue(caps.supportsLayoutAudit)
+        assertFalse(caps.supportsActionSteps)
+
+        val unsupportedTap = PlatformDispatcher.dispatchStepOutcome(FlowStep("TapBtn", StepType.TAP, "btn"))
+        assertTrue(unsupportedTap is PlatformDispatchOutcome.Unsupported)
+
+        val errAudit = PlatformDispatcher.auditLayoutOutcome(24)
+        assertTrue(errAudit is PlatformAuditOutcome.Error)
+
+        PlatformDispatcher.urlLauncher = { true }
+        val deeplinkOutcome = PlatformDispatcher.dispatchStepOutcome(FlowStep("Open", StepType.DEEPLINK, "https://example.com"))
+        assertEquals(PlatformDispatchOutcome.Dispatched, deeplinkOutcome)
+
+        val nestedResult = PlatformDispatcher.withControllerAuditScope {
+            PlatformDispatcher.withControllerAuditScope { 42 }
+        }
+        assertEquals(42, nestedResult)
+
+        // Dispatch BROADCAST without handlers when target is blank -> Dispatched vs non-blank -> Unsupported
+        assertEquals(
+            PlatformDispatchOutcome.Dispatched,
+            PlatformDispatcher.dispatchStepOutcome(FlowStep("NoTarget", StepType.BROADCAST, ""))
+        )
+        assertTrue(
+            PlatformDispatcher.dispatchStepOutcome(FlowStep("HasTarget", StepType.BROADCAST, "com.example.ACT")) is PlatformDispatchOutcome.Unsupported
+        )
+        assertTrue(
+            PlatformDispatcher.dispatchStepOutcome(FlowStep("NoActHandler", StepType.ACTIVITY, "com.example.Act")) is PlatformDispatchOutcome.Unsupported
+        )
+        assertTrue(
+            PlatformDispatcher.dispatchStepOutcome(FlowStep("NoRouteHandler", StepType.ROUTE, "home")) is PlatformDispatchOutcome.Unsupported
+        )
+
+        // With stepHandler only, BROADCAST and ACTIVITY delegate to stepHandler
+        val seenSteps = mutableListOf<FlowStep>()
+        PlatformDispatcher.setStepHandler { seenSteps.add(it) }
+        assertEquals(PlatformDispatchOutcome.Dispatched, PlatformDispatcher.dispatchStepOutcome(FlowStep("B1", StepType.BROADCAST, "a")))
+        assertEquals(PlatformDispatchOutcome.Dispatched, PlatformDispatcher.dispatchStepOutcome(FlowStep("A1", StepType.ACTIVITY, "Main")))
+        assertEquals(PlatformDispatchOutcome.Dispatched, PlatformDispatcher.dispatchStepOutcome(FlowStep("TapCustom", StepType.TAP, "btn")))
+        assertEquals(3, seenSteps.size)
+
+        // Blank deeplink target returns Failed
+        val blankDl = PlatformDispatcher.dispatchStepOutcome(FlowStep("BlankDl", StepType.DEEPLINK, "   "))
+        assertTrue(blankDl is PlatformDispatchOutcome.Failed)
     }
 }
