@@ -132,12 +132,15 @@ class CliOutputJvmTest {
                 assertEquals(0, FlowDebuggerCli.dispatchCommand("audit", "emu-1", "com.example.app", listOf("-o", savedAuditPath)))
                 assertEquals(0, FlowDebuggerCli.dispatchCommand("audit", "emu-1", "com.example.app", listOf("--json")))
                 assertEquals(1, FlowDebuggerCli.dispatchCommand("audit", "emu-1", "com.example.app", listOf("-o", occupiedDir)))
+                auditJson = """{"activity":"DefectScreen","touch_target_violations_count":0,"layout_issues_count":1,"audit_source":"uiautomator","defects":[{"type":"overlap","element_id":"btn_x","bounds_dp":{"left":0,"top":0,"right":50,"bottom":50,"width":50,"height":50},"message":"Overlaps btn_y"}],"interactive_elements":[]}"""
+                assertEquals(1, FlowDebuggerCli.dispatchCommand("audit", "emu-1", "com.example.app", listOf("--assert-defects")))
                 auditJson = """{"activity":"CleanScreen","touch_target_violations_count":0,"interactive_elements":[]}"""
                 assertEquals(0, FlowDebuggerCli.dispatchCommand("audit", "emu-1", "com.example.app", emptyList()))
                 assertEquals(1, FlowDebuggerCli.processAuditJson("{broken", FlowDebuggerCli.AuditCommandConfig(asJson = false, outputPath = null, assertTouch = false)))
                 auditJson = null
                 assertEquals(1, FlowDebuggerCli.dispatchCommand("audit", "emu-1", "com.example.app", emptyList()))
             }
+            assertTrue(auditOut.contains("[DEFECT:overlap] btn_x: Overlaps btn_y"))
             assertTrue(auditOut.contains("================================================================================"))
             assertTrue(auditOut.contains("SCREEN LAYOUT AUDIT: BasketActivity"))
             assertTrue(auditOut.contains("Density: 2.0x | Screen: 412x915 dp | Target: 48x48 dp"))
@@ -149,26 +152,41 @@ class CliOutputJvmTest {
             assertTrue(auditOut.contains("VIOLATING TOUCH TARGETS"))
             assertTrue(auditOut.contains(" [FAIL] ID: btn_small (Button)"))
             assertTrue(auditOut.contains("        Dimensions: 30x30 dp  |  Deficit: W=18dp, H=18dp"))
-            assertTrue(auditOut.contains("        Remediation: Pad to 48dp"))
+            assertTrue(auditOut.contains("        Remediation: Pad to 48dp\n--------------------------------------------------------------------------------"))
             assertTrue(auditOut.contains("[+] Audit JSON saved to: $savedAuditPath"))
-            assertTrue(auditOut.contains("All interactive components satisfy"))
+            assertTrue(auditOut.contains("All interactive components satisfy the 48x48dp minimum touch target boundary!\n--------------------------------------------------------------------------------"))
             assertTrue(auditOut.contains("\"activity\": \"BasketActivity\""))
+            assertTrue(auditOut.contains("\n    \"activity\": \"BasketActivity\""))
             assertTrue(auditErr.contains("Failed to write audit JSON"))
             assertTrue(auditErr.contains("Malformed audit JSON"))
             assertTrue(auditErr.contains("Failed to retrieve layout audit JSON"))
 
             // Status human, json, fallback null json & human
+            lateinit var statusOnlyJson: String
+            lateinit var rawStatusAlone: String
             val (statusOut, _) = captureStdio {
                 assertEquals(0, FlowDebuggerCli.dispatchCommand("status", "emu-1", "com.example.app", emptyList()))
-                assertEquals(0, FlowDebuggerCli.dispatchCommand("status", "emu-1", "com.example.app", listOf("--json")))
-                FlowDebuggerCli.printHumanStatusReport("com.example.app", "raw-non-json")
+                statusOnlyJson = captureStdio {
+                    assertEquals(0, FlowDebuggerCli.dispatchCommand("status", "emu-1", "com.example.app", listOf("--json")))
+                }.first
+                rawStatusAlone = captureStdio {
+                    FlowDebuggerCli.printHumanStatusReport("com.example.app", "raw-non-json")
+                }.first
                 statusJson = null
                 assertEquals(0, FlowDebuggerCli.dispatchCommand("status", "emu-1", "com.example.app", emptyList()))
                 assertEquals(0, FlowDebuggerCli.dispatchCommand("status", "emu-1", "com.example.app", listOf("--json")))
             }
-            assertTrue(statusOut.contains("FLOW DEBUGGER STATUS: com.example.app"))
+            assertEquals("""{"activeScreen":"Basket","isOpen":false,"playbackState":"STOPPED"}""", statusOnlyJson.trim())
+            assertTrue(
+                rawStatusAlone.trimEnd().startsWith(
+                    "================================================================================\n" +
+                        " FLOW DEBUGGER STATUS: com.example.app\n" +
+                        "================================================================================\n" +
+                        "raw-non-json\n" +
+                        "================================================================================"
+                )
+            )
             assertTrue(statusOut.contains("Active Screen:          Basket"))
-            assertTrue(statusOut.contains("raw-non-json"))
             assertTrue(statusOut.contains("did not report flow debugger state"))
             assertTrue(statusOut.contains(""""status": "running""""))
 
@@ -210,13 +228,13 @@ class CliOutputJvmTest {
                 assertEquals(0, FlowDebuggerCli.dispatchCommand("dispatch-step", "emu-1", "com.example.app", listOf("""{"type":"TAP"}""")))
                 assertEquals(1, FlowDebuggerCli.dispatchCommand("dispatch-step", "emu-1", "com.example.app", emptyList()))
                 assertEquals(0, FlowDebuggerCli.dispatchCommand("clear-toggles", "emu-1", "com.example.app", emptyList()))
-                failBroadcast = true
-                assertEquals(1, FlowDebuggerCli.dispatchCommand("clear-toggles", "emu-1", "com.example.app", emptyList()))
+                assertEquals(1, FlowDebuggerCli.dispatchCommand("audit", "emu-1", "com.example.app", listOf("-o")))
             }
             assertTrue(cmdOut.contains("Playback started"))
             assertTrue(cmdOut.contains("Playback paused"))
             assertTrue(cmdOut.contains("Overlay 'all' set to 'on'"))
             assertTrue(cmdOut.contains("Playback delay set to 4s"))
+            assertTrue(cmdOut.contains("Loaded preset 'p1' for com.example.app."))
             assertTrue(cmdOut.contains("Loaded preset 'p1' and started playback"))
             assertTrue(cmdOut.contains("State toggle applied"))
             assertTrue(cmdOut.contains("Active scenario updated"))
@@ -224,7 +242,106 @@ class CliOutputJvmTest {
             assertTrue(cmdOut.contains("State toggles and scenario cleared"))
             assertTrue(cmdErr.contains("Invalid overlay state"))
             assertTrue(cmdErr.contains("Invalid overlay type"))
-            assertTrue(cmdErr.contains("Broadcast 'CLEAR_TOGGLES'"))
+            assertTrue(cmdErr.contains("Missing overlay type"))
+            assertTrue(cmdErr.contains("Invalid or missing delay value"))
+            assertTrue(cmdErr.contains("Missing preset ID"))
+            assertTrue(cmdErr.contains("Missing key/value for state toggle"))
+            assertTrue(cmdErr.contains("Missing scenario ID"))
+            assertTrue(cmdErr.contains("Missing step payload"))
+            assertTrue(cmdErr.contains("Missing output file path"))
+
+            val (failOut, failErr) = captureStdio {
+                failBroadcast = true
+                assertEquals(1, FlowDebuggerCli.dispatchCommand("clear-toggles", "emu-1", "com.example.app", emptyList()))
+                assertEquals(1, FlowDebuggerCli.dispatchCommand("delay", "emu-1", "com.example.app", listOf("4")))
+                assertEquals(1, FlowDebuggerCli.dispatchCommand("preset", "emu-1", "com.example.app", listOf("p1")))
+                assertEquals(1, FlowDebuggerCli.dispatchCommand("state-toggle", "emu-1", "com.example.app", listOf("k", "true")))
+                assertEquals(1, FlowDebuggerCli.dispatchCommand("scenario", "emu-1", "com.example.app", listOf("s1")))
+                assertEquals(1, FlowDebuggerCli.dispatchCommand("dispatch-step", "emu-1", "com.example.app", listOf("""{"type":"TAP"}""")))
+                assertEquals(1, FlowDebuggerCli.dispatchCommand("overlay", "emu-1", "com.example.app", listOf("on")))
+                assertEquals(1, FlowDebuggerCli.dispatchCommand("overlay", "emu-1", "com.example.app", listOf("on", "--min-touch-target", "0")))
+                assertEquals(1, FlowDebuggerCli.dispatchCommand("push", "emu-1", "com.example.app", listOf(manifest)))
+                assertEquals(1, FlowDebuggerCli.dispatchCommand("audit", "emu-1", "com.example.app", listOf("--min-touch-target", "0")))
+                assertEquals(1, FlowDebuggerCli.dispatchCommand("audit", "emu-1", "com.example.app", listOf("-P", "bogus")))
+                assertEquals(1, FlowDebuggerCli.dispatchCommand("capture", "emu-1", "com.example.app", listOf("--min-touch-target", "0")))
+                assertEquals(1, FlowDebuggerCli.dispatchCommand("crawl", "emu-1", "com.example.app", listOf("--unknown")))
+                failBroadcast = false
+            }
+            assertEquals("", failOut)
+            assertTrue(failErr.contains("Broadcast 'CLEAR_TOGGLES'"))
+            assertTrue(failErr.contains("Broadcast 'SET_DELAY'"))
+            assertEquals(3, failErr.split("Invalid minimum touch target").size - 1)
+            assertTrue(failErr.contains("Unknown option '--unknown' for crawl"))
+
+            // Capture stdout/stderr diagnostics (custom touch dp, screencap error, annotation render error)
+            var capExit = 0
+            val capOutPng = "$tmpDir/cap_ok.png"
+            val missingAnnotPng = "$tmpDir/cap_missing.png"
+            CliRuntime.processExecutorOverride = FakeProcessExecutor(
+                onCapture = { argv, _ ->
+                    when {
+                        argv.contains("screencap") -> capExit to "caperr"
+                        else -> 0 to ""
+                    }
+                }
+            )
+            val (capOut, capErr) = captureStdio {
+                assertEquals(0, FlowDebuggerCli.dispatchCommand("capture", "emu-1", "com.example.app", listOf("-o", capOutPng, "--touch", "--min-touch-target", "40")))
+                capExit = 5
+                assertEquals(1, FlowDebuggerCli.dispatchCommand("capture", "emu-1", "com.example.app", listOf("-o", capOutPng)))
+                capExit = 0
+                ToolLocator.ffmpegOverride = ""
+                assertEquals(1, FlowDebuggerCli.dispatchCommand("capture", "emu-1", "com.example.app", listOf("-o", missingAnnotPng, "-b", "BannerTitle")))
+                ToolLocator.ffmpegOverride = null
+            }
+            assertTrue(capOut.contains("[+] Annotated layout screenshot captured: $capOutPng"))
+            assertTrue(capErr.contains("Error capturing screenshot (status: 5)"))
+            assertTrue(capErr.contains("Error rendering custom annotations onto $missingAnnotPng"))
+
+            // Capture overlay failure warning + FLAG_SECURE stderr + logcat/brace recovery edge cases
+            val overlayWarnAdb = FakeAdbRunner { args ->
+                val joined = args.joinToString(" ")
+                when {
+                    joined.contains("LAYOUT_BOUNDS_ON") -> AdbResult(1, "bcast err")
+                    joined.contains("uiautomator") -> AdbResult(1, "ERROR: FLAG_SECURE set")
+                    else -> AdbResult(0, "")
+                }
+            }
+            FlowDebuggerCli.auditClientOverride = {
+                AdbAuditClient(overlayWarnAdb, driverMode = AdbAuditClient.DRIVER_UIAUTOMATOR, allowLogcatFallback = false)
+            }
+            val (_, secAndOverlayErr) = captureStdio {
+                assertEquals(2, FlowDebuggerCli.dispatchCommand("audit", "emu-1", "com.example.app", emptyList()))
+                assertEquals(0, FlowDebuggerCli.dispatchCommand("capture", "emu-1", "com.example.app", listOf("-o", capOutPng, "--keep-pull-tab")))
+            }
+            assertTrue(secAndOverlayErr.contains("[-] Blocked:"))
+            assertTrue(secAndOverlayErr.contains("Warning: Capture overlay broadcast failed for com.example.app"))
+            assertEquals(1, overlayWarnAdb.calls.count { args -> args.any { it.contains("LAYOUT_BOUNDS_ON") } })
+            assertEquals(0, overlayWarnAdb.calls.count { args -> args.any { it.contains("SUPPRESS_UI") } })
+            FlowDebuggerCli.auditClientOverride = { AdbAuditClient(fakeAdb, sleepFn = {}) }
+
+            val escRecovered = CliPlatformUtils.extractBalancedJsonObjectsRecoveringPrefix(
+                "{\"k\":\"v\\\\\"}{\"m\":2}\n{\"open\":1"
+            )
+            assertEquals(listOf("""{"k":"v\\"}""", """{"m":2}"""), escRecovered)
+            val parsedLog = CliPlatformUtils.parseLogcatAuditOutput(
+                "01-01 12:00:00.000  100  100 I FLOW_DEBUGGER_AUDIT: {\"a\":\n" +
+                    "01-01 12:00:00.001  100  100 I OTHER: skip me\n" +
+                    "  still_indented\n" +
+                    "01-01 12:00:00.002  100  100 I FLOW_DEBUGGER_AUDIT: {\"ok\":1}"
+            )
+            assertEquals("""{"ok":1}""", parsedLog)
+
+            // --driver=... and --allow-logcat-fallback + escaped JSON brace recovery
+            val drvParsed = CliPlatformUtils.parseGlobalCliArgs(listOf("--driver=uiautomator", "--allow-logcat-fallback", "status"))
+            assertEquals("uiautomator", drvParsed.driver)
+            assertEquals(true, drvParsed.allowLogcatFallback)
+            val missingDrv = CliPlatformUtils.parseGlobalCliArgs(listOf("--driver"))
+            assertTrue(missingDrv.error != null)
+            val recovered = CliPlatformUtils.extractBalancedJsonObjectsRecoveringPrefix(
+                "{\"a\":\"hi \\\"q\\\"\"}\n{ \"trunc\": 1\n{not_json\n{\"b\":2}"
+            )
+            assertEquals(2, recovered.size)
         } finally {
             PlatformFileSystem.deleteRecursively(tmpDir)
         }
@@ -243,29 +360,103 @@ class CliOutputJvmTest {
             val fakeAdb = FakeAdbRunner(responses = mapOf("files/layout_audit.json" to AdbResult(0, auditOk)))
             val failAdb = FakeAdbRunner(responses = mapOf("files/layout_audit.json" to AdbResult(0, auditFail)))
 
+            val savedCrawlPath = "$tmpDir/nested_crawl/graph.json"
             val (crawlOut, crawlErr) = captureStdio {
                 assertEquals(1, CrawlCommand.runWithRunner(listOf("--t-way", "9"), null, "com.example.app", fakeAdb))
                 assertEquals(1, CrawlCommand.runWithRunner(emptyList(), null, null, fakeAdb))
                 assertEquals(1, CrawlCommand.runWithRunner(emptyList(), null, "bad;pkg", fakeAdb))
                 assertEquals(1, CrawlCommand.runWithRunner(listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "--matrix", matrixFile, "-o", occupiedDir), null, "com.example.app", fakeAdb))
+                assertEquals(0, CrawlCommand.runWithRunner(listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "-o", savedCrawlPath), null, "com.example.app", fakeAdb))
                 assertEquals(1, CrawlCommand.runWithRunner(listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "--assert-touch"), null, "com.example.app", failAdb))
             }
             assertTrue(crawlOut.contains("AUTONOMOUS UI SEMANTICS CRAWLER: com.example.app"))
+            assertTrue(crawlOut.contains("Max States: 1 | Strength: 3-way | Delay: 0ms"))
             assertTrue(crawlOut.contains("Variation Matrix: $matrixFile"))
             assertTrue(crawlOut.contains("States Discovered:"))
+            assertTrue(crawlOut.contains("Total Actions Executed:"))
+            assertTrue(crawlOut.contains("\u001B[92m0\u001B[0m"))
+            assertTrue(crawlOut.contains("\u001B[91m2\u001B[0m"))
+            assertTrue(crawlOut.contains("[+] Crawl state graph saved to: $savedCrawlPath"))
             assertTrue(crawlOut.contains("DISCOVERED STATE DIAGRAM:"))
+            assertTrue(File(savedCrawlPath).exists())
             assertTrue(crawlErr.contains("Could not detect target package"))
             assertTrue(crawlErr.contains("Failed to write crawl graph"))
             assertTrue(crawlErr.contains("Found 2 touch target violations"))
+
+            val envMatrixFile = "$tmpDir/env_matrix.json"
+            CompareFiles.write(
+                envMatrixFile,
+                """{"parameters":[{"name":"font_scale","values":["0.49","0.5","2.0","2.01"]},{"name":"night_mode","values":["bogus","auto"]},{"name":"scenario","values":["s1"]},{"name":"custom_key","values":["v1"]}]}"""
+            )
+            val envWarnAdb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("font_scale 2.0") -> AdbResult(1, "settings err")
+                    cmd.contains("SCENARIO") || cmd.contains("ACTION") -> AdbResult(1, "bcast err")
+                    cmd.contains("files/layout_audit.json") -> AdbResult(0, auditOk)
+                    else -> AdbResult(0, "")
+                }
+            }
+            val (_, envErr) = captureStdio {
+                assertEquals(
+                    0,
+                    CrawlCommand.runWithRunner(
+                        listOf("--max-depth", "0", "--max-states", "10", "--delay", "0", "--t-way", "1", "--matrix", envMatrixFile),
+                        null,
+                        "com.example.app",
+                        envWarnAdb
+                    )
+                )
+            }
+            assertTrue(envErr.contains("Invalid/failed font_scale=0.49"))
+            assertTrue(envErr.contains("Invalid/failed font_scale=2.0"))
+            assertTrue(envErr.contains("Invalid/failed font_scale=2.01"))
+            assertFalse(envErr.contains("Invalid/failed font_scale=0.5"))
+            assertTrue(envErr.contains("Invalid/failed night_mode=bogus"))
+            assertFalse(envErr.contains("Invalid/failed night_mode=auto"))
+            assertTrue(envErr.contains("Scenario broadcast failed (s1)"))
+            assertTrue(envErr.contains("State toggle broadcast failed (custom_key=v1)"))
+
+            // Tap & scroll failure diagnostics logged cleanly via logWarn
+            val failActionAudit = """{"activity":"WarnAct","density":1.0,"screen_width_dp":400,"screen_height_dp":800,"touch_target_violations_count":0,"interactive_elements":[{"id":"btn_fail","class":"Button","width_dp":80,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":80,"height":48}},{"id":"sc_fail","class":"ScrollView","width_dp":200,"height_dp":1,"passes_48dp":true,"actions":["ScrollBy"],"bounds_dp":{"left":10,"top":100,"width":200,"height":1}}],"views":[]}"""
+            val actionFailAdb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("files/layout_audit.json") -> AdbResult(0, failActionAudit)
+                    cmd.contains("input tap") -> AdbResult(2, "tap err")
+                    cmd.contains("input swipe") -> AdbResult(3, "swipe err")
+                    else -> AdbResult(0, "")
+                }
+            }
+            val (_, actionWarnErr) = captureStdio {
+                assertEquals(
+                    0,
+                    CrawlCommand.runWithRunner(listOf("--max-depth", "2", "--max-states", "4", "--delay", "0"), null, "com.example.app", actionFailAdb)
+                )
+            }
+            assertTrue(actionWarnErr.contains("Tap failed (exit=2) on 'btn_fail'"))
+            assertTrue(actionWarnErr.contains("Scroll swipe failed (exit=3) on 'sc_fail'"))
 
             val (cmpOut, _) = captureStdio {
                 assertEquals(0, CompareCommand.run(emptyList(), null))
                 assertEquals(1, CompareCommand.run(listOf("render"), null))
                 assertEquals(1, CompareCommand.run(listOf("render", "-c", "$tmpDir/missing.json"), null))
+                assertEquals(1, CompareCommand.run(listOf("record", "-s"), null))
+                assertEquals(1, CompareCommand.run(listOf("record", "--min-touch-target", "0"), null))
+                assertEquals(1, CompareCommand.run(listOf("record", "-P", "bogus"), null))
+                assertEquals(1, CompareCommand.run(listOf("record", "--bad"), null))
+                assertEquals(1, CompareCommand.run(listOf("bogus", "-c", "x.json"), null))
+                assertEquals(1, CompareCommand.run(listOf("record", "extra", "-c", "x.json"), null))
             }
             assertTrue(cmpOut.contains("Usage: flow_debugger compare"))
             assertTrue(cmpOut.contains("Missing subcommand or --config"))
             assertTrue(cmpOut.contains("compare failed:"))
+            assertTrue(cmpOut.contains("Missing device serial after '-s'."))
+            assertTrue(cmpOut.contains("Invalid minimum touch target dp '0'."))
+            assertTrue(cmpOut.contains("Unknown platform 'bogus'."))
+            assertTrue(cmpOut.contains("Unknown compare option '--bad'."))
+            assertTrue(cmpOut.contains("Unknown compare subcommand 'bogus'."))
+            assertTrue(cmpOut.contains("Unexpected positional argument 'extra'."))
 
             ToolLocator.ffprobeOverride = ""
             val (svOut, _) = captureStdio {
@@ -345,6 +536,11 @@ class CliOutputJvmTest {
             CliRuntime.sleepMs(0L)
             CliRuntime.sleepMs(1L)
             assertTrue(CliRuntime.hostOs != HostOs.WINDOWS || System.getProperty("os.name").lowercase().contains("win"))
+            assertEquals(".", CliPlatformUtils.resolveParentDir(""))
+            assertEquals(".", CliPlatformUtils.resolveParentDir("file.txt"))
+            assertEquals("/", CliPlatformUtils.resolveParentDir("/rootfile", HostOs.MACOSX))
+            assertEquals("a", CliPlatformUtils.resolveParentDir("a//b", HostOs.MACOSX))
+            assertEquals("C:\\dir", CliPlatformUtils.resolveParentDir("C:\\dir\\\\file.txt", HostOs.WINDOWS))
 
             val realTarget = "$tmpDir/real_jvm.txt"
             val symlinkOut = "$tmpDir/link_jvm.txt"

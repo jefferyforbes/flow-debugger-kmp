@@ -145,10 +145,10 @@ internal class StepDriver(
         val explicitSelector = SafeJson.objOrNull(stepObj["selector"])
         val query = SelectorResolver.parseSelector(stepObj)
         val hasTarget = explicitSelector != null || !(SafeJson.strOrNull(stepObj["target"]).isNullOrBlank())
-        val auditJson = auditClient.captureAuditJson(pkg, maxAttempts = if (hasTarget) 2 else 1)
-        val match = if (hasTarget && auditJson != null) {
-            (SelectorResolver.resolve(auditJson, query, explicitSelector == null) as? SelectorResolver.Outcome.Found)?.match
-        } else null
+        val auditJson = if (hasTarget) auditClient.captureAuditJson(pkg, maxAttempts = 2) else null
+        val match = auditJson?.let {
+            (SelectorResolver.resolve(it, query, explicitSelector == null) as? SelectorResolver.Outcome.Found)?.match
+        }
         val (viewportW, viewportH) = resolveViewportCenterPx(auditJson)
         val cx = match?.centerPxX ?: viewportW
         val cy = match?.centerPxY ?: viewportH
@@ -176,11 +176,12 @@ internal class StepDriver(
 
     private fun performWaitForStep(pkg: String, stepName: String, stepIndex: Int, stepObj: JsonObject) {
         val timeoutMs = (SafeJson.intOrNull(stepObj["timeout_ms"])?.toLong() ?: 5_000L).coerceIn(100L, 15_000L)
+        val maxAttempts = (timeoutMs / 100L).toInt().coerceAtLeast(2)
         val deadline = TimeSource.Monotonic.markNow() + timeoutMs.milliseconds
-        while (true) {
+        for (attempt in 0 until maxAttempts) {
             val failure = checkAssertionOnScreen(pkg, stepName, stepIndex, stepObj, JourneyStepFailure.FailureKind.TIMEOUT)
             if (failure == null) return
-            if (deadline.hasPassedNow()) break
+            if (attempt >= maxAttempts - 1 || deadline.hasPassedNow()) break
             CliRuntime.sleepMs(100L)
         }
         throw JourneyStepFailure(stepName, stepIndex, JourneyStepFailure.FailureKind.TIMEOUT, "WAIT_FOR timed out for step '$stepName' after ${timeoutMs}ms")

@@ -482,19 +482,25 @@ internal class AdbAuditClient(
         autoSwitchIme: Boolean = false,
         allowAsciiFallback: Boolean = false
     ): Boolean {
-        val adbImeId = findAdbKeyboardImeId()
-            ?: return if (allowAsciiFallback) sendAsciiTransliterated(text, clearFirst) else false
-        val activeIme = queryActiveIme() ?: return false
+        val result = tryInjectViaAdbKeyboard(text, clearFirst, autoSwitchIme)
+        if (result == true) return true
+        if (result == false && allowAsciiFallback) return sendAsciiTransliterated(text, clearFirst)
+        return false
+    }
+
+    private fun tryInjectViaAdbKeyboard(
+        text: String,
+        clearFirst: Boolean,
+        autoSwitchIme: Boolean
+    ): Boolean? {
+        val adbImeId = findAdbKeyboardImeId() ?: return false
+        val activeIme = queryActiveIme() ?: return null
         val isAdbImeActive = activeIme.isEmpty() || activeIme.contains(ADB_KEYBOARD_IME, ignoreCase = true)
         if (!isAdbImeActive && !autoSwitchIme) {
             warningLogger("ADBKeyboard is enabled but inactive (active IME: $activeIme); skipping non-ASCII input.")
-            return if (allowAsciiFallback) sendAsciiTransliterated(text, clearFirst) else false
+            return false
         }
-        val injected = injectBase64WithOptionalImeSwitch(text, clearFirst, adbImeId, activeIme, switchNeeded = !isAdbImeActive)
-        if (!injected && allowAsciiFallback) {
-            return sendAsciiTransliterated(text, clearFirst)
-        }
-        return injected
+        return injectBase64WithOptionalImeSwitch(text, clearFirst, adbImeId, activeIme, switchNeeded = !isAdbImeActive)
     }
 
     private fun findAdbKeyboardImeId(): String? {
@@ -695,7 +701,7 @@ internal class AdbAuditClient(
         const val ADB_KEYBOARD_IME = "adbkeyboard"
 
         val VALID_NIGHT_MODES = setOf("yes", "no", "auto", "custom_schedule", "custom_bedtime")
-        val SAFE_SPILL_PATH_REGEX = Regex("""^files/fd_audit_[A-Za-z0-9_-]{4,64}\.json$""")
+        val SAFE_SPILL_PATH_REGEX = Regex("""^files/fd_audit_[A-Za-z0-9_-]{1,64}\.json$""")
         val COMPONENT_PACKAGE_REGEX = Regex("""([a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+)/[a-zA-Z0-9_.]+""")
         val LOGCAT_HEADER_REGEX = Regex("""^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+.*""")
         val MKSH_META_CHARS = setOf(

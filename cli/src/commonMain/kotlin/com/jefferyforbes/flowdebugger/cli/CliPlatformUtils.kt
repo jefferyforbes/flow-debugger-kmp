@@ -10,7 +10,9 @@ internal object CliPlatformUtils {
         val targetPackage: String?,
         val command: String?,
         val commandArgs: List<String>,
-        val error: String? = null
+        val error: String? = null,
+        val driver: String? = null,
+        val allowLogcatFallback: Boolean? = null
     )
 
     fun isValidPackageName(pkg: String): Boolean {
@@ -35,7 +37,14 @@ internal object CliPlatformUtils {
             }
             idx = nextIdx
         }
-        return ParsedGlobalCliArgs(state.device, state.targetPackage, state.command, state.commandArgs)
+        return ParsedGlobalCliArgs(
+            device = state.device,
+            targetPackage = state.targetPackage,
+            command = state.command,
+            commandArgs = state.commandArgs,
+            driver = state.driver,
+            allowLogcatFallback = state.allowLogcatFallback
+        )
     }
 
     private fun consumeGlobalCliArg(rawArgs: List<String>, idx: Int, state: GlobalArgScanState): Int {
@@ -53,6 +62,16 @@ internal object CliPlatformUtils {
             arg.startsWith("--device=") -> consumeEqualsDeviceFlag(arg, idx, state)
             arg == "-p" || arg == "--package" -> consumePackageFlag(rawArgs, idx, arg, state)
             arg.startsWith("--package=") -> consumeEqualsPackageFlag(arg, idx, state)
+            arg == "--driver" -> consumeDriverFlag(rawArgs, idx, arg, state)
+            arg.startsWith("--driver=") -> consumeEqualsDriverFlag(arg, idx, state)
+            arg == "--allow-logcat-fallback" -> {
+                state.allowLogcatFallback = true
+                idx + 1
+            }
+            arg == "--no-logcat-fallback" -> {
+                state.allowLogcatFallback = false
+                idx + 1
+            }
             !arg.startsWith("-") -> {
                 state.command = arg
                 idx + 1
@@ -60,6 +79,28 @@ internal object CliPlatformUtils {
             else -> null
         }
     }
+
+    private fun consumeDriverFlag(rawArgs: List<String>, idx: Int, arg: String, state: GlobalArgScanState): Int {
+        val value = readNextFlagValue(rawArgs, idx)?.trim()?.lowercase()
+        if (value == null || value !in VALID_DRIVERS) {
+            state.error = "Invalid or missing driver after '$arg' (expected: auto, sdk, or uiautomator)."
+        } else {
+            state.driver = value
+        }
+        return idx + 2
+    }
+
+    private fun consumeEqualsDriverFlag(arg: String, idx: Int, state: GlobalArgScanState): Int {
+        val value = arg.substringAfter('=').trim().lowercase()
+        if (value !in VALID_DRIVERS) {
+            state.error = "Invalid driver in '$arg' (expected: auto, sdk, or uiautomator)."
+        } else {
+            state.driver = value
+        }
+        return idx + 1
+    }
+
+    private val VALID_DRIVERS = setOf("auto", "sdk", "uiautomator")
 
     private fun consumeDeviceFlag(rawArgs: List<String>, idx: Int, arg: String, state: GlobalArgScanState): Int {
         if (state.device != null) {
@@ -393,6 +434,8 @@ internal object CliPlatformUtils {
         var command: String? = null
         val commandArgs = mutableListOf<String>()
         var error: String? = null
+        var driver: String? = null
+        var allowLogcatFallback: Boolean? = null
     }
 
     private class AuditBlockCollectorState {

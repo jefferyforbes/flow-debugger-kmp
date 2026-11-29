@@ -152,6 +152,10 @@ tasks.register<JavaExec>("pitest") {
     val reportDir = layout.buildDirectory.dir("reports/pitest").get().asFile
     val jvmMainClassesDir = layout.buildDirectory.dir("classes/kotlin/jvm/main").get().asFile
 
+    inputs.files(jvmMainClassesDir)
+    inputs.files(files({ jvmTestTask.get().testClassesDirs }))
+    outputs.file(reportDir.resolve("mutations.xml"))
+
     classpath = pitestConfiguration + files(jvmMainClassesDir) + files({ jvmTestTask.get().classpath })
 
     mainClass.set("org.pitest.mutationtest.commandline.MutationCoverageReport")
@@ -165,7 +169,7 @@ tasks.register<JavaExec>("pitest") {
         "--sourceDirs", "${projectDir}/src/commonMain/kotlin,${projectDir}/src/jvmMain/kotlin",
         "--avoidCallsTo", "java.util.logging,org.apache.log4j,org.apache.logging.log4j,org.slf4j,org.apache.commons.logging,org.jboss.logging",
         "--outputFormats", "HTML,XML,CSV",
-        "--threads", Runtime.getRuntime().availableProcessors().coerceIn(2, 4).toString(),
+        "--threads", Runtime.getRuntime().availableProcessors().coerceIn(2, 8).toString(),
         "--timestampedReports=false"
     )
 }

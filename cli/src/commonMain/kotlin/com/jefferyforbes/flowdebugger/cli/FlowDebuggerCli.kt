@@ -9,6 +9,7 @@ import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.adb.Adb
 import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
 import com.jefferyforbes.flowdebugger.cli.adb.AdbCaptureGuard
+import com.jefferyforbes.flowdebugger.cli.adb.AdbTransportError
 import com.jefferyforbes.flowdebugger.cli.crawl.CrawlCommand
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -22,6 +23,10 @@ internal object FlowDebuggerCli {
     internal var resolvedDeviceSerialCache: String? = null
     @Volatile
     internal var hasResolvedDeviceSerial: Boolean = false
+    @Volatile
+    internal var driverModeOverride: String = AdbAuditClient.DRIVER_AUTO
+    @Volatile
+    internal var allowLogcatFallbackOverride: Boolean = true
     @Volatile
     internal var auditClientOverride: ((String?) -> AdbAuditClient)? = null
 
@@ -65,7 +70,11 @@ internal object FlowDebuggerCli {
     }
 
     internal fun auditClientFor(device: String?): AdbAuditClient =
-        auditClientOverride?.invoke(device) ?: AdbAuditClient(Adb(resolveTargetDevice(device)))
+        auditClientOverride?.invoke(device) ?: AdbAuditClient(
+            adb = Adb(resolveTargetDevice(device)),
+            driverMode = driverModeOverride,
+            allowLogcatFallback = allowLogcatFallbackOverride
+        )
 
     internal fun getActivePackage(device: String? = null): String? =
         auditClientFor(device).resolveActivePackage()?.takeIf { CliPlatformUtils.isValidPackageName(it) }
@@ -90,7 +99,8 @@ internal object FlowDebuggerCli {
         val asJson: Boolean,
         val outputPath: String?,
         val assertTouch: Boolean,
-        val minTouchTargetDp: Int = 48
+        val minTouchTargetDp: Int = 48,
+        val assertDefects: Boolean = false
     )
 
     internal fun cmdAudit(
@@ -100,8 +110,14 @@ internal object FlowDebuggerCli {
     ): Int {
         val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
 
-        val rawJson = auditClientFor(device).captureAuditJson(pkg, config.minTouchTargetDp)
+        val client = auditClientFor(device)
+        val rawJson = client.captureAuditJson(pkg, config.minTouchTargetDp)
         if (rawJson.isNullOrBlank()) {
+            val err = client.lastTransportError
+            if (err is AdbTransportError.FlagSecureBlocked) {
+                printError("[-] Blocked: ${err.message}")
+                return 2
+            }
             printError("[-] Error: Failed to retrieve layout audit JSON from device.")
             return 1
         }
@@ -127,7 +143,10 @@ internal object FlowDebuggerCli {
         }
 
         val violationCount = obj.intField("touch_target_violations_count", 0)
-        return if (config.assertTouch && violationCount > 0) 1 else 0
+        if (config.assertTouch && violationCount > 0) return 1
+        val defectsCount = obj.intField("layout_issues_count", 0)
+        if (config.assertDefects && defectsCount > 0) return 1
+        return 0
     }
 
     internal fun JsonObject.strField(key: String, default: String): String {
@@ -138,7 +157,7 @@ internal object FlowDebuggerCli {
         return SafeJson.intOrNull(this[key]) ?: default
     }
 
-    internal fun printHumanAuditReport(obj: JsonObject) {
+    internal fun formatHumanAuditLines(obj: JsonObject): List<String> = buildList {
         val activity = obj.strField("activity", "Unknown Activity")
         val density = SafeJson.doubleOrNull(obj["density"]) ?: 1.0
         val screenWidth = obj.intField("screen_width_dp", 0)
@@ -147,17 +166,34 @@ internal object FlowDebuggerCli {
         val totalInteractive = obj.intField("total_interactive_elements", 0)
         val targetThreshold = obj.intField("target_threshold_dp", 48)
         val violations = obj.intField("touch_target_violations_count", 0)
+        val auditSource = obj.strField("audit_source", "flow-debugger-sdk")
+        val defectCount = obj.intField("layout_issues_count", 0)
 
-        println("================================================================================")
-        println(" SCREEN LAYOUT AUDIT: $activity")
-        println("================================================================================")
-        println("Density: ${density}x | Screen: ${screenWidth}x${screenHeight} dp | Target: ${targetThreshold}x${targetThreshold} dp")
-        println("Total Views Inspected:       $totalViews")
-        println("Interactive Elements Found:  $totalInteractive")
+        add("================================================================================")
+        add(" SCREEN LAYOUT AUDIT: $activity")
+        add("================================================================================")
+        add("Density: ${density}x | Screen: ${screenWidth}x${screenHeight} dp | Target: ${targetThreshold}x${targetThreshold} dp | Source: $auditSource")
+        add("Total Views Inspected:       $totalViews")
+        add("Interactive Elements Found:  $totalInteractive")
         val statusColor = if (violations == 0) "\u001B[92m" else "\u001B[91m"
-        println("Touch Target (<${targetThreshold}dp) Issues: $statusColor$violations\u001B[0m")
-        println("--------------------------------------------------------------------------------")
+        add("Touch Target (<${targetThreshold}dp) Issues: $statusColor$violations\u001B[0m")
+        add("Layout & Accessibility Defects: $defectCount")
+        add("--------------------------------------------------------------------------------")
 
+        SafeJson.arrayOrNull(obj["defects"])?.takeIf { it.isNotEmpty() }?.let { defects ->
+            add("LAYOUT & ACCESSIBILITY DEFECTS:")
+            for (item in defects) {
+                val d = SafeJson.objOrNull(item) ?: continue
+                add(" [DEFECT:${d.strField("type", "defect")}] ${d.strField("element_id", "unknown")}: ${d.strField("message", "")}")
+            }
+            add("--------------------------------------------------------------------------------")
+        }
+    }
+
+    internal fun printHumanAuditReport(obj: JsonObject) {
+        val targetThreshold = obj.intField("target_threshold_dp", 48)
+        val violations = obj.intField("touch_target_violations_count", 0)
+        formatHumanAuditLines(obj).forEach { println(it) }
         if (violations > 0) {
             printAuditViolationsList(obj, targetThreshold)
         } else {
@@ -504,6 +540,9 @@ internal object FlowDebuggerCli {
             Global Options:
               -s, --device <serial>   Specific adb device serial
               -p, --package <pkg>     Target package name (auto-detected if omitted)
+              --driver <mode>         Hierarchy driver: 'auto' (default), 'sdk', 'uiautomator'
+              --allow-logcat-fallback Enable cursor-bounded logcat fallback (default)
+              --no-logcat-fallback    Disable logcat fallback for strict isolated polling
               -v, --version           Print CLI version and exit
     
             Compare Options:
@@ -514,6 +553,7 @@ internal object FlowDebuggerCli {
               --json                  Print raw JSON output
               -o, --output <path>     Save JSON report to file
               --assert-touch          Exit with code 1 if touch target violations exist
+              --assert-defects        Exit with code 1 if layout defects exist
               --min-touch-target <dp> Minimum touch target threshold in dp (default: 48)
               -P, --platform <name>   Platform preset: 'android' (48dp), 'ios' (44dp), 'desktop'/'web' (24dp)
     
@@ -597,7 +637,8 @@ internal object FlowDebuggerCli {
                 asJson = commandArgs.contains("--json"),
                 outputPath = outputRes.first,
                 assertTouch = commandArgs.contains("--assert-touch"),
-                minTouchTargetDp = minTouchTarget ?: 48
+                minTouchTargetDp = minTouchTarget ?: 48,
+                assertDefects = commandArgs.contains("--assert-defects")
             )
         )
     }
@@ -889,14 +930,98 @@ internal object FlowDebuggerCli {
             printUsage()
             return 1
         }
-        val stray = findStrayGlobalFlag(route, commandArgs)
-        if (stray != null) {
-            printError("[-] Error: Global option '$stray' must be placed before '$command' (e.g., flow_debugger $stray <value> $command ...).")
+        val (filteredArgs, transportErr) = extractAndApplyTransportFlags(route, commandArgs)
+        if (transportErr != null) {
+            printError("[-] Error: $transportErr")
             return 1
         }
-        dispatchSimplePlaybackCommand(normalized, device, targetPackage)?.let { return it }
-        return dispatchRoutedCommand(route, device, targetPackage, commandArgs)
+        val prevDriver = driverModeOverride
+        val prevLogcat = allowLogcatFallbackOverride
+        driverModeOverride = filteredArgs.driver ?: prevDriver
+        allowLogcatFallbackOverride = filteredArgs.allowLogcat ?: prevLogcat
+        return try {
+            val stray = findStrayGlobalFlag(route, filteredArgs.remaining)
+            if (stray != null) {
+                printError("[-] Error: Global option '$stray' must be placed before '$command' (e.g., flow_debugger $stray <value> $command ...).")
+                return 1
+            }
+            dispatchSimplePlaybackCommand(normalized, device, targetPackage)?.let { return it }
+            dispatchRoutedCommand(route, device, targetPackage, filteredArgs.remaining)
+        } finally {
+            driverModeOverride = prevDriver
+            allowLogcatFallbackOverride = prevLogcat
+        }
     }
+
+    private data class FilteredTransportArgs(
+        val remaining: List<String>,
+        val driver: String? = null,
+        val allowLogcat: Boolean? = null
+    )
+
+    private class TransportParseState(size: Int) {
+        val out = ArrayList<String>(size)
+        var driver: String? = null
+        var allowLogcat: Boolean? = null
+    }
+
+    private fun extractAndApplyTransportFlags(route: String, commandArgs: List<String>): Pair<FilteredTransportArgs, String?> {
+        val state = TransportParseState(commandArgs.size)
+        val skipTriples = route == "state_toggle" || route == "dispatch_step"
+        var i = 0
+        while (i < commandArgs.size) {
+            val (step, err) = consumeTransportToken(commandArgs, i, skipTriples, state)
+            if (err != null) return FilteredTransportArgs(emptyList()) to err
+            i += step
+        }
+        return FilteredTransportArgs(state.out, state.driver, state.allowLogcat) to null
+    }
+
+    private fun consumeTransportToken(
+        commandArgs: List<String>,
+        index: Int,
+        skipTriples: Boolean,
+        state: TransportParseState
+    ): Pair<Int, String?> {
+        if (skipTriples && isAdbExtraTripleStart(commandArgs, index)) {
+            state.out.add(commandArgs[index])
+            state.out.add(commandArgs[index + 1])
+            state.out.add(commandArgs[index + 2])
+            return 3 to null
+        }
+        val parsedDriver = parseDriverArgAt(commandArgs, index)
+        if (parsedDriver != null) {
+            val (stepAdvance, value, err) = parsedDriver
+            if (err != null) return stepAdvance to err
+            if (state.driver != null) return stepAdvance to "Duplicate '--driver' flag."
+            state.driver = value
+            return stepAdvance to null
+        }
+        when (val arg = commandArgs[index]) {
+            "--allow-logcat-fallback" -> state.allowLogcat = true
+            "--no-logcat-fallback" -> state.allowLogcat = false
+            else -> state.out.add(arg)
+        }
+        return 1 to null
+    }
+
+    private fun parseDriverArgAt(commandArgs: List<String>, idx: Int): Triple<Int, String?, String?>? {
+        val arg = commandArgs[idx]
+        if (arg == "--driver") {
+            val v = CliPlatformUtils.readNextFlagValue(commandArgs, idx)?.trim()?.lowercase()
+                ?: return Triple(2, null, "Missing value after '--driver'.")
+            return if (v in VALID_DRIVER_MODES) Triple(2, v, null)
+            else Triple(2, null, "Invalid driver '$v' (expected: auto, sdk, uiautomator).")
+        }
+        if (arg.startsWith("--driver=")) {
+            val v = arg.substringAfter('=').trim().lowercase()
+            return if (v in VALID_DRIVER_MODES) Triple(1, v, null)
+            else Triple(1, null, "Invalid driver '$v' (expected: auto, sdk, uiautomator).")
+        }
+        return null
+    }
+
+    private val VALID_DRIVER_MODES = setOf("auto", "sdk", "uiautomator")
 
     private fun dispatchRoutedCommand(
         route: String,
