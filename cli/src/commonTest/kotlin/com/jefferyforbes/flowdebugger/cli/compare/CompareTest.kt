@@ -1871,10 +1871,14 @@ class CompareTest {
             CliRuntime.sleeperOverride = { sleeps += it }
             var pollAttempt = 0
             val exec = FakeProcessExecutor(
-                onCapture = { _, _ ->
-                    pollAttempt++
-                    val out = if (pollAttempt == 2) "FLOW_DEBUGGER_STATUS: {\"activePreset\":{\"currentStep\":3}}" else ""
-                    0 to out
+                onCapture = { argv, _ ->
+                    if (argv.contains("logcat")) {
+                        pollAttempt++
+                        val out = if (pollAttempt == 2) "FLOW_DEBUGGER_STATUS: {\"activePreset\":{\"currentStep\":3}}" else ""
+                        0 to out
+                    } else {
+                        0 to ""
+                    }
                 }
             )
             val spec = CompareSpec(
@@ -1895,15 +1899,15 @@ class CompareTest {
             )
             val driver = StepDriver(spec, Adb(null, exec), "baseline", exec)
             assertTrue(driver.waitForStep("com.example.app", 3, maxAttempts = 2))
-            assertEquals(listOf(150L, 100L, 150L), sleeps)
+            assertEquals(listOf(100L), sleeps)
             assertFalse(driver.waitForStep("com.example.app", 99, maxAttempts = 1))
 
-            // StepDriver.prepare sleeps 500ms; goTo(step >= stepCommands.size) skips out-of-bounds command
+            // StepDriver.prepare uses SettlementPoller without blind 500ms sleep; goTo out-of-bounds skips cleanly
             val flowJson = "$tmpDir/flows.json"
             CompareFiles.write(flowJson, "{}")
             sleeps.clear()
             StepDriver(spec.copy(flow = FlowSpec("f1", flowJson)), Adb(null, exec), "baseline", exec).prepare()
-            assertTrue(sleeps.contains(500L))
+            assertFalse(sleeps.contains(500L))
             StepDriver(spec.copy(stepCommands = listOf("echo ok")), Adb(null, exec), "baseline", exec).goTo(1)
 
             // RenderStage creates non-existent outputDir and numbers default step tags 1-based
