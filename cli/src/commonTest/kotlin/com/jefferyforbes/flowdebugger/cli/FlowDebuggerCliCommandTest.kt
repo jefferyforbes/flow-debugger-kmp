@@ -714,6 +714,14 @@ class FlowDebuggerCliCommandTest {
         )
         assertEquals(1, runGlobal("crawl", "--unknown-flag"))
         assertEquals(0, runGlobal("compare", "--help"))
+        assertEquals(1, runGlobal("compare", "record", "-s"))
+        assertEquals(1, runGlobal("compare", "record", "-P"))
+        assertEquals(1, runGlobal("compare", "bogus_sub", "-c", "x.json"))
+        assertEquals(1, runGlobal("compare", "record", "extra_pos", "-c", "x.json"))
+        assertEquals(1, runGlobal("overlay", "-t"))
+        assertEquals(1, runGlobal("-p", "com.example.app", "overlay", "sideways"))
+        assertEquals(1, runGlobal("-p", "com.example.app", "overlay", "-t", "unknown_type", "on"))
+        assertEquals(1, runGlobal("-p", "com.example.app", "overlay", "--min-touch-target", "0", "on"))
         assertTrue(adbCalls.isEmpty())
     }
 }

@@ -4,6 +4,7 @@ import com.jefferyforbes.flowdebugger.cli.compare.model.CompareSpec
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.compare.compose.ComposeStage
 import com.jefferyforbes.flowdebugger.cli.compare.record.JourneyRecorder
+import com.jefferyforbes.flowdebugger.cli.compare.record.JourneyStepFailure
 import com.jefferyforbes.flowdebugger.cli.compare.render.RenderStage
 
 /** Dispatcher for: compare <record|render|compose|all> --config spec.json [--skip-record] [--serial X]. */
@@ -184,6 +185,9 @@ internal object CompareCommand {
             runSelectedStages(spec, options)
             println("[SUCCESS] Pipeline step complete.")
             0
+        } catch (e: JourneyStepFailure) {
+            println("[-] compare step failed [${e.kind}]: ${e.message}")
+            if (e.kind == JourneyStepFailure.FailureKind.OCCLUDED || e.kind == JourneyStepFailure.FailureKind.INPUT_REJECTED) 2 else 1
         } catch (e: Exception) {
             println("[-] compare failed: ${e.message}")
             1

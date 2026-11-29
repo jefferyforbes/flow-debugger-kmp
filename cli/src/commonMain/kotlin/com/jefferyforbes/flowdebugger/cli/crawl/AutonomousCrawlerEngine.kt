@@ -2,6 +2,7 @@ package com.jefferyforbes.flowdebugger.cli.crawl
 
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
+import com.jefferyforbes.flowdebugger.cli.FlowDebuggerCli
 import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
@@ -41,7 +42,8 @@ internal object AutonomousCrawlerEngine {
         val screenWidthDp: Int,
         val screenHeightDp: Int,
         val violationsCount: Int,
-        val elements: List<CrawlElement>
+        val elements: List<CrawlElement>,
+        val layoutDefectsCount: Int = 0
     )
 
     private data class ViewBoundsEntry(
@@ -102,7 +104,12 @@ internal object AutonomousCrawlerEngine {
     ): CrawlResult {
         require(CliPlatformUtils.isValidPackageName(pkg)) { "Invalid Android package name: '$pkg'" }
         val guardedSleep: (Long) -> Unit = { ms -> if (config.delayMs > 0L) sleepFn(ms) }
-        val adbClient = AdbAuditClient(adb = adb, sleepFn = guardedSleep)
+        val adbClient = AdbAuditClient(
+            adb = adb,
+            sleepFn = guardedSleep,
+            driverMode = FlowDebuggerCli.driverModeOverride,
+            allowLogcatFallback = FlowDebuggerCli.allowLogcatFallbackOverride
+        )
         val baseContext = ExplorationContext(pkg, config, adb, adbClient, sleepFn = guardedSleep)
         val testEnvironments = resolveTestEnvironments(config)
         return if (testEnvironments.any { it.isNotEmpty() }) {
@@ -330,21 +337,35 @@ internal object AutonomousCrawlerEngine {
         consecutiveRecoveryAttempts: Int
     ): Boolean {
         session.pendingTransition = null
-        if (consecutiveRecoveryAttempts >= MAX_RECOVERY_ATTEMPTS) {
-            logWarn("Exhausted $MAX_RECOVERY_ATTEMPTS recovery attempts; aborting crawl.")
-            return false
+        val decision = DeviceRecoveryPolicy.decide(
+            isExternalPackage = isExternal,
+            hasHistory = session.historyStack.isNotEmpty(),
+            consecutiveAttempts = consecutiveRecoveryAttempts,
+            maxAttempts = MAX_RECOVERY_ATTEMPTS
+        )
+        return when (decision) {
+            DeviceRecoveryPolicy.RecoveryAction.ABORT -> {
+                logWarn("Exhausted $MAX_RECOVERY_ATTEMPTS recovery attempts; aborting crawl.")
+                false
+            }
+            DeviceRecoveryPolicy.RecoveryAction.WAIT_ONLY -> {
+                ctx.sleepFn(ctx.config.delayMs)
+                true
+            }
+            DeviceRecoveryPolicy.RecoveryAction.KEYCODE_BACK -> {
+                session.stepCount++
+                sendBackForRecovery(ctx)
+                ctx.sleepFn(ctx.config.delayMs)
+                true
+            }
+            DeviceRecoveryPolicy.RecoveryAction.RELAUNCH_APP -> {
+                session.stepCount++
+                sendBackForRecovery(ctx)
+                relaunchTargetIfStillExternal(ctx)
+                ctx.sleepFn(ctx.config.delayMs)
+                true
+            }
         }
-        if (!isExternal && session.historyStack.isEmpty()) {
-            ctx.sleepFn(ctx.config.delayMs)
-            return true
-        }
-        session.stepCount++
-        sendBackForRecovery(ctx)
-        if (isExternal && consecutiveRecoveryAttempts == MAX_RECOVERY_ATTEMPTS - 1) {
-            relaunchTargetIfStillExternal(ctx)
-        }
-        ctx.sleepFn(ctx.config.delayMs)
-        return true
     }
 
     private fun sendBackForRecovery(ctx: ExplorationContext) {
@@ -419,13 +440,14 @@ internal object AutonomousCrawlerEngine {
 
     private fun findNextForwardCandidate(snapshot: ParsedAuditSnapshot, session: CrawlSessionState): CrawlElement? {
         val stateHash = session.currentStateHash
+        val eligible = ViewportClipGuard.filterEligibleElements(snapshot.elements, snapshot.screenWidthDp, snapshot.screenHeightDp)
         val isUnexplored: (CrawlElement) -> Boolean = { elem -> !session.exploredKeys.contains("$stateHash|${elem.uniqueKey()}") }
-        snapshot.elements.firstOrNull { !it.hasScrollBy && isUnexplored(it) }?.let { return it }
+        eligible.firstOrNull { !it.hasScrollBy && isUnexplored(it) }?.let { return it }
 
         val scrollCount = session.scrollAttemptsPerState[stateHash] ?: 0
         val canScrollThisState = scrollCount < MAX_SCROLLS_PER_STATE && stateHash !in session.scrollNoOpStates
         if (!canScrollThisState) return null
-        return snapshot.elements.firstOrNull { it.hasScrollBy && isUnexplored(it) }
+        return eligible.firstOrNull { it.hasScrollBy && isUnexplored(it) }
     }
 
     private fun selectStepAction(snapshot: ParsedAuditSnapshot, session: CrawlSessionState, maxDepth: Int): StepAction {
@@ -479,12 +501,17 @@ internal object AutonomousCrawlerEngine {
         environment: Map<String, String>
     ): CrawlStateGraph {
         if (graph.hasNode(stateHash)) return graph
+        val fp = StateFingerprintEngine.fingerprint(
+            snapshot.activity, snapshot.screenWidthDp, snapshot.screenHeightDp, snapshot.elements, environment
+        )
         return graph.withNode(
             CrawlStateNode(
                 id = "state_${graph.totalStates()}", hash = stateHash, activityName = snapshot.activity,
                 screenWidthDp = snapshot.screenWidthDp, screenHeightDp = snapshot.screenHeightDp,
                 density = snapshot.density, interactiveElements = snapshot.elements,
-                touchTargetViolationsCount = snapshot.violationsCount, environment = environment
+                touchTargetViolationsCount = snapshot.violationsCount, environment = environment,
+                structuralHash = fp.structuralHash, contentHash = fp.contentHash,
+                layoutDefectsCount = snapshot.layoutDefectsCount
             )
         )
     }
@@ -600,7 +627,8 @@ internal object AutonomousCrawlerEngine {
             screenWidthDp = root.intField("screen_width_dp") ?: DEFAULT_SCREEN_WIDTH_DP,
             screenHeightDp = root.intField("screen_height_dp") ?: DEFAULT_SCREEN_HEIGHT_DP,
             violationsCount = root.intField("touch_target_violations_count") ?: 0,
-            elements = extractInteractiveElements(root, viewPool)
+            elements = extractInteractiveElements(root, viewPool),
+            layoutDefectsCount = root.intField("layout_issues_count") ?: 0
         )
     }
 
@@ -647,7 +675,20 @@ internal object AutonomousCrawlerEngine {
         val passes = SafeJson.boolOrNull(obj["passes_48dp"]) ?: true
         val editable = resolveEditableFlag(obj, id, className)
         val actions = SafeJson.arrayOrNull(obj["actions"])?.mapNotNull { SafeJson.strOrNull(it) } ?: emptyList()
-        return CrawlElement(id, className, bounds.left, bounds.top, bounds.width, bounds.height, passes, editable, editable, actions)
+        return CrawlElement(
+            id = id,
+            className = className,
+            leftDp = bounds.left,
+            topDp = bounds.top,
+            widthDp = bounds.width,
+            heightDp = bounds.height,
+            passes48dp = passes,
+            isInputField = editable,
+            isEditable = editable,
+            actions = actions,
+            text = obj.str("text"),
+            contentDesc = obj.str("content_desc")
+        )
     }
 
     private fun resolveElementBounds(

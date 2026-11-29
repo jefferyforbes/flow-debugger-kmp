@@ -37,18 +37,23 @@ fun main(args: Array<String>) {
         exitProcess(1)
     }
 
+    parsed.driver?.let { FlowDebuggerCli.driverModeOverride = it }
+    parsed.allowLogcatFallback?.let { FlowDebuggerCli.allowLogcatFallbackOverride = it }
+
     val exitCode = FlowDebuggerCli.dispatchCommand(command, parsed.device, parsed.targetPackage, parsed.commandArgs)
     exitProcess(exitCode)
 }
+
+private val GLOBAL_VALUE_FLAGS = setOf("-s", "--device", "-p", "--package", "--driver")
+private val GLOBAL_HELP_FLAGS = setOf("-h", "--help")
 
 private fun isGlobalHelpRequested(rawArgs: List<String>): Boolean {
     var i = 0
     while (i < rawArgs.size) {
         val arg = rawArgs[i]
         when {
-            arg == "-h" || arg == "--help" -> return true
-            arg == "-s" || arg == "--device" || arg == "-p" || arg == "--package" -> i += 2
-            arg.startsWith("--device=") || arg.startsWith("--package=") -> i++
+            arg in GLOBAL_HELP_FLAGS -> return true
+            arg in GLOBAL_VALUE_FLAGS -> i += 2
             !arg.startsWith("-") -> return false
             else -> i++
         }

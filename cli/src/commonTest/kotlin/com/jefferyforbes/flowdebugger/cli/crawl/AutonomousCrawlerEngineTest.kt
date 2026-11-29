@@ -1592,4 +1592,70 @@ class AutonomousCrawlerEngineTest {
             PlatformFileSystem.deleteRecursively(tmpDir)
         }
     }
+
+    @Test
+    fun `parseAuditSnapshotFromJson resolves multi-tier viewPool matches and clampVerticalBounds caps to viewport`() {
+        val pooledJson = """
+            {
+              "activity": "PoolActivity",
+              "density": 2.0,
+              "screen_width_dp": 400,
+              "screen_height_dp": 500,
+              "touch_target_violations_count": 0,
+              "interactive_elements": [
+                {"id": "dup", "class": "BtnB", "width_dp": 90, "height_dp": 40, "passes_48dp": false},
+                {"id": "dup", "class": "MismatchClass", "width_dp": 80, "height_dp": 40, "passes_48dp": false},
+                {"id": "dup", "class": "BtnC", "passes_48dp": true},
+                {"id": "dup", "class": "FallbackOnly", "passes_48dp": true},
+                {"id": "direct_dup", "class": "Button", "width_dp": 50, "height_dp": 50, "passes_48dp": true, "bounds_dp": {"left": 100, "top": 200, "width": 50, "height": 50}},
+                {"id": "direct_dup", "class": "Button", "width_dp": 50, "height_dp": 50, "passes_48dp": true},
+                {"id": "tall_scroll", "class": "ScrollView", "width_dp": 300, "height_dp": 900, "passes_48dp": true, "actions": ["ScrollBy"], "bounds_dp": {"left": 10, "top": -50, "width": 300, "height": 900}}
+              ],
+              "views": [
+                {"id": "dup", "class": "BtnA", "bounds_dp": {"left": 10, "top": 10, "width": 80, "height": 40}},
+                {"id": "dup", "class": "BtnB", "bounds_dp": {"left": 20, "top": 20, "width": 90, "height": 40}},
+                {"id": "dup", "class": "BtnC", "bounds_dp": {"left": 30, "top": 30, "width": 70, "height": 48}},
+                {"id": "dup", "class": "BtnD", "bounds_dp": {"left": 40, "top": 40, "width": 60, "height": 48}},
+                {"id": "direct_dup", "class": "Button", "bounds_dp": {"left": 100, "top": 200, "width": 50, "height": 50}},
+                {"id": "direct_dup", "class": "Button", "bounds_dp": {"left": 220, "top": 260, "width": 50, "height": 50}}
+              ]
+            }
+        """.trimIndent()
+        val snap = AutonomousCrawlerEngine.parseAuditSnapshotFromJson(pooledJson)!!
+        assertEquals(20, snap.elements[0].leftDp)
+        assertEquals(10, snap.elements[1].leftDp)
+        assertEquals(30, snap.elements[2].leftDp)
+        assertEquals(40, snap.elements[3].leftDp)
+        assertEquals(220, snap.elements[5].leftDp)
+
+        val scrollOnlyJson = """
+            {
+              "activity": "ScrollClampAct",
+              "density": 2.0,
+              "screen_width_dp": 400,
+              "screen_height_dp": 500,
+              "touch_target_violations_count": 0,
+              "interactive_elements": [
+                {"id": "tall_scroll", "class": "ScrollView", "width_dp": 300, "height_dp": 900, "passes_48dp": true, "actions": ["ScrollBy"], "bounds_dp": {"left": 10, "top": -50, "width": 300, "height": 900}}
+              ],
+              "views": []
+            }
+        """.trimIndent()
+        val adb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("dumpsys window") -> AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/com.example.testapp.ScrollClampAct}")
+                cmd.contains("cat files/layout_audit.json") -> AdbResult(0, scrollOnlyJson)
+                else -> AdbResult(0, "")
+            }
+        }
+        AutonomousCrawlerEngine.crawl(
+            pkg = "com.example.testapp",
+            config = CrawlCommandConfig(maxDepth = 2, maxStates = 2, delayMs = 0L),
+            adb = adb
+        )
+        val swipe = adb.calls.first { it.contains("swipe") }
+        assertEquals("800", swipe[4])
+        assertEquals("200", swipe[6])
+    }
 }

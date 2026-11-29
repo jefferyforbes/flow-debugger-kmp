@@ -18,7 +18,9 @@ data class CrawlElement(
     @SerialName("passes_48dp") val passes48dp: Boolean,
     @SerialName("is_input_field") val isInputField: Boolean = false,
     @SerialName("is_editable") val isEditable: Boolean = false,
-    @SerialName("actions") val actions: List<String> = emptyList()
+    @SerialName("actions") val actions: List<String> = emptyList(),
+    @SerialName("text") val text: String? = null,
+    @SerialName("content_desc") val contentDesc: String? = null
 ) {
     val hasScrollBy: Boolean get() = actions.contains("ScrollBy")
 

@@ -160,32 +160,44 @@ internal object UiAutomatorDumpParser {
         if (extractTagName(cleanBody) != "node") return true
         if (stack.size >= MAX_DEPTH) return false
         val parent = stack.lastOrNull()
-        val attrs = if (out.size >= MAX_NODES || parent?.skipSubtree == true) emptyMap() else parseAttributes(cleanBody)
-        val resId = attrs["resource-id"].orEmpty()
-        val isSubtreeSkipped = parent?.skipSubtree == true || resId.contains("flow_debugger_")
+        val attrs = resolveOpeningAttributes(cleanBody, parent, out.size)
+        val isSubtreeSkipped = shouldSkipSubtree(parent, attrs)
         val nodeIdx = if (isSubtreeSkipped || out.size >= MAX_NODES) {
             -1
         } else {
             appendParsedNode(attrs, density, stack, out, nextOrder())
         }
-        if (nodeIdx >= 0) {
-            if (selfClosing) {
-                out[nodeIdx] = out[nodeIdx].copy(exitOrder = nextOrder())
-            } else {
-                val parsed = out[nodeIdx]
-                stack.addLast(StackFrame(nodeIdx, resolveFrameLabel(parsed), parsed.isScrollable, skipSubtree = false))
-            }
-        } else if (!selfClosing) {
-            stack.addLast(
-                StackFrame(
-                    nodeIndex = -1,
-                    label = "",
-                    isScrollable = parent?.isScrollable == true,
-                    skipSubtree = isSubtreeSkipped
-                )
-            )
-        }
+        recordOpeningFrame(selfClosing, nodeIdx, isSubtreeSkipped, parent, stack, out, nextOrder)
         return true
+    }
+
+    private fun resolveOpeningAttributes(cleanBody: String, parent: StackFrame?, parsedCount: Int): Map<String, String> =
+        if (parsedCount >= MAX_NODES || parent?.skipSubtree == true) emptyMap() else parseAttributes(cleanBody)
+
+    private fun shouldSkipSubtree(parent: StackFrame?, attrs: Map<String, String>): Boolean =
+        parent?.skipSubtree == true || attrs["resource-id"].orEmpty().contains("flow_debugger_")
+
+    private inline fun recordOpeningFrame(
+        selfClosing: Boolean,
+        nodeIdx: Int,
+        isSubtreeSkipped: Boolean,
+        parent: StackFrame?,
+        stack: ArrayDeque<StackFrame>,
+        out: MutableList<ParsedXmlNode>,
+        nextOrder: () -> Int
+    ) {
+        if (nodeIdx < 0) {
+            if (!selfClosing) {
+                stack.addLast(StackFrame(-1, "", parent?.isScrollable == true, skipSubtree = isSubtreeSkipped))
+            }
+            return
+        }
+        if (selfClosing) {
+            out[nodeIdx] = out[nodeIdx].copy(exitOrder = nextOrder())
+            return
+        }
+        val parsed = out[nodeIdx]
+        stack.addLast(StackFrame(nodeIdx, resolveFrameLabel(parsed), parsed.isScrollable, skipSubtree = false))
     }
 
     private fun resolveFrameLabel(parsed: ParsedXmlNode): String =
@@ -391,21 +403,27 @@ internal object UiAutomatorDumpParser {
             out.add(defectJson("overlap", "error", a, b.id, "Overlaps '${b.id}' by ${xOverlap}x${yOverlap}dp", "Adjust layout constraints or spacing"))
             return
         }
-        if (a.isInteractive && b.isInteractive && a.parentIndex == b.parentIndex) {
-            if (yOverlap > 0) {
-                val xGap = b.leftDp - a.rightDp
-                if (xGap in 0 until MIN_SIBLING_GAP_DP) {
-                    out.add(defectJson("sibling_crowding", "warning", a, b.id, "Adjacent interactive siblings separated by ${xGap}dp (< ${MIN_SIBLING_GAP_DP}dp)", "Increase spacing between interactive siblings to >= ${MIN_SIBLING_GAP_DP}dp"))
-                    return
-                }
-            }
-            if (xOverlap > 0) {
-                val (topNode, bottomNode) = if (a.topDp <= b.topDp) a to b else b to a
-                val yGap = bottomNode.topDp - topNode.bottomDp
-                if (yGap in 0 until MIN_SIBLING_GAP_DP) {
-                    out.add(defectJson("sibling_crowding", "warning", topNode, bottomNode.id, "Adjacent vertical interactive siblings separated by ${yGap}dp (< ${MIN_SIBLING_GAP_DP}dp)", "Increase vertical spacing between interactive siblings to >= ${MIN_SIBLING_GAP_DP}dp"))
-                }
-            }
+        if (!a.isInteractive || !b.isInteractive || a.parentIndex != b.parentIndex) return
+        appendCrowdingDefectIfApplicable(a, b, xOverlap, yOverlap, out)
+    }
+
+    private fun appendCrowdingDefectIfApplicable(
+        a: ParsedXmlNode,
+        b: ParsedXmlNode,
+        xOverlap: Int,
+        yOverlap: Int,
+        out: kotlinx.serialization.json.JsonArrayBuilder
+    ) {
+        val xGap = b.leftDp - a.rightDp
+        if (yOverlap > 0 && xGap in 0 until MIN_SIBLING_GAP_DP) {
+            out.add(defectJson("sibling_crowding", "warning", a, b.id, "Adjacent interactive siblings separated by ${xGap}dp (< ${MIN_SIBLING_GAP_DP}dp)", "Increase spacing between interactive siblings to >= ${MIN_SIBLING_GAP_DP}dp"))
+            return
+        }
+        if (xOverlap <= 0) return
+        val (topNode, bottomNode) = if (a.topDp <= b.topDp) a to b else b to a
+        val yGap = bottomNode.topDp - topNode.bottomDp
+        if (yGap in 0 until MIN_SIBLING_GAP_DP) {
+            out.add(defectJson("sibling_crowding", "warning", topNode, bottomNode.id, "Adjacent vertical interactive siblings separated by ${yGap}dp (< ${MIN_SIBLING_GAP_DP}dp)", "Increase vertical spacing between interactive siblings to >= ${MIN_SIBLING_GAP_DP}dp"))
         }
     }
 
