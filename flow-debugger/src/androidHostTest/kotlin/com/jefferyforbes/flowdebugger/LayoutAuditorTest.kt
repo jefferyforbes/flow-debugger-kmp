@@ -4598,5 +4598,127 @@ class LayoutAuditorTest {
         assertThat(secondaryExtracted[0].touchLeftPx).isEqualTo(150f)
         assertThat(secondaryExtracted[0].touchTopPx).isEqualTo(280f)
     }
+
+    @Test
+    fun `audit redacts password semantics, builds bounded ancestor breadcrumbs, skips zero-width touch target, and populates v2 defects`() {
+        val secretPinNode = mockSemanticsNode(
+            id = 20,
+            left = 20f,
+            top = 20f,
+            right = 200f,
+            bottom = 100f,
+            props = mapOf(
+                "Password" to Unit,
+                "Text" to "hunter2",
+                "ContentDescription" to "Pin value",
+                "SetText" to "setText",
+                "IsEditable" to true
+            )
+        )
+        val pillSelfTag = mockSemanticsNode(
+            id = 21,
+            left = 0f,
+            top = 0f,
+            right = 80f,
+            bottom = 80f,
+            props = mapOf("TestTag" to "TAG_FLOW_DEBUGGER_PILL", "OnClick" to "click")
+        )
+        val zeroTouchNode = mockSemanticsNode(
+            id = 22,
+            left = 0f,
+            top = 0f,
+            right = 0f,
+            bottom = 0f,
+            touchLeft = 0f,
+            touchTop = 0f,
+            touchRight = 0f,
+            touchBottom = 0f,
+            props = mapOf("TestTag" to "zero_zero_touch", "OnClick" to "click")
+        )
+        val crowdedBtnA = mockSemanticsNode(
+            id = 23,
+            left = 20f,
+            top = 140f,
+            right = 140f,
+            bottom = 260f,
+            props = mapOf("TestTag" to "pay_btn", "OnClick" to "click", "Text" to "Pay")
+        )
+        val crowdedBtnB = mockSemanticsNode(
+            id = 24,
+            left = 148f,
+            top = 140f,
+            right = 268f,
+            bottom = 260f,
+            props = mapOf("TestTag" to "cancel_btn", "OnClick" to "click", "Text" to "Cancel")
+        )
+        val overlapSibling = mockSemanticsNode(
+            id = 25,
+            left = 80f,
+            top = 180f,
+            right = 220f,
+            bottom = 240f,
+            props = mapOf("TestTag" to "banner_btn", "OnClick" to "click", "Text" to "Banner")
+        )
+
+        var nested: SemanticsNodeContract = mockSemanticsNode(
+            id = 30,
+            left = 0f,
+            top = 0f,
+            right = 720f,
+            bottom = 1280f,
+            props = mapOf("TestTag" to "ActionsRow"),
+            children = listOf(secretPinNode, pillSelfTag, zeroTouchNode, crowdedBtnA, crowdedBtnB, overlapSibling)
+        )
+        for (depth in 7 downTo 1) {
+            nested = mockSemanticsNode(
+                id = 100 + depth,
+                left = 0f,
+                top = 0f,
+                right = 720f,
+                bottom = 1280f,
+                props = mapOf("TestTag" to "Layer$depth"),
+                children = listOf(nested)
+            )
+        }
+        val root = mockSemanticsNode(
+            id = 0,
+            left = 0f,
+            top = 0f,
+            right = 720f,
+            bottom = 1280f,
+            props = emptyMap(),
+            children = listOf(nested)
+        )
+
+        val activity = createComposeAuditActivity(root, density = 2f)
+        val json = JSONObject(LayoutAuditor.audit(activity))
+        assertThat(json.getInt("schema_version")).isEqualTo(2)
+        assertThat(json.getString("audit_source")).isEqualTo("flow-debugger-sdk")
+        assertThat(json.getInt("layout_issues_count")).isGreaterThan(0)
+
+        val views = json.getJSONArray("views")
+        val viewObjs = (0 until views.length()).map { views.getJSONObject(it) }
+        assertThat(viewObjs.any { it.getString("id") == "TAG_FLOW_DEBUGGER_PILL" }).isFalse()
+        assertThat(viewObjs.any { it.optString("text").contains("hunter2") }).isFalse()
+        assertThat(viewObjs.any { it.optString("content_desc").contains("Pin value") }).isFalse()
+
+        val redactedPin = viewObjs.first { it.getString("id") == "password_field_20" }
+        assertThat(redactedPin.getString("text")).isEqualTo("[REDACTED]")
+        assertThat(redactedPin.getString("content_desc")).isEqualTo("[REDACTED]")
+
+        val payBtn = viewObjs.first { it.getString("id") == "pay_btn" }
+        val hops = payBtn.getString("node_path").split(" > ")
+        assertThat(hops.size).isLessThanOrEqualTo(6)
+        assertThat(hops.last()).isEqualTo("pay_btn")
+
+        val interactiveIds = (0 until json.getJSONArray("interactive_elements").length()).map {
+            json.getJSONArray("interactive_elements").getJSONObject(it).getString("id")
+        }
+        assertThat(interactiveIds).doesNotContain("zero_zero_touch")
+
+        val defects = json.getJSONArray("defects")
+        val defectTypes = (0 until defects.length()).map { defects.getJSONObject(it).getString("type") }
+        assertThat(defectTypes).contains("overlap", "sibling_crowding")
+    }
 }
 
