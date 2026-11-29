@@ -177,12 +177,15 @@ class FlowStepV2ContractTest {
         val caps = FlowDebuggerController.platformCapabilities()
         assertTrue(caps.platformName.isNotBlank())
         assertTrue(caps.defaultMinTouchTargetDp > 0)
-        assertFalse(caps.supportsActionSteps)
 
         val outcome = PlatformDispatcher.dispatchStepOutcome(
             FlowStep(name = "Tap Button", type = StepType.TAP, selector = UiSelector(testTag = "cta"))
         )
-        assertTrue(outcome is PlatformDispatchOutcome.Unsupported || outcome is PlatformDispatchOutcome.Failed)
+        if (caps.supportsActionSteps) {
+            assertTrue(outcome is PlatformDispatchOutcome.Failed || outcome == PlatformDispatchOutcome.Dispatched)
+        } else {
+            assertTrue(outcome is PlatformDispatchOutcome.Unsupported || outcome is PlatformDispatchOutcome.Failed)
+        }
         assertTrue(FlowDebuggerController.lastError.value?.isNotBlank() == true)
 
         val auditOutcome = PlatformDispatcher.auditLayoutOutcome(caps.defaultMinTouchTargetDp)

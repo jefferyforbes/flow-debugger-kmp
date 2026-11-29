@@ -657,8 +657,8 @@ object FlowDebuggerController {
     }
 
     fun loadPreset(preset: FlowDefinition, autoExecuteFirstStep: Boolean = true) {
-        stateBroadcastDispatchLock.withLock {
-            val effects = manifestLock.withLock {
+        val effects = stateBroadcastDispatchLock.withLock {
+            manifestLock.withLock {
                 val (_, jobToCancel) = cancelPlaybackLocked()
                 _remainingCountdown.value = 0
                 _playbackState.value = PlaybackState.IDLE
@@ -669,8 +669,8 @@ object FlowDebuggerController {
                 manifestEpoch = ManifestEpoch(manifestEpoch.version + 1L, hasExplicitOverride = true)
                 PlaybackStepEffects(jobToCancel, firstStep, updateEngagedStateLocked())
             }
-            runPlaybackStepEffects(effects)
         }
+        runPlaybackStepEffects(effects)
     }
 
     fun play() {
@@ -716,8 +716,8 @@ object FlowDebuggerController {
     }
 
     fun stepNext() {
-        stateBroadcastDispatchLock.withLock {
-            val effects = manifestLock.withLock {
+        val effects = stateBroadcastDispatchLock.withLock {
+            manifestLock.withLock {
                 val steps = _activePreset.value.steps
                 if (steps.isEmpty()) return@withLock null
                 val alreadyDispatchedOnLoad = stepDispatchedOnLoad
@@ -739,14 +739,14 @@ object FlowDebuggerController {
                     }
                 }
                 PlaybackStepEffects(detachedJob, stepToDispatch, updateEngagedStateLocked())
-            } ?: return@withLock
-            runPlaybackStepEffects(effects)
-        }
+            }
+        } ?: return
+        runPlaybackStepEffects(effects)
     }
 
     fun stepPrevious() {
-        stateBroadcastDispatchLock.withLock {
-            val effects = manifestLock.withLock {
+        val effects = stateBroadcastDispatchLock.withLock {
+            manifestLock.withLock {
                 val steps = _activePreset.value.steps
                 if (steps.isEmpty()) return@withLock null
                 val prevIndex = _currentStepIndex.value - 1
@@ -762,14 +762,14 @@ object FlowDebuggerController {
                     null
                 }
                 PlaybackStepEffects(detachedJob, stepToDispatch, updateEngagedStateLocked())
-            } ?: return@withLock
-            runPlaybackStepEffects(effects)
-        }
+            }
+        } ?: return
+        runPlaybackStepEffects(effects)
     }
 
     fun jumpToStep(index: Int) {
-        stateBroadcastDispatchLock.withLock {
-            val effects = manifestLock.withLock {
+        val effects = stateBroadcastDispatchLock.withLock {
+            manifestLock.withLock {
                 stepDispatchedOnLoad = false
                 val (_, detachedJob) = cancelPlaybackLocked()
                 _playbackState.value = PlaybackState.PAUSED
@@ -783,8 +783,8 @@ object FlowDebuggerController {
                 }
                 PlaybackStepEffects(detachedJob, stepToDispatch, updateEngagedStateLocked())
             }
-            runPlaybackStepEffects(effects)
         }
+        runPlaybackStepEffects(effects)
     }
 
     private fun resolvePlaybackDispatcher(): CoroutineDispatcher {
@@ -804,8 +804,8 @@ object FlowDebuggerController {
     }
 
     private fun prepareInitialPlaybackStep(generation: Long, wasIdleOrCompleted: Boolean): Boolean {
-        return stateBroadcastDispatchLock.withLock {
-            val result = manifestLock.withLock {
+        val result = stateBroadcastDispatchLock.withLock {
+            manifestLock.withLock {
                 val steps = _activePreset.value.steps
                 if (playbackGeneration != generation || _playbackState.value != PlaybackState.PLAYING || steps.isEmpty()) return@withLock null
                 val step = when {
@@ -820,10 +820,10 @@ object FlowDebuggerController {
                     }
                 }
                 true to step
-            } ?: return@withLock false
-            result.second?.let { executeStep(it) }
-            result.first
-        }
+            }
+        } ?: return false
+        result.second?.let { executeStep(it) }
+        return result.first
     }
 
     private suspend fun runStepCountdown(generation: Long): Boolean {
@@ -849,8 +849,8 @@ object FlowDebuggerController {
     }
 
     private fun advanceOrCompletePlayback(generation: Long): Boolean {
-        return stateBroadcastDispatchLock.withLock {
-            val outcome = manifestLock.withLock {
+        val outcome = stateBroadcastDispatchLock.withLock {
+            manifestLock.withLock {
                 if (playbackGeneration != generation || _playbackState.value != PlaybackState.PLAYING) return@withLock null
                 val steps = _activePreset.value.steps
                 val nextIndex = _currentStepIndex.value + 1
@@ -862,11 +862,11 @@ object FlowDebuggerController {
                     playbackJob = null
                     Triple(false, null as FlowStep?, updateEngagedStateLocked())
                 }
-            } ?: return@withLock false
-            outcome.third?.let { onEngagedChanged() }
-            outcome.second?.let { executeStep(it) }
-            outcome.first
-        }
+            }
+        } ?: return false
+        outcome.third?.let { onEngagedChanged() }
+        outcome.second?.let { executeStep(it) }
+        return outcome.first
     }
 
     private fun resolveCurrentStepIntervalLocked(): Int {
@@ -881,23 +881,58 @@ object FlowDebuggerController {
 
     private fun executeStep(step: FlowStep) {
         try {
-            if (step.target.isNotBlank()) {
-                when (step.type) {
-                    StepType.ACTIVITY -> {
-                        _activeScreenName.value = step.target.substringAfterLast('.')
-                    }
-                    StepType.ROUTE -> {
-                        _activeScreenName.value = step.target
-                    }
-                    else -> Unit
-                }
-            }
+            updateActiveScreenForStep(step)
             onStepDispatchedListener?.invoke(step)
             _dispatchedSteps.tryEmit(step)
-            PlatformDispatcher.dispatchStep(step)
+            dispatchPlatformStepOutcome(step)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             _lastError.value = t.message ?: t.toString()
         }
     }
+
+    private fun updateActiveScreenForStep(step: FlowStep) {
+        if (step.target.isBlank()) return
+        when (step.type) {
+            StepType.ACTIVITY -> _activeScreenName.value = step.target.substringAfterLast('.')
+            StepType.ROUTE -> _activeScreenName.value = step.target
+            else -> Unit
+        }
+    }
+
+    private fun dispatchPlatformStepOutcome(step: FlowStep) {
+        if (step.type in ACTION_PLAYBACK_FAILURE_STEPS) {
+            when (val outcome = PlatformDispatcher.dispatchStepOutcome(step)) {
+                is PlatformDispatchOutcome.Failed -> {
+                    _lastError.value = outcome.reason
+                    pauseOnActionFailure()
+                }
+                is PlatformDispatchOutcome.Unsupported -> _lastError.value = outcome.reason
+                PlatformDispatchOutcome.Dispatched -> Unit
+            }
+        } else {
+            PlatformDispatcher.dispatchStep(step)
+        }
+    }
+
+    private fun pauseOnActionFailure() {
+        val detachedJob = manifestLock.withLock {
+            if (_playbackState.value != PlaybackState.PLAYING) return@withLock null
+            val (_, job) = cancelPlaybackLocked()
+            _playbackState.value = PlaybackState.PAUSED
+            _remainingCountdown.value = 0
+            updateEngagedStateLocked()
+            job
+        }
+        detachedJob?.cancel()
+        onEngagedChanged()
+    }
+
+    private val ACTION_PLAYBACK_FAILURE_STEPS = setOf(
+        StepType.TAP,
+        StepType.INPUT,
+        StepType.SCROLL,
+        StepType.WAIT_FOR,
+        StepType.ASSERT
+    )
 }
