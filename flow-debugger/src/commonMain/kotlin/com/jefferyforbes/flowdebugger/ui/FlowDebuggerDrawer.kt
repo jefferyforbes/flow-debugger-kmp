@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.model.FlowDefinition
 import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.BorderColor
 import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.BrandBlue
@@ -167,7 +168,8 @@ fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
                 isTouchEnabled = isTouchEnabled,
                 isLayoutBoundsEnabled = isLayoutBoundsEnabled,
                 lastAuditReport = lastAuditReport,
-                minTouchTargetDp = minTouchTargetDp
+                minTouchTargetDp = minTouchTargetDp,
+                capabilities = PlatformDispatcher.capabilities()
             )
             FlowDebuggerDrawer(
                 activeScreen = activeScreen,

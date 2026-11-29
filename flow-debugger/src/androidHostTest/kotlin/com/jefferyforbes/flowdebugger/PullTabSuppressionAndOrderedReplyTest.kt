@@ -219,4 +219,76 @@ class PullTabSuppressionAndOrderedReplyTest {
 
         assertThat(AuditReportWriter.writeReqScopedAuditFile(ctx, "../escape", "{}")).isNull()
     }
+
+    @Test
+    fun `AuditReportWriter enforces inline byte cutoff fresh file retention blank token fallback and atomic prefixes`() {
+        val tempDir = Files.createTempDirectory("fd_audit_writer_bounds").toFile()
+        try {
+            assertThat(AuditReportWriter.atomicTempPrefix("a")).isEqualTo("audit_a.")
+            assertThat(AuditReportWriter.atomicTempPrefix("ab")).isEqualTo("ab.")
+
+            val freshFile = File(tempDir, "fd_audit_recent99.json").apply {
+                writeText("""{"fresh":true}""")
+            }
+            val unrelatedFile = File(tempDir, "other_recent.json").apply {
+                writeText("keep")
+                setLastModified(System.currentTimeMillis() - 180_000L)
+            }
+            val written = AuditReportWriter.writeReqScopedAuditFile(
+                context = mockk<Context>(relaxed = true).apply { every { filesDir } returns tempDir },
+                reqId = "cur_1",
+                jsonString = """{"ok":true}"""
+            )
+            assertThat(written).isNotNull()
+            assertThat(freshFile.exists()).isTrue()
+            assertThat(unrelatedFile.exists()).isTrue()
+
+            val receiver = spyk(FlowDebuggerBroadcastReceiver())
+            every { receiver.isOrderedBroadcast } returns true
+            every { receiver.goAsync() } returns null
+            val replies = mutableListOf<String?>()
+            every { receiver.setResult(Activity.RESULT_OK, captureNullable(replies), any()) } returns Unit
+            val ctx = mockk<Context>(relaxed = true).apply {
+                every { applicationInfo } returns ApplicationInfo().apply { flags = ApplicationInfo.FLAG_DEBUGGABLE }
+                every { filesDir } returns tempDir
+            }
+            mockkObject(FlowDebuggerController)
+            val exactInline = """{"d":"${"x".repeat(49_144)}"}"""
+            assertThat(exactInline.encodeToByteArray().size).isEqualTo(49_152)
+            val overByOne = """{"d":"${"x".repeat(49_145)}"}"""
+            assertThat(overByOne.encodeToByteArray().size).isEqualTo(49_153)
+            every { FlowDebuggerController.auditLayout(32) } returnsMany listOf(exactInline, overByOne)
+
+            val inlineIntent = mockk<Intent>(relaxed = true).apply {
+                every { action } returns "com.jefferyforbes.flowdebugger.AUDIT_LAYOUT"
+                every { getStringExtra(any()) } returns null
+                every { getIntExtra(any(), any()) } returns -1
+                every { getIntExtra("min_touch_target", any()) } returns 32
+            }
+            receiver.onReceive(ctx, inlineIntent)
+            assertThat(replies.last()).isEqualTo(exactInline)
+
+            receiver.onReceive(ctx, inlineIntent)
+            assertThat(replies.last()).contains("files/fd_audit_latest.json")
+            assertThat(replies.last()).contains("\"req_id\":\"latest\"")
+
+            val blankSuppress = mockk<Intent>(relaxed = true).apply {
+                every { action } returns "com.jefferyforbes.flowdebugger.SUPPRESS_UI"
+                every { getStringExtra(any()) } returns "   "
+                every { getLongExtra("ttl_ms", any()) } returns 5_000L
+            }
+            receiver.onReceive(ctx, blankSuppress)
+            assertThat(FlowDebuggerController.isPullTabSuppressed.value).isTrue()
+
+            val blankRestore = mockk<Intent>(relaxed = true).apply {
+                every { action } returns "com.jefferyforbes.flowdebugger.RESTORE_UI"
+                every { getStringExtra(any()) } returns "   "
+            }
+            receiver.onReceive(ctx, blankRestore)
+            assertThat(FlowDebuggerController.isPullTabSuppressed.value).isFalse()
+            assertThat(replies.last()).contains("\"token\":\"default_capture\"")
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

@@ -5,9 +5,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.model.FlowDefinition
 import com.jefferyforbes.flowdebugger.model.FlowStep
+import com.jefferyforbes.flowdebugger.model.HierarchyCapability
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
+import com.jefferyforbes.flowdebugger.model.LayoutDefect
+import com.jefferyforbes.flowdebugger.model.PlatformCapabilities
 import com.jefferyforbes.flowdebugger.model.PlaybackState
 
 private const val TEXT_SCREEN_PREFIX = "Screen: "
@@ -55,7 +59,8 @@ internal object FlowDebuggerDrawerState {
         val isTouchEnabled: Boolean,
         val isLayoutBoundsEnabled: Boolean,
         val lastAuditReport: LayoutAuditReport?,
-        val minTouchTargetDp: Int = 48
+        val minTouchTargetDp: Int = 48,
+        val capabilities: PlatformCapabilities = PlatformDispatcher.capabilities()
     )
 
     @Immutable
@@ -67,7 +72,21 @@ internal object FlowDebuggerDrawerState {
         val targetThresholdDp: Int,
         val screenWidthDp: Int,
         val screenHeightDp: Int,
-        val failingElements: List<FailingElementUiState>
+        val failingElements: List<FailingElementUiState>,
+        val defects: List<DefectItemUiState> = emptyList(),
+        val layoutIssuesCount: Int = 0,
+        val auditSource: String = "flow-debugger-sdk",
+        val capabilities: Set<HierarchyCapability> = emptySet()
+    )
+
+    @Immutable
+    data class DefectItemUiState(
+        val typeLabel: String,
+        val elementId: String,
+        val message: String,
+        val severityName: String,
+        val relatedElementId: String? = null,
+        val remediation: String? = null
     )
 
     @Immutable
@@ -117,9 +136,29 @@ internal fun LayoutAuditReport.toUiState(): FlowDebuggerDrawerState.AuditSummary
                 widthDeficit = item.deficitDp?.widthDeficit ?: 0,
                 heightDeficit = item.deficitDp?.heightDeficit ?: 0
             )
-        }
+        },
+        defects = defects.map { d -> d.toUiState() },
+        layoutIssuesCount = maxOf(layoutIssuesCount, defects.size),
+        auditSource = auditSource,
+        capabilities = capabilities
     )
 }
+
+internal fun LayoutDefect.toUiState(): FlowDebuggerDrawerState.DefectItemUiState =
+    FlowDebuggerDrawerState.DefectItemUiState(
+        typeLabel = type.name.lowercase(),
+        elementId = elementId,
+        message = message,
+        severityName = severity.name.uppercase(),
+        relatedElementId = relatedElementId,
+        remediation = suggestedRemediation
+    )
+
+internal fun formatInspectorCapabilities(capabilities: PlatformCapabilities): String =
+    "Platform: ${capabilities.platformName} | Actions: ${capabilities.supportsActionSteps} | Audit: ${capabilities.supportsLayoutAudit} | Overlays: ${capabilities.supportsTouchTargetOverlay}"
+
+internal fun formatAuditDefectsSummary(uiState: FlowDebuggerDrawerState.AuditSummaryUiState): String =
+    "Source: ${uiState.auditSource} | Layout Defects: ${uiState.layoutIssuesCount}"
 
 internal fun filterPresetsByQuery(
     allPresets: List<FlowDefinition>,

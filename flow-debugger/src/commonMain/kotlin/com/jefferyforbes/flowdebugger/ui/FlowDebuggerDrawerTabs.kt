@@ -464,9 +464,13 @@ internal fun InspectorTabContent(
     ) {
         Text(text = TEXT_AUDIT_SECTION, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = DarkText)
 
+        val touchSupported = state.capabilities.supportsTouchTargetOverlay
+        val boundsSupported = state.capabilities.supportsLayoutBoundsOverlay
+        val unavailableNote = "Overlay drawing unavailable on ${state.capabilities.platformName}"
         InspectorToggleCard(
             title = "Touch Target Bounds (${thresholdDp}dp)",
             subtitle = "Green: >=${thresholdDp}dp | Red: <${thresholdDp}dp",
+            statusNote = if (touchSupported) null else unavailableNote,
             buttonLabel = formatToggleActionLabel(state.isTouchEnabled),
             buttonColor = activeRedOrBlueColor(state.isTouchEnabled),
             onClick = actions.onToggleTouchTarget
@@ -474,6 +478,7 @@ internal fun InspectorTabContent(
         InspectorToggleCard(
             title = TEXT_LAYOUT_BOUNDS,
             subtitle = TEXT_LAYOUT_BOUNDS_SUBTITLE,
+            statusNote = if (boundsSupported) null else unavailableNote,
             buttonLabel = formatToggleActionLabel(state.isLayoutBoundsEnabled),
             buttonColor = activeRedOrBlueColor(state.isLayoutBoundsEnabled),
             onClick = actions.onToggleLayoutBounds
@@ -484,6 +489,11 @@ internal fun InspectorTabContent(
             buttonLabel = TEXT_RUN_AUDIT,
             buttonColor = BrandBlue,
             onClick = actions.onAuditLayout
+        )
+        Text(
+            text = formatInspectorCapabilities(state.capabilities),
+            fontSize = 10.sp,
+            color = SubtitleText
         )
         if (state.lastAuditReport != null) {
             AuditSummaryReportCard(report = state.lastAuditReport)
@@ -497,6 +507,8 @@ private fun InspectorToggleCard(
     subtitle: String,
     buttonLabel: String,
     buttonColor: Color,
+    statusNote: String? = null,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     Card(modifier = Modifier.fillMaxWidth(), backgroundColor = GrayBg, elevation = 0.dp) {
@@ -510,9 +522,13 @@ private fun InspectorToggleCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(text = title, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = DarkText)
                 Text(text = subtitle, fontSize = 11.sp, color = SubtitleText)
+                if (statusNote != null) {
+                    Text(text = statusNote, fontSize = 10.sp, color = SubtitleText)
+                }
             }
             Button(
                 onClick = onClick,
+                enabled = enabled,
                 modifier = Modifier.defaultMinSize(minHeight = 48.dp),
                 colors = ButtonDefaults.buttonColors(backgroundColor = buttonColor)
             ) {
@@ -561,6 +577,8 @@ private fun AuditSummaryReportCard(report: LayoutAuditReport) {
                 }
             }
             Text(text = formatAuditMetricsSummary(uiState), fontSize = 11.sp, color = SubtitleText)
+            Text(text = formatAuditDefectsSummary(uiState), fontSize = 10.sp, color = SubtitleText)
+            AuditDefectsSection(defects = uiState.defects)
             if (uiState.failingElements.isNotEmpty()) {
                 Divider(color = BorderColor)
                 val maxInlineViolations = 25
@@ -583,6 +601,37 @@ private fun AuditSummaryReportCard(report: LayoutAuditReport) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun AuditDefectsSection(defects: List<FlowDebuggerDrawerState.DefectItemUiState>) {
+    if (defects.isEmpty()) return
+    Divider(color = BorderColor)
+    val visibleDefects = defects.take(15)
+    visibleDefects.forEachIndexed { idx, defect ->
+        key(defect.typeLabel, defect.elementId, idx) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                val formattedType = defect.typeLabel.replace('_', ' ')
+                Text(
+                    text = "[${defect.severityName}] $formattedType: ${defect.elementId}",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = BrandRed
+                )
+                Text(text = defect.message, fontSize = 10.sp, color = DarkText)
+                if (!defect.relatedElementId.isNullOrBlank()) {
+                    Text(text = "Related: ${defect.relatedElementId}", fontSize = 10.sp, color = SubtitleText)
+                }
+                if (!defect.remediation.isNullOrBlank()) {
+                    Text(text = "Fix: ${defect.remediation}", fontSize = 10.sp, color = SubtitleText)
+                }
+            }
+        }
+    }
+    val extraCount = defects.size - visibleDefects.size
+    if (extraCount > 0) {
+        Text(text = "+$extraCount more layout defects (see JSON report)", fontSize = 10.sp, color = SubtitleText)
     }
 }
 

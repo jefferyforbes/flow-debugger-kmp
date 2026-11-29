@@ -69,24 +69,28 @@ internal object UiActionExecutor {
     private fun executeWaitFor(activity: Activity, step: FlowStep): PlatformDispatchOutcome {
         val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
         if (mainLooper != null && Looper.myLooper() == mainLooper) {
-            val singleProbe = evaluateAssertionOnce(activity, step, StepType.WAIT_FOR)
-            return if (singleProbe == PlatformDispatchOutcome.Dispatched) {
-                singleProbe
-            } else {
-                PlatformDispatchOutcome.Failed(
-                    StepType.WAIT_FOR,
-                    "WAIT_FOR polling cannot block the Android main thread for '${describeSelector(step)}'"
-                )
-            }
+            return executeMainThreadWaitProbe(activity, step)
         }
+        return pollUntilAssertionSettled(activity, step)
+    }
+
+    private fun executeMainThreadWaitProbe(activity: Activity, step: FlowStep): PlatformDispatchOutcome {
+        val singleProbe = evaluateAssertionOnce(activity, step, StepType.WAIT_FOR)
+        if (singleProbe == PlatformDispatchOutcome.Dispatched) return singleProbe
+        return PlatformDispatchOutcome.Failed(
+            StepType.WAIT_FOR,
+            "WAIT_FOR polling cannot block the Android main thread for '${describeSelector(step)}'"
+        )
+    }
+
+    private fun pollUntilAssertionSettled(activity: Activity, step: FlowStep): PlatformDispatchOutcome {
         val timeout = (step.timeoutMs ?: DEFAULT_WAIT_TIMEOUT_MS).coerceIn(WAIT_POLL_MS, MAX_WAIT_TIMEOUT_MS)
         val deadline = System.nanoTime() + timeout * 1_000_000L
         while (true) {
             val outcome = runOnMainThread(activity, StepType.WAIT_FOR) {
                 evaluateAssertionOnce(activity, step, StepType.WAIT_FOR)
             }
-            if (outcome == PlatformDispatchOutcome.Dispatched) return outcome
-            if (System.nanoTime() >= deadline) return outcome
+            if (outcome == PlatformDispatchOutcome.Dispatched || System.nanoTime() >= deadline) return outcome
             sleepFn(WAIT_POLL_MS)
         }
     }
@@ -208,14 +212,20 @@ internal object UiActionExecutor {
 
     private fun dispatchTapMotionEvent(target: View, x: Float, y: Float) {
         val downTime = SystemClock.uptimeMillis()
-        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0)
-        val up = MotionEvent.obtain(downTime, downTime + 20L, MotionEvent.ACTION_UP, x, y, 0)
-        runCatching {
-            target.dispatchTouchEvent(down)
-            target.dispatchTouchEvent(up)
+        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0) ?: return
+        val up = MotionEvent.obtain(downTime, downTime + 20L, MotionEvent.ACTION_UP, x, y, 0) ?: run {
+            down.recycle()
+            return
         }
-        down.recycle()
-        up.recycle()
+        try {
+            runCatching {
+                target.dispatchTouchEvent(down)
+                target.dispatchTouchEvent(up)
+            }
+        } finally {
+            down.recycle()
+            up.recycle()
+        }
     }
 
     internal fun findMatchingElement(activity: Activity, step: FlowStep): ResolvedElement? {
@@ -410,16 +420,43 @@ internal object UiActionExecutor {
     private fun setComposeSemanticsText(node: Any, text: String): Boolean {
         val actionObj = findActionValue(node, "SetText") ?: return false
         val lambda = ReflectionMemberCache.invokeNoArg(actionObj, "getAction") ?: actionObj
-        val arg: Any = runCatching {
-            val annClass = Class.forName("androidx.compose.ui.text.AnnotatedString")
-            annClass.getConstructor(String::class.java).newInstance(text)
-        }.getOrNull() ?: return false
-        if (lambda is Function1<*, *>) {
-            return runCatching { ((lambda as Function1<Any?, Any?>).invoke(arg) as? Boolean) ?: true }.getOrDefault(false)
+        val annClass = runCatching { Class.forName("androidx.compose.ui.text.AnnotatedString") }.getOrNull()
+        val arg: Any = if (annClass != null) {
+            createAnnotatedString(annClass, text) ?: return false
+        } else {
+            text
         }
-        val invoke1 = lambda.javaClass.methods.firstOrNull { it.name == "invoke" && it.parameterCount == 1 } ?: return false
+        val firstAttempt = invokeSingleArgBooleanAction(lambda, arg)
+        if (firstAttempt.isSuccess) return firstAttempt.getOrDefault(false)
+        val failure = firstAttempt.exceptionOrNull()
+        val isTypeMismatch = failure is ClassCastException || failure?.cause is ClassCastException
+        if (arg !== text && isTypeMismatch) {
+            return invokeSingleArgBooleanAction(lambda, text).getOrDefault(false)
+        }
+        return false
+    }
+
+    private fun createAnnotatedString(annClass: Class<*>, text: String): Any? {
+        return runCatching { annClass.getConstructor(String::class.java).newInstance(text) }.getOrNull()
+            ?: runCatching {
+                annClass.getConstructor(String::class.java, List::class.java, List::class.java)
+                    .newInstance(text, emptyList<Any>(), emptyList<Any>())
+            }.getOrNull()
+            ?: runCatching {
+                annClass.getConstructor(String::class.java, List::class.java)
+                    .newInstance(text, emptyList<Any>())
+            }.getOrNull()
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun invokeSingleArgBooleanAction(lambda: Any, arg: Any): Result<Boolean> {
+        if (lambda is Function1<*, *>) {
+            return runCatching { ((lambda as Function1<Any?, Any?>).invoke(arg) as? Boolean) ?: true }
+        }
+        val invoke1 = lambda.javaClass.methods.firstOrNull { it.name == "invoke" && it.parameterCount == 1 }
+            ?: return Result.success(false)
         invoke1.isAccessible = true
-        return runCatching { (invoke1.invoke(lambda, arg) as? Boolean) ?: true }.getOrDefault(false)
+        return runCatching { (invoke1.invoke(lambda, arg) as? Boolean) ?: true }
     }
 
     @Suppress("UNCHECKED_CAST")
