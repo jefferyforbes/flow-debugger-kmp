@@ -3,15 +3,20 @@ package com.jefferyforbes.flowdebugger.inspector
 import android.app.Activity
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
+import android.text.method.PasswordTransformationMethod
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
+import android.widget.TextView
 import com.jefferyforbes.flowdebugger.model.ComponentBounds
 import com.jefferyforbes.flowdebugger.model.DeficitDp
+import com.jefferyforbes.flowdebugger.model.HierarchyCapability
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.SpacingInsets
 import com.jefferyforbes.flowdebugger.model.TouchTargetViolation
 import com.jefferyforbes.flowdebugger.model.ViewInspection
+import com.jefferyforbes.flowdebugger.model.WindowLayerInfo
 import java.io.File
 import java.util.IdentityHashMap
 import java.util.concurrent.CountDownLatch
@@ -171,26 +176,27 @@ object LayoutAuditor {
         val screenWidthDp = (activity.resources.displayMetrics.widthPixels / density).roundToInt()
         val screenHeightDp = (activity.resources.displayMetrics.heightPixels / density).roundToInt()
 
-        val activeRoots = getActiveRootViews(activity)
+        val windowRoots = resolveWindowRootsForAudit(activity)
+        val windowLayers = buildWindowLayerInfos(primaryDecor, windowRoots, density, screenWidthDp, screenHeightDp)
         val interactiveList = mutableListOf<TouchTargetViolation>()
         val viewList = mutableListOf<ViewInspection>()
+        val auditedNodes = mutableListOf<LayoutDefectDetector.AuditedNodeRecord>()
         val context = AuditTraversalContext(
             decorView = primaryDecor,
             density = density,
             viewList = viewList,
             interactiveList = interactiveList,
+            auditedNodes = auditedNodes,
             minTouchTargetDp = minTouchTargetDp
         )
 
         var violationCount = 0
-        for (root in activeRoots) {
-            context.currentRoot = root
-            root.getLocationInWindow(context.currentRootLocation)
-            context.currentWindowOffset = resolveWindowOffset(root, primaryDecor)
-            val rootViews = mutableListOf<View>()
-            collectVisibleViews(root, rootViews)
-            violationCount += inspectAllViews(rootViews, context)
+        for (windowRoot in windowRoots) {
+            violationCount += inspectWindowRoot(windowRoot, context)
         }
+
+        val capabilities = buildCapabilities(context.sawCompose, windowRoots.size)
+        val defects = LayoutDefectDetector.detect(auditedNodes, screenWidthDp, screenHeightDp, capabilities)
 
         val report = LayoutAuditReport(
             activityName = resolveCleanActivityName(activity),
@@ -202,7 +208,13 @@ object LayoutAuditor {
             totalInteractiveElements = interactiveList.size,
             totalViewsInspected = viewList.size,
             interactiveElements = interactiveList,
-            views = viewList
+            views = viewList,
+            schemaVersion = 2,
+            auditSource = "flow-debugger-sdk",
+            capabilities = capabilities,
+            defects = defects,
+            layoutIssuesCount = defects.size,
+            windows = windowLayers
         )
 
         if (publishToController) {
@@ -237,81 +249,336 @@ object LayoutAuditor {
     internal fun resolveWindowOffset(rootView: View, activityDecor: View?): Pair<Int, Int> =
         WindowRootResolver.resolveWindowOffset(rootView, activityDecor)
 
+    private data class ViewTraversalScope(
+        val parentKey: Int,
+        val parentId: String?,
+        val clipRectDp: ComponentBounds?,
+        val insideScrollable: Boolean
+    )
+
     private class AuditTraversalContext(
         val decorView: ViewGroup,
         val density: Float,
         val viewList: MutableList<ViewInspection>,
         val interactiveList: MutableList<TouchTargetViolation>,
+        val auditedNodes: MutableList<LayoutDefectDetector.AuditedNodeRecord>,
         val minTouchTargetDp: Int = 48,
         var currentRoot: View = decorView,
-        var currentWindowOffset: Pair<Int, Int> = 0 to 0
+        var currentWindowId: Int = 0,
+        var currentWindowLayer: WindowLayerInfo.WindowLayer = WindowLayerInfo.WindowLayer.PRIMARY,
+        var currentWindowOffset: Pair<Int, Int> = 0 to 0,
+        var orderCounter: Int = 0,
+        var sawCompose: Boolean = false
     ) {
         val currentRootLocation = IntArray(2)
         val locationBuffer = IntArray(2)
         val seenSemanticsOwners: IdentityHashMap<Any, Boolean> = IdentityHashMap()
+        val breadcrumbs: ArrayDeque<String> = ArrayDeque()
     }
 
-    private fun inspectAllViews(allViews: List<View>, context: AuditTraversalContext): Int {
-        var violationCount = 0
-        for (v in allViews) {
-            violationCount += inspectSingleView(v, context)
-            violationCount += inspectViewComposeNodes(v, context)
+    private fun resolveWindowRootsForAudit(activity: Activity): List<WindowRootResolver.ResolvedWindowRoot> {
+        val override = activeRootViewsProvider
+        if (override != null) {
+            return override(activity).mapIndexed { index, view ->
+                WindowRootResolver.ResolvedWindowRoot(
+                    view = view,
+                    windowId = index,
+                    layer = if (index == 0) WindowLayerInfo.WindowLayer.PRIMARY else WindowLayerInfo.WindowLayer.DIALOG,
+                    title = null
+                )
+            }
         }
-        return violationCount
+        return WindowRootResolver.resolveActiveWindowRoots(activity)
     }
 
-    private fun inspectSingleView(view: View, context: AuditTraversalContext): Int {
-        if (view.width <= 0 || view.height <= 0) return 0
-        view.getLocationInWindow(context.locationBuffer)
+    private fun buildWindowLayerInfos(
+        primaryDecor: View,
+        roots: List<WindowRootResolver.ResolvedWindowRoot>,
+        density: Float,
+        screenWidthDp: Int,
+        screenHeightDp: Int
+    ): List<WindowLayerInfo> {
+        return roots.mapIndexed { idx, root ->
+            val bounds = computeWindowBoundsDp(root.view, primaryDecor, density, screenWidthDp, screenHeightDp)
+            WindowLayerInfo(
+                windowId = if (root.windowId >= 0) root.windowId else idx,
+                layer = root.layer,
+                boundsDp = bounds,
+                title = root.title
+            )
+        }
+    }
 
+    private fun computeWindowBoundsDp(
+        view: View,
+        primaryDecor: View,
+        density: Float,
+        fallbackWidthDp: Int,
+        fallbackHeightDp: Int
+    ): ComponentBounds {
+        val (offX, offY) = if (view === primaryDecor) 0 to 0 else resolveWindowOffset(view, primaryDecor)
+        val wDp = if (view.width > 0) (view.width / density).roundToInt() else fallbackWidthDp
+        val hDp = if (view.height > 0) (view.height / density).roundToInt() else fallbackHeightDp
+        val lDp = (offX / density).roundToInt()
+        val tDp = (offY / density).roundToInt()
+        return ComponentBounds(lDp, tDp, lDp + wDp, tDp + hDp, wDp, hDp)
+    }
+
+    private fun buildCapabilities(sawCompose: Boolean, windowCount: Int): Set<HierarchyCapability> {
+        val caps = linkedSetOf(HierarchyCapability.CLIP_BOUNDS, HierarchyCapability.PADDING_INSETS)
+        if (sawCompose) caps.add(HierarchyCapability.COMPOSE_SEMANTICS)
+        if (windowCount > 1) caps.add(HierarchyCapability.MULTI_WINDOW)
+        return caps
+    }
+
+    private fun inspectWindowRoot(
+        windowRoot: WindowRootResolver.ResolvedWindowRoot,
+        context: AuditTraversalContext
+    ): Int {
+        context.currentRoot = windowRoot.view
+        context.currentWindowId = windowRoot.windowId
+        context.currentWindowLayer = windowRoot.layer
+        windowRoot.view.getLocationInWindow(context.currentRootLocation)
+        context.currentWindowOffset = resolveWindowOffset(windowRoot.view, context.decorView)
+        context.breadcrumbs.clear()
+        val initialScope = ViewTraversalScope(parentKey = -1, parentId = null, clipRectDp = null, insideScrollable = false)
+        return traverseViewHierarchy(windowRoot.view, initialScope, context)
+    }
+
+    private fun traverseViewHierarchy(
+        view: View,
+        scope: ViewTraversalScope,
+        context: AuditTraversalContext
+    ): Int {
+        if (!view.isShown || isDebuggerOverlayView(view)) return 0
+        val entryOrder = context.orderCounter++
+        val outcome = inspectSingleView(view, scope, entryOrder, context)
+        var violations = outcome.violations
+        val viewName = outcome.idName
+        val pushedBreadcrumb = outcome.breadcrumb?.let { label ->
+            context.breadcrumbs.addLast(label)
+            true
+        } ?: false
+
+        violations += inspectViewComposeNodes(view, viewName, entryOrder, context)
+
+        if (view is ViewGroup) {
+            val childScrollable = scope.insideScrollable || isScrollableViewGroup(view)
+            val childClip = resolveChildClipRect(view, outcome.boundsDp, scope.clipRectDp, childScrollable, context)
+            val childScope = ViewTraversalScope(
+                parentKey = System.identityHashCode(view),
+                parentId = viewName,
+                clipRectDp = childClip,
+                insideScrollable = childScrollable
+            )
+            for (i in 0 until view.childCount) {
+                view.getChildAt(i)?.let { child ->
+                    violations += traverseViewHierarchy(child, childScope, context)
+                }
+            }
+        }
+
+        if (pushedBreadcrumb) context.breadcrumbs.removeLast()
+        val exitOrder = context.orderCounter++
+        if (outcome.auditedRecordIndex >= 0) {
+            val prev = context.auditedNodes[outcome.auditedRecordIndex]
+            context.auditedNodes[outcome.auditedRecordIndex] = prev.copy(exitOrder = exitOrder)
+        }
+        return violations
+    }
+
+    private fun resolveChildClipRect(
+        view: ViewGroup,
+        boundsDp: ComponentBounds?,
+        parentClip: ComponentBounds?,
+        childScrollable: Boolean,
+        context: AuditTraversalContext
+    ): ComponentBounds? {
+        if (childScrollable || boundsDp == null || view === context.currentRoot || view == context.decorView) {
+            return if (childScrollable) null else parentClip
+        }
+        val clips = runCatching { view.clipChildren }.getOrDefault(false)
+        if (!clips) return parentClip
+        if (parentClip == null) return boundsDp
+        val l = maxOf(parentClip.left, boundsDp.left)
+        val t = maxOf(parentClip.top, boundsDp.top)
+        val r = minOf(parentClip.right, boundsDp.right)
+        val b = minOf(parentClip.bottom, boundsDp.bottom)
+        return ComponentBounds(l, t, r, b, (r - l).coerceAtLeast(0), (b - t).coerceAtLeast(0))
+    }
+
+    private fun isScrollableViewGroup(view: View): Boolean {
+        var current: Class<*>? = view.javaClass
+        while (current != null && current != Any::class.java) {
+            if (current.simpleName in SCROLLABLE_VIEW_CLASS_NAMES) return true
+            current = current.superclass
+        }
+        return false
+    }
+
+    private data class SingleViewOutcome(
+        val idName: String,
+        val violations: Int,
+        val boundsDp: ComponentBounds?,
+        val auditedRecordIndex: Int,
+        val breadcrumb: String?
+    )
+
+    private fun inspectSingleView(
+        view: View,
+        scope: ViewTraversalScope,
+        entryOrder: Int,
+        context: AuditTraversalContext
+    ): SingleViewOutcome {
+        val entryName = getViewIdName(view)
+        if (view.width <= 0 || view.height <= 0) {
+            return SingleViewOutcome(entryName, 0, null, -1, null)
+        }
+        view.getLocationInWindow(context.locationBuffer)
+        val visualBoundsDp = computeViewBoundsDp(view, context)
+            ?: return SingleViewOutcome(entryName, 0, null, -1, null)
+
+        val className = view.javaClass.simpleName.ifEmpty { "View" }
+        val breadcrumb = resolveViewBreadcrumb(entryName, className, view, context)
+        val nodePath = formatViewNodePath(context.breadcrumbs, breadcrumb)
+        val windowLayerName = context.currentWindowLayer.name.lowercase()
+        val textVal = extractViewTextSafe(view)
+        val contentDescVal = extractViewContentDescSafe(view)
+        val clickable = isInteractiveView(view)
+        val isLeaf = view !is ViewGroup || view.childCount == 0
+        val clipped = isViewClipped(visualBoundsDp, scope)
+
+        context.viewList.add(
+            ViewInspection(
+                id = entryName,
+                className = className,
+                boundsDp = visualBoundsDp,
+                paddingDp = computeViewPaddingDp(view, context.density),
+                marginDp = extractMarginInsets(view, context.density),
+                nodePath = nodePath,
+                text = textVal,
+                contentDesc = contentDescVal,
+                isClickable = clickable,
+                isClipped = clipped,
+                windowLayer = windowLayerName,
+                parentId = scope.parentId
+            )
+        )
+
+        val editable = isEditableView(view)
+        val eligibleInteractive = isEligibleInteractiveView(clickable, view, context)
+        val recordIdx = context.auditedNodes.size
+        context.auditedNodes.add(
+            LayoutDefectDetector.AuditedNodeRecord(
+                id = entryName,
+                className = className,
+                boundsDp = visualBoundsDp,
+                parentKey = scope.parentKey,
+                windowId = context.currentWindowId,
+                windowLayer = context.currentWindowLayer,
+                entryOrder = entryOrder,
+                exitOrder = entryOrder + 1,
+                isInteractive = eligibleInteractive,
+                isEditable = editable,
+                isClipped = clipped,
+                isLeafOrInteractive = isLeaf || eligibleInteractive,
+                insideScrollable = scope.insideScrollable,
+                text = textVal,
+                contentDesc = contentDescVal,
+                nodePath = nodePath
+            )
+        )
+
+        if (!eligibleInteractive) {
+            return SingleViewOutcome(entryName, 0, visualBoundsDp, recordIdx, breadcrumb)
+        }
+        val isViolation = recordInteractiveElement(
+            candidate = InteractiveTargetCandidate(
+                entryName = entryName,
+                className = className,
+                widthDp = visualBoundsDp.width,
+                heightDp = visualBoundsDp.height,
+                boundsDp = visualBoundsDp,
+                isEditable = editable,
+                nodePath = nodePath,
+                contentDesc = contentDescVal,
+                text = textVal,
+                windowLayer = windowLayerName
+            ),
+            context = context
+        )
+        return SingleViewOutcome(entryName, if (isViolation) 1 else 0, visualBoundsDp, recordIdx, breadcrumb)
+    }
+
+    private fun computeViewBoundsDp(view: View, context: AuditTraversalContext): ComponentBounds? {
         val density = context.density
         val (offX, offY) = context.currentWindowOffset
         val leftDp = ((context.locationBuffer[0] - context.currentRootLocation[0] + offX) / density).roundToInt()
         val topDp = ((context.locationBuffer[1] - context.currentRootLocation[1] + offY) / density).roundToInt()
         val widthDp = (view.width / density).roundToInt()
         val heightDp = (view.height / density).roundToInt()
-        if (widthDp <= 0 || heightDp <= 0) return 0
+        if (widthDp <= 0 || heightDp <= 0) return null
+        return ComponentBounds(leftDp, topDp, leftDp + widthDp, topDp + heightDp, widthDp, heightDp)
+    }
 
-        val entryName = getViewIdName(view)
-        val className = view.javaClass.simpleName.ifEmpty { "View" }
-        val visualBoundsDp = ComponentBounds(
-            left = leftDp,
-            top = topDp,
-            right = leftDp + widthDp,
-            bottom = topDp + heightDp,
-            width = widthDp,
-            height = heightDp
-        )
-        context.viewList.add(
-            ViewInspection(
-                id = entryName,
-                className = className,
-                boundsDp = visualBoundsDp,
-                paddingDp = SpacingInsets(
-                    left = (view.paddingLeft / density).roundToInt(),
-                    top = (view.paddingTop / density).roundToInt(),
-                    right = (view.paddingRight / density).roundToInt(),
-                    bottom = (view.paddingBottom / density).roundToInt()
-                ),
-                marginDp = extractMarginInsets(view, density)
+    private fun computeViewPaddingDp(view: View, density: Float): SpacingInsets = SpacingInsets(
+        left = (view.paddingLeft / density).roundToInt(),
+        top = (view.paddingTop / density).roundToInt(),
+        right = (view.paddingRight / density).roundToInt(),
+        bottom = (view.paddingBottom / density).roundToInt()
+    )
+
+    private fun isEligibleInteractiveView(clickable: Boolean, view: View, context: AuditTraversalContext): Boolean =
+        clickable && view !== context.currentRoot && view != context.decorView && view.id != android.R.id.content
+
+    private fun isViewClipped(boundsDp: ComponentBounds, scope: ViewTraversalScope): Boolean {
+        if (scope.insideScrollable) return false
+        val clip = scope.clipRectDp ?: return false
+        return boundsDp.left < clip.left - 1 ||
+            boundsDp.top < clip.top - 1 ||
+            boundsDp.right > clip.right + 1 ||
+            boundsDp.bottom > clip.bottom + 1
+    }
+
+    private fun resolveViewBreadcrumb(entryName: String, className: String, view: View, context: AuditTraversalContext): String? {
+        if (view === context.currentRoot || view == context.decorView || view.id == android.R.id.content) return null
+        return if (entryName != "no-id" && !entryName.startsWith("0x")) entryName else className
+    }
+
+    private fun formatViewNodePath(ancestors: ArrayDeque<String>, current: String?): String? {
+        val list = ArrayList<String>(ancestors.size + 1)
+        for (segment in ancestors) list.add(segment)
+        if (current != null && list.lastOrNull() != current) list.add(current)
+        if (list.isEmpty()) return null
+        val start = maxOf(0, list.size - 6)
+        return list.subList(start, list.size).joinToString(" > ")
+    }
+
+    private fun extractViewTextSafe(view: View): String? {
+        val tv = view as? TextView ?: return null
+        val raw = runCatching { tv.text?.toString()?.trim() }.getOrNull()?.takeIf { !it.isNullOrEmpty() } ?: return null
+        return if (isPasswordTextView(tv)) "[REDACTED]" else raw
+    }
+
+    private fun extractViewContentDescSafe(view: View): String? {
+        val raw = runCatching { view.contentDescription?.toString()?.trim() }.getOrNull()?.takeIf { !it.isNullOrEmpty() }
+            ?: return null
+        val tv = view as? TextView
+        return if (tv != null && isPasswordTextView(tv)) "[REDACTED]" else raw
+    }
+
+    private fun isPasswordTextView(tv: TextView): Boolean =
+        isPasswordInputType(tv.inputType) || tv.transformationMethod is PasswordTransformationMethod
+
+    private fun isPasswordInputType(inputType: Int): Boolean {
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        val cls = inputType and InputType.TYPE_MASK_CLASS
+        if (cls == InputType.TYPE_CLASS_NUMBER && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD) return true
+        return cls == InputType.TYPE_CLASS_TEXT && (
+            variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
             )
-        )
-
-        if (!isInteractiveView(view) || view === context.currentRoot || view == context.decorView || view.id == android.R.id.content) {
-            return 0
-        }
-        val isViolation = recordInteractiveElement(
-            candidate = InteractiveTargetCandidate(
-                entryName = entryName,
-                className = className,
-                widthDp = widthDp,
-                heightDp = heightDp,
-                boundsDp = visualBoundsDp,
-                isEditable = isEditableView(view)
-            ),
-            context = context
-        )
-        return if (isViolation) 1 else 0
     }
 
     private fun extractMarginInsets(view: View, density: Float): SpacingInsets? {
@@ -324,51 +591,59 @@ object LayoutAuditor {
         )
     }
 
-    private fun inspectViewComposeNodes(view: View, context: AuditTraversalContext): Int {
+    private fun inspectViewComposeNodes(
+        view: View,
+        hostViewId: String,
+        parentHostEntry: Int,
+        context: AuditTraversalContext
+    ): Int {
         var violations = 0
         val (offX, offY) = context.currentWindowOffset
-        for (composeNode in extractComposeNodes(view, context.currentRootLocation, context.seenSemanticsOwners, offX.toFloat(), offY.toFloat())) {
-            if (recordSingleComposeNode(composeNode, context)) {
+        val nodes = extractComposeNodes(view, context.currentRootLocation, context.seenSemanticsOwners, offX.toFloat(), offY.toFloat())
+        if (nodes.isEmpty()) return 0
+        context.sawCompose = true
+        val hostSeed = System.identityHashCode(view)
+        val orderBase = context.orderCounter
+        var maxExit = 0
+        for (composeNode in nodes) {
+            if (composeNode.exitOrder > maxExit) maxExit = composeNode.exitOrder
+            if (recordSingleComposeNode(composeNode, hostViewId, hostSeed, orderBase, parentHostEntry, context)) {
                 violations++
             }
         }
+        context.orderCounter += maxOf(maxExit + 1, nodes.size * 2)
         return violations
     }
 
-    private fun recordSingleComposeNode(composeNode: ComposeNodeSnapshot, context: AuditTraversalContext): Boolean {
-        val density = context.density
-        val cLeftDp = (composeNode.leftPx / density).roundToInt()
-        val cTopDp = (composeNode.topPx / density).roundToInt()
-        val cWidthDp = (composeNode.widthPx / density).roundToInt()
-        val cHeightDp = (composeNode.heightPx / density).roundToInt()
-        val hasVisualBounds = cWidthDp > 0 && cHeightDp > 0
-        val visualBoundsDp = if (hasVisualBounds) {
-            ComponentBounds(
-                left = cLeftDp,
-                top = cTopDp,
-                right = cLeftDp + cWidthDp,
-                bottom = cTopDp + cHeightDp,
-                width = cWidthDp,
-                height = cHeightDp
-            ).also { visualBounds ->
-                context.viewList.add(
-                    ViewInspection(
-                        id = composeNode.id,
-                        className = composeNode.className,
-                        boundsDp = visualBounds,
-                        paddingDp = SpacingInsets(left = 0, top = 0, right = 0, bottom = 0),
-                        marginDp = null
-                    )
-                )
-            }
-        } else {
-            null
+    private fun recordSingleComposeNode(
+        composeNode: ComposeNodeSnapshot,
+        hostViewId: String,
+        hostSeed: Int,
+        orderBase: Int,
+        parentHostEntry: Int,
+        context: AuditTraversalContext
+    ): Boolean {
+        if (!hasFiniteVisualCoords(composeNode)) return false
+        val visualBoundsDp = computeComposeVisualBoundsDp(composeNode, context.density)
+        val windowLayerName = context.currentWindowLayer.name.lowercase()
+        visualBoundsDp?.let { vb -> recordComposeViewInspection(composeNode, vb, windowLayerName, hostViewId, context) }
+
+        val touchBoundsDp = resolveComposeTouchBoundsDp(composeNode, context.density)
+        val effectiveBoundsDp = touchBoundsDp ?: visualBoundsDp
+        if (effectiveBoundsDp != null && effectiveBoundsDp.width > 0 && effectiveBoundsDp.height > 0) {
+            recordComposeAuditedNode(
+                composeNode = composeNode,
+                boundsDp = visualBoundsDp ?: effectiveBoundsDp,
+                hostSeed = hostSeed,
+                orderBase = orderBase,
+                parentHostEntry = parentHostEntry,
+                context = context
+            )
         }
         if (!composeNode.isInteractive) return false
 
-        val touchBoundsDp = resolveComposeTouchBoundsDp(composeNode, density)
-        val effectiveWidthDp = touchBoundsDp?.width ?: cWidthDp
-        val effectiveHeightDp = touchBoundsDp?.height ?: cHeightDp
+        val effectiveWidthDp = touchBoundsDp?.width ?: ((composeNode.widthPx / context.density).roundToInt())
+        val effectiveHeightDp = touchBoundsDp?.height ?: ((composeNode.heightPx / context.density).roundToInt())
         if (effectiveWidthDp <= 0 && effectiveHeightDp <= 0) return false
 
         return recordInteractiveElement(
@@ -377,15 +652,100 @@ object LayoutAuditor {
                 className = composeNode.className,
                 widthDp = effectiveWidthDp,
                 heightDp = effectiveHeightDp,
-                boundsDp = touchBoundsDp ?: visualBoundsDp,
+                boundsDp = effectiveBoundsDp,
                 isEditable = composeNode.isEditable,
-                actions = composeNode.actions
+                actions = composeNode.actions,
+                nodePath = composeNode.nodePath,
+                contentDesc = composeNode.contentDesc,
+                text = composeNode.text,
+                testTag = composeNode.testTag,
+                windowLayer = windowLayerName
             ),
             context = context
         )
     }
 
+    private fun computeComposeVisualBoundsDp(composeNode: ComposeNodeSnapshot, density: Float): ComponentBounds? {
+        val cWidthDp = (composeNode.widthPx / density).roundToInt()
+        val cHeightDp = (composeNode.heightPx / density).roundToInt()
+        if (cWidthDp <= 0 || cHeightDp <= 0) return null
+        val cLeftDp = (composeNode.leftPx / density).roundToInt()
+        val cTopDp = (composeNode.topPx / density).roundToInt()
+        return ComponentBounds(cLeftDp, cTopDp, cLeftDp + cWidthDp, cTopDp + cHeightDp, cWidthDp, cHeightDp)
+    }
+
+    private fun recordComposeViewInspection(
+        composeNode: ComposeNodeSnapshot,
+        visualBoundsDp: ComponentBounds,
+        windowLayerName: String,
+        hostViewId: String,
+        context: AuditTraversalContext
+    ) {
+        context.viewList.add(
+            ViewInspection(
+                id = composeNode.id,
+                className = composeNode.className,
+                boundsDp = visualBoundsDp,
+                paddingDp = SpacingInsets(left = 0, top = 0, right = 0, bottom = 0),
+                marginDp = null,
+                nodePath = composeNode.nodePath,
+                text = composeNode.text,
+                contentDesc = composeNode.contentDesc,
+                testTag = composeNode.testTag,
+                isClickable = composeNode.isInteractive,
+                isClipped = composeNode.isClipped,
+                windowLayer = windowLayerName,
+                parentId = hostViewId
+            )
+        )
+    }
+
+    private fun recordComposeAuditedNode(
+        composeNode: ComposeNodeSnapshot,
+        boundsDp: ComponentBounds,
+        hostSeed: Int,
+        orderBase: Int,
+        parentHostEntry: Int,
+        context: AuditTraversalContext
+    ) {
+        val nodeEntry = if (composeNode.entryOrder >= 0) orderBase + composeNode.entryOrder else parentHostEntry
+        val nodeExit = if (composeNode.exitOrder > composeNode.entryOrder) orderBase + composeNode.exitOrder else nodeEntry + 1
+        context.auditedNodes.add(
+            LayoutDefectDetector.AuditedNodeRecord(
+                id = composeNode.id,
+                className = composeNode.className,
+                boundsDp = boundsDp,
+                parentKey = (hostSeed * 31) xor composeNode.parentNodeId,
+                windowId = context.currentWindowId,
+                windowLayer = context.currentWindowLayer,
+                entryOrder = nodeEntry,
+                exitOrder = nodeExit,
+                isInteractive = composeNode.isInteractive,
+                isEditable = composeNode.isEditable,
+                isClipped = composeNode.isClipped,
+                isLeafOrInteractive = composeNode.isInteractive || composeNode.text != null || composeNode.contentDesc != null,
+                insideScrollable = composeNode.insideScrollable,
+                text = composeNode.text,
+                contentDesc = composeNode.contentDesc,
+                nodePath = composeNode.nodePath
+            )
+        )
+    }
+
+    private fun hasFiniteVisualCoords(composeNode: ComposeNodeSnapshot): Boolean =
+        composeNode.leftPx.isFinite() &&
+            composeNode.topPx.isFinite() &&
+            composeNode.widthPx.isFinite() &&
+            composeNode.heightPx.isFinite()
+
     private fun resolveComposeTouchBoundsDp(composeNode: ComposeNodeSnapshot, density: Float): ComponentBounds? {
+        if (!composeNode.touchLeftPx.isFinite() ||
+            !composeNode.touchTopPx.isFinite() ||
+            !composeNode.touchWidthPx.isFinite() ||
+            !composeNode.touchHeightPx.isFinite()
+        ) {
+            return null
+        }
         val rawTouchWidthDp = (composeNode.touchWidthPx / density).roundToInt()
         val rawTouchHeightDp = (composeNode.touchHeightPx / density).roundToInt()
         if (rawTouchWidthDp <= 0 && rawTouchHeightDp <= 0) return null
@@ -408,7 +768,12 @@ object LayoutAuditor {
         val heightDp: Int,
         val boundsDp: ComponentBounds? = null,
         val isEditable: Boolean = false,
-        val actions: List<String> = emptyList()
+        val actions: List<String> = emptyList(),
+        val nodePath: String? = null,
+        val contentDesc: String? = null,
+        val text: String? = null,
+        val testTag: String? = null,
+        val windowLayer: String? = null
     )
 
     private fun recordInteractiveElement(
@@ -439,7 +804,12 @@ object LayoutAuditor {
                 suggestedRemediation = remediation,
                 boundsDp = candidate.boundsDp,
                 isEditable = candidate.isEditable,
-                actions = candidate.actions
+                actions = candidate.actions,
+                nodePath = candidate.nodePath,
+                contentDesc = candidate.contentDesc,
+                text = candidate.text,
+                testTag = candidate.testTag,
+                windowLayer = candidate.windowLayer
             )
         )
         return !passes
@@ -497,6 +867,18 @@ object LayoutAuditor {
     internal fun writeAtomicallySafely(targetFile: File, content: String) =
         AuditReportWriter.writeAtomicallySafely(targetFile, content)
 
+    private val SCROLLABLE_VIEW_CLASS_NAMES = setOf(
+        "ScrollView",
+        "HorizontalScrollView",
+        "NestedScrollView",
+        "RecyclerView",
+        "AbsListView",
+        "ListView",
+        "GridView",
+        "ViewPager",
+        "ViewPager2"
+    )
+
     private val EDITABLE_VIEW_CLASS_NAMES = setOf(
         "EditText",
         "AutoCompleteTextView",
@@ -504,17 +886,6 @@ object LayoutAuditor {
         "TextInputEditText",
         "AppCompatEditText"
     )
-
-    private fun collectVisibleViews(view: View?, result: MutableList<View>) {
-        if (view == null || !view.isShown || isDebuggerOverlayView(view)) return
-        result.add(view)
-        if (view !is ViewGroup) return
-        for (i in 0 until view.childCount) {
-            view.getChildAt(i)?.let { child ->
-                collectVisibleViews(child, result)
-            }
-        }
-    }
 
     private fun getViewIdName(view: View): String {
         if (view.id == View.NO_ID) return "no-id"
