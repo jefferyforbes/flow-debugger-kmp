@@ -75,7 +75,7 @@ class AdbAuditClientTest {
     }
 
     @Test
-    fun `captureAuditJson clears logcat and stale files before triggering audit broadcast`() {
+    fun `captureAuditJson cleans stale files and pulls without wiping logcat`() {
         val validJson = """{"activity":"HomeActivity","touch_target_violations_count":0}"""
         val fakeAdb = FakeAdbRunner(
             responses = mapOf(
@@ -89,26 +89,52 @@ class AdbAuditClientTest {
         assertEquals(validJson, result)
         assertTrue(sleeps.isEmpty())
 
-        val logcatClearIdx = fakeAdb.calls.indexOfFirst { it == listOf("logcat", "-c") }
+        assertEquals(0, fakeAdb.count("logcat -c"))
         val runAsRmIdx = fakeAdb.calls.indexOfFirst { it.contains("run-as") && it.contains("rm") }
         val tmpRmIdx = fakeAdb.calls.indexOfFirst { it.contains("/data/local/tmp/layout_audit.json") && it.contains("rm") }
         val broadcastIdx = fakeAdb.calls.indexOfFirst {
             it.contains("am") && it.contains("broadcast") && it.contains("com.jefferyforbes.flowdebugger.AUDIT_LAYOUT")
         }
 
-        assertTrue(logcatClearIdx >= 0)
-        assertTrue(runAsRmIdx > logcatClearIdx)
+        assertTrue(runAsRmIdx >= 0)
         assertTrue(tmpRmIdx > runAsRmIdx)
         assertTrue(broadcastIdx > tmpRmIdx)
+        assertTrue(fakeAdb.calls[broadcastIdx].contains("--receiver-ordered"))
         assertTrue(fakeAdb.calls[broadcastIdx].contains("--ei"))
         assertTrue(fakeAdb.calls[broadcastIdx].contains("44"))
     }
 
     @Test
-    fun `captureAuditJson sleeps between misses and returns null after maxAttempts`() {
+    fun `captureAuditJson falls back to uiautomator when SDK broadcast is unhandled`() {
+        val ttyXml = """
+            <hierarchy rotation="0">
+              <node index="0" text="Settings" resource-id="com.android.settings:id/title" class="android.widget.TextView" package="com.android.settings" content-desc="" clickable="true" enabled="true" focusable="true" scrollable="false" long-clickable="false" password="false" bounds="[0,0][80,80]" />
+            </hierarchy>
+            UI hierchary dumped to: /dev/tty
+        """.trimIndent()
+        val fakeAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("am broadcast") -> AdbResult(0, "Broadcast completed: result=0")
+                cmd.contains("uiautomator dump /dev/tty") -> AdbResult(0, ttyXml)
+                cmd.contains("wm density") -> AdbResult(0, "Physical density: 320")
+                cmd.contains("wm size") -> AdbResult(0, "Physical size: 824x1830")
+                else -> AdbResult(1, "")
+            }
+        }
+        val client = AdbAuditClient(fakeAdb, sleepFn = {})
+        val result = client.captureAuditJson("com.android.settings", minTouchTargetDp = 48)
+        assertNotNull(result)
+        assertTrue(result.contains("\"audit_source\": \"uiautomator\""))
+        assertEquals("uiautomator", client.lastAuditSource)
+        assertEquals(0, fakeAdb.count("logcat -c"))
+    }
+
+    @Test
+    fun `captureAuditJson sleeps between misses in sdk mode and returns null after maxAttempts`() {
         val fakeAdb = FakeAdbRunner(defaultResult = AdbResult(1, ""))
         val sleeps = mutableListOf<Long>()
-        val client = AdbAuditClient(fakeAdb, sleepFn = { sleeps += it })
+        val client = AdbAuditClient(fakeAdb, sleepFn = { sleeps += it }, driverMode = AdbAuditClient.DRIVER_SDK)
 
         val result = client.captureAuditJson(
             pkg = "com.example.app",
@@ -147,11 +173,11 @@ class AdbAuditClientTest {
     }
 
     @Test
-    fun `fetchStatusJson clears logcat polls status and rejects incomplete json`() {
+    fun `fetchStatusJson uses ordered broadcast or cursor logcat without wiping logcat`() {
         val validStatus = """{"activeScreen":"Cart","playbackState":"IDLE"}"""
         var pollCount = 0
         val fakeAdb = FakeAdbRunner { args ->
-            if (args == listOf("logcat", "-d", "-s", "FLOW_DEBUGGER_STATUS:I")) {
+            if (args.contains("logcat") && args.contains("FLOW_DEBUGGER_STATUS:I")) {
                 pollCount++
                 if (pollCount == 1) {
                     AdbResult(0, "04-18 10:00:00.000 100 100 I FLOW_DEBUGGER_STATUS: {\"incomplete\":")
@@ -168,7 +194,7 @@ class AdbAuditClientTest {
         val status = client.fetchStatusJson("com.example.app", maxAttempts = 3, intervalMs = 50L)
         assertEquals(validStatus, status)
         assertEquals(listOf(50L), sleeps)
-        assertEquals(1, fakeAdb.count("logcat -c"))
+        assertEquals(0, fakeAdb.count("logcat -c"))
         assertEquals(1, fakeAdb.count("com.jefferyforbes.flowdebugger.STATUS"))
     }
 
@@ -625,10 +651,9 @@ class AdbAuditClientTest {
         val client = AdbAuditClient(fakeAdb, sleepFn = {})
         client.warningLogger = { warnings += it }
 
-        // clearAuditArtifacts logs warnings and returns false on logcat -c failure
-        failStep = "logcat -c"
-        assertFalse(client.clearAuditArtifacts("com.example.app"))
-        assertTrue(warnings.isNotEmpty())
+        // clearAuditArtifacts removes stale files without touching logcat
+        assertTrue(client.clearAuditArtifacts("com.example.app"))
+        assertEquals(0, fakeAdb.count("logcat -c"))
 
         // applyDisplayBaseline & restoreDisplayBaseline partial failures
         failStep = "font_scale"
@@ -662,9 +687,16 @@ class AdbAuditClientTest {
         failStep = "ADB_INPUT_B64"
         assertFalse(client.sendInputText("héllo", clearFirst = false))
 
-        // Success path
+        // Success path & IME auto-switch / ASCII fallback
         failStep = ""
         assertTrue(client.sendInputText("héllo", clearFirst = true))
+        assertTrue(client.sendInputText("héllo", clearFirst = false, autoSwitchIme = true, allowAsciiFallback = true))
+        failStep = "INACTIVE_IME"
+        assertTrue(client.sendInputText("héllo", clearFirst = false, autoSwitchIme = true, allowAsciiFallback = false))
+        assertTrue(fakeAdb.calls.any { it.contains("ime") && it.contains("set") })
+        failStep = "NO_ADB_IME"
+        assertTrue(client.sendInputText("héllo", clearFirst = false, autoSwitchIme = true, allowAsciiFallback = true))
+        failStep = ""
         assertTrue(client.restoreDisplayBaseline("com.example.app", AdbAuditClient.DisplayBaseline(1.0f, "no")))
     }
 }

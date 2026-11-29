@@ -20,8 +20,12 @@ internal class Adb(
     fun killAndAwait(handle: Int): Int = processExecutor.killAndAwait(handle)
     fun runTo(file: String, vararg args: String): Int = processExecutor.run(base() + args, file)
 
-    fun broadcast(action: String, pkg: String? = null, extraArgs: List<String> = emptyList()): Int =
-        run(*buildBroadcastArgs(action, pkg, extraArgs).toTypedArray())
+    fun broadcast(
+        action: String,
+        pkg: String? = null,
+        extraArgs: List<String> = emptyList(),
+        ordered: Boolean = false
+    ): Int = run(*buildBroadcastArgs(action, pkg, extraArgs, ordered).toTypedArray())
 
     fun startActivity(
         pkg: String,
@@ -34,7 +38,8 @@ internal class Adb(
         internal fun buildBroadcastArgs(
             action: String,
             pkg: String? = null,
-            extraArgs: List<String> = emptyList()
+            extraArgs: List<String> = emptyList(),
+            ordered: Boolean = false
         ): List<String> {
             require(action.isNotBlank()) { "Broadcast action must not be blank." }
             if (pkg != null) {
@@ -44,6 +49,9 @@ internal class Adb(
                 add("shell")
                 add("am")
                 add("broadcast")
+                if (ordered) {
+                    add("--receiver-ordered")
+                }
                 add("-a")
                 add(CliPlatformUtils.escapeAdbShellArg(action))
                 if (pkg != null) {

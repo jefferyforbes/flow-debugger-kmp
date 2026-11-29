@@ -361,13 +361,10 @@ class AutonomousCrawlerIntegrationTest {
         assertEquals(7, inputTransitions.size)
 
         val calls = adbWithKeyboard.calls.map { it.joinToString(" ") }
-        // Every AUDIT_LAYOUT broadcast is preceded by logcat -c
         val auditIndices = calls.indices.filter { calls[it].contains("AUDIT_LAYOUT") }
         assertTrue(auditIndices.isNotEmpty())
-        for (auditIdx in auditIndices) {
-            val prevLogcatClear = (auditIdx - 1 downTo 0).firstOrNull { calls[it] == "logcat -c" }
-            assertTrue(prevLogcatClear != null, "Expected logcat -c before AUDIT_LAYOUT at index $auditIdx")
-        }
+        assertEquals(0, adbWithKeyboard.count("logcat -c"))
+        assertTrue(auditIndices.all { calls[it].contains("--receiver-ordered") })
 
         // Standard, MaxBoundary (256 'A's chunked), Whitespace (%s%s%s + TAB), SpecialChars (mksh escaped)
         assertTrue(calls.any { it.contains("input text FlowDebuggerTest") })

@@ -13,7 +13,8 @@ data class CaptureCommandOptions(
     val enableBoundsOverlay: Boolean = true,
     val enableTouchOverlay: Boolean = true,
     val minTouchTargetDp: Int = 48,
-    val annotationSpec: CaptureAnnotationSpec = CaptureAnnotationSpec()
+    val annotationSpec: CaptureAnnotationSpec = CaptureAnnotationSpec(),
+    val keepPullTab: Boolean = false
 ) {
     companion object {
         fun fromCliArgs(args: List<String>): Pair<CaptureCommandOptions?, String?> {
@@ -35,6 +36,7 @@ data class CaptureCommandOptions(
         private fun consumeBooleanFlag(arg: String, state: OptionScanState): Boolean {
             when (arg) {
                 "--keep-overlays" -> state.keepOverlays = true
+                "--keep-pull-tab" -> state.keepPullTab = true
                 "--no-bounds" -> state.enableBounds = false
                 "--no-touch" -> state.enableTouch = false
                 "--no-overlays", "--clean" -> {
@@ -149,7 +151,8 @@ data class CaptureCommandOptions(
                 enableBoundsOverlay = state.enableBounds,
                 enableTouchOverlay = state.enableTouch,
                 minTouchTargetDp = state.minTouchTargetDp,
-                annotationSpec = merged
+                annotationSpec = merged,
+                keepPullTab = state.keepPullTab
             ) to null
         }
 
@@ -165,6 +168,7 @@ data class CaptureCommandOptions(
         private class OptionScanState {
             var outputPath: String = "screen_layout_audit.png"
             var keepOverlays: Boolean = false
+            var keepPullTab: Boolean = false
             var enableBounds: Boolean = true
             var enableTouch: Boolean = true
             var minTouchTargetDp: Int = 48
