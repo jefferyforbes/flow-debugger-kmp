@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.util.Log
 import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
+import com.jefferyforbes.flowdebugger.inspector.UiActionExecutor
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.PlatformAuditOutcome
@@ -40,13 +41,13 @@ actual object PlatformDispatcher {
     private val ANDROID_CAPABILITIES = PlatformCapabilities(
         platformName = "android",
         supportsLayoutAudit = true,
-        supportsActionSteps = false,
+        supportsActionSteps = true,
         supportsTouchTargetOverlay = true,
         supportsLayoutBoundsOverlay = true,
         supportsCaptureSuppression = true,
         supportsKeepScreenOn = true,
         defaultMinTouchTargetDp = 48,
-        note = "Layout audit supported; UI action steps await UiActionExecutor wiring."
+        note = "Full Android View & Compose layout audit and UI action execution supported."
     )
 
     private val keepScreenOnLock = Any()
@@ -162,9 +163,13 @@ actual object PlatformDispatcher {
                 PlatformDispatchOutcome.Dispatched
             }
             StepType.TAP, StepType.INPUT, StepType.SCROLL, StepType.WAIT_FOR, StepType.ASSERT -> {
-                val msg = "Action step '${step.type}' on '${step.name}' awaits UiActionExecutor wiring"
-                controllerBridge?.reportError(msg)
-                PlatformDispatchOutcome.Unsupported(step.type, ANDROID_CAPABILITIES, msg)
+                val outcome = UiActionExecutor.execute(activity, step)
+                if (outcome is PlatformDispatchOutcome.Failed) {
+                    controllerBridge?.reportError(outcome.reason)
+                } else if (outcome is PlatformDispatchOutcome.Unsupported) {
+                    controllerBridge?.reportError(outcome.reason)
+                }
+                outcome
             }
         }
     }
