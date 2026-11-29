@@ -7,6 +7,7 @@ import android.os.Build
 import android.view.View
 import android.view.WindowManager
 import android.view.inspector.WindowInspector
+import com.jefferyforbes.flowdebugger.model.WindowLayerInfo
 import java.lang.reflect.Field
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
@@ -18,6 +19,13 @@ import kotlinx.coroutines.CancellationException
  * primary decor view.
  */
 internal object WindowRootResolver {
+
+    internal data class ResolvedWindowRoot(
+        val view: View,
+        val windowId: Int,
+        val layer: WindowLayerInfo.WindowLayer,
+        val title: String?
+    )
 
     private const val MAX_CONTEXT_WRAPPER_DEPTH = 20
 
@@ -48,7 +56,13 @@ internal object WindowRootResolver {
         activity: Activity,
         customWmgClass: Class<*>? = null,
         customWmgInstance: Any? = null
-    ): List<View> {
+    ): List<View> = resolveActiveWindowRoots(activity, customWmgClass, customWmgInstance).map { it.view }
+
+    fun resolveActiveWindowRoots(
+        activity: Activity,
+        customWmgClass: Class<*>? = null,
+        customWmgInstance: Any? = null
+    ): List<ResolvedWindowRoot> {
         val primaryDecor = activity.window?.decorView
         if (customWmgClass == null && customWmgInstance == null && sdkIntProvider() >= Build.VERSION_CODES.Q) {
             resolveViaWindowInspector(activity, primaryDecor)?.let { return it }
@@ -56,11 +70,11 @@ internal object WindowRootResolver {
         return resolveViaWindowManagerGlobal(activity, primaryDecor, customWmgClass, customWmgInstance)
     }
 
-    private fun resolveViaWindowInspector(activity: Activity, primaryDecor: View?): List<View>? {
+    private fun resolveViaWindowInspector(activity: Activity, primaryDecor: View?): List<ResolvedWindowRoot>? {
         return try {
             if (sdkIntProvider() < Build.VERSION_CODES.Q) return null
             val rawViews = windowInspectorViewsProvider()
-            val rawParams = rawViews.map { it.layoutParams as? WindowManager.LayoutParams }
+            val rawParams = rawViews.map { safeLayoutParams(it) }
             filterAndOrderRoots(rawViews, rawParams, activity, primaryDecor)
         } catch (e: CancellationException) {
             throw e
@@ -71,16 +85,19 @@ internal object WindowRootResolver {
         }
     }
 
+    private fun safeLayoutParams(view: View): WindowManager.LayoutParams? =
+        runCatching { view.layoutParams as? WindowManager.LayoutParams }.getOrNull()
+
     private fun resolveViaWindowManagerGlobal(
         activity: Activity,
         primaryDecor: View?,
         customWmgClass: Class<*>?,
         customWmgInstance: Any?
-    ): List<View> {
+    ): List<ResolvedWindowRoot> {
         try {
-            val handles = resolveWmgHandles(customWmgClass) ?: return listOfNotNull(primaryDecor)
+            val handles = resolveWmgHandles(customWmgClass) ?: return fallbackPrimaryList(primaryDecor)
             val wmgInstance = customWmgInstance ?: handles.getInstanceMethod?.invoke(null)
-                ?: return listOfNotNull(primaryDecor)
+                ?: return fallbackPrimaryList(primaryDecor)
             val (rawViews, rawParams) = readWmgSnapshot(handles, wmgInstance)
             if (rawViews != null) {
                 return filterAndOrderRoots(rawViews, rawParams, activity, primaryDecor)
@@ -88,7 +105,12 @@ internal object WindowRootResolver {
         } catch (t: Throwable) {
             rethrowIfFatalWmgError(t)
         }
-        return listOfNotNull(primaryDecor)
+        return fallbackPrimaryList(primaryDecor)
+    }
+
+    private fun fallbackPrimaryList(primaryDecor: View?): List<ResolvedWindowRoot> {
+        val view = primaryDecor ?: return emptyList()
+        return listOf(toResolvedWindowRoot(view, safeLayoutParams(view), index = 0, isPrimary = true))
     }
 
     private fun readWmgSnapshot(
@@ -115,9 +137,9 @@ internal object WindowRootResolver {
         }
         val wmgClass = customWmgClass ?: Class.forName("android.view.WindowManagerGlobal")
         val getInstanceMethod = runCatching { wmgClass.getMethod("getInstance") }.getOrNull()
-        val lockField = runCatching { wmgClass.getDeclaredField("mLock") }.getOrNull()?.apply { isAccessible = true }
-        val viewsField = runCatching { wmgClass.getDeclaredField("mViews") }.getOrNull()?.apply { isAccessible = true }
-        val paramsField = runCatching { wmgClass.getDeclaredField("mParams") }.getOrNull()?.apply { isAccessible = true }
+        val lockField = declaredAccessibleField(wmgClass, "mLock")
+        val viewsField = declaredAccessibleField(wmgClass, "mViews")
+        val paramsField = declaredAccessibleField(wmgClass, "mParams")
         val handles = WmgReflectionHandles(wmgClass, getInstanceMethod, lockField, viewsField, paramsField)
         if (customWmgClass == null) {
             cachedDefaultWmgHandles = handles
@@ -125,27 +147,64 @@ internal object WindowRootResolver {
         return handles
     }
 
+    private fun declaredAccessibleField(clazz: Class<*>, name: String): Field? {
+        val field = runCatching { clazz.getDeclaredField(name) }.getOrNull() ?: return null
+        field.isAccessible = true
+        return field
+    }
+
     private fun filterAndOrderRoots(
         rawViews: List<*>,
         rawParams: List<*>?,
         activity: Activity,
         primaryDecor: View?
-    ): List<View> {
-        val ordered = mutableListOf<View>()
+    ): List<ResolvedWindowRoot> {
+        val ordered = mutableListOf<ResolvedWindowRoot>()
         var sawPrimary = false
         for (i in rawViews.indices) {
             val view = rawViews[i] as? View ?: continue
+            val params = rawParams?.getOrNull(i) as? WindowManager.LayoutParams
             if (view === primaryDecor) {
-                ordered.add(view)
+                ordered.add(toResolvedWindowRoot(view, params, i, isPrimary = true))
                 sawPrimary = true
             } else if (isVisibleNonOverlaySecondary(view) &&
-                isWindowAssociatedWithActivity(view, rawParams?.getOrNull(i) as? WindowManager.LayoutParams, activity, primaryDecor)
+                isWindowAssociatedWithActivity(view, params, activity, primaryDecor)
             ) {
-                ordered.add(view)
+                ordered.add(toResolvedWindowRoot(view, params, i, isPrimary = false))
             }
         }
-        if (primaryDecor != null && !sawPrimary) ordered.add(0, primaryDecor)
-        return ordered
+        if (primaryDecor != null && !sawPrimary) {
+            ordered.add(0, toResolvedWindowRoot(primaryDecor, primaryDecor.layoutParams as? WindowManager.LayoutParams, 0, isPrimary = true))
+        }
+        return ordered.mapIndexed { idx, root ->
+            if (root.windowId == idx) root else root.copy(windowId = idx)
+        }
+    }
+
+    private fun toResolvedWindowRoot(
+        view: View,
+        params: WindowManager.LayoutParams?,
+        index: Int,
+        isPrimary: Boolean
+    ): ResolvedWindowRoot {
+        val layer = classifyWindowLayer(params, isPrimary)
+        val title = params?.title?.toString()?.takeIf { it.isNotBlank() }
+        return ResolvedWindowRoot(view = view, windowId = index, layer = layer, title = title)
+    }
+
+    internal fun classifyWindowLayer(
+        params: WindowManager.LayoutParams?,
+        isPrimary: Boolean
+    ): WindowLayerInfo.WindowLayer {
+        if (isPrimary) return WindowLayerInfo.WindowLayer.PRIMARY
+        val type = params?.type ?: return WindowLayerInfo.WindowLayer.DIALOG
+        return when {
+            type == WindowManager.LayoutParams.TYPE_INPUT_METHOD ||
+                type == WindowManager.LayoutParams.TYPE_INPUT_METHOD_DIALOG -> WindowLayerInfo.WindowLayer.IME
+            type >= WindowManager.LayoutParams.FIRST_SYSTEM_WINDOW -> WindowLayerInfo.WindowLayer.SYSTEM_OVERLAY
+            type >= WindowManager.LayoutParams.FIRST_SUB_WINDOW -> WindowLayerInfo.WindowLayer.POPUP
+            else -> WindowLayerInfo.WindowLayer.DIALOG
+        }
     }
 
     private fun isVisibleNonOverlaySecondary(view: View): Boolean =
