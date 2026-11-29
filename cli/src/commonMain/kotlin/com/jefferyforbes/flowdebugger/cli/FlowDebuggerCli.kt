@@ -8,6 +8,7 @@ import com.jefferyforbes.flowdebugger.cli.compare.CompareCommand
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.adb.Adb
 import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
+import com.jefferyforbes.flowdebugger.cli.adb.AdbCaptureGuard
 import com.jefferyforbes.flowdebugger.cli.crawl.CrawlCommand
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -294,30 +295,36 @@ internal object FlowDebuggerCli {
     ): Int {
         val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
         val priorStates = if (!options.keepOverlays) queryOverlayStates(pkg, device) else null
+        val auditClient = auditClientFor(device)
 
-        applyRequestedCaptureOverlays(pkg, device, options)
+        return AdbCaptureGuard.withSuppressedPullTab(
+            adbClient = auditClient,
+            pkg = pkg,
+            suppress = !options.keepPullTab
+        ) {
+            applyRequestedCaptureOverlays(pkg, device, options)
 
-        val tempDevicePath = "/sdcard/flow_debugger_capture_${CliRuntime.processId()}.png"
-        val status = try {
-            val (capCode, capOut) = runAdb(listOf("shell", "screencap", "-p", tempDevicePath), device)
-            val pullResult = if (capCode == 0) {
-                runAdb(listOf("pull", tempDevicePath, options.outputPath), device)
-            } else {
-                Pair(capCode, capOut)
-            }
-            if (pullResult.first == 0) {
-                finalizeCapturedScreenshot(pkg, device, options)
-            } else {
-                printError("[-] Error capturing screenshot (status: ${pullResult.first})")
-                1
-            }
-        } finally {
-            runAdb(listOf("shell", "rm", "-f", tempDevicePath), device)
-            if (!options.keepOverlays) {
-                restoreOverlayStates(pkg, device, priorStates)
+            val tempDevicePath = "/sdcard/flow_debugger_capture_${CliRuntime.processId()}.png"
+            try {
+                val (capCode, capOut) = runAdb(listOf("shell", "screencap", "-p", tempDevicePath), device)
+                val pullResult = if (capCode == 0) {
+                    runAdb(listOf("pull", tempDevicePath, options.outputPath), device)
+                } else {
+                    Pair(capCode, capOut)
+                }
+                if (pullResult.first == 0) {
+                    finalizeCapturedScreenshot(pkg, device, options)
+                } else {
+                    printError("[-] Error capturing screenshot (status: ${pullResult.first})")
+                    1
+                }
+            } finally {
+                runAdb(listOf("shell", "rm", "-f", tempDevicePath), device)
+                if (!options.keepOverlays) {
+                    restoreOverlayStates(pkg, device, priorStates)
+                }
             }
         }
-        return status
     }
 
     internal fun applyRequestedCaptureOverlays(

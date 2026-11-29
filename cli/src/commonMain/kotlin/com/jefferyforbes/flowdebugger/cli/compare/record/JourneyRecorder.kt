@@ -1,6 +1,8 @@
 package com.jefferyforbes.flowdebugger.cli.compare.record
 
 import com.jefferyforbes.flowdebugger.cli.adb.Adb
+import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
+import com.jefferyforbes.flowdebugger.cli.adb.AdbCaptureGuard
 import com.jefferyforbes.flowdebugger.cli.adb.DeviceSetup
 import com.jefferyforbes.flowdebugger.cli.compare.model.CompareSpec
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
@@ -37,13 +39,34 @@ internal object JourneyRecorder {
         val adb = context.adb
         println("Recording mode: $mode")
         val driver = StepDriver(spec, adb, mode)
-        val frames = mutableListOf<String>()
         val out = "${spec.outputDir}/journey_$mode.mp4"
-        driver.prepare()
+        val auditClient = AdbAuditClient(adb)
+        AdbCaptureGuard.withSuppressedPullTab(auditClient, spec.packageName, suppress = true, ttlMs = 30_000L) {
+            driver.prepare()
+            val frames = captureAllSteps(context, driver, mode, auditClient)
+            encodeRecordedOutput(context, driver, mode, frames, out, auditClient)
+        }
+    }
+
+    private fun captureAllSteps(
+        context: RecordContext,
+        driver: StepDriver,
+        mode: String,
+        auditClient: AdbAuditClient
+    ): List<String> {
+        val frames = mutableListOf<String>()
+        val spec = context.spec
+        val pkg = spec.packageName
         for (step in 0 until spec.stepsCount) {
+            if (!pkg.isNullOrBlank()) {
+                auditClient.sendOrderedSuppressUi(pkg, "journey_${mode}_$step", ttlMs = 30_000L)
+            }
             driver.goTo(step)
             val png = "${spec.outputDir}/step_${mode}_$step.png"
-            check(StableCapture.capture(adb, png)) { "screencap failed for step $step" }
+            check(StableCapture.capture(context.adb, png)) {
+                val err = StableCapture.lastTransportError?.message
+                if (err != null) "screencap failed for step $step: $err" else "screencap failed for step $step"
+            }
             println("Captured $png")
             CaptureSanity.check(png)
             frames += png
@@ -52,16 +75,32 @@ internal object JourneyRecorder {
                 error("$violations touch-target violations at $mode step $step")
             }
         }
-        if (spec.captureMode == "screenrecord") {
-            driver.rewindToStart()
-            val chunks = ScreenRecorder.record(adb, spec, mode) {
-                spec.startBroadcast?.takeIf { it.isNotBlank() }?.let { adb.broadcast(it) }
-            }
-            if (chunks.isNotEmpty()) {
-                JourneyEncoder.concatVideos(chunks, out)
-            } else {
-                JourneyEncoder.encode(frames, spec.stepDuration, out)
-            }
+        return frames
+    }
+
+    private fun encodeRecordedOutput(
+        context: RecordContext,
+        driver: StepDriver,
+        mode: String,
+        frames: List<String>,
+        out: String,
+        auditClient: AdbAuditClient
+    ) {
+        val spec = context.spec
+        if (spec.captureMode != "screenrecord") {
+            JourneyEncoder.encode(frames, spec.stepDuration, out)
+            return
+        }
+        val pkg = spec.packageName
+        if (!pkg.isNullOrBlank()) {
+            auditClient.sendOrderedSuppressUi(pkg, "journey_${mode}_record", ttlMs = 30_000L)
+        }
+        driver.rewindToStart()
+        val chunks = ScreenRecorder.record(context.adb, spec, mode) {
+            spec.startBroadcast?.takeIf { it.isNotBlank() }?.let { context.adb.broadcast(it) }
+        }
+        if (chunks.isNotEmpty()) {
+            JourneyEncoder.concatVideos(chunks, out)
         } else {
             JourneyEncoder.encode(frames, spec.stepDuration, out)
         }

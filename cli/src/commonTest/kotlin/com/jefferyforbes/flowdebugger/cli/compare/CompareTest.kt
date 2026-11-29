@@ -330,7 +330,7 @@ class CompareTest {
             assertEquals(3, violations)
             assertEquals(auditJson, CompareFiles.read(outPath))
             assertEquals(1, fakeAdb.count("--ei min_touch_target 44"))
-            assertEquals(1, fakeAdb.count("logcat -c"))
+            assertEquals(0, fakeAdb.count("logcat -c"))
         } finally {
             CliRuntime.removeFile(outPath)
         }
