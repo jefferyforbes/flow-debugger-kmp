@@ -1,7 +1,9 @@
 package com.jefferyforbes.flowdebugger.cli
 
+import java.io.BufferedReader
 import java.io.File
 import java.io.IOException
+import java.io.InputStreamReader
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -137,11 +139,42 @@ internal actual object CliRuntime {
     @Volatile
     actual var sleeperOverride: ((Long) -> Unit)? = null
 
+    @Volatile
+    actual var stdinReaderOverride: (() -> String?)? = null
+
+    @Volatile
+    actual var stdoutWriterOverride: ((String) -> Unit)? = null
+
+    private val stdinReader: BufferedReader by lazy {
+        BufferedReader(InputStreamReader(System.`in`))
+    }
+
     actual fun getenv(name: String): String? = System.getenv(name)
 
     actual fun printStderr(message: String) {
         System.err.println(message)
         System.err.flush()
+    }
+
+    actual fun readStdinLine(): String? {
+        val override = stdinReaderOverride
+        return if (override != null) override() else stdinReader.readLine()
+    }
+
+    actual fun writeStdoutLine(line: String) {
+        val override = stdoutWriterOverride
+        if (override != null) {
+            override(line)
+        } else {
+            println(line)
+            System.out.flush()
+        }
+    }
+
+    actual fun listRegularFiles(dirPath: String): List<String> {
+        val dir = File(dirPath)
+        if (!dir.isDirectory) return emptyList()
+        return dir.listFiles()?.filter { it.isFile }?.map { it.absolutePath }?.sorted().orEmpty()
     }
 
     actual fun isExecutable(path: String): Boolean {

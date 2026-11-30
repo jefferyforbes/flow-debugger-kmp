@@ -9,6 +9,9 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.view.View
 import android.view.ViewGroup
+import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.model.LayoutDefect
+import com.jefferyforbes.flowdebugger.model.LayoutDefectType
 import kotlin.math.roundToInt
 
 /**
@@ -57,6 +60,19 @@ class LayoutBoundsOverlayView(
         style = Paint.Style.FILL
     }
 
+    private val defectFillPaint = paintFactory().apply {
+        color = COLOR_DEFECT_FILL
+        style = Paint.Style.FILL
+    }
+
+    private val defectStrokePaint = paintFactory().apply {
+        color = COLOR_SPACING_LINE
+        style = Paint.Style.STROKE
+        strokeWidth = 2f * densityFactor
+        pathEffect = DashPathEffect(floatArrayOf(8f, 6f), 0f)
+        isAntiAlias = true
+    }
+
     private val siblingLocation1 = IntArray(2)
     private val siblingLocation2 = IntArray(2)
     private val tempRect = rectFFactory()
@@ -75,6 +91,7 @@ class LayoutBoundsOverlayView(
         private const val COLOR_SPACING_LINE = 0xFFFF9800.toInt()
         private const val COLOR_BADGE_BG = 0xD900838F.toInt()
         private const val COLOR_SPACING_BADGE = 0xE6E65100.toInt()
+        private const val COLOR_DEFECT_FILL = 0x24FF9800
 
         internal fun hasOrthogonalOverlap(start1: Float, end1: Float, start2: Float, end2: Float): Boolean {
             return minOf(end1, end2) > maxOf(start1, start2)
@@ -94,11 +111,34 @@ class LayoutBoundsOverlayView(
         collectVisibleViews(decorView, visibleViewsBuffer)
         drawVisibleViewHierarchy(canvas, density)
         drawCachedComposeHierarchy(canvas, density)
+        drawActiveAuditDefects(canvas, density)
     }
+
+    private fun drawActiveAuditDefects(canvas: Canvas, density: Float) {
+        val defects = FlowDebuggerController.lastAuditReport.value?.defects.orEmpty()
+        for (defect in defects) {
+            if (!isDrawableGeometryDefect(defect.type)) continue
+            val left = defect.boundsDp.left * density
+            val top = defect.boundsDp.top * density
+            val right = defect.boundsDp.right * density
+            val bottom = defect.boundsDp.bottom * density
+            if (right <= left || bottom <= top) continue
+            canvas.drawRect(left, top, right, bottom, defectFillPaint)
+            canvas.drawRect(left, top, right, bottom, defectStrokePaint)
+            drawBadge(canvas, BadgeSpec(defect.type.name.lowercase(), left + 2f, top + 2f, spacingBadgePaint))
+        }
+    }
+
+    private fun isDrawableGeometryDefect(type: LayoutDefectType): Boolean =
+        type == LayoutDefectType.OVERLAP ||
+            type == LayoutDefectType.SIBLING_CROWDING ||
+            type == LayoutDefectType.CLIPPED ||
+            type == LayoutDefectType.OFF_SCREEN
 
     private fun updatePaintScaling(density: Float) {
         boundsPaint.strokeWidth = 1.5f * density
         spacingLinePaint.strokeWidth = 1.5f * density
+        defectStrokePaint.strokeWidth = 2f * density
         textPaint.textSize = 9f * density
     }
 

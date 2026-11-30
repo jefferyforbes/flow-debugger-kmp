@@ -83,7 +83,7 @@ internal object CliPlatformUtils {
     private fun consumeDriverFlag(rawArgs: List<String>, idx: Int, arg: String, state: GlobalArgScanState): Int {
         val value = readNextFlagValue(rawArgs, idx)?.trim()?.lowercase()
         if (value == null || value !in VALID_DRIVERS) {
-            state.error = "Invalid or missing driver after '$arg' (expected: auto, sdk, uiautomator, or simctl)."
+            state.error = "Invalid or missing driver after '$arg' (expected: auto, sdk, uiautomator, simctl, or devserver)."
         } else {
             state.driver = value
         }
@@ -93,14 +93,14 @@ internal object CliPlatformUtils {
     private fun consumeEqualsDriverFlag(arg: String, idx: Int, state: GlobalArgScanState): Int {
         val value = arg.substringAfter('=').trim().lowercase()
         if (value !in VALID_DRIVERS) {
-            state.error = "Invalid driver in '$arg' (expected: auto, sdk, uiautomator, or simctl)."
+            state.error = "Invalid driver in '$arg' (expected: auto, sdk, uiautomator, simctl, or devserver)."
         } else {
             state.driver = value
         }
         return idx + 1
     }
 
-    private val VALID_DRIVERS = setOf("auto", "sdk", "uiautomator", "simctl")
+    private val VALID_DRIVERS = setOf("auto", "sdk", "uiautomator", "simctl", "devserver")
 
     private fun consumeDeviceFlag(rawArgs: List<String>, idx: Int, arg: String, state: GlobalArgScanState): Int {
         if (state.device != null) {

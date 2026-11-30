@@ -32,7 +32,10 @@ internal object LayoutDefectDetector {
         val insideScrollable: Boolean,
         val text: String?,
         val contentDesc: String?,
-        val nodePath: String?
+        val nodePath: String?,
+        val hasTextOverflow: Boolean = false,
+        val hasNestedClickableTrap: Boolean = false,
+        val isMissingRoleOrState: Boolean = false
     )
 
     fun detect(
@@ -147,16 +150,25 @@ internal object LayoutDefectDetector {
     ) {
         val checkClip = HierarchyCapability.CLIP_BOUNDS in capabilities
         for (node in nodes) {
-            if (checkClip && node.isClipped) {
-                out.add(buildClippedDefect(node))
-            }
-            if (isOffScreenInteractive(node, screenWidthDp, screenHeightDp)) {
-                out.add(buildOffScreenDefect(node, screenWidthDp, screenHeightDp))
-            }
-            if (isMissingAccessibilityLabel(node)) {
-                out.add(buildMissingLabelDefect(node))
-            }
+            collectSingleNodeDefects(node, screenWidthDp, screenHeightDp, checkClip, out)
         }
+    }
+
+    private fun collectSingleNodeDefects(
+        node: AuditedNodeRecord,
+        screenWidthDp: Int,
+        screenHeightDp: Int,
+        checkClip: Boolean,
+        out: MutableList<LayoutDefect>
+    ) {
+        if (checkClip && node.isClipped) out.add(buildClippedDefect(node))
+        if (isOffScreenInteractive(node, screenWidthDp, screenHeightDp)) {
+            out.add(buildOffScreenDefect(node, screenWidthDp, screenHeightDp))
+        }
+        if (isMissingAccessibilityLabel(node)) out.add(buildMissingLabelDefect(node))
+        if (node.hasTextOverflow) out.add(buildTextOverflowDefect(node))
+        if (node.hasNestedClickableTrap) out.add(buildNestedClickableDefect(node))
+        if (node.isMissingRoleOrState) out.add(buildMissingRoleOrStateDefect(node))
     }
 
     private fun buildClippedDefect(node: AuditedNodeRecord): LayoutDefect = LayoutDefect(
@@ -203,5 +215,38 @@ internal object LayoutDefectDetector {
         windowLayer = node.windowLayer.name.lowercase(),
         message = "Interactive element '${node.id}' has no accessible text or content description",
         suggestedRemediation = "Provide a descriptive contentDescription or visible label"
+    )
+
+    private fun buildTextOverflowDefect(node: AuditedNodeRecord): LayoutDefect = LayoutDefect(
+        type = LayoutDefectType.TEXT_OVERFLOW,
+        severity = LayoutDefect.Severity.WARNING,
+        elementId = node.id,
+        nodePath = node.nodePath,
+        boundsDp = node.boundsDp,
+        windowLayer = node.windowLayer.name.lowercase(),
+        message = "Text element '${node.id}' reports visual overflow or truncation",
+        suggestedRemediation = "Allow extra lines, shorten copy, or scale layout cleanly for large font sizes"
+    )
+
+    private fun buildNestedClickableDefect(node: AuditedNodeRecord): LayoutDefect = LayoutDefect(
+        type = LayoutDefectType.NESTED_CLICKABLE_TRAP,
+        severity = LayoutDefect.Severity.WARNING,
+        elementId = node.id,
+        nodePath = node.nodePath,
+        boundsDp = node.boundsDp,
+        windowLayer = node.windowLayer.name.lowercase(),
+        message = "Interactive element '${node.id}' is nested inside another clickable ancestor",
+        suggestedRemediation = "Flatten click handlers onto a single container or separate sibling hit regions"
+    )
+
+    private fun buildMissingRoleOrStateDefect(node: AuditedNodeRecord): LayoutDefect = LayoutDefect(
+        type = LayoutDefectType.MISSING_SEMANTIC_ROLE_OR_STATE,
+        severity = LayoutDefect.Severity.WARNING,
+        elementId = node.id,
+        nodePath = node.nodePath,
+        boundsDp = node.boundsDp,
+        windowLayer = node.windowLayer.name.lowercase(),
+        message = "Stateful control '${node.id}' is missing an explicit semantic Role",
+        suggestedRemediation = "Specify Role.Switch, Role.Checkbox, Role.RadioButton, or Role.Tab in Modifier.semantics"
     )
 }

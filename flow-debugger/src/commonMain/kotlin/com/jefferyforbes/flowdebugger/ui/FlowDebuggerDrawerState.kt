@@ -5,6 +5,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.jefferyforbes.flowdebugger.controller.JourneyRecorderController
 import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.model.FlowDefinition
 import com.jefferyforbes.flowdebugger.model.FlowStep
@@ -13,6 +14,7 @@ import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.LayoutDefect
 import com.jefferyforbes.flowdebugger.model.PlatformCapabilities
 import com.jefferyforbes.flowdebugger.model.PlaybackState
+import com.jefferyforbes.flowdebugger.model.UiSelector
 
 private const val TEXT_SCREEN_PREFIX = "Screen: "
 private const val TEXT_NO_STEPS = "No steps loaded"
@@ -60,7 +62,11 @@ internal object FlowDebuggerDrawerState {
         val isLayoutBoundsEnabled: Boolean,
         val lastAuditReport: LayoutAuditReport?,
         val minTouchTargetDp: Int = 48,
-        val capabilities: PlatformCapabilities = PlatformDispatcher.capabilities()
+        val capabilities: PlatformCapabilities = PlatformDispatcher.capabilities(),
+        val isInspectPickerEnabled: Boolean = false,
+        val selectedElement: JourneyRecorderController.SelectedInspectionItem? = null,
+        val isRecording: Boolean = false,
+        val recordedSteps: List<FlowStep> = emptyList()
     )
 
     @Immutable
@@ -114,7 +120,13 @@ internal object FlowDebuggerDrawerState {
         val onSelectPreset: (FlowDefinition) -> Unit,
         val onToggleTouchTarget: () -> Unit,
         val onToggleLayoutBounds: () -> Unit,
-        val onAuditLayout: () -> Unit
+        val onAuditLayout: () -> Unit,
+        val onToggleInspectPicker: () -> Unit = {},
+        val onClearSelectedElement: () -> Unit = {},
+        val onToggleRecording: () -> Unit = {},
+        val onRecordTap: (UiSelector, String) -> Unit = { _, _ -> },
+        val onLoadRecordedIntoPlayer: () -> Unit = {},
+        val onClearRecordedSteps: () -> Unit = {}
     )
 }
 

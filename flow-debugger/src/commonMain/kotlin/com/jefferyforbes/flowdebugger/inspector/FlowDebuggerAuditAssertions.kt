@@ -87,4 +87,25 @@ object FlowDebuggerAuditAssertions {
         assertNoLayoutDefects(report, severities = failOnDefectSeverities)
         return report
     }
+
+    fun assertRegisteredScreensPass(
+        minTouchTargetDp: Int = 48,
+        activityName: String = "RegisteredComposeScreens",
+        densityOverride: Float? = null,
+        failOnDefectSeverities: Set<LayoutDefect.Severity> = setOf(LayoutDefect.Severity.ERROR)
+    ): LayoutAuditReport {
+        val owners = ComposeSemanticsRegistry.snapshotOwners()
+        check(owners.isNotEmpty()) {
+            "Expected at least one registered SemanticsOwner in ComposeSemanticsRegistry for '$activityName'."
+        }
+        val report = ComposeSemanticsTreeAuditor.auditOwners(
+            owners = owners,
+            minTouchTargetDp = minTouchTargetDp,
+            activityName = activityName,
+            densityOverride = densityOverride
+        )
+        assertNoTouchTargetViolations(report)
+        assertNoLayoutDefects(report, severities = failOnDefectSeverities)
+        return report
+    }
 }

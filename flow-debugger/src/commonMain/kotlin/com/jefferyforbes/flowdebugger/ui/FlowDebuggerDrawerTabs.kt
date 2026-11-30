@@ -47,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.jefferyforbes.flowdebugger.controller.JourneyRecorderController
 import com.jefferyforbes.flowdebugger.model.FlowDefinition
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.PlaybackState
@@ -455,6 +456,7 @@ internal fun InspectorTabContent(
     modifier: Modifier = Modifier
 ) {
     val thresholdDp = state.minTouchTargetDp.coerceAtLeast(1)
+    var exportedManifestJson by rememberSaveable { mutableStateOf<String?>(null) }
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -498,6 +500,32 @@ internal fun InspectorTabContent(
         if (state.lastAuditReport != null) {
             AuditSummaryReportCard(report = state.lastAuditReport)
         }
+        state.selectedElement?.let { selected ->
+            InspectorDetailCard(
+                item = selected,
+                onRecordTap = actions.onRecordTap,
+                onClearSelection = actions.onClearSelectedElement
+            )
+        }
+        InspectorToggleCard(
+            title = "Tap-to-Inspect Picker",
+            subtitle = "Tap overlay bounds to inspect semantics & selector",
+            buttonLabel = if (state.isInspectPickerEnabled) "Picking" else "Pick",
+            buttonColor = activeRedOrBlueColor(state.isInspectPickerEnabled),
+            onClick = actions.onToggleInspectPicker
+        )
+        JourneyRecorderCard(
+            isRecording = state.isRecording,
+            recordedSteps = state.recordedSteps,
+            exportedManifestJson = exportedManifestJson,
+            onToggleRecording = actions.onToggleRecording,
+            onExportJson = { exportedManifestJson = JourneyRecorderController.exportManifestJson() },
+            onLoadIntoPlayer = actions.onLoadRecordedIntoPlayer,
+            onClearSteps = {
+                exportedManifestJson = null
+                actions.onClearRecordedSteps()
+            }
+        )
     }
 }
 

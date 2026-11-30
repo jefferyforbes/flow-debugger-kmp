@@ -30,9 +30,14 @@ internal expect object CliRuntime {
     val defaultProcessExecutor: ProcessExecutor
     var processExecutorOverride: ProcessExecutor?
     var sleeperOverride: ((Long) -> Unit)?
+    var stdinReaderOverride: (() -> String?)?
+    var stdoutWriterOverride: ((String) -> Unit)?
 
     fun getenv(name: String): String?
     fun printStderr(message: String)
+    fun readStdinLine(): String?
+    fun writeStdoutLine(line: String)
+    fun listRegularFiles(dirPath: String): List<String>
     fun isExecutable(path: String): Boolean
     fun fileExists(path: String): Boolean
     fun readFileBytes(path: String): ByteArray?

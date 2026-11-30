@@ -6,6 +6,8 @@ import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.inspector.ComposeSemanticsRegistry
 import com.jefferyforbes.flowdebugger.inspector.IosLayoutAuditor
 import com.jefferyforbes.flowdebugger.model.FlowStep
+import com.jefferyforbes.flowdebugger.server.FlowDebuggerDevServer
+import kotlin.concurrent.Volatile
 import platform.Foundation.NSURLComponents
 import platform.Foundation.NSURLQueryItem
 import platform.UIKit.UIView
@@ -18,11 +20,16 @@ object IosFlowDebugger {
 
     private const val URL_SCHEME = "flowdebugger"
 
+    @Volatile
+    private var devServerHandle: FlowDebuggerDevServer.Handle? = null
+
     fun init(
         manifestJson: String? = null,
         rootView: UIView? = null,
         minTouchTargetDp: Int = IosLayoutAuditor.DEFAULT_MIN_TOUCH_TARGET_DP,
-        stepHandler: ((FlowStep) -> Unit)? = null
+        stepHandler: ((FlowStep) -> Unit)? = null,
+        enableDevServer: Boolean = false,
+        devServerPort: Int = 0
     ) {
         FlowDebuggerController.setMinTouchTargetDp(minTouchTargetDp.coerceAtLeast(1))
         PlatformDispatcher.setRootView(rootView)
@@ -30,6 +37,21 @@ object IosFlowDebugger {
         if (!manifestJson.isNullOrBlank()) {
             FlowDebuggerController.loadManifestJson(manifestJson)
         }
+        if (enableDevServer) {
+            startDevServer(devServerPort)
+        }
+    }
+
+    fun startDevServer(port: Int = 0, discoveryId: String? = null): FlowDebuggerDevServer.Handle {
+        devServerHandle?.stop()
+        return FlowDebuggerDevServer.start(port = port, discoveryId = discoveryId).also {
+            devServerHandle = it
+        }
+    }
+
+    fun stopDevServer() {
+        devServerHandle?.stop()
+        devServerHandle = null
     }
 
     fun handleIncomingUrl(urlString: String): Boolean {
@@ -110,6 +132,7 @@ object IosFlowDebugger {
     }
 
     internal fun resetForTesting() {
+        stopDevServer()
         ComposeSemanticsRegistry.clear()
         PlatformDispatcher.resetForTesting()
         FlowDebuggerController.resetForTesting()

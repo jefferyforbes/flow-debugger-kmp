@@ -1,6 +1,7 @@
 package com.jefferyforbes.flowdebugger.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -10,9 +11,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
+import com.jefferyforbes.flowdebugger.model.ComponentBounds
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.LayoutDefect
 import com.jefferyforbes.flowdebugger.model.LayoutDefectType
@@ -26,10 +29,12 @@ private val PaddingBlueFill = Color(0x222196F3)
 private val TouchPassGreen = Color(0xFF4CAF50)
 private val TouchFailRed = Color(0xFFF44336)
 private val DefectOrange = Color(0xFFFF9800)
+private val A11yDefectPurple = Color(0xFF9C27B0)
+private val SelectionBlue = Color(0xFF00539F)
 
 /**
  * Shared Compose Multiplatform geometry overlay rendering layout bounding boxes, padding insets,
- * layout defect highlights, and pass/fail touch-target indicators on iOS and Desktop.
+ * layout defect highlights, pass/fail touch-target indicators, and interactive element picking.
  */
 @Composable
 internal fun FlowDebuggerGeometryOverlay(
@@ -37,29 +42,58 @@ internal fun FlowDebuggerGeometryOverlay(
     showLayoutBounds: Boolean,
     showTouchTargets: Boolean,
     minTouchTargetDp: Int,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    selectedBoundsDp: ComponentBounds? = null,
+    inspectModeEnabled: Boolean = false,
+    onInspectTap: ((Float, Float) -> Unit)? = null
 ) {
     Canvas(
-        modifier = modifier
-            .fillMaxSize()
+        modifier = buildInspectOverlayModifier(modifier, report, inspectModeEnabled, onInspectTap)
             .testTag(TAG_GEOMETRY_OVERLAY_CANVAS)
             .semantics { hideFromAccessibility() }
     ) {
         val scale = resolveDrawScale(report)
         if (showLayoutBounds) {
-            for (view in report.views) {
-                drawViewInspection(view, scale)
-            }
-            for (defect in report.defects) {
-                drawLayoutDefect(defect, scale)
-            }
+            report.views.forEach { drawViewInspection(it, scale) }
+            report.defects.forEach { drawLayoutDefect(it, scale) }
         }
         if (showTouchTargets) {
-            for (element in report.interactiveElements) {
-                drawTouchTarget(element, scale, minTouchTargetDp)
+            report.interactiveElements.forEach { drawTouchTarget(it, scale, minTouchTargetDp) }
+        }
+        selectedBoundsDp?.let { drawSelectedHighlight(it, scale) }
+    }
+}
+
+private fun buildInspectOverlayModifier(
+    base: Modifier,
+    report: LayoutAuditReport,
+    inspectModeEnabled: Boolean,
+    onInspectTap: ((Float, Float) -> Unit)?
+): Modifier {
+    if (!inspectModeEnabled || onInspectTap == null) return base.fillMaxSize()
+    return base
+        .fillMaxSize()
+        .pointerInput(report, inspectModeEnabled, onInspectTap) {
+            detectTapGestures { offset ->
+                val scale = report.density.takeIf { it.isFinite() && it > 0f } ?: density.takeIf { it > 0f } ?: 1.0f
+                onInspectTap(offset.x / scale, offset.y / scale)
             }
         }
-    }
+}
+
+private fun DrawScope.drawSelectedHighlight(bounds: ComponentBounds, scale: Float) {
+    val left = bounds.left * scale
+    val top = bounds.top * scale
+    val width = bounds.width * scale
+    val height = bounds.height * scale
+    if (width <= 0f || height <= 0f) return
+    drawRect(color = SelectionBlue.copy(alpha = 0.20f), topLeft = Offset(left, top), size = Size(width, height))
+    drawRect(
+        color = SelectionBlue,
+        topLeft = Offset(left, top),
+        size = Size(width, height),
+        style = Stroke(width = 4f)
+    )
 }
 
 private fun DrawScope.resolveDrawScale(report: LayoutAuditReport): Float {
@@ -99,12 +133,7 @@ private fun DrawScope.drawViewInspection(view: ViewInspection, scale: Float) {
 }
 
 private fun DrawScope.drawLayoutDefect(defect: LayoutDefect, scale: Float) {
-    if (defect.type != LayoutDefectType.OVERLAP &&
-        defect.type != LayoutDefectType.SIBLING_CROWDING &&
-        defect.type != LayoutDefectType.CLIPPED
-    ) {
-        return
-    }
+    val accent = defectColorFor(defect.type)
     val bounds = defect.boundsDp
     val left = bounds.left * scale
     val top = bounds.top * scale
@@ -113,12 +142,12 @@ private fun DrawScope.drawLayoutDefect(defect: LayoutDefect, scale: Float) {
     if (width <= 0f || height <= 0f) return
 
     drawRect(
-        color = DefectOrange.copy(alpha = 0.14f),
+        color = accent.copy(alpha = 0.14f),
         topLeft = Offset(left, top),
         size = Size(width, height)
     )
     drawRect(
-        color = DefectOrange,
+        color = accent,
         topLeft = Offset(left, top),
         size = Size(width, height),
         style = Stroke(
@@ -126,6 +155,17 @@ private fun DrawScope.drawLayoutDefect(defect: LayoutDefect, scale: Float) {
             pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
         )
     )
+}
+
+private fun defectColorFor(type: LayoutDefectType): Color = when (type) {
+    LayoutDefectType.OVERLAP,
+    LayoutDefectType.SIBLING_CROWDING,
+    LayoutDefectType.CLIPPED,
+    LayoutDefectType.OFF_SCREEN -> DefectOrange
+    LayoutDefectType.MISSING_CONTENT_DESCRIPTION,
+    LayoutDefectType.MISSING_SEMANTIC_ROLE_OR_STATE,
+    LayoutDefectType.NESTED_CLICKABLE_TRAP,
+    LayoutDefectType.TEXT_OVERFLOW -> A11yDefectPurple
 }
 
 private fun DrawScope.drawTouchTarget(

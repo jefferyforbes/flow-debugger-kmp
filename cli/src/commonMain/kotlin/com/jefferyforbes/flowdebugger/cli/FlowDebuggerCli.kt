@@ -1,5 +1,7 @@
 package com.jefferyforbes.flowdebugger.cli
 
+import com.jefferyforbes.flowdebugger.cli.audit.AuditBaselineDiff
+import com.jefferyforbes.flowdebugger.cli.audit.AuditReportFormatter
 import com.jefferyforbes.flowdebugger.cli.capture.CaptureAnnotationRenderer
 import com.jefferyforbes.flowdebugger.cli.capture.CaptureAnnotationResolver
 import com.jefferyforbes.flowdebugger.cli.capture.CaptureAnnotationSpec
@@ -12,6 +14,9 @@ import com.jefferyforbes.flowdebugger.cli.adb.AdbCaptureGuard
 import com.jefferyforbes.flowdebugger.cli.adb.AdbTransportError
 import com.jefferyforbes.flowdebugger.cli.crawl.CrawlCommand
 import com.jefferyforbes.flowdebugger.cli.ios.IosSimctlClient
+import com.jefferyforbes.flowdebugger.cli.mcp.FlowDebuggerMcpServer
+import com.jefferyforbes.flowdebugger.cli.transport.CliDevServerBridge
+import com.jefferyforbes.flowdebugger.cli.transport.DevServerClient
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlin.concurrent.Volatile
@@ -101,7 +106,9 @@ internal object FlowDebuggerCli {
         val outputPath: String?,
         val assertTouch: Boolean,
         val minTouchTargetDp: Int = 48,
-        val assertDefects: Boolean = false
+        val assertDefects: Boolean = false,
+        val baselinePath: String? = null,
+        val format: String = if (asJson) "json" else "text"
     )
 
     internal fun cmdAudit(
@@ -109,19 +116,8 @@ internal object FlowDebuggerCli {
         explicitPackage: String?,
         config: AuditCommandConfig
     ): Int {
-        if (driverModeOverride == "simctl") {
-            val bundleId = explicitPackage?.takeIf { it.isNotBlank() }
-            if (bundleId == null || !CliPlatformUtils.isValidPackageName(bundleId)) {
-                printError("[-] Error: iOS Simulator audit requires a valid bundle ID via '-p <bundle_id>'.")
-                return 1
-            }
-            val rawJson = IosSimctlClient.fetchAuditJson(device, bundleId, config.minTouchTargetDp)
-            if (rawJson.isNullOrBlank()) {
-                printError("[-] Error: Failed to retrieve layout audit JSON from iOS simulator app '$bundleId'.")
-                return 1
-            }
-            return processAuditJson(rawJson, config)
-        }
+        if (driverModeOverride == "devserver") return cmdAuditDevServer(device, explicitPackage, config)
+        if (driverModeOverride == "simctl") return cmdAuditSimctl(device, explicitPackage, config)
         val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
 
         val client = auditClientFor(device)
@@ -138,29 +134,111 @@ internal object FlowDebuggerCli {
         return processAuditJson(rawJson, config)
     }
 
+    private fun cmdAuditDevServer(device: String?, explicitPackage: String?, config: AuditCommandConfig): Int {
+        val endpoint = CliDevServerBridge.requireEndpoint(device, explicitPackage) ?: return 1
+        val reply = DevServerClient.fetchAuditJson(endpoint, config.minTouchTargetDp)
+        if (CliDevServerBridge.checkReply("audit", reply) != 0) return 1
+        return processAuditJson(reply.body, config)
+    }
+
+    private fun cmdAuditSimctl(device: String?, explicitPackage: String?, config: AuditCommandConfig): Int {
+        val bundleId = explicitPackage?.takeIf { it.isNotBlank() }
+        if (bundleId == null || !CliPlatformUtils.isValidPackageName(bundleId)) {
+            printError("[-] Error: iOS Simulator audit requires a valid bundle ID via '-p <bundle_id>'.")
+            return 1
+        }
+        val endpoint = DevServerClient.resolveEndpoint(device, bundleId)
+        if (endpoint != null) {
+            val reply = DevServerClient.fetchAuditJson(endpoint, config.minTouchTargetDp)
+            if (CliDevServerBridge.checkReply("audit", reply) != 0) return 1
+            return processAuditJson(reply.body, config)
+        }
+        val rawJson = IosSimctlClient.fetchAuditJson(device, bundleId, config.minTouchTargetDp)
+        if (rawJson.isNullOrBlank()) {
+            printError("[-] Error: Failed to retrieve layout audit JSON from iOS simulator app '$bundleId'.")
+            return 1
+        }
+        return processAuditJson(rawJson, config)
+    }
+
     internal fun processAuditJson(rawJson: String, config: AuditCommandConfig): Int {
-        val obj = SafeJson.parseObjectOrNull(rawJson)
-        if (obj == null) {
+        val obj = SafeJson.parseObjectOrNull(rawJson) ?: run {
             printError("[-] Error: Malformed audit JSON received.")
             return 1
         }
-        val formattedJson = prettyParser.encodeToString(JsonObject.serializer(), obj)
-
-        if (config.asJson) {
-            println(formattedJson)
+        val baselineDiff = if (config.baselinePath != null) {
+            computeBaselineDiffIfRequested(obj, config.baselinePath) ?: return 1
         } else {
-            printHumanAuditReport(obj)
+            null
         }
+        val effectiveFormat = resolveEffectiveAuditFormat(config)
+        val formattedOutput = AuditReportFormatter.format(obj, effectiveFormat, baselineDiff)
+        emitAuditOutput(obj, baselineDiff, effectiveFormat, formattedOutput)
 
-        if (!saveAuditOutputIfRequested(config.outputPath, formattedJson, config.asJson)) {
+        if (!saveAuditOutputIfRequested(config.outputPath, formattedOutput, config.asJson || effectiveFormat != "text")) {
             return 1
         }
+        return evaluateAuditAssertions(obj, baselineDiff, config)
+    }
 
-        val violationCount = obj.intField("touch_target_violations_count", 0)
-        if (config.assertTouch && violationCount > 0) return 1
-        val defectsCount = obj.intField("layout_issues_count", 0)
-        if (config.assertDefects && defectsCount > 0) return 1
-        return 0
+    private fun resolveEffectiveAuditFormat(config: AuditCommandConfig): String =
+        if (config.asJson && config.format == "text") "json" else config.format.lowercase()
+
+    private fun emitAuditOutput(
+        obj: JsonObject,
+        baselineDiff: AuditBaselineDiff.DiffSummary?,
+        effectiveFormat: String,
+        formattedOutput: String
+    ) {
+        if (effectiveFormat != "text") {
+            println(formattedOutput)
+            return
+        }
+        printHumanAuditReport(obj)
+        baselineDiff?.let { diff ->
+            AuditReportFormatter.formatBaselineDeltaLines(diff).forEach { println(it) }
+        }
+    }
+
+    private fun computeBaselineDiffIfRequested(
+        current: JsonObject,
+        baselinePath: String?
+    ): AuditBaselineDiff.DiffSummary? {
+        if (baselinePath.isNullOrBlank()) return null
+        val baselineRaw = CompareFiles.read(baselinePath)
+        if (baselineRaw == null) {
+            printError("[-] Error: Unable to read baseline audit JSON at '$baselinePath'.")
+            return null
+        }
+        val baselineObj = SafeJson.parseObjectOrNull(baselineRaw)
+        if (baselineObj == null) {
+            printError("[-] Error: Malformed baseline JSON at '$baselinePath'.")
+            return null
+        }
+        return AuditBaselineDiff.compare(baselineObj, current)
+    }
+
+    private fun evaluateAuditAssertions(
+        obj: JsonObject,
+        baselineDiff: AuditBaselineDiff.DiffSummary?,
+        config: AuditCommandConfig
+    ): Int {
+        if (baselineDiff != null) {
+            return if (hasBaselineRegressionFailure(baselineDiff, config)) 1 else 0
+        }
+        return if (hasDirectAuditFailure(obj, config)) 1 else 0
+    }
+
+    private fun hasBaselineRegressionFailure(
+        diff: AuditBaselineDiff.DiffSummary,
+        config: AuditCommandConfig
+    ): Boolean = (config.assertTouch && diff.hasTouchRegressions) ||
+        (config.assertDefects && diff.hasDefectRegressions)
+
+    private fun hasDirectAuditFailure(obj: JsonObject, config: AuditCommandConfig): Boolean {
+        val touchFail = config.assertTouch && obj.intField("touch_target_violations_count", 0) > 0
+        val defectFail = config.assertDefects && obj.intField("layout_issues_count", 0) > 0
+        return touchFail || defectFail
     }
 
     internal fun JsonObject.strField(key: String, default: String): String {
@@ -267,6 +345,18 @@ internal object FlowDebuggerCli {
         explicitPackage: String?,
         config: OverlayCommandConfig
     ): Int {
+        if (driverModeOverride == "devserver") {
+            val endpoint = CliDevServerBridge.requireEndpoint(device, explicitPackage) ?: return 1
+            val reply = DevServerClient.dispatchOverlay(
+                endpoint,
+                config.type,
+                config.state.lowercase() == "on",
+                config.minTouchTargetDp
+            )
+            val code = CliDevServerBridge.checkReply("overlay", reply)
+            if (code == 0) println("[+] Overlay '${config.type.lowercase()}' set to '${config.state.lowercase()}' via DevServer.")
+            return code
+        }
         if (driverModeOverride == "simctl") {
             val code = IosSimctlClient.dispatchOverlay(device, config.type, config.state.lowercase() == "on")
             if (code == 0) {
@@ -444,6 +534,15 @@ internal object FlowDebuggerCli {
         explicitPackage: String?,
         filePath: String?
     ): Int {
+        CliDevServerBridge.tryResolveForSimctlOrDevServer(driverModeOverride, device, explicitPackage)?.let {
+            return CliDevServerBridge.pushManifest(device, explicitPackage, filePath)
+        }
+        if (driverModeOverride == "devserver" || driverModeOverride == "simctl") {
+            if (driverModeOverride == "simctl") {
+                printError("[-] Error: iOS Simulator 'push' requires an active DevServer (init enableDevServer=true) and '-p <bundle_id>'.")
+            }
+            return 1
+        }
         if (filePath.isNullOrBlank()) {
             printError("[-] Error: Missing manifest file path. Usage: flow_debugger push <manifest-path>")
             return 1
@@ -488,6 +587,16 @@ internal object FlowDebuggerCli {
         explicitPackage: String?,
         asJson: Boolean
     ): Int {
+        if (driverModeOverride == "devserver") {
+            return CliDevServerBridge.printStatus(device, explicitPackage, asJson)
+        }
+        if (driverModeOverride == "simctl") {
+            DevServerClient.resolveEndpoint(device, explicitPackage)?.let {
+                return CliDevServerBridge.printStatus(device, explicitPackage, asJson)
+            }
+            printError("[-] Error: iOS Simulator 'status' requires an active DevServer (init enableDevServer=true) and '-p <bundle_id>'.")
+            return 1
+        }
         val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
         val statusJson = auditClientFor(device).fetchStatusJson(pkg)
 
@@ -545,6 +654,7 @@ internal object FlowDebuggerCli {
               status                 Query flow debugger status and active journey state
               compare                Side-by-side visual comparison pipeline (record, render, compose)
               crawl                  Autonomous UI semantics crawler and 3-way combinatorial explorer
+              mcp                    Run native MCP (Model Context Protocol) JSON-RPC stdio server
     
             Journey Playback Commands:
               play                   Start automated journey playback
@@ -555,16 +665,16 @@ internal object FlowDebuggerCli {
               toggle                 Toggle slide-out debugger drawer
               preset <id> [--play]   Load journey preset by ID (optionally start playback)
               delay <seconds>        Set playback interval in seconds
-              push <manifest-path>   Push flow manifest JSON to device via ADB file transfer
+              push <manifest-path>   Push flow manifest JSON via ADB or DevServer transfer
               state-toggle <k> <v>   Set scenario boolean toggle or extra state
               scenario <scenario_id> Set active flow scenario
               dispatch-step <json>   Dispatch single step action to runtime
               clear-toggles          Clear active scenario and all state toggles
     
             Global Options:
-              -s, --device <serial>   Specific adb device serial
-              -p, --package <pkg>     Target package name (auto-detected if omitted)
-              --driver <mode>         Hierarchy driver: 'auto' (default), 'sdk', 'uiautomator'
+              -s, --device <serial>   Specific adb device serial or iOS Simulator UDID
+              -p, --package <pkg>     Target package name / iOS bundle ID (auto-detected if omitted)
+              --driver <mode>         Transport/driver: 'auto', 'sdk', 'uiautomator', 'simctl', 'devserver'
               --allow-logcat-fallback Enable cursor-bounded logcat fallback (default)
               --no-logcat-fallback    Disable logcat fallback for strict isolated polling
               -v, --version           Print CLI version and exit
@@ -574,10 +684,12 @@ internal object FlowDebuggerCli {
               Stages: record, render, compose, all
     
             Audit Options:
-              --json                  Print raw JSON output
-              -o, --output <path>     Save JSON report to file
-              --assert-touch          Exit with code 1 if touch target violations exist
-              --assert-defects        Exit with code 1 if layout defects exist
+              --json                  Print raw JSON output (shortcut for --format json)
+              --format <fmt>          Output format: 'text' (default), 'json', 'sarif', 'junit', 'markdown'
+              --baseline <path>       Baseline audit JSON for regression-only CI assertions
+              -o, --output <path>     Save formatted audit report to file
+              --assert-touch          Exit with code 1 if touch target violations (or regressions) exist
+              --assert-defects        Exit with code 1 if layout defects (or regressions) exist
               --min-touch-target <dp> Minimum touch target threshold in dp (default: 48)
               -P, --platform <name>   Platform preset: 'android' (48dp), 'ios' (44dp), 'desktop'/'web' (24dp)
     
@@ -647,22 +759,39 @@ internal object FlowDebuggerCli {
             printError("[-] Error: ${outputRes.second}")
             return 1
         }
-    
+        val baselineRes = extractOptionFlagValue(commandArgs, "--baseline", "--baseline", "Missing baseline file path")
+        if (baselineRes.second != null) {
+            printError("[-] Error: ${baselineRes.second}")
+            return 1
+        }
+        val formatRes = extractOptionFlagValue(commandArgs, "--format", "--format", "Missing report format")
+        if (formatRes.second != null) {
+            printError("[-] Error: ${formatRes.second}")
+            return 1
+        }
+        val rawFormat = (formatRes.first ?: if (commandArgs.contains("--json")) "json" else "text").lowercase()
+        if (rawFormat !in AuditReportFormatter.VALID_FORMATS) {
+            printError("[-] Error: Invalid format '$rawFormat' (expected: text, json, sarif, junit, markdown).")
+            return 1
+        }
+
         val (minTouchTarget, touchErr) = resolveMinTouchTarget(commandArgs)
         if (touchErr != null) {
             printError("[-] Error: $touchErr")
             return 1
         }
-    
+
         return cmdAudit(
             device = device,
             explicitPackage = targetPackage,
             config = AuditCommandConfig(
-                asJson = commandArgs.contains("--json"),
+                asJson = commandArgs.contains("--json") || rawFormat == "json",
                 outputPath = outputRes.first,
                 assertTouch = commandArgs.contains("--assert-touch"),
                 minTouchTargetDp = minTouchTarget ?: 48,
-                assertDefects = commandArgs.contains("--assert-defects")
+                assertDefects = commandArgs.contains("--assert-defects"),
+                baselinePath = baselineRes.first,
+                format = rawFormat
             )
         )
     }
@@ -745,24 +874,27 @@ internal object FlowDebuggerCli {
     }
     
     internal fun dispatchDelayCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
-        val rawDelay = commandArgs.firstOrNull { !it.startsWith("-") }
-        val sec = rawDelay?.toIntOrNull()
-        if (sec == null || sec <= 0) {
+        val sec = commandArgs.firstOrNull { !it.startsWith("-") }?.toIntOrNull()?.takeIf { it > 0 } ?: run {
             printError("[-] Error: Invalid or missing delay value. Usage: flow_debugger delay <positive-seconds>")
             return 1
         }
-        if (driverModeOverride == "simctl") {
-            val code = IosSimctlClient.dispatchDelay(device, sec)
-            if (code == 0) println("[+] Playback delay set to ${sec}s on iOS simulator.")
-            return code
-        }
-        val code = cmdBroadcast(
-            actionName = "SET_DELAY",
-            device = device,
-            explicitPackage = targetPackage,
-            extraArgs = listOf("--ei", "delay", sec.toString())
-        )
+        if (driverModeOverride == "devserver") return dispatchDevServerDelay(device, targetPackage, sec)
+        if (driverModeOverride == "simctl") return dispatchSimctlDelay(device, sec)
+        val code = cmdBroadcast("SET_DELAY", device, targetPackage, listOf("--ei", "delay", sec.toString()))
         if (code == 0) println("[+] Playback delay set to ${sec}s for ${targetPackage ?: "active app"}.")
+        return code
+    }
+
+    private fun dispatchDevServerDelay(device: String?, targetPackage: String?, sec: Int): Int {
+        val endpoint = CliDevServerBridge.requireEndpoint(device, targetPackage) ?: return 1
+        val code = CliDevServerBridge.checkReply("delay", DevServerClient.dispatchDelay(endpoint, sec))
+        if (code == 0) println("[+] Playback delay set to ${sec}s via DevServer.")
+        return code
+    }
+
+    private fun dispatchSimctlDelay(device: String?, sec: Int): Int {
+        val code = IosSimctlClient.dispatchDelay(device, sec)
+        if (code == 0) println("[+] Playback delay set to ${sec}s on iOS simulator.")
         return code
     }
     
@@ -773,9 +905,8 @@ internal object FlowDebuggerCli {
             return 1
         }
         val autoPlay = commandArgs.contains("--play")
-        if (driverModeOverride == "simctl") {
-            return dispatchSimctlPreset(device, presetId, autoPlay)
-        }
+        if (driverModeOverride == "devserver") return dispatchDevServerPreset(device, targetPackage, presetId, autoPlay)
+        if (driverModeOverride == "simctl") return dispatchSimctlPreset(device, presetId, autoPlay)
         val actionVal = if (autoPlay) "play" else "load"
         val extraArgs = listOf("--es", "preset", presetId, "--es", "action", actionVal)
         val code = cmdBroadcast("ACTION", device, targetPackage, extraArgs)
@@ -783,6 +914,18 @@ internal object FlowDebuggerCli {
             val suffix = if (autoPlay) " and started playback" else ""
             println("[+] Loaded preset '$presetId'$suffix for ${targetPackage ?: "active app"}.")
         }
+        return code
+    }
+
+    private fun dispatchDevServerPreset(
+        device: String?,
+        targetPackage: String?,
+        presetId: String,
+        autoPlay: Boolean
+    ): Int {
+        val endpoint = CliDevServerBridge.requireEndpoint(device, targetPackage) ?: return 1
+        val code = CliDevServerBridge.checkReply("preset", DevServerClient.dispatchPreset(endpoint, presetId, autoPlay))
+        if (code == 0) println("[+] Loaded preset '$presetId' via DevServer.")
         return code
     }
 
@@ -795,23 +938,40 @@ internal object FlowDebuggerCli {
         return code
     }
     
+    private val SIMPLE_PLAYBACK_ACTIONS = mapOf(
+        "play" to ("PLAY" to "Playback started"),
+        "pause" to ("PAUSE" to "Playback paused"),
+        "stop" to ("STOP" to "Playback stopped and reset to step 0"),
+        "next" to ("STEP_NEXT" to "Advanced to next step"),
+        "prev" to ("STEP_PREV" to "Returned to previous step"),
+        "toggle" to ("TOGGLE" to "Flow debugger drawer toggled")
+    )
+
     internal fun dispatchSimplePlaybackCommand(command: String, device: String?, targetPackage: String?): Int? {
+        val (action, verb) = SIMPLE_PLAYBACK_ACTIONS[command] ?: return null
         val label = targetPackage ?: "active app"
-        val (action, message) = when (command) {
-            "play" -> "PLAY" to "[+] Playback started for $label."
-            "pause" -> "PAUSE" to "[+] Playback paused for $label."
-            "stop" -> "STOP" to "[+] Playback stopped and reset to step 0 for $label."
-            "next" -> "STEP_NEXT" to "[+] Advanced to next step for $label."
-            "prev" -> "STEP_PREV" to "[+] Returned to previous step for $label."
-            "toggle" -> "TOGGLE" to "[+] Flow debugger drawer toggled for $label."
-            else -> return null
+        val message = "[+] $verb for $label."
+        return when (driverModeOverride) {
+            "devserver" -> dispatchSimpleDevServerPlayback(command, device, targetPackage, message)
+            "simctl" -> dispatchSimpleSimctlPlayback(command, device, message)
+            else -> cmdBroadcast(action, device, targetPackage).also { if (it == 0) println(message) }
         }
-        if (driverModeOverride == "simctl") {
-            val code = IosSimctlClient.dispatchSimpleCommand(device, command)
-            if (code == 0) println(message)
-            return code
-        }
-        val code = cmdBroadcast(action, device, targetPackage)
+    }
+
+    private fun dispatchSimpleDevServerPlayback(
+        command: String,
+        device: String?,
+        targetPackage: String?,
+        message: String
+    ): Int {
+        val endpoint = CliDevServerBridge.requireEndpoint(device, targetPackage) ?: return 1
+        val code = CliDevServerBridge.checkReply(command, DevServerClient.dispatchSimplePlayback(endpoint, command))
+        if (code == 0) println(message)
+        return code
+    }
+
+    private fun dispatchSimpleSimctlPlayback(command: String, device: String?, message: String): Int {
+        val code = IosSimctlClient.dispatchSimpleCommand(device, command)
         if (code == 0) println(message)
         return code
     }
@@ -842,6 +1002,7 @@ internal object FlowDebuggerCli {
         "compare" to "compare",
         "crawl" to "crawl",
         "explore" to "crawl",
+        "mcp" to "mcp",
         "state-toggle" to "state_toggle",
         "state_toggle" to "state_toggle",
         "state_toggles" to "state_toggle",
@@ -856,6 +1017,10 @@ internal object FlowDebuggerCli {
         COMMAND_ROUTES[command.lowercase()]
     
     internal fun dispatchStateToggleCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
+        CliDevServerBridge.tryResolveForSimctlOrDevServer(driverModeOverride, device, targetPackage)?.let { endpoint ->
+            return CliDevServerBridge.dispatchStateToggle(endpoint, commandArgs)
+        }
+        if (driverModeOverride == "devserver") return 1
         val extraArgs = buildStateToggleBroadcastArgs(commandArgs)
         if (extraArgs == null) {
             printError("[-] Error: Missing key/value for state toggle. Usage: flow_debugger state-toggle <key> <value> [--reset]")
@@ -872,6 +1037,10 @@ internal object FlowDebuggerCli {
     }
     
     internal fun dispatchScenarioCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
+        CliDevServerBridge.tryResolveForSimctlOrDevServer(driverModeOverride, device, targetPackage)?.let { endpoint ->
+            return CliDevServerBridge.dispatchScenario(endpoint, commandArgs)
+        }
+        if (driverModeOverride == "devserver") return 1
         val extraArgs = buildScenarioBroadcastArgs(commandArgs)
         if (extraArgs == null) {
             printError("[-] Error: Missing scenario ID. Usage: flow_debugger scenario <scenario_id> [--reset]")
@@ -888,6 +1057,10 @@ internal object FlowDebuggerCli {
     }
     
     internal fun dispatchStepCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
+        CliDevServerBridge.tryResolveForSimctlOrDevServer(driverModeOverride, device, targetPackage)?.let { endpoint ->
+            return CliDevServerBridge.dispatchStep(endpoint, commandArgs)
+        }
+        if (driverModeOverride == "devserver") return 1
         val extraArgs = buildDispatchStepBroadcastArgs(commandArgs)
         if (extraArgs == null) {
             printError("[-] Error: Missing step payload. Usage: flow_debugger dispatch-step '<step_json>' OR --step '<json>'")
@@ -904,6 +1077,12 @@ internal object FlowDebuggerCli {
     }
     
     internal fun dispatchClearTogglesCommand(device: String?, targetPackage: String?): Int {
+        if (driverModeOverride == "devserver") {
+            val endpoint = CliDevServerBridge.requireEndpoint(device, targetPackage) ?: return 1
+            val code = CliDevServerBridge.checkReply("clear-toggles", DevServerClient.dispatchSimplePlayback(endpoint, "clear_toggles"))
+            if (code == 0) println("[+] State toggles and scenario cleared via DevServer.")
+            return code
+        }
         if (driverModeOverride == "simctl") {
             val code = IosSimctlClient.dispatchSimpleCommand(device, "clear-toggles")
             if (code == 0) println("[+] State toggles and scenario cleared on iOS simulator.")
@@ -1058,17 +1237,17 @@ internal object FlowDebuggerCli {
             val v = CliPlatformUtils.readNextFlagValue(commandArgs, idx)?.trim()?.lowercase()
                 ?: return Triple(2, null, "Missing value after '--driver'.")
             return if (v in VALID_DRIVER_MODES) Triple(2, v, null)
-            else Triple(2, null, "Invalid driver '$v' (expected: auto, sdk, uiautomator, simctl).")
+            else Triple(2, null, "Invalid driver '$v' (expected: auto, sdk, uiautomator, simctl, devserver).")
         }
         if (arg.startsWith("--driver=")) {
             val v = arg.substringAfter('=').trim().lowercase()
             return if (v in VALID_DRIVER_MODES) Triple(1, v, null)
-            else Triple(1, null, "Invalid driver '$v' (expected: auto, sdk, uiautomator, simctl).")
+            else Triple(1, null, "Invalid driver '$v' (expected: auto, sdk, uiautomator, simctl, devserver).")
         }
         return null
     }
 
-    private val VALID_DRIVER_MODES = setOf("auto", "sdk", "uiautomator", "simctl")
+    private val VALID_DRIVER_MODES = setOf("auto", "sdk", "uiautomator", "simctl", "devserver")
 
     private fun dispatchRoutedCommand(
         route: String,
@@ -1090,6 +1269,7 @@ internal object FlowDebuggerCli {
         "status" to { d, p, args -> cmdStatus(d, p, args.contains("--json")) },
         "compare" to { d, _, args -> CompareCommand.run(args, d, ::resolveTargetDevice) },
         "crawl" to { d, p, args -> dispatchCrawlCommand(d, p, args) },
+        "mcp" to { _, _, _ -> FlowDebuggerMcpServer.serve() },
         "state_toggle" to { d, p, args -> dispatchStateToggleCommand(d, p, args) },
         "scenario" to { d, p, args -> dispatchScenarioCommand(d, p, args) },
         "dispatch_step" to { d, p, args -> dispatchStepCommand(d, p, args) },
@@ -1102,6 +1282,12 @@ internal object FlowDebuggerCli {
             printError("[-] Error: $parseError")
             return 1
         }
+        val devServerRunner = CliDevServerBridge.createCrawlRunnerIfRemoteDriver(driverModeOverride, device, targetPackage)
+        if (devServerRunner != null) {
+            val resolvedPkg = targetPackage?.takeIf { it.isNotBlank() } ?: "devserver.app"
+            return CrawlCommand.runWithRunner(commandArgs, device, resolvedPkg, devServerRunner)
+        }
+        if (driverModeOverride == "devserver") return 1
         return CrawlCommand.run(commandArgs, resolveTargetDevice(device), resolveValidatedPackage(targetPackage, device))
     }
 }

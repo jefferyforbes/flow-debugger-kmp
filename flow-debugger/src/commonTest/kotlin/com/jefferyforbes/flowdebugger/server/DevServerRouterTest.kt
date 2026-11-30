@@ -1,0 +1,176 @@
+package com.jefferyforbes.flowdebugger.server
+
+import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.model.PlaybackState
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class DevServerRouterTest {
+
+    @BeforeTest
+    fun setUp() {
+        FlowDebuggerController.resetForTesting()
+    }
+
+    @AfterTest
+    fun tearDown() {
+        FlowDebuggerController.resetForTesting()
+    }
+
+    @Test
+    fun `health endpoint is unauthenticated while protected routes require token`() {
+        val health = DevServerRouter.handleRequest(
+            HttpFrameCodec.HttpRequest("GET", "/v1/health", emptyMap(), emptyMap(), ""),
+            expectedToken = "secret-token"
+        )
+        assertEquals(200, health.statusCode)
+        assertTrue(health.bodyJson.contains("\"status\":\"ok\""))
+
+        val unauth = DevServerRouter.handleRequest(
+            HttpFrameCodec.HttpRequest("GET", "/v1/status", emptyMap(), emptyMap(), ""),
+            expectedToken = "secret-token"
+        )
+        assertEquals(401, unauth.statusCode)
+
+        val wrong = DevServerRouter.handleRequest(
+            HttpFrameCodec.HttpRequest(
+                method = "GET",
+                path = "/v1/status",
+                query = emptyMap(),
+                headers = mapOf("x-flowdebugger-token" to "wrong-token"),
+                body = ""
+            ),
+            expectedToken = "secret-token"
+        )
+        assertEquals(401, wrong.statusCode)
+    }
+
+    @Test
+    fun `manifest upload preset playback scenario state toggles and overlay routes update controller`() {
+        val token = "tok-123"
+        val headers = mapOf("x-flowdebugger-token" to token)
+        val manifest = """
+            {
+              "version": 2,
+              "flows": [
+                {
+                  "id": "smoke",
+                  "name": "Smoke Journey",
+                  "steps": [
+                    { "name": "Home", "type": "route", "target": "home" },
+                    { "name": "Cart", "type": "route", "target": "cart" }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val upload = DevServerRouter.handleRequest(
+            HttpFrameCodec.HttpRequest("POST", "/v1/manifest", emptyMap(), headers, manifest),
+            token
+        )
+        assertEquals(200, upload.statusCode)
+        assertEquals("smoke", FlowDebuggerController.activePreset.value.id)
+
+        assertEquals(
+            200,
+            DevServerRouter.handleRequest(
+                HttpFrameCodec.HttpRequest("POST", "/v1/delay", emptyMap(), headers, """{"seconds":7}"""),
+                token
+            ).statusCode
+        )
+        assertEquals(7, FlowDebuggerController.delaySeconds.value)
+
+        assertEquals(
+            200,
+            DevServerRouter.handleRequest(
+                HttpFrameCodec.HttpRequest("POST", "/v1/overlay", emptyMap(), headers, """{"bounds":true,"touch":true,"min_touch":44}"""),
+                token
+            ).statusCode
+        )
+        assertTrue(FlowDebuggerController.isLayoutBoundsEnabled.value)
+        assertTrue(FlowDebuggerController.isTouchTargetOverlayEnabled.value)
+        assertEquals(44, FlowDebuggerController.minTouchTargetDp.value)
+
+        assertEquals(
+            200,
+            DevServerRouter.handleRequest(
+                HttpFrameCodec.HttpRequest("POST", "/v1/scenario", emptyMap(), headers, """{"scenario":"vip_user"}"""),
+                token
+            ).statusCode
+        )
+        assertEquals("vip_user", FlowDebuggerController.activeScenario.value)
+
+        assertEquals(
+            200,
+            DevServerRouter.handleRequest(
+                HttpFrameCodec.HttpRequest("POST", "/v1/state-toggle", emptyMap(), headers, """{"key":"promo_banner","value":"true"}"""),
+                token
+            ).statusCode
+        )
+        assertEquals(true, FlowDebuggerController.stateToggles.value["promo_banner"])
+
+        assertEquals(
+            200,
+            DevServerRouter.handleRequest(
+                HttpFrameCodec.HttpRequest("POST", "/v1/playback/next", emptyMap(), headers, ""),
+                token
+            ).statusCode
+        )
+        assertEquals(0, FlowDebuggerController.currentStepIndex.value)
+        assertEquals(PlaybackState.PAUSED, FlowDebuggerController.playbackState.value)
+
+        assertEquals(
+            200,
+            DevServerRouter.handleRequest(
+                HttpFrameCodec.HttpRequest("POST", "/v1/playback/next", emptyMap(), headers, ""),
+                token
+            ).statusCode
+        )
+        assertEquals(1, FlowDebuggerController.currentStepIndex.value)
+
+        assertEquals(
+            200,
+            DevServerRouter.handleRequest(
+                HttpFrameCodec.HttpRequest("POST", "/v1/clear-toggles", emptyMap(), headers, ""),
+                token
+            ).statusCode
+        )
+        assertTrue(FlowDebuggerController.stateToggles.value.isEmpty())
+
+        assertEquals(
+            200,
+            DevServerRouter.handleRequest(
+                HttpFrameCodec.HttpRequest("POST", "/v1/playback/stop", emptyMap(), headers, ""),
+                token
+            ).statusCode
+        )
+        assertEquals(PlaybackState.IDLE, FlowDebuggerController.playbackState.value)
+    }
+
+    @Test
+    fun `HttpFrameCodec rejects oversized Content-Length and decodes query parameters`() {
+        val hugeHeader = "POST /v1/manifest HTTP/1.1\r\nContent-Length: ${HttpFrameCodec.MAX_BODY_BYTES + 1}\r\n\r\n"
+            .encodeToByteArray()
+        var offset = 0
+        val outcome = HttpFrameCodec.readRequest { buf ->
+            if (offset >= hugeHeader.size) return@readRequest -1
+            val n = minOf(buf.size, hugeHeader.size - offset)
+            for (i in 0 until n) buf[i] = hugeHeader[offset + i]
+            offset += n
+            n
+        }
+        assertTrue(outcome is HttpFrameCodec.ParseOutcome.Error)
+        assertEquals(413, outcome.statusCode)
+
+        val (path, query) = HttpFrameCodec.splitPathAndQuery("/v1/preset?id=my+flow&play=true")
+        assertEquals("/v1/preset", path)
+        assertEquals("my flow", query["id"])
+        assertEquals("true", query["play"])
+        assertFalse(DevServerRouter.constantTimeEquals("abc", ""))
+    }
+}

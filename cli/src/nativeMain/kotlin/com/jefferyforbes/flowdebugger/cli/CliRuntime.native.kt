@@ -9,18 +9,25 @@ import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.pointed
 import kotlinx.cinterop.set
 import kotlinx.cinterop.toKString
 import platform.posix.X_OK
 import platform.posix.access
+import platform.posix.closedir
 import platform.posix.fflush
+import platform.posix.fgets
 import platform.posix.fputs
 import platform.posix.getenv as posixGetenv
 import platform.posix.getpid
+import platform.posix.opendir
+import platform.posix.readdir
 import platform.posix.remove
 import platform.posix.rename
 import platform.posix.rmdir
 import platform.posix.stderr
+import platform.posix.stdin
+import platform.posix.stdout
 import kotlin.concurrent.Volatile
 import kotlin.concurrent.atomics.AtomicLong
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
@@ -60,6 +67,12 @@ internal actual object CliRuntime {
     @Volatile
     actual var sleeperOverride: ((Long) -> Unit)? = null
 
+    @Volatile
+    actual var stdinReaderOverride: (() -> String?)? = null
+
+    @Volatile
+    actual var stdoutWriterOverride: ((String) -> Unit)? = null
+
     private val nextBackupSeq = AtomicLong(0L)
 
     actual fun getenv(name: String): String? = posixGetenv(name)?.toKString()
@@ -67,6 +80,56 @@ internal actual object CliRuntime {
     actual fun printStderr(message: String) {
         fputs("$message\n", stderr)
         fflush(stderr)
+    }
+
+    actual fun readStdinLine(): String? {
+        val override = stdinReaderOverride
+        if (override != null) return override()
+        return memScoped {
+            val chunk = allocArray<ByteVar>(4096)
+            val line = StringBuilder()
+            var readAny = false
+            while (fgets(chunk, 4096, stdin) != null) {
+                readAny = true
+                val piece = chunk.toKString()
+                if (piece.endsWith("\n")) {
+                    line.append(piece.trimEnd('\r', '\n'))
+                    return@memScoped line.toString()
+                }
+                line.append(piece)
+            }
+            if (readAny) line.toString().trimEnd('\r', '\n') else null
+        }
+    }
+
+    actual fun writeStdoutLine(line: String) {
+        val override = stdoutWriterOverride
+        if (override != null) {
+            override(line)
+        } else {
+            fputs("$line\n", stdout)
+            fflush(stdout)
+        }
+    }
+
+    actual fun listRegularFiles(dirPath: String): List<String> {
+        val dir = opendir(dirPath) ?: return emptyList()
+        val files = mutableListOf<String>()
+        val prefix = dirPath.trimEnd('/')
+        try {
+            while (true) {
+                val entry = readdir(dir) ?: break
+                val name = entry.pointed.d_name.toKString()
+                if (name == "." || name == "..") continue
+                val fullPath = "$prefix/$name"
+                if (PlatformFileSystem.isRegularFile(fullPath)) {
+                    files.add(fullPath)
+                }
+            }
+        } finally {
+            closedir(dir)
+        }
+        return files.sorted()
     }
 
     actual fun isExecutable(path: String): Boolean =

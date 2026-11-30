@@ -55,8 +55,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.controller.JourneyRecorderController
 import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.model.FlowDefinition
+import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.BorderColor
 import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.BrandBlue
 import com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState.BrandRed
@@ -100,40 +102,24 @@ fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
     val isLayoutBoundsEnabled by FlowDebuggerController.isLayoutBoundsEnabled.collectAsStateWithLifecycle()
     val lastAuditReport by FlowDebuggerController.lastAuditReport.collectAsStateWithLifecycle()
     val minTouchTargetDp by FlowDebuggerController.minTouchTargetDp.collectAsStateWithLifecycle()
+    val isInspectPickerEnabled by JourneyRecorderController.isInspectPickerEnabled.collectAsStateWithLifecycle()
+    val selectedElement by JourneyRecorderController.selectedElement.collectAsStateWithLifecycle()
+    val isRecording by JourneyRecorderController.isRecording.collectAsStateWithLifecycle()
+    val recordedSteps by JourneyRecorderController.recordedSteps.collectAsStateWithLifecycle()
 
     val scrimInteractionSource = remember { MutableInteractionSource() }
-    val actions = remember {
-        DrawerActions(
-            onClose = { FlowDebuggerController.close() },
-            onClearError = { FlowDebuggerController.clearError() },
-            onStepPrevious = { FlowDebuggerController.stepPrevious() },
-            onPlay = { FlowDebuggerController.play() },
-            onPause = { FlowDebuggerController.pause() },
-            onStop = { FlowDebuggerController.stop() },
-            onStepNext = { FlowDebuggerController.stepNext() },
-            onSetDelaySeconds = { FlowDebuggerController.setDelaySeconds(it) },
-            onResetDelay = { FlowDebuggerController.resetDelayToDefault() },
-            onJumpToStep = { FlowDebuggerController.jumpToStep(it) },
-            onSelectPreset = { FlowDebuggerController.loadPreset(it) },
-            onToggleTouchTarget = { FlowDebuggerController.toggleTouchTargetOverlay() },
-            onToggleLayoutBounds = { FlowDebuggerController.toggleLayoutBounds() },
-            onAuditLayout = { FlowDebuggerController.auditLayout() }
-        )
-    }
+    val actions = rememberDrawerActions()
 
     Box(modifier = modifier.fillMaxSize()) {
-        val activeReport = lastAuditReport
-        if (PlatformOverlaySupport.rendersComposeGeometryOverlay &&
-            (isTouchEnabled || isLayoutBoundsEnabled) &&
-            activeReport != null
-        ) {
-            FlowDebuggerGeometryOverlay(
-                report = activeReport,
-                showLayoutBounds = isLayoutBoundsEnabled,
-                showTouchTargets = isTouchEnabled,
-                minTouchTargetDp = minTouchTargetDp
-            )
-        }
+        OverlayGeometryHost(
+            activeReport = lastAuditReport,
+            isTouchEnabled = isTouchEnabled,
+            isLayoutBoundsEnabled = isLayoutBoundsEnabled,
+            isInspectPickerEnabled = isInspectPickerEnabled,
+            isDrawerOpen = isOpen,
+            minTouchTargetDp = minTouchTargetDp,
+            selectedElement = selectedElement
+        )
 
         if (!isOpen) {
             DebuggerPullTab(
@@ -182,7 +168,11 @@ fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
                 isLayoutBoundsEnabled = isLayoutBoundsEnabled,
                 lastAuditReport = lastAuditReport,
                 minTouchTargetDp = minTouchTargetDp,
-                capabilities = PlatformDispatcher.capabilities()
+                capabilities = PlatformDispatcher.capabilities(),
+                isInspectPickerEnabled = isInspectPickerEnabled,
+                selectedElement = selectedElement,
+                isRecording = isRecording,
+                recordedSteps = recordedSteps
             )
             FlowDebuggerDrawer(
                 activeScreen = activeScreen,
@@ -194,6 +184,75 @@ fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
             )
         }
     }
+}
+
+@Composable
+private fun OverlayGeometryHost(
+    activeReport: LayoutAuditReport?,
+    isTouchEnabled: Boolean,
+    isLayoutBoundsEnabled: Boolean,
+    isInspectPickerEnabled: Boolean,
+    isDrawerOpen: Boolean,
+    minTouchTargetDp: Int,
+    selectedElement: JourneyRecorderController.SelectedInspectionItem?
+) {
+    if (!PlatformOverlaySupport.rendersComposeGeometryOverlay || activeReport == null) return
+    if (!isTouchEnabled && !isLayoutBoundsEnabled && !isInspectPickerEnabled) return
+    FlowDebuggerGeometryOverlay(
+        report = activeReport,
+        showLayoutBounds = isLayoutBoundsEnabled || isInspectPickerEnabled,
+        showTouchTargets = isTouchEnabled,
+        minTouchTargetDp = minTouchTargetDp,
+        selectedBoundsDp = selectedElement?.boundsDp,
+        inspectModeEnabled = isInspectPickerEnabled && !isDrawerOpen,
+        onInspectTap = { xDp, yDp ->
+            val hit = GeometryHitResolver.findElementAtDp(activeReport, xDp, yDp)
+            JourneyRecorderController.selectElement(hit)
+            if (hit != null && JourneyRecorderController.isRecording.value) {
+                JourneyRecorderController.recordTap(hit.toUiSelector(), hit.elementId)
+            }
+            JourneyRecorderController.setInspectPickerEnabled(false)
+            FlowDebuggerController.open()
+        }
+    )
+}
+
+@Composable
+private fun rememberDrawerActions(): DrawerActions = remember {
+    DrawerActions(
+        onClose = { FlowDebuggerController.close() },
+        onClearError = { FlowDebuggerController.clearError() },
+        onStepPrevious = { FlowDebuggerController.stepPrevious() },
+        onPlay = { FlowDebuggerController.play() },
+        onPause = { FlowDebuggerController.pause() },
+        onStop = { FlowDebuggerController.stop() },
+        onStepNext = { FlowDebuggerController.stepNext() },
+        onSetDelaySeconds = { FlowDebuggerController.setDelaySeconds(it) },
+        onResetDelay = { FlowDebuggerController.resetDelayToDefault() },
+        onJumpToStep = { FlowDebuggerController.jumpToStep(it) },
+        onSelectPreset = { FlowDebuggerController.loadPreset(it) },
+        onToggleTouchTarget = { FlowDebuggerController.toggleTouchTargetOverlay() },
+        onToggleLayoutBounds = { FlowDebuggerController.toggleLayoutBounds() },
+        onAuditLayout = { FlowDebuggerController.auditLayout() },
+        onToggleInspectPicker = { toggleInspectPickerMode() },
+        onClearSelectedElement = { JourneyRecorderController.selectElement(null) },
+        onToggleRecording = { JourneyRecorderController.toggleRecording() },
+        onRecordTap = { selector, label -> JourneyRecorderController.recordTap(selector, label) },
+        onLoadRecordedIntoPlayer = { JourneyRecorderController.loadRecordedIntoController() },
+        onClearRecordedSteps = { JourneyRecorderController.clearRecordedSteps() }
+    )
+}
+
+private fun toggleInspectPickerMode() {
+    val enabling = !JourneyRecorderController.isInspectPickerEnabled.value
+    if (enabling && FlowDebuggerController.lastAuditReport.value == null) {
+        FlowDebuggerController.auditLayout()
+    }
+    if (enabling && !FlowDebuggerController.isLayoutBoundsEnabled.value && !FlowDebuggerController.isTouchTargetOverlayEnabled.value) {
+        FlowDebuggerController.setLayoutBoundsEnabled(true)
+    }
+    JourneyRecorderController.setInspectPickerEnabled(enabling)
+    if (enabling) FlowDebuggerController.close()
 }
 
 @Composable

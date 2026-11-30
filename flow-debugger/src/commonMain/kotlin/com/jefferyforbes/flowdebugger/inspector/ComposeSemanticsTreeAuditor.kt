@@ -15,6 +15,7 @@ import com.jefferyforbes.flowdebugger.model.SpacingInsets
 import com.jefferyforbes.flowdebugger.model.TouchTargetViolation
 import com.jefferyforbes.flowdebugger.model.ViewInspection
 import com.jefferyforbes.flowdebugger.model.WindowLayerInfo
+import com.jefferyforbes.flowdebugger.ui.FlowDebuggerTextOverflowKey
 import kotlin.math.roundToInt
 
 /**
@@ -62,7 +63,8 @@ internal object ComposeSemanticsTreeAuditor {
         val isRoot: Boolean,
         val depth: Int,
         val clipBoundsPx: Rect?,
-        val insideScrollable: Boolean
+        val insideScrollable: Boolean,
+        val hasClickableAncestor: Boolean = false
     )
 
     private class DescendantLabelState(
@@ -280,7 +282,7 @@ internal object ComposeSemanticsTreeAuditor {
         isPassword: Boolean,
         state: TraversalState
     ): Int {
-        val text = if (isPassword) REDACTED_SECRET else extractText(config)
+        val text = resolveEffectiveNodeText(node, config, isInteractive, isPassword)
         val contentDesc = if (isPassword) null else extractContentDesc(config)
         val nodePath = formatBreadcrumbPath(state.breadcrumbs, buildBreadcrumbLabel(node, config))
         val isClipped = !scope.insideScrollable && isClippedNode(node, visualBox, scope.clipBoundsPx)
@@ -301,10 +303,23 @@ internal object ComposeSemanticsTreeAuditor {
                 insideScrollable = scope.insideScrollable,
                 text = text,
                 contentDesc = contentDesc,
-                nodePath = nodePath
+                nodePath = nodePath,
+                hasTextOverflow = config.getOrNull(FlowDebuggerTextOverflowKey) == true,
+                hasNestedClickableTrap = !scope.isRoot && scope.hasClickableAncestor && isClickTrapCandidate(config, isEditable),
+                isMissingRoleOrState = isMissingStatefulRole(config, isEditable)
             )
         )
         return state.collector.defectNodes.size - 1
+    }
+
+    private fun resolveEffectiveNodeText(
+        node: SemanticsNode,
+        config: SemanticsConfiguration,
+        isInteractive: Boolean,
+        isPassword: Boolean
+    ): String? {
+        if (isPassword) return REDACTED_SECRET
+        return extractText(config) ?: if (isInteractive) resolveDescendantLabel(node) else null
     }
 
     private fun recordInteractiveElement(
@@ -362,8 +377,25 @@ internal object ComposeSemanticsTreeAuditor {
             isRoot = false,
             depth = parentScope.depth + 1,
             clipBoundsPx = nextClip,
-            insideScrollable = parentScope.insideScrollable || isScrollable
+            insideScrollable = parentScope.insideScrollable || isScrollable,
+            hasClickableAncestor = (!isScrollable && parentScope.hasClickableAncestor) ||
+                (!isScrollable && isClickTrapCandidate(config, isEditableConfig(config)))
         )
+    }
+
+    private fun isClickTrapCandidate(config: SemanticsConfiguration, isEditable: Boolean): Boolean =
+        !isEditable &&
+            SemanticsProperties.Disabled !in config &&
+            (SemanticsActions.OnClick in config ||
+                SemanticsActions.OnLongClick in config ||
+                SemanticsProperties.ToggleableState in config)
+
+    private fun isMissingStatefulRole(config: SemanticsConfiguration, isEditable: Boolean): Boolean {
+        if (isEditable || SemanticsProperties.Disabled in config) return false
+        val hasStatefulProp = SemanticsProperties.ToggleableState in config ||
+            SemanticsProperties.Selected in config ||
+            SemanticsActions.SetProgress in config
+        return hasStatefulProp && config.getOrNull(SemanticsProperties.Role) == null
     }
 
     private fun isClippedNode(node: SemanticsNode, visualBox: Rect, clipBoundsPx: Rect?): Boolean {
