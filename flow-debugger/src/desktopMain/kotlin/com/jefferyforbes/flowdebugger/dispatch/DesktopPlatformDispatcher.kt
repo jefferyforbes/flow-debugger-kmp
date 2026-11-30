@@ -11,6 +11,7 @@ import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.model.StepType
 import java.awt.Component
 import java.awt.Desktop
+import java.lang.reflect.InvocationTargetException
 import java.net.URI
 import javax.swing.SwingUtilities
 import kotlin.concurrent.Volatile
@@ -112,9 +113,15 @@ actual object PlatformDispatcher {
             }
         }
         val activeRoot = rootComponent ?: DesktopLayoutAuditor.findActiveWindow()
-        val owners = DesktopLayoutAuditor.collectComposeSemanticsOwners(activeRoot)
-        if (owners.isNotEmpty()) {
-            val outcome = ComposeUiActionExecutor.execute(owners, step, DESKTOP_CAPABILITIES)
+        val outcome = runOnEdtSync {
+            val owners = DesktopLayoutAuditor.collectComposeSemanticsOwners(activeRoot)
+            if (owners.isNotEmpty()) {
+                ComposeUiActionExecutor.execute(owners, step, DESKTOP_CAPABILITIES)
+            } else {
+                null
+            }
+        }
+        if (outcome != null) {
             if (outcome is PlatformDispatchOutcome.Failed) {
                 controllerBridge?.reportError(outcome.reason)
             }
@@ -240,13 +247,7 @@ actual object PlatformDispatcher {
             val raw = """{"error": "No active desktop window or root component"}"""
             return PlatformAuditOutcome.Error("No active desktop window or root component", raw)
         }
-        val report = if (resolvedRoot != null && !SwingUtilities.isEventDispatchThread()) {
-            var audited: LayoutAuditReport? = null
-            SwingUtilities.invokeAndWait {
-                audited = DesktopLayoutAuditor.audit(resolvedRoot, effectiveMin)
-            }
-            audited ?: error("EDT audit produced no report")
-        } else {
+        val report = runOnEdtSync {
             DesktopLayoutAuditor.audit(resolvedRoot, effectiveMin)
         }
         if ((controllerAuditDepth.get() ?: 0) == 0) {
@@ -270,6 +271,19 @@ actual object PlatformDispatcher {
         urlLauncher = ::defaultBrowseUri
         controllerAuditDepth.remove()
         ComposeSemanticsRegistry.clear()
+    }
+
+    private fun <T> runOnEdtSync(block: () -> T): T {
+        if (SwingUtilities.isEventDispatchThread()) return block()
+        var result: Result<T>? = null
+        try {
+            SwingUtilities.invokeAndWait {
+                result = runCatching(block)
+            }
+        } catch (e: InvocationTargetException) {
+            throw e.targetException ?: e
+        }
+        return (result ?: error("EDT execution produced no result")).getOrThrow()
     }
 
     private fun defaultBrowseUri(uri: URI): Boolean {

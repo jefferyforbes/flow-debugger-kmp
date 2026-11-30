@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.runComposeUiTest
@@ -74,20 +75,13 @@ class DesktopDevServerIntegrationTest {
 
         val handle = DesktopFlowDebugger.startDevServer(port = 0, discoveryId = "desktop_act")
         try {
-            val (screenCode, screenBody) = httpCall(handle.port, "GET", "/v1/screen?min_touch=24", handle.token, null)
+            val (screenCode, screenBody) = awaitHttpCall(handle.port, "GET", "/v1/screen?min_touch=24", handle.token, null)
             assertEquals(200, screenCode)
             assertTrue(screenBody.contains("\"screen_fingerprint\""))
             assertTrue(screenBody.contains("\"test_tag\":\"btn_open_page2\""))
 
             val actBody = """{"step":{"name":"OpenPage2","type":"tap","selector":{"test_tag":"btn_open_page2"}},"timeout_ms":500,"min_quiet_frames":2,"min_touch":24}"""
-            val actFuture = CompletableFuture.supplyAsync {
-                httpCall(handle.port, "POST", "/v1/act", handle.token, actBody)
-            }
-            while (!actFuture.isDone) {
-                waitForIdle()
-                Thread.sleep(10)
-            }
-            val (actCode, actResp) = actFuture.get()
+            val (actCode, actResp) = awaitHttpCall(handle.port, "POST", "/v1/act", handle.token, actBody)
             assertEquals(200, actCode)
             assertTrue(pageTwo)
             assertTrue(actResp.contains("\"screen_changed\":true"))
@@ -96,7 +90,7 @@ class DesktopDevServerIntegrationTest {
             assertTrue(actResp.contains("\"new_touch_violations_count\":1"))
 
             // Capture real Swing JPanel PNG via Desktop PlatformScreenCapture while verifying overlay state restores.
-            val (capCode, capBody) = httpCall(
+            val (capCode, capBody) = awaitHttpCall(
                 handle.port,
                 "GET",
                 "/v1/capture?bounds=true&touch=true&keep_overlays=false",
@@ -113,7 +107,7 @@ class DesktopDevServerIntegrationTest {
             assertFalse(FlowDebuggerController.isPullTabSuppressed.value)
 
             PlatformScreenCapture.captureOverride = { ScreenCaptureOutcome.Error("simulated failure") }
-            val (errCode, _) = httpCall(handle.port, "GET", "/v1/capture", handle.token, null)
+            val (errCode, _) = awaitHttpCall(handle.port, "GET", "/v1/capture", handle.token, null)
             assertEquals(500, errCode)
         } finally {
             handle.stop()
@@ -142,24 +136,24 @@ class DesktopDevServerIntegrationTest {
             val discoveryPath = handle.discoveryPath
             assertTrue(discoveryPath != null && File(discoveryPath).isFile)
 
-            val (healthCode, healthBody) = httpCall(handle.port, "GET", "/v1/health", null, null)
+            val (healthCode, healthBody) = awaitHttpCall(handle.port, "GET", "/v1/health", null, null)
             assertEquals(200, healthCode)
             assertTrue(healthBody.contains("\"platform\":\"desktop\""))
 
-            val (unauthCode, _) = httpCall(handle.port, "GET", "/v1/audit", null, null)
+            val (unauthCode, _) = awaitHttpCall(handle.port, "GET", "/v1/audit", null, null)
             assertEquals(401, unauthCode)
 
-            val (auditCode, auditBody) = httpCall(handle.port, "GET", "/v1/audit?min_touch=48", handle.token, null)
+            val (auditCode, auditBody) = awaitHttpCall(handle.port, "GET", "/v1/audit?min_touch=48", handle.token, null)
             assertEquals(200, auditCode)
             assertTrue(auditBody.contains("devserver_btn"))
 
             val stepJson = """{"name":"TapBtn","type":"tap","selector":{"test_tag":"devserver_btn"}}"""
-            val (stepCode, _) = httpCall(handle.port, "POST", "/v1/step", handle.token, stepJson)
+            val (stepCode, _) = awaitHttpCall(handle.port, "POST", "/v1/step", handle.token, stepJson)
             assertEquals(200, stepCode)
             assertEquals(1, clicked)
 
             val manifestJson = """{"version":2,"flows":[{"id":"live","name":"Live","steps":[{"name":"S1","type":"route","target":"home"}]}]}"""
-            val (manifestCode, _) = httpCall(handle.port, "POST", "/v1/manifest", handle.token, manifestJson)
+            val (manifestCode, _) = awaitHttpCall(handle.port, "POST", "/v1/manifest", handle.token, manifestJson)
             assertEquals(200, manifestCode)
             assertEquals("live", FlowDebuggerController.activePreset.value.id)
         } finally {
@@ -167,6 +161,23 @@ class DesktopDevServerIntegrationTest {
             assertFalse(handle.isRunning)
             handle.discoveryPath?.let { assertFalse(File(it).exists()) }
         }
+    }
+
+    private fun ComposeUiTest.awaitHttpCall(
+        port: Int,
+        method: String,
+        path: String,
+        token: String?,
+        body: String?
+    ): Pair<Int, String> {
+        val future = CompletableFuture.supplyAsync {
+            httpCall(port, method, path, token, body)
+        }
+        while (!future.isDone) {
+            waitForIdle()
+            Thread.sleep(10)
+        }
+        return future.get()
     }
 
     private fun httpCall(

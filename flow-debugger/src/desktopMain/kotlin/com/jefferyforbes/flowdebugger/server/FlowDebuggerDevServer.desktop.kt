@@ -61,11 +61,16 @@ actual object FlowDebuggerDevServer {
         }.getOrElse {
             Files.createTempFile(dir.toPath(), ".tmp_", ".json")
         }
-        Files.writeString(tempPath, payload, StandardCharsets.UTF_8)
         try {
-            Files.move(tempPath, file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-        } catch (_: AtomicMoveNotSupportedException) {
-            Files.move(tempPath, file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            Files.writeString(tempPath, payload, StandardCharsets.UTF_8)
+            try {
+                Files.move(tempPath, file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(tempPath, file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (t: Throwable) {
+            runCatching { Files.deleteIfExists(tempPath) }
+            throw t
         }
         return file.absolutePath
     }
