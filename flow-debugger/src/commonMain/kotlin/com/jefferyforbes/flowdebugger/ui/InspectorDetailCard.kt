@@ -16,6 +16,7 @@ import androidx.compose.material.Card
 import androidx.compose.material.Divider
 import androidx.compose.material.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -43,6 +44,36 @@ internal const val TAG_RECORDER_MANIFEST_PREVIEW = "flow_debugger_recorder_manif
 
 private val selectorJson = Json { prettyPrint = false; encodeDefaults = false }
 
+private const val TEXT_RECORD_TAP = "Record Tap"
+private const val TEXT_CLEAR = "Clear"
+private const val TEXT_START_RECORDING = "Start Recording"
+private const val TEXT_STOP_RECORDING = "Stop Recording"
+private const val TEXT_RUN = "Run"
+private const val TEXT_EXPORT_JSON = "Export JSON"
+
+private fun formatSelectedHeader(elementId: String): String = "Selected: $elementId"
+
+private fun formatDimensionsDp(widthDp: Int, heightDp: Int): String = "${widthDp}x${heightDp}dp"
+
+private fun formatDeficitSuffix(item: JourneyRecorderController.SelectedInspectionItem): String =
+    item.deficitDp?.let { " | Deficit W=${it.widthDeficit}dp H=${it.heightDeficit}dp" }.orEmpty()
+
+private fun formatBoundsSummary(
+    item: JourneyRecorderController.SelectedInspectionItem,
+    deficitText: String
+): String =
+    "${item.className} | Bounds (${item.boundsDp.left}, ${item.boundsDp.top})-(${item.boundsDp.right}, ${item.boundsDp.bottom})dp$deficitText"
+
+private fun formatActionsSummary(actions: List<String>): String =
+    "Semantics actions: ${actions.joinToString(", ")}"
+
+private fun formatDefectLine(severity: String, typeName: String, message: String): String =
+    "[$severity/$typeName] $message"
+
+private fun formatSelectorSnippet(selectorSnippet: String): String = "selector: $selectorSnippet"
+
+private fun formatRecorderHeader(stepCount: Int): String = "Journey Recorder ($stepCount steps)"
+
 @Composable
 internal fun InspectorDetailCard(
     item: JourneyRecorderController.SelectedInspectionItem,
@@ -51,8 +82,10 @@ internal fun InspectorDetailCard(
     modifier: Modifier = Modifier
 ) {
     val badgeColor = if (item.passesThreshold && item.matchingDefects.isEmpty()) BrandGreen else BrandRed
-    val selectorSnippet = selectorJson.encodeToString(UiSelector.serializer(), item.toUiSelector())
-    val deficitText = item.deficitDp?.let { " | Deficit W=${it.widthDeficit}dp H=${it.heightDeficit}dp" }.orEmpty()
+    val selectorSnippet = remember(item) {
+        selectorJson.encodeToString(UiSelector.serializer(), item.toUiSelector())
+    }
+    val deficitText = remember(item) { formatDeficitSuffix(item) }
 
     Card(
         modifier = modifier
@@ -69,7 +102,7 @@ internal fun InspectorDetailCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Selected: ${item.elementId}",
+                    text = formatSelectedHeader(item.elementId),
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
                     color = DarkText,
@@ -81,7 +114,7 @@ internal fun InspectorDetailCard(
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
                     Text(
-                        text = "${item.widthDp}x${item.heightDp}dp",
+                        text = formatDimensionsDp(item.widthDp, item.heightDp),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.White
@@ -89,20 +122,20 @@ internal fun InspectorDetailCard(
                 }
             }
             Text(
-                text = "${item.className} | Bounds (${item.boundsDp.left}, ${item.boundsDp.top})-(${item.boundsDp.right}, ${item.boundsDp.bottom})dp$deficitText",
+                text = formatBoundsSummary(item, deficitText),
                 fontSize = 10.sp,
                 color = SubtitleText
             )
             if (item.actions.isNotEmpty()) {
                 Text(
-                    text = "Semantics actions: ${item.actions.joinToString(", ")}",
+                    text = formatActionsSummary(item.actions),
                     fontSize = 10.sp,
                     color = DarkText
                 )
             }
             for (defect in item.matchingDefects) {
                 Text(
-                    text = "[${defect.severity.name}/${defect.type.name.lowercase()}] ${defect.message}",
+                    text = formatDefectLine(defect.severity.name, defect.type.name.lowercase(), defect.message),
                     fontSize = 10.sp,
                     color = BrandRed
                 )
@@ -115,7 +148,7 @@ internal fun InspectorDetailCard(
                     .padding(6.dp)
             ) {
                 Text(
-                    text = "selector: $selectorSnippet",
+                    text = formatSelectorSnippet(selectorSnippet),
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     color = DarkText
@@ -127,14 +160,14 @@ internal fun InspectorDetailCard(
                     modifier = Modifier.defaultMinSize(minHeight = 48.dp).weight(1f),
                     colors = ButtonDefaults.buttonColors(backgroundColor = BrandBlue)
                 ) {
-                    Text("Record Tap", color = Color.White, fontSize = 12.sp)
+                    Text(TEXT_RECORD_TAP, color = Color.White, fontSize = 12.sp)
                 }
                 Button(
                     onClick = onClearSelection,
                     modifier = Modifier.defaultMinSize(minHeight = 48.dp),
                     colors = ButtonDefaults.buttonColors(backgroundColor = SubtitleText)
                 ) {
-                    Text("Clear", color = Color.White, fontSize = 12.sp)
+                    Text(TEXT_CLEAR, color = Color.White, fontSize = 12.sp)
                 }
             }
         }
@@ -162,7 +195,7 @@ internal fun JourneyRecorderCard(
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                text = "Journey Recorder (${recordedSteps.size} steps)",
+                text = formatRecorderHeader(recordedSteps.size),
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
                 color = DarkText
@@ -176,7 +209,7 @@ internal fun JourneyRecorderCard(
                     )
                 ) {
                     Text(
-                        text = if (isRecording) "Stop Recording" else "Start Recording",
+                        text = if (isRecording) TEXT_STOP_RECORDING else TEXT_START_RECORDING,
                         color = Color.White,
                         fontSize = 12.sp
                     )
@@ -187,7 +220,7 @@ internal fun JourneyRecorderCard(
                     modifier = Modifier.defaultMinSize(minHeight = 48.dp),
                     colors = ButtonDefaults.buttonColors(backgroundColor = BrandGreen)
                 ) {
-                    Text("Run", color = Color.White, fontSize = 12.sp)
+                    Text(TEXT_RUN, color = Color.White, fontSize = 12.sp)
                 }
             }
             if (recordedSteps.isNotEmpty()) {
@@ -197,14 +230,14 @@ internal fun JourneyRecorderCard(
                         modifier = Modifier.defaultMinSize(minHeight = 48.dp).weight(1f),
                         colors = ButtonDefaults.buttonColors(backgroundColor = BrandBlue)
                     ) {
-                        Text("Export JSON", color = Color.White, fontSize = 12.sp)
+                        Text(TEXT_EXPORT_JSON, color = Color.White, fontSize = 12.sp)
                     }
                     Button(
                         onClick = onClearSteps,
                         modifier = Modifier.defaultMinSize(minHeight = 48.dp),
                         colors = ButtonDefaults.buttonColors(backgroundColor = SubtitleText)
                     ) {
-                        Text("Clear", color = Color.White, fontSize = 12.sp)
+                        Text(TEXT_CLEAR, color = Color.White, fontSize = 12.sp)
                     }
                 }
             }

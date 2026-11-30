@@ -55,27 +55,9 @@ object JourneyRecorderController {
         }
     }
 
-    fun toggleInspectPicker() {
-        lock.withLock {
-            _isInspectPickerEnabled.value = !_isInspectPickerEnabled.value
-        }
-    }
-
     fun selectElement(item: SelectedInspectionItem?) {
         lock.withLock {
             _selectedElement.value = item
-        }
-    }
-
-    fun startRecording() {
-        lock.withLock {
-            _isRecording.value = true
-        }
-    }
-
-    fun stopRecording() {
-        lock.withLock {
-            _isRecording.value = false
         }
     }
 

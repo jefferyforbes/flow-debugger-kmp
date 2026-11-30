@@ -91,7 +91,7 @@ flow-debugger-kmp/
 │   ├── src/nativeInterop/cinterop/# POSIX fd_proc_spawn process launcher interop
 │   ├── src/nativeMain/            # Kotlin/Native entry point and POSIX runtime / process launcher
 │   └── src/nativeTest/            # Native CLI unit tests
-└── tools/                         # Pre-compiled macOS ARM64 host binaries (built via ./gradlew :cli:assemble)
+└── tools/                           # Local macOS ARM64 host binaries (built via ./gradlew :cli:assemble)
     ├── flow_debugger              # Standalone native CLI binary
     └── audit_layout -> flow_debugger
 ```
@@ -254,7 +254,7 @@ adb shell am broadcast -a com.jefferyforbes.flowdebugger.HOT_RELOAD --es file /d
 
 ## 🤖 Headless Agent Automation & Native CLI
 
-The repository includes a compiled Kotlin/Native CLI binary (`tools/flow_debugger` and symlink `tools/audit_layout`) that interfaces directly with connected Android devices and emulators via ADB. It pairs natively with the Antigravity Agent Skill `flow-debugger` for CI gating, autonomous UI crawling, and automated visual regression testing.
+The repository builds a compiled Kotlin/Native CLI binary (`tools/flow_debugger` and symlink `tools/audit_layout` via `./gradlew :cli:assemble`) that interfaces with connected Android devices/emulators via ADB, iOS Simulators via `simctl`/DevServer, and Desktop JVM apps via loopback DevServer. It pairs natively with the Antigravity Agent Skill `flow-debugger` and exposes an MCP stdio server (`flow_debugger mcp`) for CI gating, autonomous UI crawling, and automated visual regression testing.
 
 ### Command Reference
 
@@ -279,6 +279,7 @@ The repository includes a compiled Kotlin/Native CLI binary (`tools/flow_debugge
 | **Clear Toggles** | `clear-toggles` | Clear active scenario and all state toggles |
 | **Visual Comparison** | `compare <stage> -c, --config <spec.json> [--skip-record] [-s, --serial <serial>] [--assert-touch] [--min-touch-target <dp>\|--target-dp <dp>] [-P, --platform <name>]` | Side-by-side UI video comparison pipeline (`record`, `render`, `compose`, `all`) |
 | **UI Crawler** | `crawl\|explore [--max-depth <n>] [--max-states <n>] [--t-way\|--strength <1\|2\|3>] [--delay\|--delay-ms <ms>] [--matrix <path>] [--assert-touch] [--min-touch-target <dp>\|--target-dp <dp>] [-P, --platform <name>] [-o, --output <path>]` | Autonomous UI semantics crawler and combinatorial explorer |
+| **MCP Server** | `mcp` | Run native MCP (Model Context Protocol) JSON-RPC 2.0 stdio server |
 
 ### CLI Usage Examples
 
@@ -328,9 +329,12 @@ The repository includes a compiled Kotlin/Native CLI binary (`tools/flow_debugge
 
 Pass global flags **before** `<command>`:
 
-* `-s, --device <serial>`: Target specific ADB device or emulator.
-* `-p, --package <pkg>`: Target application package (auto-detected from top resumed activity if omitted).
-* `-v, --version`: Print CLI version (`flow_debugger 1.1.0`) and exit.
+* `-s, --device <serial>`: Target specific ADB device, emulator, or iOS Simulator UDID.
+* `-p, --package <pkg>`: Target application package or iOS bundle ID (auto-detected if omitted).
+* `--driver <mode>`: Transport/driver mode (`auto`, `sdk`, `uiautomator`, `simctl`, `devserver`).
+* `--allow-logcat-fallback`: Enable cursor-bounded logcat fallback (default).
+* `--no-logcat-fallback`: Disable logcat fallback for strict isolated polling.
+* `-v, --version`: Print CLI version (`flow_debugger 1.2.0`) and exit.
 * `-h, --help`: Print CLI usage summary and exit.
 
 ### GitHub Actions CI Accessibility Gate

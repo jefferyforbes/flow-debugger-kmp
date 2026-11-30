@@ -171,6 +171,17 @@ object IosLayoutAuditor {
         val actions: List<String>
     )
 
+    private class DefectNodeMeta(
+        val id: String,
+        val className: String,
+        val bounds: ComponentBounds,
+        val depth: Int,
+        val parentKey: Int,
+        val entryOrder: Int,
+        val isInteractive: Boolean,
+        val hasChildren: Boolean
+    )
+
     private fun traverse(
         view: UIView,
         depth: Int,
@@ -194,14 +205,16 @@ object IosLayoutAuditor {
         val nodeKey = state.collector.defectNodes.size + 1
         val defectIdx = appendViewDefectNode(
             view = view,
-            id = id,
-            className = className,
-            bounds = bounds,
-            depth = depth,
-            parentKey = parentKey,
-            entryOrder = entryOrder,
-            isInteractive = isInteractive,
-            hasChildren = subviews.isNotEmpty() || a11yElements.isNotEmpty(),
+            meta = DefectNodeMeta(
+                id = id,
+                className = className,
+                bounds = bounds,
+                depth = depth,
+                parentKey = parentKey,
+                entryOrder = entryOrder,
+                isInteractive = isInteractive,
+                hasChildren = subviews.isNotEmpty() || a11yElements.isNotEmpty()
+            ),
             state = state
         )
 
@@ -217,32 +230,25 @@ object IosLayoutAuditor {
 
     private fun appendViewDefectNode(
         view: UIView,
-        id: String,
-        className: String,
-        bounds: ComponentBounds,
-        depth: Int,
-        parentKey: Int,
-        entryOrder: Int,
-        isInteractive: Boolean,
-        hasChildren: Boolean,
+        meta: DefectNodeMeta,
         state: TraversalState
     ): Int {
-        if (depth == 0) return -1
-        val nodePath = (state.breadcrumbs.toList() + id).takeLast(MAX_BREADCRUMB_HOPS).joinToString(" > ")
+        if (meta.depth == 0) return -1
+        val nodePath = (state.breadcrumbs.toList() + meta.id).takeLast(MAX_BREADCRUMB_HOPS).joinToString(" > ")
         state.collector.defectNodes.add(
             LayoutDefectDetector.AuditedNodeRecord(
-                id = id,
-                className = className,
-                boundsDp = bounds,
-                parentKey = parentKey,
+                id = meta.id,
+                className = meta.className,
+                boundsDp = meta.bounds,
+                parentKey = meta.parentKey,
                 windowId = 0,
                 windowLayer = WindowLayerInfo.WindowLayer.PRIMARY,
-                entryOrder = entryOrder,
-                exitOrder = entryOrder + 1,
-                isInteractive = isInteractive,
+                entryOrder = meta.entryOrder,
+                exitOrder = meta.entryOrder + 1,
+                isInteractive = meta.isInteractive,
                 isEditable = isEditableText(view),
-                isClipped = view.clipsToBounds && isClippedOutside(bounds, state.root),
-                isLeafOrInteractive = isInteractive || !hasChildren,
+                isClipped = view.clipsToBounds && isClippedOutside(meta.bounds, state.root),
+                isLeafOrInteractive = meta.isInteractive || !meta.hasChildren,
                 insideScrollable = false,
                 text = extractViewText(view),
                 contentDesc = view.accessibilityLabel()?.takeIf { it.isNotBlank() },
@@ -301,13 +307,16 @@ object IosLayoutAuditor {
         recordAccessibilityViewAndTarget(id, className, bounds, isInteractive, state)
         val defectIdx = appendAccessibilityDefectNode(
             a11y = a11y,
-            id = id,
-            className = className,
-            bounds = bounds,
-            parentKey = parentKey,
-            entryOrder = entryOrder,
-            isInteractive = isInteractive,
-            hasChildren = nested.isNotEmpty(),
+            meta = DefectNodeMeta(
+                id = id,
+                className = className,
+                bounds = bounds,
+                depth = depth,
+                parentKey = parentKey,
+                entryOrder = entryOrder,
+                isInteractive = isInteractive,
+                hasChildren = nested.isNotEmpty()
+            ),
             state = state
         )
 
@@ -349,31 +358,25 @@ object IosLayoutAuditor {
 
     private fun appendAccessibilityDefectNode(
         a11y: UIAccessibilityElement,
-        id: String,
-        className: String,
-        bounds: ComponentBounds,
-        parentKey: Int,
-        entryOrder: Int,
-        isInteractive: Boolean,
-        hasChildren: Boolean,
+        meta: DefectNodeMeta,
         state: TraversalState
     ): Int {
-        if (bounds.width <= 0 || bounds.height <= 0) return -1
-        val nodePath = (state.breadcrumbs.toList() + id).takeLast(MAX_BREADCRUMB_HOPS).joinToString(" > ")
+        if (meta.bounds.width <= 0 || meta.bounds.height <= 0) return -1
+        val nodePath = (state.breadcrumbs.toList() + meta.id).takeLast(MAX_BREADCRUMB_HOPS).joinToString(" > ")
         state.collector.defectNodes.add(
             LayoutDefectDetector.AuditedNodeRecord(
-                id = id,
-                className = className,
-                boundsDp = bounds,
-                parentKey = parentKey,
+                id = meta.id,
+                className = meta.className,
+                boundsDp = meta.bounds,
+                parentKey = meta.parentKey,
                 windowId = 0,
                 windowLayer = WindowLayerInfo.WindowLayer.PRIMARY,
-                entryOrder = entryOrder,
-                exitOrder = entryOrder + 1,
-                isInteractive = isInteractive,
+                entryOrder = meta.entryOrder,
+                exitOrder = meta.entryOrder + 1,
+                isInteractive = meta.isInteractive,
                 isEditable = false,
                 isClipped = false,
-                isLeafOrInteractive = isInteractive || !hasChildren,
+                isLeafOrInteractive = meta.isInteractive || !meta.hasChildren,
                 insideScrollable = false,
                 text = a11y.accessibilityValue?.takeIf { it.isNotBlank() },
                 contentDesc = a11y.accessibilityLabel?.takeIf { it.isNotBlank() },
@@ -406,24 +409,13 @@ object IosLayoutAuditor {
         input: TouchTargetInput,
         state: TraversalState
     ) {
-        val bounds = input.bounds
-        val passes = bounds.width >= state.threshold && bounds.height >= state.threshold
-        if (!passes) state.collector.violationsCount++
-        val deficit = if (passes) null else DeficitDp(
-            widthDeficit = (state.threshold - bounds.width).coerceAtLeast(0),
-            heightDeficit = (state.threshold - bounds.height).coerceAtLeast(0)
-        )
-        state.collector.interactive.add(
-            TouchTargetViolation(
+        state.collector.recordTouchTarget(
+            ComposeSemanticsTreeAuditor.TouchTargetEntry(
                 id = input.id,
                 className = input.className,
-                widthDp = bounds.width,
-                heightDp = bounds.height,
-                passes48dp = passes,
-                targetThresholdDp = state.threshold,
-                deficitDp = deficit,
-                suggestedRemediation = if (passes) null else "frame(minWidth: ${state.threshold}, minHeight: ${state.threshold})",
-                boundsDp = bounds,
+                bounds = input.bounds,
+                threshold = state.threshold,
+                remediation = "frame(minWidth: ${state.threshold}, minHeight: ${state.threshold})",
                 isEditable = input.isEditable,
                 actions = input.actions
             )

@@ -456,7 +456,7 @@ internal fun InspectorTabContent(
     modifier: Modifier = Modifier
 ) {
     val thresholdDp = state.minTouchTargetDp.coerceAtLeast(1)
-    var exportedManifestJson by rememberSaveable { mutableStateOf<String?>(null) }
+    var exportedManifestJson by remember { mutableStateOf<String?>(null) }
     Column(
         modifier = modifier
             .fillMaxSize()

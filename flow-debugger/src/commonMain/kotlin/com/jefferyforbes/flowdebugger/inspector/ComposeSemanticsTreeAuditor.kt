@@ -40,11 +40,68 @@ internal object ComposeSemanticsTreeAuditor {
         "flow_debugger_"
     )
 
+    internal class TouchTargetEntry(
+        val id: String,
+        val className: String,
+        val bounds: ComponentBounds,
+        val threshold: Int,
+        val remediation: String,
+        val isEditable: Boolean = false,
+        val actions: List<String> = emptyList(),
+        val nodePath: String? = null,
+        val contentDesc: String? = null,
+        val text: String? = null,
+        val testTag: String? = null
+    )
+
     internal class AuditCollector(
         val views: MutableList<ViewInspection> = mutableListOf(),
         val interactive: MutableList<TouchTargetViolation> = mutableListOf(),
         val defectNodes: MutableList<LayoutDefectDetector.AuditedNodeRecord> = mutableListOf(),
         var violationsCount: Int = 0
+    ) {
+        fun recordTouchTarget(entry: TouchTargetEntry) {
+            val bounds = entry.bounds
+            val passes = bounds.width >= entry.threshold && bounds.height >= entry.threshold
+            if (!passes) violationsCount++
+            val deficit = if (passes) null else DeficitDp(
+                widthDeficit = (entry.threshold - bounds.width).coerceAtLeast(0),
+                heightDeficit = (entry.threshold - bounds.height).coerceAtLeast(0)
+            )
+            interactive.add(
+                TouchTargetViolation(
+                    id = entry.id,
+                    className = entry.className,
+                    widthDp = bounds.width,
+                    heightDp = bounds.height,
+                    passes48dp = passes,
+                    targetThresholdDp = entry.threshold,
+                    deficitDp = deficit,
+                    suggestedRemediation = if (passes) null else entry.remediation,
+                    boundsDp = bounds,
+                    isEditable = entry.isEditable,
+                    actions = entry.actions,
+                    nodePath = entry.nodePath,
+                    contentDesc = entry.contentDesc,
+                    text = entry.text,
+                    testTag = entry.testTag
+                )
+            )
+        }
+    }
+
+    private class DefectRecordInput(
+        val node: SemanticsNode,
+        val config: SemanticsConfiguration,
+        val nodeId: String,
+        val className: String,
+        val visualBox: Rect,
+        val visualBoundsDp: ComponentBounds,
+        val scope: TraversalScope,
+        val entryOrder: Int,
+        val isInteractive: Boolean,
+        val isEditable: Boolean,
+        val isPassword: Boolean
     )
 
     private class TraversalState(
@@ -245,68 +302,90 @@ internal object ComposeSemanticsTreeAuditor {
         val nodeId = resolveNodeId(node, config, isInteractive, isPassword) ?: return -1
         val className = formatRoleClassName(config.getOrNull(SemanticsProperties.Role)?.toString())
         val visualBoundsDp = rectPxToDp(visualBox, state.density)
-
-        state.collector.views.add(
-            ViewInspection(id = nodeId, className = className, boundsDp = visualBoundsDp, paddingDp = SpacingInsets(0, 0, 0, 0))
-        )
-        if (isInteractive) {
-            recordInteractiveElement(nodeId, className, visualBoundsDp, isEditable, extractActions(config), state)
-        }
-        return appendDefectRecord(
-            node = node,
-            config = config,
-            nodeId = nodeId,
-            className = className,
-            visualBox = visualBox,
-            visualBoundsDp = visualBoundsDp,
-            scope = scope,
-            entryOrder = entryOrder,
-            isInteractive = isInteractive,
-            isEditable = isEditable,
-            isPassword = isPassword,
-            state = state
-        )
-    }
-
-    private fun appendDefectRecord(
-        node: SemanticsNode,
-        config: SemanticsConfiguration,
-        nodeId: String,
-        className: String,
-        visualBox: Rect,
-        visualBoundsDp: ComponentBounds,
-        scope: TraversalScope,
-        entryOrder: Int,
-        isInteractive: Boolean,
-        isEditable: Boolean,
-        isPassword: Boolean,
-        state: TraversalState
-    ): Int {
         val text = resolveEffectiveNodeText(node, config, isInteractive, isPassword)
         val contentDesc = if (isPassword) null else extractContentDesc(config)
+        val testTag = config.getOrNull(SemanticsProperties.TestTag)?.trim()?.takeIf { it.isNotEmpty() }
         val nodePath = formatBreadcrumbPath(state.breadcrumbs, buildBreadcrumbLabel(node, config))
         val isClipped = !scope.insideScrollable && isClippedNode(node, visualBox, scope.clipBoundsPx)
-        state.collector.defectNodes.add(
-            LayoutDefectDetector.AuditedNodeRecord(
+
+        state.collector.views.add(
+            ViewInspection(
                 id = nodeId,
                 className = className,
                 boundsDp = visualBoundsDp,
-                parentKey = scope.parentKey,
-                windowId = state.windowId,
-                windowLayer = state.windowLayer,
+                paddingDp = SpacingInsets(0, 0, 0, 0),
+                nodePath = nodePath,
+                text = text,
+                contentDesc = contentDesc,
+                testTag = testTag,
+                isClickable = isInteractive,
+                isClipped = isClipped
+            )
+        )
+        if (isInteractive) {
+            state.collector.recordTouchTarget(
+                TouchTargetEntry(
+                    id = nodeId,
+                    className = className,
+                    bounds = visualBoundsDp,
+                    threshold = state.threshold,
+                    remediation = "Modifier.defaultMinSize(minWidth = ${state.threshold}.dp, minHeight = ${state.threshold}.dp)",
+                    isEditable = isEditable,
+                    actions = extractActions(config),
+                    nodePath = nodePath,
+                    contentDesc = contentDesc,
+                    text = text,
+                    testTag = testTag
+                )
+            )
+        }
+        return appendDefectRecord(
+            DefectRecordInput(
+                node = node,
+                config = config,
+                nodeId = nodeId,
+                className = className,
+                visualBox = visualBox,
+                visualBoundsDp = visualBoundsDp,
+                scope = scope,
                 entryOrder = entryOrder,
-                exitOrder = entryOrder + 1,
                 isInteractive = isInteractive,
                 isEditable = isEditable,
+                isPassword = isPassword
+            ),
+            state
+        )
+    }
+
+    private fun appendDefectRecord(input: DefectRecordInput, state: TraversalState): Int {
+        val text = resolveEffectiveNodeText(input.node, input.config, input.isInteractive, input.isPassword)
+        val contentDesc = if (input.isPassword) null else extractContentDesc(input.config)
+        val nodePath = formatBreadcrumbPath(state.breadcrumbs, buildBreadcrumbLabel(input.node, input.config))
+        val isClipped = !input.scope.insideScrollable &&
+            isClippedNode(input.node, input.visualBox, input.scope.clipBoundsPx)
+        state.collector.defectNodes.add(
+            LayoutDefectDetector.AuditedNodeRecord(
+                id = input.nodeId,
+                className = input.className,
+                boundsDp = input.visualBoundsDp,
+                parentKey = input.scope.parentKey,
+                windowId = state.windowId,
+                windowLayer = state.windowLayer,
+                entryOrder = input.entryOrder,
+                exitOrder = input.entryOrder + 1,
+                isInteractive = input.isInteractive,
+                isEditable = input.isEditable,
                 isClipped = isClipped,
-                isLeafOrInteractive = isInteractive || node.children.isEmpty(),
-                insideScrollable = scope.insideScrollable,
+                isLeafOrInteractive = input.isInteractive || input.node.children.isEmpty(),
+                insideScrollable = input.scope.insideScrollable,
                 text = text,
                 contentDesc = contentDesc,
                 nodePath = nodePath,
-                hasTextOverflow = config.getOrNull(FlowDebuggerTextOverflowKey) == true,
-                hasNestedClickableTrap = !scope.isRoot && scope.hasClickableAncestor && isClickTrapCandidate(config, isEditable),
-                isMissingRoleOrState = isMissingStatefulRole(config, isEditable)
+                hasTextOverflow = input.config.getOrNull(FlowDebuggerTextOverflowKey) == true,
+                hasNestedClickableTrap = !input.scope.isRoot &&
+                    input.scope.hasClickableAncestor &&
+                    isClickTrapCandidate(input.config, input.isEditable),
+                isMissingRoleOrState = isMissingStatefulRole(input.config, input.isEditable)
             )
         )
         return state.collector.defectNodes.size - 1
@@ -320,42 +399,6 @@ internal object ComposeSemanticsTreeAuditor {
     ): String? {
         if (isPassword) return REDACTED_SECRET
         return extractText(config) ?: if (isInteractive) resolveDescendantLabel(node) else null
-    }
-
-    private fun recordInteractiveElement(
-        id: String,
-        className: String,
-        boundsDp: ComponentBounds,
-        isEditable: Boolean,
-        actions: List<String>,
-        state: TraversalState
-    ) {
-        val passes = boundsDp.width >= state.threshold && boundsDp.height >= state.threshold
-        if (!passes) state.collector.violationsCount++
-        val deficit = if (passes) null else DeficitDp(
-            widthDeficit = (state.threshold - boundsDp.width).coerceAtLeast(0),
-            heightDeficit = (state.threshold - boundsDp.height).coerceAtLeast(0)
-        )
-        val remediation = if (passes) {
-            null
-        } else {
-            "Modifier.defaultMinSize(minWidth = ${state.threshold}.dp, minHeight = ${state.threshold}.dp)"
-        }
-        state.collector.interactive.add(
-            TouchTargetViolation(
-                id = id,
-                className = className,
-                widthDp = boundsDp.width,
-                heightDp = boundsDp.height,
-                passes48dp = passes,
-                targetThresholdDp = state.threshold,
-                deficitDp = deficit,
-                suggestedRemediation = remediation,
-                boundsDp = boundsDp,
-                isEditable = isEditable,
-                actions = actions
-            )
-        )
     }
 
     private fun deriveChildScope(

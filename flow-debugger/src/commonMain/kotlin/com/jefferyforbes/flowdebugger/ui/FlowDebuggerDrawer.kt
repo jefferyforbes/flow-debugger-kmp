@@ -155,25 +155,47 @@ fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
             exit = slideOutHorizontally(targetOffsetX = { it }),
             modifier = Modifier.align(Alignment.CenterEnd)
         ) {
-            val playerState = DrawerPlayerState(
-                preset = activePreset,
-                currentIndex = currentIndex,
-                playbackState = playbackState,
-                delaySeconds = delaySeconds,
-                remainingCountdown = remainingCountdown,
-                isUserOverride = isUserDelayOverride
-            )
-            val inspectorState = DrawerInspectorState(
-                isTouchEnabled = isTouchEnabled,
-                isLayoutBoundsEnabled = isLayoutBoundsEnabled,
-                lastAuditReport = lastAuditReport,
-                minTouchTargetDp = minTouchTargetDp,
-                capabilities = PlatformDispatcher.capabilities(),
-                isInspectPickerEnabled = isInspectPickerEnabled,
-                selectedElement = selectedElement,
-                isRecording = isRecording,
-                recordedSteps = recordedSteps
-            )
+            val capabilities = remember { PlatformDispatcher.capabilities() }
+            val playerState = remember(
+                activePreset,
+                currentIndex,
+                playbackState,
+                delaySeconds,
+                remainingCountdown,
+                isUserDelayOverride
+            ) {
+                DrawerPlayerState(
+                    preset = activePreset,
+                    currentIndex = currentIndex,
+                    playbackState = playbackState,
+                    delaySeconds = delaySeconds,
+                    remainingCountdown = remainingCountdown,
+                    isUserOverride = isUserDelayOverride
+                )
+            }
+            val inspectorState = remember(
+                isTouchEnabled,
+                isLayoutBoundsEnabled,
+                lastAuditReport,
+                minTouchTargetDp,
+                capabilities,
+                isInspectPickerEnabled,
+                selectedElement,
+                isRecording,
+                recordedSteps
+            ) {
+                DrawerInspectorState(
+                    isTouchEnabled = isTouchEnabled,
+                    isLayoutBoundsEnabled = isLayoutBoundsEnabled,
+                    lastAuditReport = lastAuditReport,
+                    minTouchTargetDp = minTouchTargetDp,
+                    capabilities = capabilities,
+                    isInspectPickerEnabled = isInspectPickerEnabled,
+                    selectedElement = selectedElement,
+                    isRecording = isRecording,
+                    recordedSteps = recordedSteps
+                )
+            }
             FlowDebuggerDrawer(
                 activeScreen = activeScreen,
                 lastError = lastError,

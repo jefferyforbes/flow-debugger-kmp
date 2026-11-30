@@ -200,10 +200,31 @@ object DesktopLayoutAuditor {
         }
 
         val nodeKey = state.collector.defectNodes.size + 1
-        val defectIdx = appendComponentDefectNode(component, id, className, bounds, depth, parentKey, entryOrder, isInteractive, state)
-        traverseChildren(component, id, relLeftPx, relTopPx, depth, nodeKey, state)
+        val defectIdx = appendComponentDefectNode(
+            component = component,
+            meta = DefectNodeMeta(id, className, bounds, depth, parentKey, entryOrder, isInteractive),
+            state = state
+        )
+        traverseChildren(component, id, ChildContext(relLeftPx, relTopPx, depth, nodeKey), state)
         finalizeDefectExitOrder(defectIdx, state)
     }
+
+    private class DefectNodeMeta(
+        val id: String,
+        val className: String,
+        val bounds: ComponentBounds,
+        val depth: Int,
+        val parentKey: Int,
+        val entryOrder: Int,
+        val isInteractive: Boolean
+    )
+
+    private class ChildContext(
+        val relLeftPx: Int,
+        val relTopPx: Int,
+        val depth: Int,
+        val nodeKey: Int
+    )
 
     @OptIn(ExperimentalComposeUiApi::class)
     private fun collectDiscoverableComposeOwners(component: Component, state: TraversalState) {
@@ -215,34 +236,28 @@ object DesktopLayoutAuditor {
 
     private fun appendComponentDefectNode(
         component: Component,
-        id: String,
-        className: String,
-        bounds: ComponentBounds,
-        depth: Int,
-        parentKey: Int,
-        entryOrder: Int,
-        isInteractive: Boolean,
+        meta: DefectNodeMeta,
         state: TraversalState
     ): Int {
-        if (depth == 0) return -1
-        val nodePath = (state.breadcrumbs.toList() + id).takeLast(MAX_BREADCRUMB_HOPS).joinToString(" > ")
+        if (meta.depth == 0) return -1
+        val nodePath = (state.breadcrumbs.toList() + meta.id).takeLast(MAX_BREADCRUMB_HOPS).joinToString(" > ")
         val hasChildren = component is Container && component.componentCount > 0
         val editable = (component as? JTextComponent)?.isEditable == true
         val accessibleName = component.accessibleContext?.accessibleName?.takeIf { it.isNotBlank() }
         state.collector.defectNodes.add(
             LayoutDefectDetector.AuditedNodeRecord(
-                id = id,
-                className = className,
-                boundsDp = bounds,
-                parentKey = parentKey,
+                id = meta.id,
+                className = meta.className,
+                boundsDp = meta.bounds,
+                parentKey = meta.parentKey,
                 windowId = 0,
                 windowLayer = WindowLayerInfo.WindowLayer.PRIMARY,
-                entryOrder = entryOrder,
-                exitOrder = entryOrder + 1,
-                isInteractive = isInteractive,
+                entryOrder = meta.entryOrder,
+                exitOrder = meta.entryOrder + 1,
+                isInteractive = meta.isInteractive,
                 isEditable = editable,
                 isClipped = false,
-                isLeafOrInteractive = isInteractive || !hasChildren,
+                isLeafOrInteractive = meta.isInteractive || !hasChildren,
                 insideScrollable = false,
                 text = extractComponentText(component),
                 contentDesc = accessibleName,
@@ -255,16 +270,13 @@ object DesktopLayoutAuditor {
     private fun traverseChildren(
         component: Component,
         id: String,
-        relLeftPx: Int,
-        relTopPx: Int,
-        depth: Int,
-        nodeKey: Int,
+        ctx: ChildContext,
         state: TraversalState
     ) {
         state.breadcrumbs.addLast(id)
         if (component is Container) {
             for (child in component.components) {
-                traverse(child, relLeftPx, relTopPx, depth + 1, nodeKey, state)
+                traverse(child, ctx.relLeftPx, ctx.relTopPx, ctx.depth + 1, ctx.nodeKey, state)
             }
         }
         state.breadcrumbs.removeLast()
@@ -284,24 +296,13 @@ object DesktopLayoutAuditor {
         bounds: ComponentBounds,
         state: TraversalState
     ) {
-        val passes = bounds.width >= state.threshold && bounds.height >= state.threshold
-        if (!passes) state.collector.violationsCount++
-        val deficit = if (passes) null else DeficitDp(
-            widthDeficit = (state.threshold - bounds.width).coerceAtLeast(0),
-            heightDeficit = (state.threshold - bounds.height).coerceAtLeast(0)
-        )
-        val remediation = if (passes) null else "minimumSize = Dimension(${state.threshold}, ${state.threshold})"
-        state.collector.interactive.add(
-            TouchTargetViolation(
+        state.collector.recordTouchTarget(
+            ComposeSemanticsTreeAuditor.TouchTargetEntry(
                 id = id,
                 className = className,
-                widthDp = bounds.width,
-                heightDp = bounds.height,
-                passes48dp = passes,
-                targetThresholdDp = state.threshold,
-                deficitDp = deficit,
-                suggestedRemediation = remediation,
-                boundsDp = bounds,
+                bounds = bounds,
+                threshold = state.threshold,
+                remediation = "minimumSize = Dimension(${state.threshold}, ${state.threshold})",
                 isEditable = (component as? JTextComponent)?.isEditable == true,
                 actions = resolveActions(component)
             )
