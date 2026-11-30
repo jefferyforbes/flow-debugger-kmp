@@ -11,6 +11,7 @@ import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
 import com.jefferyforbes.flowdebugger.cli.adb.AdbCaptureGuard
 import com.jefferyforbes.flowdebugger.cli.adb.AdbTransportError
 import com.jefferyforbes.flowdebugger.cli.crawl.CrawlCommand
+import com.jefferyforbes.flowdebugger.cli.ios.IosSimctlClient
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlin.concurrent.Volatile
@@ -108,6 +109,19 @@ internal object FlowDebuggerCli {
         explicitPackage: String?,
         config: AuditCommandConfig
     ): Int {
+        if (driverModeOverride == "simctl") {
+            val bundleId = explicitPackage?.takeIf { it.isNotBlank() }
+            if (bundleId == null || !CliPlatformUtils.isValidPackageName(bundleId)) {
+                printError("[-] Error: iOS Simulator audit requires a valid bundle ID via '-p <bundle_id>'.")
+                return 1
+            }
+            val rawJson = IosSimctlClient.fetchAuditJson(device, bundleId, config.minTouchTargetDp)
+            if (rawJson.isNullOrBlank()) {
+                printError("[-] Error: Failed to retrieve layout audit JSON from iOS simulator app '$bundleId'.")
+                return 1
+            }
+            return processAuditJson(rawJson, config)
+        }
         val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
 
         val client = auditClientFor(device)
@@ -253,6 +267,13 @@ internal object FlowDebuggerCli {
         explicitPackage: String?,
         config: OverlayCommandConfig
     ): Int {
+        if (driverModeOverride == "simctl") {
+            val code = IosSimctlClient.dispatchOverlay(device, config.type, config.state.lowercase() == "on")
+            if (code == 0) {
+                println("[+] Overlay '${config.type.lowercase()}' set to '${config.state.lowercase()}' on iOS simulator.")
+            }
+            return code
+        }
         val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
         val normalizedState = config.state.lowercase()
         val normalizedType = config.type.lowercase()
@@ -329,6 +350,9 @@ internal object FlowDebuggerCli {
         explicitPackage: String?,
         options: CaptureCommandOptions
     ): Int {
+        if (driverModeOverride == "simctl") {
+            return IosSimctlClient.captureAndAnnotate(device, explicitPackage, options)
+        }
         val pkg = resolveValidatedPackage(explicitPackage, device) ?: return 1
         val priorStates = if (!options.keepOverlays) queryOverlayStates(pkg, device) else null
         val auditClient = auditClientFor(device)
@@ -727,6 +751,11 @@ internal object FlowDebuggerCli {
             printError("[-] Error: Invalid or missing delay value. Usage: flow_debugger delay <positive-seconds>")
             return 1
         }
+        if (driverModeOverride == "simctl") {
+            val code = IosSimctlClient.dispatchDelay(device, sec)
+            if (code == 0) println("[+] Playback delay set to ${sec}s on iOS simulator.")
+            return code
+        }
         val code = cmdBroadcast(
             actionName = "SET_DELAY",
             device = device,
@@ -744,16 +773,24 @@ internal object FlowDebuggerCli {
             return 1
         }
         val autoPlay = commandArgs.contains("--play")
+        if (driverModeOverride == "simctl") {
+            return dispatchSimctlPreset(device, presetId, autoPlay)
+        }
         val actionVal = if (autoPlay) "play" else "load"
         val extraArgs = listOf("--es", "preset", presetId, "--es", "action", actionVal)
-        val code = cmdBroadcast(
-            actionName = "ACTION",
-            device = device,
-            explicitPackage = targetPackage,
-            extraArgs = extraArgs
-        )
+        val code = cmdBroadcast("ACTION", device, targetPackage, extraArgs)
         if (code == 0) {
-            println("[+] Loaded preset '$presetId'${if (autoPlay) " and started playback" else ""} for ${targetPackage ?: "active app"}.")
+            val suffix = if (autoPlay) " and started playback" else ""
+            println("[+] Loaded preset '$presetId'$suffix for ${targetPackage ?: "active app"}.")
+        }
+        return code
+    }
+
+    private fun dispatchSimctlPreset(device: String?, presetId: String, autoPlay: Boolean): Int {
+        val code = IosSimctlClient.dispatchPreset(device, presetId, autoPlay)
+        if (code == 0) {
+            val suffix = if (autoPlay) " and started playback" else ""
+            println("[+] Loaded preset '$presetId'$suffix on iOS simulator.")
         }
         return code
     }
@@ -768,6 +805,11 @@ internal object FlowDebuggerCli {
             "prev" -> "STEP_PREV" to "[+] Returned to previous step for $label."
             "toggle" -> "TOGGLE" to "[+] Flow debugger drawer toggled for $label."
             else -> return null
+        }
+        if (driverModeOverride == "simctl") {
+            val code = IosSimctlClient.dispatchSimpleCommand(device, command)
+            if (code == 0) println(message)
+            return code
         }
         val code = cmdBroadcast(action, device, targetPackage)
         if (code == 0) println(message)
@@ -862,6 +904,11 @@ internal object FlowDebuggerCli {
     }
     
     internal fun dispatchClearTogglesCommand(device: String?, targetPackage: String?): Int {
+        if (driverModeOverride == "simctl") {
+            val code = IosSimctlClient.dispatchSimpleCommand(device, "clear-toggles")
+            if (code == 0) println("[+] State toggles and scenario cleared on iOS simulator.")
+            return code
+        }
         val code = cmdBroadcast(
             actionName = "CLEAR_TOGGLES",
             device = device,
@@ -1011,17 +1058,17 @@ internal object FlowDebuggerCli {
             val v = CliPlatformUtils.readNextFlagValue(commandArgs, idx)?.trim()?.lowercase()
                 ?: return Triple(2, null, "Missing value after '--driver'.")
             return if (v in VALID_DRIVER_MODES) Triple(2, v, null)
-            else Triple(2, null, "Invalid driver '$v' (expected: auto, sdk, uiautomator).")
+            else Triple(2, null, "Invalid driver '$v' (expected: auto, sdk, uiautomator, simctl).")
         }
         if (arg.startsWith("--driver=")) {
             val v = arg.substringAfter('=').trim().lowercase()
             return if (v in VALID_DRIVER_MODES) Triple(1, v, null)
-            else Triple(1, null, "Invalid driver '$v' (expected: auto, sdk, uiautomator).")
+            else Triple(1, null, "Invalid driver '$v' (expected: auto, sdk, uiautomator, simctl).")
         }
         return null
     }
 
-    private val VALID_DRIVER_MODES = setOf("auto", "sdk", "uiautomator")
+    private val VALID_DRIVER_MODES = setOf("auto", "sdk", "uiautomator", "simctl")
 
     private fun dispatchRoutedCommand(
         route: String,

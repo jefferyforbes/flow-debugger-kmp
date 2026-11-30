@@ -4,10 +4,12 @@ package com.jefferyforbes.flowdebugger.inspector
 
 import com.jefferyforbes.flowdebugger.model.ComponentBounds
 import com.jefferyforbes.flowdebugger.model.DeficitDp
+import com.jefferyforbes.flowdebugger.model.HierarchyCapability
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.SpacingInsets
 import com.jefferyforbes.flowdebugger.model.TouchTargetViolation
 import com.jefferyforbes.flowdebugger.model.ViewInspection
+import com.jefferyforbes.flowdebugger.model.WindowLayerInfo
 import kotlin.math.roundToInt
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.useContents
@@ -15,32 +17,46 @@ import platform.Foundation.NSBundle
 import platform.Foundation.NSSelectorFromString
 import platform.Foundation.NSThread
 import platform.Foundation.valueForKey
+import platform.UIKit.UIAccessibilityElement
 import platform.UIKit.UIAccessibilityIdentificationProtocol
+import platform.UIKit.UIAccessibilityTraitButton
+import platform.UIKit.UIAccessibilityTraitLink
 import platform.UIKit.UIApplication
+import platform.UIKit.UIButton
 import platform.UIKit.UIControl
 import platform.UIKit.UIGestureRecognizer
+import platform.UIKit.UILabel
 import platform.UIKit.UIScreen
 import platform.UIKit.UITextField
 import platform.UIKit.UITextView
 import platform.UIKit.UIView
 import platform.UIKit.UIWindow
 import platform.UIKit.UIWindowScene
+import platform.UIKit.accessibilityElements
+import platform.UIKit.accessibilityFrame
 import platform.UIKit.accessibilityLabel
+import platform.UIKit.accessibilityTraits
+import platform.UIKit.isAccessibilityElement
 
 /**
- * Inspects UIKit [UIView] hierarchies on iOS and evaluates interactive hit targets against
- * the Apple Human Interface Guidelines minimum target size (default 44pt).
+ * Inspects UIKit [UIView] hierarchies, UIKit accessibility containers, and registered Compose
+ * [androidx.compose.ui.semantics.SemanticsOwner] trees on iOS, evaluating interactive hit
+ * targets against Apple HIG (default 44pt) and detecting layout defects.
  */
 object IosLayoutAuditor {
 
     internal const val DEFAULT_MIN_TOUCH_TARGET_DP = 44
     private const val MAX_INSPECTION_DEPTH = 48
     private const val MAX_INSPECTED_NODES = 1500
+    private const val MAX_BREADCRUMB_HOPS = 6
 
-    private data class TraversalStats(
-        val views: MutableList<ViewInspection> = mutableListOf(),
-        val interactive: MutableList<TouchTargetViolation> = mutableListOf(),
-        var violationsCount: Int = 0
+    private class TraversalState(
+        val root: UIView,
+        val threshold: Int,
+        val collector: ComposeSemanticsTreeAuditor.AuditCollector = ComposeSemanticsTreeAuditor.AuditCollector(),
+        val visitedAccessibilityRefs: HashSet<Any> = HashSet(),
+        val breadcrumbs: ArrayDeque<String> = ArrayDeque(),
+        var orderCounter: Int = 0
     )
 
     fun audit(
@@ -50,23 +66,73 @@ object IosLayoutAuditor {
         val threshold = minTouchTargetDp.coerceAtLeast(1)
         val scale = resolveScreenScale()
         val resolvedRoot = rootView ?: findKeyWindow()
-            ?: return emptyNoRootReport(scale, threshold)
+        val registryOwners = ComposeSemanticsRegistry.snapshotOwners()
+
+        if (resolvedRoot == null) {
+            if (registryOwners.isNotEmpty()) {
+                return ComposeSemanticsTreeAuditor.auditOwners(
+                    owners = registryOwners,
+                    minTouchTargetDp = threshold,
+                    activityName = "IosComposeHost",
+                    densityOverride = scale
+                )
+            }
+            return emptyNoRootReport(scale, threshold)
+        }
+
         val rootBounds = resolvedRoot.bounds.useContents {
             size.width.roundToInt().coerceAtLeast(0) to size.height.roundToInt().coerceAtLeast(0)
         }
-        val stats = TraversalStats()
-        traverse(resolvedRoot, root = resolvedRoot, depth = 0, threshold = threshold, stats = stats)
+        val state = TraversalState(root = resolvedRoot, threshold = threshold)
+        traverse(resolvedRoot, depth = 0, parentKey = -1, state = state)
+
+        var nextWindowId = 1
+        for (owner in registryOwners) {
+            ComposeSemanticsTreeAuditor.collectInto(
+                rootNode = owner.unmergedRootSemanticsNode,
+                density = scale,
+                minTouchTargetDp = threshold,
+                windowId = nextWindowId++,
+                windowLayer = WindowLayerInfo.WindowLayer.PRIMARY,
+                collector = state.collector
+            )
+        }
+
+        val capabilities = buildSet {
+            add(HierarchyCapability.PADDING_INSETS)
+            if (registryOwners.isNotEmpty()) {
+                add(HierarchyCapability.COMPOSE_SEMANTICS)
+                add(HierarchyCapability.CLIP_BOUNDS)
+            }
+        }
+        val defects = LayoutDefectDetector.detect(
+            nodes = state.collector.defectNodes,
+            screenWidthDp = rootBounds.first,
+            screenHeightDp = rootBounds.second,
+            capabilities = capabilities
+        )
+        val auditSource = if (registryOwners.isNotEmpty()) {
+            "flow-debugger-ios-compose"
+        } else {
+            "flow-debugger-ios-uikit"
+        }
+
         return LayoutAuditReport(
             activityName = resolveRootName(resolvedRoot),
             density = scale,
             screenWidthDp = rootBounds.first,
             screenHeightDp = rootBounds.second,
             targetThresholdDp = threshold,
-            touchTargetViolationsCount = stats.violationsCount,
-            totalInteractiveElements = stats.interactive.size,
-            totalViewsInspected = stats.views.size,
-            interactiveElements = stats.interactive,
-            views = stats.views
+            touchTargetViolationsCount = state.collector.violationsCount,
+            totalInteractiveElements = state.collector.interactive.size,
+            totalViewsInspected = state.collector.views.size,
+            interactiveElements = state.collector.interactive,
+            views = state.collector.views,
+            schemaVersion = 2,
+            auditSource = auditSource,
+            capabilities = capabilities,
+            defects = defects,
+            layoutIssuesCount = defects.size
         )
     }
 
@@ -92,64 +158,289 @@ object IosLayoutAuditor {
         targetThresholdDp = threshold,
         touchTargetViolationsCount = 0,
         totalInteractiveElements = 0,
-        totalViewsInspected = 0
+        totalViewsInspected = 0,
+        schemaVersion = 2,
+        auditSource = "flow-debugger-ios-uikit"
+    )
+
+    private class TouchTargetInput(
+        val id: String,
+        val className: String,
+        val bounds: ComponentBounds,
+        val isEditable: Boolean,
+        val actions: List<String>
     )
 
     private fun traverse(
         view: UIView,
-        root: UIView,
         depth: Int,
-        threshold: Int,
-        stats: TraversalStats
+        parentKey: Int,
+        state: TraversalState
     ) {
-        if (view.hidden || view.alpha <= 0.0 || depth > MAX_INSPECTION_DEPTH || stats.views.size >= MAX_INSPECTED_NODES) {
-            return
-        }
-        val bounds = extractBounds(view, root)
+        if (!shouldInspectView(view, depth, state)) return
+        val bounds = extractBounds(view, state.root)
         val id = resolveViewId(view)
         val className = view::class.simpleName ?: "UIView"
-        val padding = extractLayoutMargins(view)
+        val entryOrder = state.orderCounter++
 
-        stats.views.add(ViewInspection(id = id, className = className, boundsDp = bounds, paddingDp = padding))
-        recordInteractiveIfApplicable(view, id, className, bounds, threshold, stats)
-
-        for (child in view.subviews) {
-            val childView = child as? UIView ?: continue
-            traverse(childView, root, depth + 1, threshold, stats)
+        state.collector.views.add(ViewInspection(id = id, className = className, boundsDp = bounds, paddingDp = extractLayoutMargins(view)))
+        val isInteractive = isInteractiveView(view)
+        if (isInteractive) {
+            recordInteractiveView(view, id, className, bounds, state)
         }
+
+        val subviews = view.subviews
+        val a11yElements = if (subviews.isEmpty()) view.accessibilityElements.orEmpty() else emptyList<Any>()
+        val nodeKey = state.collector.defectNodes.size + 1
+        val defectIdx = appendViewDefectNode(
+            view = view,
+            id = id,
+            className = className,
+            bounds = bounds,
+            depth = depth,
+            parentKey = parentKey,
+            entryOrder = entryOrder,
+            isInteractive = isInteractive,
+            hasChildren = subviews.isNotEmpty() || a11yElements.isNotEmpty(),
+            state = state
+        )
+
+        traverseViewChildren(id, subviews, a11yElements, depth, nodeKey, state)
+        finalizeDefectExitOrder(defectIdx, state)
     }
 
-    private fun recordInteractiveIfApplicable(
+    private fun shouldInspectView(view: UIView, depth: Int, state: TraversalState): Boolean =
+        !view.hidden &&
+            view.alpha > 0.0 &&
+            depth <= MAX_INSPECTION_DEPTH &&
+            state.collector.views.size < MAX_INSPECTED_NODES
+
+    private fun appendViewDefectNode(
         view: UIView,
         id: String,
         className: String,
         bounds: ComponentBounds,
-        threshold: Int,
-        stats: TraversalStats
-    ) {
-        if (!isInteractiveView(view)) return
-        val passes = bounds.width >= threshold && bounds.height >= threshold
-        if (!passes) stats.violationsCount++
-        val deficit = if (passes) null else DeficitDp(
-            widthDeficit = (threshold - bounds.width).coerceAtLeast(0),
-            heightDeficit = (threshold - bounds.height).coerceAtLeast(0)
-        )
-        val remediation = if (passes) null else "frame(minWidth: $threshold, minHeight: $threshold)"
-        stats.interactive.add(
-            TouchTargetViolation(
+        depth: Int,
+        parentKey: Int,
+        entryOrder: Int,
+        isInteractive: Boolean,
+        hasChildren: Boolean,
+        state: TraversalState
+    ): Int {
+        if (depth == 0) return -1
+        val nodePath = (state.breadcrumbs.toList() + id).takeLast(MAX_BREADCRUMB_HOPS).joinToString(" > ")
+        state.collector.defectNodes.add(
+            LayoutDefectDetector.AuditedNodeRecord(
                 id = id,
                 className = className,
+                boundsDp = bounds,
+                parentKey = parentKey,
+                windowId = 0,
+                windowLayer = WindowLayerInfo.WindowLayer.PRIMARY,
+                entryOrder = entryOrder,
+                exitOrder = entryOrder + 1,
+                isInteractive = isInteractive,
+                isEditable = isEditableText(view),
+                isClipped = view.clipsToBounds && isClippedOutside(bounds, state.root),
+                isLeafOrInteractive = isInteractive || !hasChildren,
+                insideScrollable = false,
+                text = extractViewText(view),
+                contentDesc = view.accessibilityLabel()?.takeIf { it.isNotBlank() },
+                nodePath = nodePath
+            )
+        )
+        return state.collector.defectNodes.size - 1
+    }
+
+    private fun traverseViewChildren(
+        id: String,
+        subviews: List<*>,
+        a11yElements: List<*>,
+        depth: Int,
+        nodeKey: Int,
+        state: TraversalState
+    ) {
+        state.breadcrumbs.addLast(id)
+        for (child in subviews) {
+            val childView = child as? UIView ?: continue
+            traverse(childView, depth + 1, nodeKey, state)
+        }
+        for (element in a11yElements) {
+            if (element != null) {
+                traverseAccessibilityElement(element, depth + 1, nodeKey, state)
+            }
+        }
+        state.breadcrumbs.removeLast()
+    }
+
+    private fun finalizeDefectExitOrder(defectIdx: Int, state: TraversalState) {
+        val exitOrder = state.orderCounter++
+        if (defectIdx >= 0) {
+            state.collector.defectNodes[defectIdx] = state.collector.defectNodes[defectIdx].copy(exitOrder = exitOrder)
+        }
+    }
+
+    private fun traverseAccessibilityElement(
+        rawElement: Any,
+        depth: Int,
+        parentKey: Int,
+        state: TraversalState
+    ) {
+        if (depth > MAX_INSPECTION_DEPTH || state.collector.views.size >= MAX_INSPECTED_NODES) return
+        if (!state.visitedAccessibilityRefs.add(rawElement)) return
+        val a11y = rawElement as? UIAccessibilityElement ?: return
+
+        val bounds = extractAccessibilityBounds(a11y, state.root)
+        val id = resolveAccessibilityId(a11y)
+        val className = rawElement::class.simpleName ?: "UIAccessibilityElement"
+        val isInteractive = isInteractiveAccessibilityElement(a11y)
+        val entryOrder = state.orderCounter++
+        val nested = a11y.accessibilityElements.orEmpty()
+        val nodeKey = state.collector.defectNodes.size + 1
+
+        recordAccessibilityViewAndTarget(id, className, bounds, isInteractive, state)
+        val defectIdx = appendAccessibilityDefectNode(
+            a11y = a11y,
+            id = id,
+            className = className,
+            bounds = bounds,
+            parentKey = parentKey,
+            entryOrder = entryOrder,
+            isInteractive = isInteractive,
+            hasChildren = nested.isNotEmpty(),
+            state = state
+        )
+
+        state.breadcrumbs.addLast(id)
+        for (child in nested) {
+            if (child != null) traverseAccessibilityElement(child, depth + 1, nodeKey, state)
+        }
+        state.breadcrumbs.removeLast()
+        finalizeDefectExitOrder(defectIdx, state)
+    }
+
+    private fun resolveAccessibilityId(a11y: UIAccessibilityElement): String =
+        a11y.accessibilityIdentifier?.takeIf { it.isNotBlank() }
+            ?: a11y.accessibilityLabel?.takeIf { it.isNotBlank() }
+            ?: "UIAccessibilityElement"
+
+    private fun isInteractiveAccessibilityElement(a11y: UIAccessibilityElement): Boolean {
+        if (!a11y.isAccessibilityElement) return false
+        val traits = a11y.accessibilityTraits
+        return (traits and UIAccessibilityTraitButton) != 0UL || (traits and UIAccessibilityTraitLink) != 0UL
+    }
+
+    private fun recordAccessibilityViewAndTarget(
+        id: String,
+        className: String,
+        bounds: ComponentBounds,
+        isInteractive: Boolean,
+        state: TraversalState
+    ) {
+        if (bounds.width <= 0 || bounds.height <= 0) return
+        state.collector.views.add(ViewInspection(id = id, className = className, boundsDp = bounds, paddingDp = SpacingInsets()))
+        if (isInteractive) {
+            recordTouchTarget(
+                TouchTargetInput(id = id, className = className, bounds = bounds, isEditable = false, actions = listOf("tap")),
+                state
+            )
+        }
+    }
+
+    private fun appendAccessibilityDefectNode(
+        a11y: UIAccessibilityElement,
+        id: String,
+        className: String,
+        bounds: ComponentBounds,
+        parentKey: Int,
+        entryOrder: Int,
+        isInteractive: Boolean,
+        hasChildren: Boolean,
+        state: TraversalState
+    ): Int {
+        if (bounds.width <= 0 || bounds.height <= 0) return -1
+        val nodePath = (state.breadcrumbs.toList() + id).takeLast(MAX_BREADCRUMB_HOPS).joinToString(" > ")
+        state.collector.defectNodes.add(
+            LayoutDefectDetector.AuditedNodeRecord(
+                id = id,
+                className = className,
+                boundsDp = bounds,
+                parentKey = parentKey,
+                windowId = 0,
+                windowLayer = WindowLayerInfo.WindowLayer.PRIMARY,
+                entryOrder = entryOrder,
+                exitOrder = entryOrder + 1,
+                isInteractive = isInteractive,
+                isEditable = false,
+                isClipped = false,
+                isLeafOrInteractive = isInteractive || !hasChildren,
+                insideScrollable = false,
+                text = a11y.accessibilityValue?.takeIf { it.isNotBlank() },
+                contentDesc = a11y.accessibilityLabel?.takeIf { it.isNotBlank() },
+                nodePath = nodePath
+            )
+        )
+        return state.collector.defectNodes.size - 1
+    }
+
+    private fun recordInteractiveView(
+        view: UIView,
+        id: String,
+        className: String,
+        bounds: ComponentBounds,
+        state: TraversalState
+    ) {
+        recordTouchTarget(
+            TouchTargetInput(
+                id = id,
+                className = className,
+                bounds = bounds,
+                isEditable = isEditableText(view),
+                actions = resolveActions(view)
+            ),
+            state
+        )
+    }
+
+    private fun recordTouchTarget(
+        input: TouchTargetInput,
+        state: TraversalState
+    ) {
+        val bounds = input.bounds
+        val passes = bounds.width >= state.threshold && bounds.height >= state.threshold
+        if (!passes) state.collector.violationsCount++
+        val deficit = if (passes) null else DeficitDp(
+            widthDeficit = (state.threshold - bounds.width).coerceAtLeast(0),
+            heightDeficit = (state.threshold - bounds.height).coerceAtLeast(0)
+        )
+        state.collector.interactive.add(
+            TouchTargetViolation(
+                id = input.id,
+                className = input.className,
                 widthDp = bounds.width,
                 heightDp = bounds.height,
                 passes48dp = passes,
-                targetThresholdDp = threshold,
+                targetThresholdDp = state.threshold,
                 deficitDp = deficit,
-                suggestedRemediation = remediation,
+                suggestedRemediation = if (passes) null else "frame(minWidth: ${state.threshold}, minHeight: ${state.threshold})",
                 boundsDp = bounds,
-                isEditable = isEditableText(view),
-                actions = resolveActions(view)
+                isEditable = input.isEditable,
+                actions = input.actions
             )
         )
+    }
+
+    private fun isClippedOutside(bounds: ComponentBounds, root: UIView): Boolean {
+        val rootSize = root.bounds.useContents { size.width.roundToInt() to size.height.roundToInt() }
+        return bounds.left < 0 || bounds.top < 0 || bounds.right > rootSize.first || bounds.bottom > rootSize.second
+    }
+
+    private fun extractViewText(view: UIView): String? = when (view) {
+        is UIButton -> view.currentTitle?.takeIf { it.isNotBlank() }
+        is UILabel -> view.text?.takeIf { it.isNotBlank() }
+        is UITextField -> view.text?.takeIf { it.isNotBlank() }
+        is UITextView -> view.text.takeIf { it.isNotBlank() }
+        else -> null
     }
 
     private fun isInteractiveView(view: UIView): Boolean {
@@ -180,14 +471,16 @@ object IosLayoutAuditor {
             val top = origin.y.roundToInt()
             val width = size.width.roundToInt().coerceAtLeast(0)
             val height = size.height.roundToInt().coerceAtLeast(0)
-            ComponentBounds(
-                left = left,
-                top = top,
-                right = left + width,
-                bottom = top + height,
-                width = width,
-                height = height
-            )
+            ComponentBounds(left, top, left + width, top + height, width, height)
+        }
+
+    private fun extractAccessibilityBounds(element: UIAccessibilityElement, root: UIView): ComponentBounds =
+        root.convertRect(element.accessibilityFrame, fromView = null).useContents {
+            val left = origin.x.roundToInt()
+            val top = origin.y.roundToInt()
+            val width = size.width.roundToInt().coerceAtLeast(0)
+            val height = size.height.roundToInt().coerceAtLeast(0)
+            ComponentBounds(left, top, left + width, top + height, width, height)
         }
 
     private fun extractLayoutMargins(view: UIView): SpacingInsets =
@@ -220,8 +513,9 @@ object IosLayoutAuditor {
             ?: root::class.simpleName
             ?: "UIWindow"
 
-    private fun resolveScreenScale(): Float = runCatching {
-        val raw = UIScreen.mainScreen.scale.toFloat()
-        if (raw.isFinite() && raw > 0f) raw else 1.0f
-    }.getOrElse { 1.0f }
+    private fun resolveScreenScale(): Float {
+        if (NSBundle.mainBundle.bundleIdentifier == null || !NSThread.isMainThread) return 1.0f
+        val scale = runCatching { UIScreen.mainScreen.scale.toFloat() }.getOrNull()
+        return if (scale != null && scale.isFinite() && scale > 0f) scale else 1.0f
+    }
 }

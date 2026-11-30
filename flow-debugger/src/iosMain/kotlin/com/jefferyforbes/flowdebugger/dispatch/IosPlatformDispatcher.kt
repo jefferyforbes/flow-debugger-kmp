@@ -1,5 +1,7 @@
 package com.jefferyforbes.flowdebugger.dispatch
 
+import com.jefferyforbes.flowdebugger.inspector.ComposeSemanticsRegistry
+import com.jefferyforbes.flowdebugger.inspector.ComposeUiActionExecutor
 import com.jefferyforbes.flowdebugger.inspector.IosLayoutAuditor
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
@@ -9,10 +11,20 @@ import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.model.StepType
 import kotlin.concurrent.AtomicInt
 import kotlin.concurrent.Volatile
+import kotlinx.cinterop.BetaInteropApi
+import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
+import platform.Foundation.NSBundle
+import platform.Foundation.NSDocumentDirectory
+import platform.Foundation.NSFileManager
 import platform.Foundation.NSNotificationCenter
+import platform.Foundation.NSString
 import platform.Foundation.NSURL
+import platform.Foundation.NSUTF8StringEncoding
+import platform.Foundation.NSUserDomainMask
+import platform.Foundation.create
+import platform.Foundation.writeToFile
 import platform.UIKit.UIApplication
 import platform.UIKit.UIView
 
@@ -26,13 +38,13 @@ actual object PlatformDispatcher {
     private val IOS_CAPABILITIES = PlatformCapabilities(
         platformName = "ios",
         supportsLayoutAudit = true,
-        supportsActionSteps = false,
-        supportsTouchTargetOverlay = false,
-        supportsLayoutBoundsOverlay = false,
+        supportsActionSteps = true,
+        supportsTouchTargetOverlay = true,
+        supportsLayoutBoundsOverlay = true,
         supportsCaptureSuppression = true,
         supportsKeepScreenOn = true,
         defaultMinTouchTargetDp = IosLayoutAuditor.DEFAULT_MIN_TOUCH_TARGET_DP,
-        note = "UIKit hierarchy inspection supported; UI action steps require a registered step handler."
+        note = "UIKit/Compose hierarchy inspection, Canvas overlays, and Compose action steps supported."
     )
     private val controllerAuditDepth = AtomicInt(0)
 
@@ -112,9 +124,17 @@ actual object PlatformDispatcher {
                 PlatformDispatchOutcome.Dispatched
             }
         }
-        val reason = "Action step '${step.type}' is unsupported on iOS without a registered step handler"
+        val owners = ComposeSemanticsRegistry.snapshotOwners()
+        if (owners.isNotEmpty()) {
+            val outcome = ComposeUiActionExecutor.execute(owners, step, IOS_CAPABILITIES)
+            if (outcome is PlatformDispatchOutcome.Failed) {
+                controllerBridge?.reportError(outcome.reason)
+            }
+            return outcome
+        }
+        val reason = "Action step '${step.type}' failed: no active SemanticsOwner or registered step handler on iOS"
         controllerBridge?.reportError(reason)
-        return PlatformDispatchOutcome.Unsupported(step.type, IOS_CAPABILITIES, reason)
+        return PlatformDispatchOutcome.Failed(step.type, reason)
     }
 
     private fun dispatchDeeplink(step: FlowStep): PlatformDispatchOutcome {
@@ -237,7 +257,8 @@ actual object PlatformDispatcher {
     actual fun auditLayoutOutcome(minTouchTargetDp: Int): PlatformAuditOutcome {
         val effectiveMin = minTouchTargetDp.coerceAtLeast(1)
         val resolvedRoot = rootView ?: IosLayoutAuditor.findKeyWindow()
-        if (resolvedRoot == null) {
+        val hasComposeOwners = ComposeSemanticsRegistry.snapshotOwners().isNotEmpty()
+        if (resolvedRoot == null && !hasComposeOwners) {
             val raw = """{"error": "No active iOS window or root view"}"""
             return PlatformAuditOutcome.Error("No active iOS window or root view", raw)
         }
@@ -245,10 +266,31 @@ actual object PlatformDispatcher {
         if (controllerAuditDepth.value == 0) {
             controllerBridge?.updateLastAuditReport(report)
         }
+        val rawJson = json.encodeToString(LayoutAuditReport.serializer(), report)
+        persistAuditJsonIfInAppBundle(rawJson)
         return PlatformAuditOutcome.Supported(
             report = report,
-            rawJson = json.encodeToString(LayoutAuditReport.serializer(), report)
+            rawJson = rawJson
         )
+    }
+
+    @OptIn(ExperimentalForeignApi::class, BetaInteropApi::class)
+    private fun persistAuditJsonIfInAppBundle(rawJson: String) {
+        if (NSBundle.mainBundle.bundleIdentifier == null) return
+        runCatching {
+            val urls = NSFileManager.defaultManager.URLsForDirectory(
+                NSDocumentDirectory,
+                NSUserDomainMask
+            )
+            val docsUrl = urls.firstOrNull() as? NSURL ?: return
+            val targetPath = docsUrl.URLByAppendingPathComponent("flow_debugger_audit.json")?.path ?: return
+            NSString.create(string = rawJson).writeToFile(
+                targetPath,
+                atomically = true,
+                encoding = NSUTF8StringEncoding,
+                error = null
+            )
+        }
     }
 
     actual fun setKeepScreenOn(enabled: Boolean) {
@@ -271,6 +313,7 @@ actual object PlatformDispatcher {
         notificationPoster = ::defaultPostNotification
         idleTimerSetter = ::defaultSetIdleTimer
         controllerAuditDepth.value = 0
+        ComposeSemanticsRegistry.clear()
     }
 
     private fun defaultOpenUrl(urlString: String): Boolean {

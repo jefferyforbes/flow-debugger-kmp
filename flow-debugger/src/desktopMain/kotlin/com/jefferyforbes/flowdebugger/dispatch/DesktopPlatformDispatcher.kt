@@ -1,5 +1,7 @@
 package com.jefferyforbes.flowdebugger.dispatch
 
+import com.jefferyforbes.flowdebugger.inspector.ComposeSemanticsRegistry
+import com.jefferyforbes.flowdebugger.inspector.ComposeUiActionExecutor
 import com.jefferyforbes.flowdebugger.inspector.DesktopLayoutAuditor
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
@@ -24,13 +26,13 @@ actual object PlatformDispatcher {
     private val DESKTOP_CAPABILITIES = PlatformCapabilities(
         platformName = "desktop",
         supportsLayoutAudit = true,
-        supportsActionSteps = false,
-        supportsTouchTargetOverlay = false,
-        supportsLayoutBoundsOverlay = false,
+        supportsActionSteps = true,
+        supportsTouchTargetOverlay = true,
+        supportsLayoutBoundsOverlay = true,
         supportsCaptureSuppression = true,
         supportsKeepScreenOn = false,
         defaultMinTouchTargetDp = DesktopLayoutAuditor.DEFAULT_MIN_TOUCH_TARGET_DP,
-        note = "AWT/Swing hierarchy inspection supported; UI action steps require a registered step handler."
+        note = "AWT/Swing and Compose Multiplatform layout audit, Canvas overlays, and Compose action steps supported."
     )
 
     @Volatile
@@ -106,9 +108,18 @@ actual object PlatformDispatcher {
                 PlatformDispatchOutcome.Dispatched
             }
         }
-        val reason = "Action step '${step.type}' is unsupported on desktop without a registered step handler"
+        val activeRoot = rootComponent ?: DesktopLayoutAuditor.findActiveWindow()
+        val owners = DesktopLayoutAuditor.collectComposeSemanticsOwners(activeRoot)
+        if (owners.isNotEmpty()) {
+            val outcome = ComposeUiActionExecutor.execute(owners, step, DESKTOP_CAPABILITIES)
+            if (outcome is PlatformDispatchOutcome.Failed) {
+                controllerBridge?.reportError(outcome.reason)
+            }
+            return outcome
+        }
+        val reason = "Action step '${step.type}' failed: no active Compose semantics tree or registered step handler on desktop"
         controllerBridge?.reportError(reason)
-        return PlatformDispatchOutcome.Unsupported(step.type, DESKTOP_CAPABILITIES, reason)
+        return PlatformDispatchOutcome.Failed(step.type, reason)
     }
 
     private fun dispatchDeeplink(step: FlowStep): PlatformDispatchOutcome {
@@ -221,7 +232,8 @@ actual object PlatformDispatcher {
     actual fun auditLayoutOutcome(minTouchTargetDp: Int): PlatformAuditOutcome {
         val effectiveMin = minTouchTargetDp.coerceAtLeast(1)
         val resolvedRoot = rootComponent ?: DesktopLayoutAuditor.findActiveWindow()
-        if (resolvedRoot == null) {
+        val hasRegistryOwners = ComposeSemanticsRegistry.snapshotOwners().isNotEmpty()
+        if (resolvedRoot == null && !hasRegistryOwners) {
             val raw = """{"error": "No active desktop window or root component"}"""
             return PlatformAuditOutcome.Error("No active desktop window or root component", raw)
         }
@@ -246,6 +258,7 @@ actual object PlatformDispatcher {
         broadcastHandler = null
         urlLauncher = ::defaultBrowseUri
         controllerAuditDepth.remove()
+        ComposeSemanticsRegistry.clear()
     }
 
     private fun defaultBrowseUri(uri: URI): Boolean {

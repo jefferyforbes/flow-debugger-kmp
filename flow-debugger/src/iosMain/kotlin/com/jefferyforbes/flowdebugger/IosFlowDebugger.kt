@@ -1,7 +1,9 @@
 package com.jefferyforbes.flowdebugger
 
+import androidx.compose.ui.semantics.SemanticsOwner
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
+import com.jefferyforbes.flowdebugger.inspector.ComposeSemanticsRegistry
 import com.jefferyforbes.flowdebugger.inspector.IosLayoutAuditor
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import platform.Foundation.NSURLComponents
@@ -99,7 +101,16 @@ object IosFlowDebugger {
         return applied
     }
 
+    fun registerSemanticsOwner(key: Any, owner: SemanticsOwner) {
+        ComposeSemanticsRegistry.registerOwner(key, owner)
+    }
+
+    fun unregisterSemanticsOwner(key: Any) {
+        ComposeSemanticsRegistry.unregisterOwner(key)
+    }
+
     internal fun resetForTesting() {
+        ComposeSemanticsRegistry.clear()
         PlatformDispatcher.resetForTesting()
         FlowDebuggerController.resetForTesting()
     }

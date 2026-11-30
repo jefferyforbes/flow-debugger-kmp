@@ -197,10 +197,12 @@ class DesktopPlatformDispatcherTest {
         val caps = PlatformDispatcher.capabilities()
         assertEquals("desktop", caps.platformName)
         assertTrue(caps.supportsLayoutAudit)
-        assertFalse(caps.supportsActionSteps)
+        assertTrue(caps.supportsActionSteps)
+        assertTrue(caps.supportsTouchTargetOverlay)
+        assertTrue(caps.supportsLayoutBoundsOverlay)
 
-        val unsupportedTap = PlatformDispatcher.dispatchStepOutcome(FlowStep("TapBtn", StepType.TAP, "btn"))
-        assertTrue(unsupportedTap is PlatformDispatchOutcome.Unsupported)
+        val failedTap = PlatformDispatcher.dispatchStepOutcome(FlowStep("TapBtn", StepType.TAP, "btn"))
+        assertTrue(failedTap is PlatformDispatchOutcome.Failed)
 
         val errAudit = PlatformDispatcher.auditLayoutOutcome(24)
         assertTrue(errAudit is PlatformAuditOutcome.Error)

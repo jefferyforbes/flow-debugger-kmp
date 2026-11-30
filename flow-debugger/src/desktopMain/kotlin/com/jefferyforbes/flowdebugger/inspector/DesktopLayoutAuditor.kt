@@ -1,11 +1,17 @@
 package com.jefferyforbes.flowdebugger.inspector
 
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.awt.ComposePanel
+import androidx.compose.ui.awt.ComposeWindow
+import androidx.compose.ui.semantics.SemanticsOwner
 import com.jefferyforbes.flowdebugger.model.ComponentBounds
 import com.jefferyforbes.flowdebugger.model.DeficitDp
+import com.jefferyforbes.flowdebugger.model.HierarchyCapability
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.SpacingInsets
 import com.jefferyforbes.flowdebugger.model.TouchTargetViolation
 import com.jefferyforbes.flowdebugger.model.ViewInspection
+import com.jefferyforbes.flowdebugger.model.WindowLayerInfo
 import java.awt.Component
 import java.awt.Container
 import java.awt.Dialog
@@ -23,19 +29,23 @@ import javax.swing.text.JTextComponent
 import kotlin.math.roundToInt
 
 /**
- * Inspects AWT/Swing component trees on Desktop JVM and evaluates interactive hit targets
- * against the desktop touch/pointer threshold (default 24dp).
+ * Inspects AWT/Swing component trees and Compose Multiplatform [SemanticsOwner] trees on Desktop JVM,
+ * evaluating interactive hit targets (default 24dp) and layout defects.
  */
 object DesktopLayoutAuditor {
 
     internal const val DEFAULT_MIN_TOUCH_TARGET_DP = 24
     private const val MAX_INSPECTION_DEPTH = 48
     private const val MAX_INSPECTED_NODES = 1500
+    private const val MAX_BREADCRUMB_HOPS = 6
 
-    private data class TraversalStats(
-        val views: MutableList<ViewInspection> = mutableListOf(),
-        val interactive: MutableList<TouchTargetViolation> = mutableListOf(),
-        var violationsCount: Int = 0
+    private class TraversalState(
+        val scale: Float,
+        val threshold: Int,
+        val collector: ComposeSemanticsTreeAuditor.AuditCollector = ComposeSemanticsTreeAuditor.AuditCollector(),
+        val discoveredOwners: LinkedHashSet<SemanticsOwner> = linkedSetOf(),
+        val breadcrumbs: ArrayDeque<String> = ArrayDeque(),
+        var orderCounter: Int = 0
     )
 
     fun audit(
@@ -44,22 +54,99 @@ object DesktopLayoutAuditor {
     ): LayoutAuditReport {
         val threshold = minTouchTargetDp.coerceAtLeast(1)
         val resolvedRoot = root ?: findActiveWindow()
-            ?: return emptyHeadlessReport(threshold)
+        val registryOwners = ComposeSemanticsRegistry.snapshotOwners()
+
+        if (resolvedRoot == null) {
+            if (registryOwners.isNotEmpty()) {
+                return ComposeSemanticsTreeAuditor.auditOwners(
+                    owners = registryOwners,
+                    minTouchTargetDp = threshold,
+                    activityName = "DesktopComposeHost"
+                )
+            }
+            return emptyHeadlessReport(threshold)
+        }
+
         val scale = resolveScale(resolvedRoot)
-        val stats = TraversalStats()
-        traverse(resolvedRoot, offsetX = 0, offsetY = 0, depth = 0, scale = scale, threshold = threshold, stats = stats)
+        val state = TraversalState(scale = scale, threshold = threshold)
+        traverse(resolvedRoot, offsetX = 0, offsetY = 0, depth = 0, parentKey = -1, state = state)
+        state.discoveredOwners.addAll(registryOwners)
+
+        val composeCollector = state.collector
+        var nextWindowId = 1
+        for (owner in state.discoveredOwners) {
+            ComposeSemanticsTreeAuditor.collectInto(
+                rootNode = owner.unmergedRootSemanticsNode,
+                density = scale,
+                minTouchTargetDp = threshold,
+                windowId = nextWindowId++,
+                windowLayer = WindowLayerInfo.WindowLayer.PRIMARY,
+                collector = composeCollector
+            )
+        }
+
+        val screenWidthDp = toDp(resolvedRoot.width, scale)
+        val screenHeightDp = toDp(resolvedRoot.height, scale)
+        val capabilities = buildCapabilities(state.discoveredOwners.isNotEmpty())
+        val defects = LayoutDefectDetector.detect(
+            nodes = composeCollector.defectNodes,
+            screenWidthDp = screenWidthDp,
+            screenHeightDp = screenHeightDp,
+            capabilities = capabilities
+        )
+        val auditSource = if (state.discoveredOwners.isNotEmpty()) {
+            "flow-debugger-desktop-compose"
+        } else {
+            "flow-debugger-desktop-awt"
+        }
+
         return LayoutAuditReport(
             activityName = resolveScreenTitle(resolvedRoot),
             density = scale,
-            screenWidthDp = toDp(resolvedRoot.width, scale),
-            screenHeightDp = toDp(resolvedRoot.height, scale),
+            screenWidthDp = screenWidthDp,
+            screenHeightDp = screenHeightDp,
             targetThresholdDp = threshold,
-            touchTargetViolationsCount = stats.violationsCount,
-            totalInteractiveElements = stats.interactive.size,
-            totalViewsInspected = stats.views.size,
-            interactiveElements = stats.interactive,
-            views = stats.views
+            touchTargetViolationsCount = composeCollector.violationsCount,
+            totalInteractiveElements = composeCollector.interactive.size,
+            totalViewsInspected = composeCollector.views.size,
+            interactiveElements = composeCollector.interactive,
+            views = composeCollector.views,
+            schemaVersion = 2,
+            auditSource = auditSource,
+            capabilities = capabilities,
+            defects = defects,
+            layoutIssuesCount = defects.size
         )
+    }
+
+    @OptIn(ExperimentalComposeUiApi::class)
+    internal fun collectComposeSemanticsOwners(root: Component?): List<SemanticsOwner> {
+        val owners = LinkedHashSet<SemanticsOwner>()
+        if (root != null) {
+            collectOwnersFromComponent(root, owners)
+        }
+        owners.addAll(ComposeSemanticsRegistry.snapshotOwners())
+        return owners.toList()
+    }
+
+    @OptIn(ExperimentalComposeUiApi::class)
+    private fun collectOwnersFromComponent(component: Component, out: MutableSet<SemanticsOwner>) {
+        if (!component.isVisible) return
+        when (component) {
+            is ComposeWindow -> out.addAll(component.semanticsOwners)
+            is ComposePanel -> out.addAll(component.semanticsOwners)
+        }
+        if (component is Container) {
+            for (child in component.components) {
+                collectOwnersFromComponent(child, out)
+            }
+        }
+    }
+
+    private fun buildCapabilities(hasCompose: Boolean): Set<HierarchyCapability> = buildSet {
+        add(HierarchyCapability.CLIP_BOUNDS)
+        add(HierarchyCapability.PADDING_INSETS)
+        if (hasCompose) add(HierarchyCapability.COMPOSE_SEMANTICS)
     }
 
     private fun emptyHeadlessReport(threshold: Int): LayoutAuditReport = LayoutAuditReport(
@@ -70,7 +157,9 @@ object DesktopLayoutAuditor {
         targetThresholdDp = threshold,
         touchTargetViolationsCount = 0,
         totalInteractiveElements = 0,
-        totalViewsInspected = 0
+        totalViewsInspected = 0,
+        schemaVersion = 2,
+        auditSource = "flow-debugger-desktop-awt"
     )
 
     internal fun findActiveWindow(): Window? {
@@ -88,54 +177,128 @@ object DesktopLayoutAuditor {
         offsetX: Int,
         offsetY: Int,
         depth: Int,
-        scale: Float,
-        threshold: Int,
-        stats: TraversalStats
+        parentKey: Int,
+        state: TraversalState
     ) {
-        if (!component.isVisible || depth > MAX_INSPECTION_DEPTH || stats.views.size >= MAX_INSPECTED_NODES) {
+        if (!component.isVisible || depth > MAX_INSPECTION_DEPTH || state.collector.views.size >= MAX_INSPECTED_NODES) {
             return
         }
+        collectDiscoverableComposeOwners(component, state)
+
         val relLeftPx = if (depth == 0) 0 else offsetX + component.x
         val relTopPx = if (depth == 0) 0 else offsetY + component.y
-        val bounds = toComponentBounds(relLeftPx, relTopPx, component.width, component.height, scale)
+        val bounds = toComponentBounds(relLeftPx, relTopPx, component.width, component.height, state.scale)
         val id = resolveComponentId(component)
         val className = component.javaClass.simpleName.ifEmpty { "Component" }
-        val padding = extractPadding(component, scale)
+        val padding = extractPadding(component, state.scale)
 
-        stats.views.add(ViewInspection(id = id, className = className, boundsDp = bounds, paddingDp = padding))
-        recordInteractiveIfApplicable(component, id, className, bounds, threshold, stats)
+        val entryOrder = state.orderCounter++
+        state.collector.views.add(ViewInspection(id = id, className = className, boundsDp = bounds, paddingDp = padding))
+        val isInteractive = isInteractiveComponent(component) && component.isEnabled
+        if (isInteractive) {
+            recordInteractiveElement(component, id, className, bounds, state)
+        }
 
-        if (component is Container) {
-            for (child in component.components) {
-                traverse(child, relLeftPx, relTopPx, depth + 1, scale, threshold, stats)
-            }
+        val nodeKey = state.collector.defectNodes.size + 1
+        val defectIdx = appendComponentDefectNode(component, id, className, bounds, depth, parentKey, entryOrder, isInteractive, state)
+        traverseChildren(component, id, relLeftPx, relTopPx, depth, nodeKey, state)
+        finalizeDefectExitOrder(defectIdx, state)
+    }
+
+    @OptIn(ExperimentalComposeUiApi::class)
+    private fun collectDiscoverableComposeOwners(component: Component, state: TraversalState) {
+        when (component) {
+            is ComposeWindow -> state.discoveredOwners.addAll(component.semanticsOwners)
+            is ComposePanel -> state.discoveredOwners.addAll(component.semanticsOwners)
         }
     }
 
-    private fun recordInteractiveIfApplicable(
+    private fun appendComponentDefectNode(
         component: Component,
         id: String,
         className: String,
         bounds: ComponentBounds,
-        threshold: Int,
-        stats: TraversalStats
-    ) {
-        if (!isInteractiveComponent(component) || !component.isEnabled) return
-        val passes = bounds.width >= threshold && bounds.height >= threshold
-        if (!passes) stats.violationsCount++
-        val deficit = if (passes) null else DeficitDp(
-            widthDeficit = (threshold - bounds.width).coerceAtLeast(0),
-            heightDeficit = (threshold - bounds.height).coerceAtLeast(0)
+        depth: Int,
+        parentKey: Int,
+        entryOrder: Int,
+        isInteractive: Boolean,
+        state: TraversalState
+    ): Int {
+        if (depth == 0) return -1
+        val nodePath = (state.breadcrumbs.toList() + id).takeLast(MAX_BREADCRUMB_HOPS).joinToString(" > ")
+        val hasChildren = component is Container && component.componentCount > 0
+        val editable = (component as? JTextComponent)?.isEditable == true
+        val accessibleName = component.accessibleContext?.accessibleName?.takeIf { it.isNotBlank() }
+        state.collector.defectNodes.add(
+            LayoutDefectDetector.AuditedNodeRecord(
+                id = id,
+                className = className,
+                boundsDp = bounds,
+                parentKey = parentKey,
+                windowId = 0,
+                windowLayer = WindowLayerInfo.WindowLayer.PRIMARY,
+                entryOrder = entryOrder,
+                exitOrder = entryOrder + 1,
+                isInteractive = isInteractive,
+                isEditable = editable,
+                isClipped = false,
+                isLeafOrInteractive = isInteractive || !hasChildren,
+                insideScrollable = false,
+                text = extractComponentText(component),
+                contentDesc = accessibleName,
+                nodePath = nodePath
+            )
         )
-        val remediation = if (passes) null else "minimumSize = Dimension($threshold, $threshold)"
-        stats.interactive.add(
+        return state.collector.defectNodes.size - 1
+    }
+
+    private fun traverseChildren(
+        component: Component,
+        id: String,
+        relLeftPx: Int,
+        relTopPx: Int,
+        depth: Int,
+        nodeKey: Int,
+        state: TraversalState
+    ) {
+        state.breadcrumbs.addLast(id)
+        if (component is Container) {
+            for (child in component.components) {
+                traverse(child, relLeftPx, relTopPx, depth + 1, nodeKey, state)
+            }
+        }
+        state.breadcrumbs.removeLast()
+    }
+
+    private fun finalizeDefectExitOrder(defectIdx: Int, state: TraversalState) {
+        val exitOrder = state.orderCounter++
+        if (defectIdx >= 0) {
+            state.collector.defectNodes[defectIdx] = state.collector.defectNodes[defectIdx].copy(exitOrder = exitOrder)
+        }
+    }
+
+    private fun recordInteractiveElement(
+        component: Component,
+        id: String,
+        className: String,
+        bounds: ComponentBounds,
+        state: TraversalState
+    ) {
+        val passes = bounds.width >= state.threshold && bounds.height >= state.threshold
+        if (!passes) state.collector.violationsCount++
+        val deficit = if (passes) null else DeficitDp(
+            widthDeficit = (state.threshold - bounds.width).coerceAtLeast(0),
+            heightDeficit = (state.threshold - bounds.height).coerceAtLeast(0)
+        )
+        val remediation = if (passes) null else "minimumSize = Dimension(${state.threshold}, ${state.threshold})"
+        state.collector.interactive.add(
             TouchTargetViolation(
                 id = id,
                 className = className,
                 widthDp = bounds.width,
                 heightDp = bounds.height,
                 passes48dp = passes,
-                targetThresholdDp = threshold,
+                targetThresholdDp = state.threshold,
                 deficitDp = deficit,
                 suggestedRemediation = remediation,
                 boundsDp = bounds,
@@ -143,6 +306,12 @@ object DesktopLayoutAuditor {
                 actions = resolveActions(component)
             )
         )
+    }
+
+    private fun extractComponentText(component: Component): String? = when (component) {
+        is AbstractButton -> component.text?.takeIf { it.isNotBlank() }
+        is JTextComponent -> component.text?.takeIf { it.isNotBlank() }
+        else -> null
     }
 
     private fun isInteractiveComponent(component: Component): Boolean =

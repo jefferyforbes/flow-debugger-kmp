@@ -79,9 +79,10 @@ flow-debugger-kmp/
 │   ├── src/commonTest/            # Cross-platform controller, state, and serialization unit tests
 │   ├── src/androidMain/           # DecorView Auditor, Compose Semantics, Overlays, Shortcuts, ADB Receiver, Predictive Back
 │   ├── src/androidHostTest/       # Robolectric-free fast JVM host tests (MockK & AssertJ)
-│   ├── src/iosMain/               # Phase 2 stub: IosPlatformDispatcher & PlatformLock (UIKit 44pt HIG roadmap)
-│   ├── src/desktopMain/           # Phase 2 stub: DesktopPlatformDispatcher & PlatformLock
-│   └── src/desktopTest/           # Desktop Compose UI & PlatformDispatcher tests
+│   ├── src/iosMain/               # IosFlowDebugger, UIKit 44pt HIG IosLayoutAuditor, NSURL/NSNotificationCenter IosPlatformDispatcher
+│   ├── src/iosTest/               # iOS Simulator UIKit layout auditor & dispatcher unit tests
+│   ├── src/desktopMain/           # DesktopFlowDebugger, Swing/AWT 24dp DesktopLayoutAuditor, FlowDebuggerDesktopOverlay
+│   └── src/desktopTest/           # Desktop Compose UI, layout auditor, and dispatcher tests
 ├── cli/                           # Kotlin Multiplatform & Native CLI Module
 │   ├── src/commonMain/            # Shared CLI parser, SafeJson, ADB bridge, capture, compare, FFmpeg helpers, and crawler engine
 │   ├── src/commonTest/            # Shared CLI unit tests (executed on both JVM & Native)
@@ -97,13 +98,13 @@ flow-debugger-kmp/
 
 | Capability | Android (`androidMain`) | iOS (`iosMain`) | Desktop (`desktopMain`) |
 |---|---|---|---|
-| **Status** | **Production (GA)** | **Phase 2 (In Development)** | **Phase 2 (In Development)** |
+| **Status** | **Production (GA)** | **Phase 2 (GA)** | **Phase 2 (GA)** |
 | **Core State & Playback** | ✅ Shared (`commonMain`) | ✅ Shared (`commonMain`) | ✅ Shared (`commonMain`) |
 | **Drawer UI (Compose)** | ✅ Shared (`commonMain`) | ✅ Shared (`commonMain`) | ✅ Shared (`commonMain`) |
-| **Screen Navigation** | ✅ Activity Intent, Routes, DeepLinks | ⏳ URL Scheme / UIViewController *(stubbed)* | ⏳ Compose NavHost *(stubbed)* |
-| **Touch Target Standard** | ✅ Google Material $\ge 48\times 48\text{dp}$ | ⏳ Apple HIG $\ge 44\times 44\text{pt}$ *(roadmap)* | ⏳ Mouse pointer $\ge 24\text{dp}$ *(roadmap)* |
-| **Layout Bounding Overlays** | ✅ Live Custom View & Compose Overlays | ⏳ Transparent UIWindow Overlay *(roadmap)* | ⏳ Compose Canvas Overlay *(roadmap)* |
-| **Automation Interface** | ✅ ADB Broadcasts (`am broadcast`) | ⏳ Simctl URL schemes *(roadmap)* | ⏳ CLI Socket / Hotkeys *(roadmap)* |
+| **Screen Navigation** | ✅ Activity Intent, Routes, DeepLinks | ✅ `NSURL` DeepLinks, `NSNotificationCenter`, Step Handler | ✅ Browser `URI` DeepLinks, Broadcast/Step Handlers |
+| **Touch Target Standard** | ✅ Google Material $\ge 48\times 48\text{dp}$ | ✅ Apple HIG $\ge 44\times 44\text{pt}$ (`IosLayoutAuditor`) | ✅ Mouse pointer $\ge 24\text{dp}$ (`DesktopLayoutAuditor`) |
+| **Layout Bounding Overlays** | ✅ Live Custom View & Compose Overlays | ⏳ Transparent UIWindow Overlay *(audit JSON ready)* | ✅ Compose Canvas Overlay (`FlowDebuggerDesktopOverlay`) |
+| **Automation Interface** | ✅ ADB Broadcasts (`am broadcast`) | ✅ `flowdebugger://` URL Scheme (`xcrun simctl openurl`) | ✅ Hotkeys (`F12`, `F2`, `Cmd+M`/`Ctrl+M`, `Esc`) |
 
 ---
 
@@ -134,7 +135,7 @@ dependencyResolutionManagement {
 // build.gradle.kts (Host App)
 dependencies {
     // Include in debug builds only
-    debugImplementation("com.jefferyforbes.flowdebugger:flow-debugger:1.1.0")
+    debugImplementation("com.jefferyforbes.flowdebugger:flow-debugger:1.2.0")
 }
 ```
 
@@ -170,6 +171,18 @@ FlowDebuggerController.setOnStepDispatchedListener { step ->
         navController.navigate(step.target)
     }
 }
+
+// Desktop JVM setup + Compose Canvas overlay & shortcuts (F12 / F2 / Cmd+M / Ctrl+M / Esc)
+DesktopFlowDebugger.init(manifestJson = flowsJson, rootComponent = swingRoot, minTouchTargetDp = 24)
+// Inside Compose Desktop Window:
+FlowDebuggerDesktopOverlay {
+    MyDesktopAppContent()
+}
+
+// iOS setup + simctl URL automation (`xcrun simctl openurl booted "flowdebugger://play"`)
+IosFlowDebugger.init(manifestJson = flowsJson, rootView = keyWindow, minTouchTargetDp = 44)
+// In UIApplicationDelegate / SceneDelegate openURL:
+IosFlowDebugger.handleIncomingUrl(url.absoluteString)
 ```
 
 > **Security note**: `FlowDebuggerBroadcastReceiver` is registered dynamically at runtime (no static manifest `<receiver>`). External hot-reload manifests (`/data/local/tmp/flows.json`) must declare `"app_id"` matching the host application's package name.

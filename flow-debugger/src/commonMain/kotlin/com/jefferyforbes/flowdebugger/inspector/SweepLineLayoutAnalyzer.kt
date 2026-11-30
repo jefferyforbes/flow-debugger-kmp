@@ -1,8 +1,5 @@
 package com.jefferyforbes.flowdebugger.inspector
 
-import java.util.PriorityQueue
-import java.util.TreeSet
-
 /**
  * $O(N \log N)$ sweep-line spatial analyzer for non-ancestor overlap detection and nearest
  * orthogonal sibling spacing computation over [PrimitiveBoundsTable].
@@ -25,6 +22,127 @@ internal object SweepLineLayoutAnalyzer {
         val horizontal: Boolean
     )
 
+    private class IntMinHeap(
+        capacity: Int,
+        private val keys: FloatArray
+    ) {
+        private var heap = IntArray(maxOf(4, capacity))
+        var size: Int = 0
+            private set
+
+        fun isNotEmpty(): Boolean = size > 0
+
+        fun peek(): Int = heap[0]
+
+        fun add(item: Int) {
+            if (size >= heap.size) {
+                heap = heap.copyOf(heap.size * 2)
+            }
+            var idx = size++
+            heap[idx] = item
+            while (idx > 0) {
+                val parent = (idx - 1) ushr 1
+                if (keys[heap[parent]] <= keys[heap[idx]]) break
+                swap(parent, idx)
+                idx = parent
+            }
+        }
+
+        fun poll(): Int {
+            val top = heap[0]
+            val last = heap[--size]
+            if (size > 0) {
+                heap[0] = last
+                siftDown(0)
+            }
+            return top
+        }
+
+        private fun siftDown(start: Int) {
+            var idx = start
+            val half = size ushr 1
+            while (idx < half) {
+                var child = (idx shl 1) + 1
+                val right = child + 1
+                if (right < size && keys[heap[right]] < keys[heap[child]]) {
+                    child = right
+                }
+                if (keys[heap[idx]] <= keys[heap[child]]) break
+                swap(idx, child)
+                idx = child
+            }
+        }
+
+        private fun swap(a: Int, b: Int) {
+            val tmp = heap[a]
+            heap[a] = heap[b]
+            heap[b] = tmp
+        }
+    }
+
+    private class SortedIntWindow(
+        initialCapacity: Int,
+        private val keys: FloatArray
+    ) {
+        private var items = IntArray(maxOf(4, initialCapacity))
+        var size: Int = 0
+            private set
+
+        fun add(item: Int) {
+            val pos = lowerBoundByItem(item)
+            if (pos < size && items[pos] == item) return
+            if (size >= items.size) {
+                items = items.copyOf(items.size * 2)
+            }
+            items.copyInto(items, destinationOffset = pos + 1, startIndex = pos, endIndex = size)
+            items[pos] = item
+            size++
+        }
+
+        fun remove(item: Int) {
+            val pos = lowerBoundByItem(item)
+            if (pos >= size || items[pos] != item) return
+            items.copyInto(items, destinationOffset = pos, startIndex = pos + 1, endIndex = size)
+            size--
+        }
+
+        fun firstAtOrAbove(threshold: Float): Int? {
+            var lo = 0
+            var hi = size
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                if (keys[items[mid]] < threshold) lo = mid + 1 else hi = mid
+            }
+            return if (lo < size) items[lo] else null
+        }
+
+        inline fun forEachDescendingAtOrBelow(threshold: Float, visitor: (Int) -> Boolean) {
+            var lo = 0
+            var hi = size
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                if (keys[items[mid]] <= threshold) lo = mid + 1 else hi = mid
+            }
+            for (i in (lo - 1) downTo 0) {
+                if (!visitor(items[i])) break
+            }
+        }
+
+        private fun lowerBoundByItem(item: Int): Int {
+            val targetKey = keys[item]
+            var lo = 0
+            var hi = size
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                val cur = items[mid]
+                val cmp = keys[cur].compareTo(targetKey)
+                val order = if (cmp != 0) cmp else cur.compareTo(item)
+                if (order < 0) lo = mid + 1 else hi = mid
+            }
+            return lo
+        }
+    }
+
     private class ActiveSegmentTree(private val leafCount: Int) {
         private val treeSize = maxOf(4, leafCount * 4)
         private val cover = Array<MutableList<Int>?>(treeSize) { null }
@@ -45,22 +163,22 @@ internal object SweepLineLayoutAnalyzer {
             updateNode(1, 0, leafCount)
         }
 
-        private fun updateNode(node: Int, nl: Int, nr: Int) {
-            if (opL <= nl && nr <= opR) {
-                val list = cover[node] ?: ArrayList<Int>(4).also { cover[node] = it }
+        private fun updateNode(node: Int, start: Int, end: Int) {
+            if (opL <= start && end <= opR) {
+                val list = cover[node] ?: mutableListOf<Int>().also { cover[node] = it }
                 if (opAdd) list.add(opItem) else list.remove(opItem)
-                recomputeCount(node, nl, nr)
+                recomputeCount(node, start, end)
                 return
             }
-            val mid = (nl + nr) ushr 1
-            if (opL < mid) updateNode(node * 2, nl, mid)
-            if (opR > mid) updateNode(node * 2 + 1, mid, nr)
-            recomputeCount(node, nl, nr)
+            val mid = (start + end) ushr 1
+            if (opL < mid) updateNode(node shl 1, start, mid)
+            if (opR > mid) updateNode((node shl 1) + 1, mid, end)
+            recomputeCount(node, start, end)
         }
 
-        private fun recomputeCount(node: Int, nl: Int, nr: Int) {
+        private fun recomputeCount(node: Int, start: Int, end: Int) {
             val own = cover[node]?.size ?: 0
-            val children = if (nr - nl > 1) subtreeCount[node * 2] + subtreeCount[node * 2 + 1] else 0
+            val children = if (end - start <= 1) 0 else subtreeCount[node shl 1] + subtreeCount[(node shl 1) + 1]
             subtreeCount[node] = own + children
         }
 
@@ -69,42 +187,36 @@ internal object SweepLineLayoutAnalyzer {
             r: Int,
             seenStamp: IntArray,
             stamp: Int,
-            onMatch: (Int) -> Unit
+            visitor: (Int) -> Unit
         ) {
             if (leafCount <= 0 || l >= r || subtreeCount[1] == 0) return
             opL = l
             opR = r
             opSeenStamp = seenStamp
             opStamp = stamp
-            queryNode(1, 0, leafCount, onMatch)
+            queryNode(1, 0, leafCount, visitor)
         }
 
-        private fun queryNode(
-            node: Int,
-            nl: Int,
-            nr: Int,
-            onMatch: (Int) -> Unit
-        ) {
+        private fun queryNode(node: Int, start: Int, end: Int, visitor: (Int) -> Unit) {
             if (subtreeCount[node] == 0) return
-            val seenStamp = opSeenStamp ?: return
-            val stamp = opStamp
+            val stamps = opSeenStamp ?: return
             cover[node]?.let { items ->
                 for (i in 0 until items.size) {
                     val idx = items[i]
-                    if (seenStamp[idx] != stamp) {
-                        seenStamp[idx] = stamp
-                        onMatch(idx)
+                    if (stamps[idx] != opStamp) {
+                        stamps[idx] = opStamp
+                        visitor(idx)
                     }
                 }
             }
-            if (nr - nl <= 1) return
-            val mid = (nl + nr) ushr 1
-            if (opL < mid) queryNode(node * 2, nl, mid, onMatch)
-            if (opR > mid) queryNode(node * 2 + 1, mid, nr, onMatch)
+            if (end - start <= 1) return
+            val mid = (start + end) ushr 1
+            if (opL < mid) queryNode(node shl 1, start, mid, visitor)
+            if (opR > mid) queryNode((node shl 1) + 1, mid, end, visitor)
         }
     }
 
-    private data class CompressedXAxis(
+    private class CompressedXAxis(
         val uniqueCount: Int,
         val leftBin: IntArray,
         val rightBin: IntArray
@@ -123,7 +235,7 @@ internal object SweepLineLayoutAnalyzer {
         if (xAxis.uniqueCount < 2) return emptyList()
 
         val segTree = ActiveSegmentTree(xAxis.uniqueCount - 1)
-        val retireHeap = PriorityQueue<Int>(count) { a, b -> table.bottom[a].compareTo(table.bottom[b]) }
+        val retireHeap = IntMinHeap(count, table.bottom)
         val seenStamp = IntArray(table.size)
         var queryStamp = 0
         val overlaps = ArrayList<OverlapPair>()
@@ -158,14 +270,14 @@ internal object SweepLineLayoutAnalyzer {
 
     private inline fun retireExpiredItems(
         table: PrimitiveBoundsTable,
-        heap: PriorityQueue<Int>,
+        heap: IntMinHeap,
         threshold: Float,
         onExpire: (Int) -> Unit
     ) {
         while (heap.isNotEmpty()) {
-            val head = heap.peek() ?: break
+            val head = heap.peek()
             if (table.bottom[head] > threshold) break
-            onExpire(heap.poll() ?: break)
+            onExpire(heap.poll())
         }
     }
 
@@ -307,12 +419,6 @@ internal object SweepLineLayoutAnalyzer {
         return end
     }
 
-    private const val SEARCH_SENTINEL = -1
-
-    private class GapScanState(val spec: GapScanSpec) {
-        var searchThreshold: Float = 0f
-    }
-
     private fun sweepAxisGaps(
         group: IntArray,
         spec: GapScanSpec,
@@ -320,69 +426,43 @@ internal object SweepLineLayoutAnalyzer {
         bestGap: FloatArray
     ) {
         sortIndicesByFloat(group, spec.sweepStart)
-        val retireHeap = PriorityQueue<Int>(group.size) { a, b -> spec.sweepEnd[a].compareTo(spec.sweepEnd[b]) }
-        val scanState = GapScanState(spec)
-        val activeByStart = TreeSet<Int> { a, b ->
-            compareWithSentinel(spec.axisStart, scanState.searchThreshold, sentinelFirst = true, a, b)
-        }
-        val activeByEnd = TreeSet<Int> { a, b ->
-            compareWithSentinel(spec.axisEnd, scanState.searchThreshold, sentinelFirst = false, a, b)
-        }
+        val retireHeap = IntMinHeap(group.size, spec.sweepEnd)
+        val activeByStart = SortedIntWindow(group.size, spec.axisStart)
+        val activeByEnd = SortedIntWindow(group.size, spec.axisEnd)
         for (cur in group) {
             retireEndedAxisItems(retireHeap, spec.sweepEnd, spec.sweepStart[cur]) { expired ->
                 activeByStart.remove(expired)
                 activeByEnd.remove(expired)
             }
-            updateForwardPartner(cur, scanState, activeByStart, bestPartner, bestGap)
-            updateBackwardPartners(cur, scanState, activeByEnd, bestPartner, bestGap)
+            updateForwardPartner(cur, spec, activeByStart, bestPartner, bestGap)
+            updateBackwardPartners(cur, spec, activeByEnd, bestPartner, bestGap)
             activeByStart.add(cur)
             activeByEnd.add(cur)
             retireHeap.add(cur)
         }
     }
 
-    private fun compareWithSentinel(
-        values: FloatArray,
-        sentinelValue: Float,
-        sentinelFirst: Boolean,
-        a: Int,
-        b: Int
-    ): Int {
-        val va = if (a == SEARCH_SENTINEL) sentinelValue else values[a]
-        val vb = if (b == SEARCH_SENTINEL) sentinelValue else values[b]
-        val cmp = va.compareTo(vb)
-        return if (cmp != 0) cmp else tieBreakSentinel(a, b, sentinelFirst)
-    }
-
-    private fun tieBreakSentinel(a: Int, b: Int, sentinelFirst: Boolean): Int {
-        if (a == SEARCH_SENTINEL) return if (sentinelFirst) -1 else 1
-        if (b == SEARCH_SENTINEL) return if (sentinelFirst) 1 else -1
-        return a.compareTo(b)
-    }
-
     private inline fun retireEndedAxisItems(
-        heap: PriorityQueue<Int>,
+        heap: IntMinHeap,
         endValues: FloatArray,
         threshold: Float,
         onExpire: (Int) -> Unit
     ) {
         while (heap.isNotEmpty()) {
-            val head = heap.peek() ?: break
+            val head = heap.peek()
             if (endValues[head] > threshold) break
-            onExpire(heap.poll() ?: break)
+            onExpire(heap.poll())
         }
     }
 
     private fun updateForwardPartner(
         cur: Int,
-        scanState: GapScanState,
-        activeByStart: TreeSet<Int>,
+        spec: GapScanSpec,
+        activeByStart: SortedIntWindow,
         bestPartner: IntArray,
         bestGap: FloatArray
     ) {
-        val spec = scanState.spec
-        scanState.searchThreshold = spec.axisEnd[cur] + spec.minGap
-        val candidate = activeByStart.ceiling(SEARCH_SENTINEL) ?: return
+        val candidate = activeByStart.firstAtOrAbove(spec.axisEnd[cur] + spec.minGap) ?: return
         val gap = spec.axisStart[candidate] - spec.axisEnd[cur]
         if (gap in spec.minGap..spec.maxGap && gap < bestGap[cur]) {
             bestGap[cur] = gap
@@ -392,22 +472,20 @@ internal object SweepLineLayoutAnalyzer {
 
     private fun updateBackwardPartners(
         cur: Int,
-        scanState: GapScanState,
-        activeByEnd: TreeSet<Int>,
+        spec: GapScanSpec,
+        activeByEnd: SortedIntWindow,
         bestPartner: IntArray,
         bestGap: FloatArray
     ) {
-        val spec = scanState.spec
         val curStart = spec.axisStart[cur]
-        scanState.searchThreshold = curStart - spec.minGap
-        val slice = activeByEnd.headSet(SEARCH_SENTINEL, true)
-        for (other in slice.descendingIterator()) {
+        activeByEnd.forEachDescendingAtOrBelow(curStart - spec.minGap) { other ->
             val gap = curStart - spec.axisEnd[other]
-            if (gap > spec.maxGap) break
+            if (gap > spec.maxGap) return@forEachDescendingAtOrBelow false
             if (gap >= spec.minGap && gap < bestGap[other]) {
                 bestGap[other] = gap
                 bestPartner[other] = cur
             }
+            true
         }
     }
 

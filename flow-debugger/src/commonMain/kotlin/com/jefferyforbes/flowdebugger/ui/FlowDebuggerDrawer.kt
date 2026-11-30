@@ -122,6 +122,19 @@ fun FlowDebuggerOverlay(modifier: Modifier = Modifier) {
     }
 
     Box(modifier = modifier.fillMaxSize()) {
+        val activeReport = lastAuditReport
+        if (PlatformOverlaySupport.rendersComposeGeometryOverlay &&
+            (isTouchEnabled || isLayoutBoundsEnabled) &&
+            activeReport != null
+        ) {
+            FlowDebuggerGeometryOverlay(
+                report = activeReport,
+                showLayoutBounds = isLayoutBoundsEnabled,
+                showTouchTargets = isTouchEnabled,
+                minTouchTargetDp = minTouchTargetDp
+            )
+        }
+
         if (!isOpen) {
             DebuggerPullTab(
                 suppressed = isPullTabSuppressed,
