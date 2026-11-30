@@ -2,10 +2,18 @@ package com.jefferyforbes.flowdebugger.server
 
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
+import com.jefferyforbes.flowdebugger.inspector.PlatformScreenCapture
+import com.jefferyforbes.flowdebugger.inspector.PlatformSettlementMonitor
+import com.jefferyforbes.flowdebugger.inspector.ScreenCaptureOutcome
+import com.jefferyforbes.flowdebugger.inspector.SemanticScreenSnapshotBuilder
+import com.jefferyforbes.flowdebugger.model.ActAndSettleResult
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.PlatformAuditOutcome
 import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
+import com.jefferyforbes.flowdebugger.model.SemanticScreenSnapshot
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -68,12 +76,26 @@ object DevServerRouter {
         val isPullTabSuppressed: Boolean
     )
 
-    internal fun handleRawBytes(readChunk: (ByteArray) -> Int, expectedToken: String): ByteArray {
+    internal suspend fun handleRawBytesSuspend(readChunk: (ByteArray) -> Int, expectedToken: String): ByteArray {
         val response = when (val parsed = HttpFrameCodec.readRequest(readChunk)) {
             is HttpFrameCodec.ParseOutcome.Error -> errorResponse(parsed.statusCode, statusTextFor(parsed.statusCode), parsed.message)
-            is HttpFrameCodec.ParseOutcome.Parsed -> handleRequest(parsed.request, expectedToken)
+            is HttpFrameCodec.ParseOutcome.Parsed -> handleRequestSuspend(parsed.request, expectedToken)
         }
         return HttpFrameCodec.formatResponse(response)
+    }
+
+    internal suspend fun handleRequestSuspend(
+        request: HttpFrameCodec.HttpRequest,
+        expectedToken: String
+    ): HttpFrameCodec.HttpResponse {
+        val authError = authorizeRequest(request, expectedToken)
+        if (authError != null) return authError
+        if (request.method == "GET" && request.path == "/v1/health") return handleHealth()
+        return when ("${request.method} ${request.path}") {
+            "POST /v1/act" -> handleAct(request, awaitSettlement = true)
+            "GET /v1/capture" -> handleCapture(request.query, awaitOverlayRedraw = true)
+            else -> dispatchAuthenticatedRoute(request)
+        }
     }
 
     internal fun handleRequest(
@@ -83,11 +105,22 @@ object DevServerRouter {
         if (request.method == "GET" && request.path == "/v1/health") {
             return handleHealth()
         }
-        val providedToken = request.headers["x-flowdebugger-token"].orEmpty()
-        if (!constantTimeEquals(providedToken, expectedToken)) {
-            return errorResponse(401, "Unauthorized", "Missing or invalid X-FlowDebugger-Token")
-        }
+        val authError = authorizeRequest(request, expectedToken)
+        if (authError != null) return authError
         return dispatchAuthenticatedRoute(request)
+    }
+
+    private fun authorizeRequest(
+        request: HttpFrameCodec.HttpRequest,
+        expectedToken: String
+    ): HttpFrameCodec.HttpResponse? {
+        if (request.method == "GET" && request.path == "/v1/health") return null
+        val providedToken = request.headers["x-flowdebugger-token"].orEmpty()
+        return if (!constantTimeEquals(providedToken, expectedToken)) {
+            errorResponse(401, "Unauthorized", "Missing or invalid X-FlowDebugger-Token")
+        } else {
+            null
+        }
     }
 
     private val SIMPLE_PLAYBACK_ROUTES = setOf("play", "pause", "stop", "next", "prev", "toggle")
@@ -101,6 +134,7 @@ object DevServerRouter {
         return when (key) {
             "GET /v1/status" -> okJson(buildStatusJson())
             "GET /v1/audit" -> handleAudit(request.query)
+            "GET /v1/screen" -> handleScreen(request.query)
             "POST /v1/manifest" -> handleManifest(request.body)
             "POST /v1/step" -> handleStep(request.body)
             "POST /v1/clear-toggles" -> okCommand("clear_toggles") { FlowDebuggerController.clearScenarioState() }
@@ -124,6 +158,8 @@ object DevServerRouter {
             "POST /v1/overlay" -> handleOverlay(request)
             "POST /v1/scenario" -> handleScenario(request)
             "POST /v1/state-toggle" -> handleStateToggle(request)
+            "POST /v1/act" -> handleActSync(request)
+            "GET /v1/capture" -> handleCaptureSync(request.query)
             else -> errorResponse(404, "Not Found", "Unknown endpoint '$key'")
         }
 
@@ -142,10 +178,8 @@ object DevServerRouter {
     }
 
     private fun handleAudit(query: Map<String, String>): HttpFrameCodec.HttpResponse {
-        val requested = query["min_touch"]?.toIntOrNull()?.takeIf { it > 0 }
-        val minTouch = requested ?: FlowDebuggerController.minTouchTargetDp.value
-        val outcome = PlatformDispatcher.auditLayoutOutcome(minTouch)
-        return when (outcome) {
+        val minTouch = resolveMinTouch(query)
+        return when (val outcome = PlatformDispatcher.auditLayoutOutcome(minTouch)) {
             is PlatformAuditOutcome.Supported -> {
                 FlowDebuggerController.updateLastAuditReport(outcome.report)
                 okJson(json.encodeToString(LayoutAuditReport.serializer(), outcome.report))
@@ -155,6 +189,227 @@ object DevServerRouter {
             is PlatformAuditOutcome.Error ->
                 errorResponse(500, "Internal Server Error", outcome.reason)
         }
+    }
+
+    private fun handleScreen(query: Map<String, String>): HttpFrameCodec.HttpResponse {
+        val minTouch = resolveMinTouch(query)
+        return when (val outcome = PlatformDispatcher.auditLayoutOutcome(minTouch)) {
+            is PlatformAuditOutcome.Supported -> {
+                FlowDebuggerController.updateLastAuditReport(outcome.report)
+                val snapshot = SemanticScreenSnapshotBuilder.fromReport(outcome.report)
+                okJson(json.encodeToString(SemanticScreenSnapshot.serializer(), snapshot))
+            }
+            is PlatformAuditOutcome.Unsupported ->
+                errorResponse(501, "Not Implemented", outcome.reason)
+            is PlatformAuditOutcome.Error ->
+                errorResponse(500, "Internal Server Error", outcome.reason)
+        }
+    }
+
+    private data class ParsedActPayload(
+        val step: FlowStep,
+        val timeoutMs: Long,
+        val minQuietFrames: Int,
+        val minTouch: Int
+    )
+
+    private fun parseActPayload(request: HttpFrameCodec.HttpRequest): ParsedActPayload? {
+        val bodyObj = parseBodyObject(request.body) ?: return null
+        val stepElement = bodyObj["step"]
+        val step = if (stepElement is JsonObject) {
+            runCatching { json.decodeFromJsonElement(FlowStep.serializer(), stepElement) }.getOrNull()
+        } else {
+            runCatching { json.decodeFromString(FlowStep.serializer(), request.body) }.getOrNull()
+        } ?: return null
+        val timeoutMs = (bodyInt(bodyObj, "timeout_ms")?.toLong()
+            ?: request.query["timeout_ms"]?.toLongOrNull()
+            ?: 1_500L).coerceIn(50L, 3_500L)
+        val minQuiet = (bodyInt(bodyObj, "min_quiet_frames")
+            ?: request.query["min_quiet_frames"]?.toIntOrNull()
+            ?: 2).coerceIn(1, 5)
+        val minTouch = (bodyInt(bodyObj, "min_touch")
+            ?: request.query["min_touch"]?.toIntOrNull()
+            ?: FlowDebuggerController.minTouchTargetDp.value).coerceAtLeast(1)
+        return ParsedActPayload(step, timeoutMs, minQuiet, minTouch)
+    }
+
+    private fun handleActSync(request: HttpFrameCodec.HttpRequest): HttpFrameCodec.HttpResponse {
+        val parsed = parseActPayload(request)
+            ?: return errorResponse(400, "Bad Request", "Invalid FlowStep or act payload")
+        return executeAct(parsed, settled = true)
+    }
+
+    private suspend fun handleAct(
+        request: HttpFrameCodec.HttpRequest,
+        awaitSettlement: Boolean
+    ): HttpFrameCodec.HttpResponse {
+        val parsed = parseActPayload(request)
+            ?: return errorResponse(400, "Bad Request", "Invalid FlowStep or act payload")
+        val preSnapshot = captureSnapshotOrEmpty(parsed.minTouch)
+        return when (val outcome = PlatformDispatcher.dispatchStepOutcome(parsed.step)) {
+            PlatformDispatchOutcome.Dispatched -> {
+                val settled = if (awaitSettlement) {
+                    PlatformSettlementMonitor.awaitSettled(parsed.timeoutMs, parsed.minQuietFrames)
+                } else {
+                    true
+                }
+                val postOutcome = PlatformDispatcher.auditLayoutOutcome(parsed.minTouch)
+                buildActResponse(parsed.step.name, settled, preSnapshot, postOutcome)
+            }
+            is PlatformDispatchOutcome.Unsupported -> errorResponse(501, "Not Implemented", outcome.reason)
+            is PlatformDispatchOutcome.Failed -> errorResponse(422, "Unprocessable Entity", outcome.reason)
+        }
+    }
+
+    private fun executeAct(parsed: ParsedActPayload, settled: Boolean): HttpFrameCodec.HttpResponse {
+        val preSnapshot = captureSnapshotOrEmpty(parsed.minTouch)
+        return when (val outcome = PlatformDispatcher.dispatchStepOutcome(parsed.step)) {
+            PlatformDispatchOutcome.Dispatched -> {
+                val postOutcome = PlatformDispatcher.auditLayoutOutcome(parsed.minTouch)
+                buildActResponse(parsed.step.name, settled, preSnapshot, postOutcome)
+            }
+            is PlatformDispatchOutcome.Unsupported -> errorResponse(501, "Not Implemented", outcome.reason)
+            is PlatformDispatchOutcome.Failed -> errorResponse(422, "Unprocessable Entity", outcome.reason)
+        }
+    }
+
+    private fun buildActResponse(
+        stepName: String,
+        settled: Boolean,
+        preSnapshot: SemanticScreenSnapshot,
+        postOutcome: PlatformAuditOutcome
+    ): HttpFrameCodec.HttpResponse = when (postOutcome) {
+        is PlatformAuditOutcome.Supported -> {
+            FlowDebuggerController.updateLastAuditReport(postOutcome.report)
+            val afterSnapshot = SemanticScreenSnapshotBuilder.fromReport(postOutcome.report)
+            val result = SemanticScreenSnapshotBuilder.buildActResult(
+                stepName = stepName,
+                dispatched = true,
+                settled = settled,
+                before = preSnapshot,
+                after = afterSnapshot
+            )
+            okJson(json.encodeToString(ActAndSettleResult.serializer(), result))
+        }
+        is PlatformAuditOutcome.Unsupported -> errorResponse(501, "Not Implemented", postOutcome.reason)
+        is PlatformAuditOutcome.Error -> errorResponse(500, "Internal Server Error", postOutcome.reason)
+    }
+
+    private fun captureSnapshotOrEmpty(minTouch: Int): SemanticScreenSnapshot =
+        when (val outcome = PlatformDispatcher.auditLayoutOutcome(minTouch)) {
+            is PlatformAuditOutcome.Supported -> SemanticScreenSnapshotBuilder.fromReport(outcome.report)
+            else -> SemanticScreenSnapshot(
+                screenFingerprint = "0000000000000000",
+                activityName = FlowDebuggerController.activeScreenName.value,
+                density = 1f,
+                screenWidthDp = 0,
+                screenHeightDp = 0,
+                targetThresholdDp = minTouch,
+                touchTargetViolationsCount = 0,
+                layoutIssuesCount = 0,
+                totalInteractiveElements = 0
+            )
+        }
+
+    private data class OverlaySnapshot(
+        val layoutBounds: Boolean,
+        val touchBounds: Boolean,
+        val minTouchDp: Int,
+        val suppressedPullTabToken: String?
+    )
+
+    private fun handleCaptureSync(query: Map<String, String>): HttpFrameCodec.HttpResponse =
+        executeCaptureWithSavedOverlays(query) { PlatformScreenCapture.capturePng() }
+
+    private suspend fun handleCapture(
+        query: Map<String, String>,
+        awaitOverlayRedraw: Boolean
+    ): HttpFrameCodec.HttpResponse {
+        val (prior, mutated) = applyCaptureQueryOverlays(query)
+        val keepOverlays = query["keep_overlays"]?.toBooleanStrictOrNull() ?: false
+        return try {
+            if (mutated && awaitOverlayRedraw) {
+                PlatformSettlementMonitor.awaitSettled(timeoutMs = 120L, minQuietFrames = 1)
+            }
+            encodeCaptureOutcome(PlatformScreenCapture.capturePng())
+        } finally {
+            restoreOverlayState(prior, restoreOverlays = !keepOverlays)
+        }
+    }
+
+    private inline fun executeCaptureWithSavedOverlays(
+        query: Map<String, String>,
+        captureFn: () -> ScreenCaptureOutcome
+    ): HttpFrameCodec.HttpResponse {
+        val (prior, _) = applyCaptureQueryOverlays(query)
+        val keepOverlays = query["keep_overlays"]?.toBooleanStrictOrNull() ?: false
+        return try {
+            encodeCaptureOutcome(captureFn())
+        } finally {
+            restoreOverlayState(prior, restoreOverlays = !keepOverlays)
+        }
+    }
+
+    private fun applyCaptureQueryOverlays(query: Map<String, String>): Pair<OverlaySnapshot, Boolean> {
+        val priorBounds = FlowDebuggerController.isLayoutBoundsEnabled.value
+        val priorTouch = FlowDebuggerController.isTouchTargetOverlayEnabled.value
+        val priorMinTouch = FlowDebuggerController.minTouchTargetDp.value
+        val bounds = query["bounds"]?.toBooleanStrictOrNull()
+        val touch = query["touch"]?.toBooleanStrictOrNull()
+        val minTouch = query["min_touch"]?.toIntOrNull()?.takeIf { it > 0 }
+        val keepPullTab = query["keep_pull_tab"]?.toBooleanStrictOrNull() ?: false
+        var mutated = false
+        if (minTouch != null && minTouch != priorMinTouch) {
+            FlowDebuggerController.setMinTouchTargetDp(minTouch)
+            mutated = true
+        }
+        if (bounds != null && bounds != priorBounds) {
+            FlowDebuggerController.setLayoutBoundsEnabled(bounds)
+            mutated = true
+        }
+        if (touch != null && touch != priorTouch) {
+            FlowDebuggerController.setTouchTargetOverlayEnabled(touch)
+            mutated = true
+        }
+        val token = if (!keepPullTab) {
+            "devserver_capture".also {
+                FlowDebuggerController.beginPullTabSuppression(it, ttlMs = 5_000L)
+                mutated = true
+            }
+        } else {
+            null
+        }
+        return OverlaySnapshot(priorBounds, priorTouch, priorMinTouch, token) to mutated
+    }
+
+    private fun restoreOverlayState(prior: OverlaySnapshot, restoreOverlays: Boolean) {
+        prior.suppressedPullTabToken?.let { FlowDebuggerController.endPullTabSuppression(it) }
+        if (restoreOverlays) {
+            FlowDebuggerController.setLayoutBoundsEnabled(prior.layoutBounds)
+            FlowDebuggerController.setTouchTargetOverlayEnabled(prior.touchBounds)
+            FlowDebuggerController.setMinTouchTargetDp(prior.minTouchDp)
+        }
+    }
+
+    @OptIn(ExperimentalEncodingApi::class)
+    private fun encodeCaptureOutcome(outcome: ScreenCaptureOutcome): HttpFrameCodec.HttpResponse = when (outcome) {
+        is ScreenCaptureOutcome.Captured -> okJson(
+            buildJsonObject {
+                put("format", "png")
+                put("encoding", "base64")
+                put("width_px", outcome.widthPx)
+                put("height_px", outcome.heightPx)
+                put("byte_count", outcome.pngBytes.size)
+                put("data", Base64.encode(outcome.pngBytes))
+            }.toString()
+        )
+        is ScreenCaptureOutcome.Unsupported -> errorResponse(501, "Not Implemented", outcome.reason)
+        is ScreenCaptureOutcome.Error -> errorResponse(500, "Internal Server Error", outcome.reason)
+    }
+
+    private fun resolveMinTouch(query: Map<String, String>): Int {
+        val requested = query["min_touch"]?.toIntOrNull()?.takeIf { it > 0 }
+        return requested ?: FlowDebuggerController.minTouchTargetDp.value
     }
 
     private fun handleManifest(body: String): HttpFrameCodec.HttpResponse {
@@ -352,5 +607,17 @@ object DevServerRouter {
             diff = diff or (ca xor cb)
         }
         return diff == 0
+    }
+
+    private const val HEX_CHARS = "0123456789abcdef"
+
+    internal fun formatHex(bytes: ByteArray): String {
+        val out = StringBuilder(bytes.size * 2)
+        for (b in bytes) {
+            val v = b.toInt() and 0xFF
+            out.append(HEX_CHARS[v ushr 4])
+            out.append(HEX_CHARS[v and 0x0F])
+        }
+        return out.toString()
     }
 }

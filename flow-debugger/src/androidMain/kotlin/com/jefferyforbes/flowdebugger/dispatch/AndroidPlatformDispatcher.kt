@@ -89,6 +89,9 @@ actual object PlatformDispatcher {
         Intent(activity, clazz)
     }
 
+    internal fun currentActivityOrNull(): Activity? =
+        currentActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+
     fun attachActivity(activity: Activity) {
         synchronized(keepScreenOnLock) {
             currentActivityRef = WeakReference(activity)

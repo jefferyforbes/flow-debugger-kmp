@@ -22,11 +22,15 @@ import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import platform.Foundation.NSBundle
@@ -39,14 +43,20 @@ import platform.Foundation.NSUserDomainMask
 import platform.Foundation.create
 import platform.Foundation.writeToFile
 import platform.posix.AF_INET
+import platform.posix.EINTR
 import platform.posix.POLLIN
+import platform.posix.SHUT_RDWR
 import platform.posix.SOCK_STREAM
 import platform.posix.SOL_SOCKET
+import platform.posix.SO_NOSIGPIPE
+import platform.posix.SO_RCVTIMEO
 import platform.posix.SO_REUSEADDR
+import platform.posix.SO_SNDTIMEO
 import platform.posix.accept
 import platform.posix.arc4random_buf
 import platform.posix.bind
 import platform.posix.close
+import platform.posix.errno
 import platform.posix.getpid
 import platform.posix.getsockname
 import platform.posix.listen
@@ -55,10 +65,12 @@ import platform.posix.pollfd
 import platform.posix.recv
 import platform.posix.send
 import platform.posix.setsockopt
+import platform.posix.shutdown
 import platform.posix.sockaddr
 import platform.posix.sockaddr_in
 import platform.posix.socket
 import platform.posix.socklen_tVar
+import platform.posix.timeval
 
 actual object FlowDebuggerDevServer {
 
@@ -68,6 +80,7 @@ actual object FlowDebuggerDevServer {
         actual val discoveryPath: String?,
         private val serverFd: Int,
         private val job: Job,
+        private val scope: CoroutineScope,
         private val runningFlag: AtomicInt
     ) {
         actual val isRunning: Boolean
@@ -76,16 +89,18 @@ actual object FlowDebuggerDevServer {
         actual fun stop() {
             if (!runningFlag.compareAndSet(1, 0)) return
             if (serverFd >= 0) {
-                close(serverFd)
+                shutdown(serverFd, SHUT_RDWR)
             }
             job.cancel()
+            scope.cancel()
             discoveryPath?.let { path ->
                 runCatching { NSFileManager.defaultManager.removeItemAtPath(path, null) }
             }
         }
     }
 
-    private const val HEX_CHARS = "0123456789abcdef"
+    private const val MAX_CONCURRENT_CLIENTS = 16
+    private const val CLIENT_TIMEOUT_SEC = 5L
 
     actual fun start(
         port: Int,
@@ -95,27 +110,64 @@ actual object FlowDebuggerDevServer {
         val serverFd = socket(AF_INET, SOCK_STREAM, 0)
         require(serverFd >= 0) { "Failed to create iOS DevServer socket" }
 
-        val boundPort = bindAndListen(serverFd, port.coerceAtLeast(0))
+        val boundPort = try {
+            configureNoSigpipe(serverFd)
+            bindAndListen(serverFd, port.coerceAtLeast(0))
+        } catch (t: Throwable) {
+            close(serverFd)
+            throw t
+        }
         val token = generateTokenHex()
         val discoveryPath = writeIosDiscoveryFile(boundPort, token, discoveryId)
         val runningFlag = AtomicInt(1)
-        val serverDispatcher = dispatcher ?: Dispatchers.Default
+        val serverDispatcher = dispatcher ?: Dispatchers.IO
         val scope = CoroutineScope(SupervisorJob() + serverDispatcher)
+        val clientGate = Semaphore(MAX_CONCURRENT_CLIENTS)
 
-        val acceptJob = scope.launch {
-            while (isActive && runningFlag.value == 1) {
-                if (!pollReadable(serverFd, timeoutMs = 100)) continue
-                val clientFd = accept(serverFd, null, null)
-                if (clientFd < 0) continue
-                try {
-                    handleClientFd(clientFd, token)
-                } finally {
-                    close(clientFd)
+        val acceptJob = scope.launch(start = CoroutineStart.ATOMIC) {
+            try {
+                while (isActive && runningFlag.value == 1) {
+                    if (!pollReadable(serverFd, timeoutMs = 100)) continue
+                    clientGate.acquire()
+                    acceptAndDispatchClient(serverFd, token, clientGate)
                 }
+            } finally {
+                runningFlag.value = 0
+                if (serverFd >= 0) close(serverFd)
             }
         }
 
-        return Handle(boundPort, token, discoveryPath, serverFd, acceptJob, runningFlag)
+        return Handle(boundPort, token, discoveryPath, serverFd, acceptJob, scope, runningFlag)
+    }
+
+    private fun CoroutineScope.acceptAndDispatchClient(
+        serverFd: Int,
+        token: String,
+        clientGate: Semaphore
+    ) {
+        var clientFd = -1
+        var launchedJob: Job? = null
+        try {
+            clientFd = accept(serverFd, null, null)
+            if (clientFd >= 0) {
+                configureClientSocket(clientFd)
+                val acceptedFd = clientFd
+                launchedJob = launch(start = CoroutineStart.ATOMIC) {
+                    try {
+                        handleClientFd(acceptedFd, token)
+                    } finally {
+                        close(acceptedFd)
+                        clientGate.release()
+                    }
+                }
+                clientFd = -1
+            }
+        } finally {
+            if (launchedJob == null) {
+                if (clientFd >= 0) close(clientFd)
+                clientGate.release()
+            }
+        }
     }
 
     private fun bindAndListen(serverFd: Int, requestedPort: Int): Int = memScoped {
@@ -149,8 +201,23 @@ actual object FlowDebuggerDevServer {
         poll(pfd.ptr, 1.convert(), timeoutMs) > 0 && (pfd.revents.toInt() and POLLIN) != 0
     }
 
-    private fun handleClientFd(clientFd: Int, expectedToken: String) {
-        val responseBytes = DevServerRouter.handleRawBytes(
+    private fun configureNoSigpipe(fd: Int) = memScoped {
+        val flag = alloc<kotlinx.cinterop.IntVar>()
+        flag.value = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, flag.ptr, sizeOf<kotlinx.cinterop.IntVar>().convert())
+    }
+
+    private fun configureClientSocket(fd: Int) = memScoped {
+        configureNoSigpipe(fd)
+        val tv = alloc<timeval>()
+        tv.tv_sec = CLIENT_TIMEOUT_SEC
+        tv.tv_usec = 0
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, tv.ptr, sizeOf<timeval>().convert())
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, tv.ptr, sizeOf<timeval>().convert())
+    }
+
+    private suspend fun handleClientFd(clientFd: Int, expectedToken: String) {
+        val responseBytes = DevServerRouter.handleRawBytesSuspend(
             readChunk = { buf -> readFromFd(clientFd, buf) },
             expectedToken = expectedToken
         )
@@ -160,7 +227,12 @@ actual object FlowDebuggerDevServer {
     private fun readFromFd(fd: Int, buffer: ByteArray): Int {
         if (buffer.isEmpty()) return 0
         return buffer.usePinned { pinned ->
-            recv(fd, pinned.addressOf(0), buffer.size.convert(), 0).toInt()
+            while (true) {
+                val n = recv(fd, pinned.addressOf(0), buffer.size.convert(), 0).toInt()
+                if (n < 0 && errno == EINTR) continue
+                return@usePinned n
+            }
+            -1
         }
     }
 
@@ -169,7 +241,11 @@ actual object FlowDebuggerDevServer {
         bytes.usePinned { pinned ->
             while (offset < bytes.size) {
                 val sent = send(fd, pinned.addressOf(offset), (bytes.size - offset).convert(), 0).toInt()
-                if (sent <= 0) break
+                if (sent < 0) {
+                    if (errno == EINTR) continue
+                    break
+                }
+                if (sent == 0) break
                 offset += sent
             }
         }
@@ -198,13 +274,7 @@ actual object FlowDebuggerDevServer {
         bytes.usePinned { pinned ->
             arc4random_buf(pinned.addressOf(0), byteCount.convert())
         }
-        val out = StringBuilder(byteCount * 2)
-        for (b in bytes) {
-            val v = b.toInt() and 0xFF
-            out.append(HEX_CHARS[v ushr 4])
-            out.append(HEX_CHARS[v and 0x0F])
-        }
-        return out.toString()
+        return DevServerRouter.formatHex(bytes)
     }
 
     private fun writeIosDiscoveryFile(port: Int, token: String, discoveryId: String?): String? {

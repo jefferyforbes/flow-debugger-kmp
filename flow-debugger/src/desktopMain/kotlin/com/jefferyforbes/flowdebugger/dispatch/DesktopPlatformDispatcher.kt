@@ -12,6 +12,7 @@ import com.jefferyforbes.flowdebugger.model.StepType
 import java.awt.Component
 import java.awt.Desktop
 import java.net.URI
+import javax.swing.SwingUtilities
 import kotlin.concurrent.Volatile
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
@@ -69,6 +70,8 @@ actual object PlatformDispatcher {
             if (previous == 0) controllerAuditDepth.remove() else controllerAuditDepth.set(previous)
         }
     }
+
+    internal fun currentRootComponentOrNull(): Component? = rootComponent
 
     fun setRootComponent(component: Component?) {
         rootComponent = component
@@ -237,7 +240,15 @@ actual object PlatformDispatcher {
             val raw = """{"error": "No active desktop window or root component"}"""
             return PlatformAuditOutcome.Error("No active desktop window or root component", raw)
         }
-        val report = DesktopLayoutAuditor.audit(resolvedRoot, effectiveMin)
+        val report = if (resolvedRoot != null && !SwingUtilities.isEventDispatchThread()) {
+            var audited: LayoutAuditReport? = null
+            SwingUtilities.invokeAndWait {
+                audited = DesktopLayoutAuditor.audit(resolvedRoot, effectiveMin)
+            }
+            audited ?: error("EDT audit produced no report")
+        } else {
+            DesktopLayoutAuditor.audit(resolvedRoot, effectiveMin)
+        }
         if ((controllerAuditDepth.get() ?: 0) == 0) {
             controllerBridge?.updateLastAuditReport(report)
         }

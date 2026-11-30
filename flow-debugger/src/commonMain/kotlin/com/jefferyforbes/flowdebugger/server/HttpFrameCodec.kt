@@ -63,25 +63,14 @@ internal object HttpFrameCodec {
         readChunk: (ByteArray) -> Int
     ): ParseOutcome {
         val lines = headerText.split("\r\n")
-        if (lines.isEmpty()) return ParseOutcome.Error(400, "Missing request line")
-        val requestParts = lines[0].trim().split(' ')
-        if (requestParts.size < 2) return ParseOutcome.Error(400, "Malformed request line")
+        val requestLine = lines.firstOrNull()?.trim()?.split(' ')?.filter { it.isNotEmpty() }.orEmpty()
+        if (requestLine.size < 2) return ParseOutcome.Error(400, "Malformed request line")
 
-        val method = requestParts[0].uppercase()
-        val (path, query) = splitPathAndQuery(requestParts[1])
-        val headers = LinkedHashMap<String, String>(lines.size)
-        for (i in 1 until lines.size) {
-            val line = lines[i]
-            val colonIdx = line.indexOf(':')
-            if (colonIdx <= 0) continue
-            val name = line.substring(0, colonIdx).trim().lowercase()
-            val value = line.substring(colonIdx + 1).trim()
-            headers[name] = value
-        }
-
-        val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
-        if (contentLength < 0) return ParseOutcome.Error(400, "Invalid Content-Length")
-        if (contentLength > MAX_BODY_BYTES) return ParseOutcome.Error(413, "Payload exceeds 2 MB limit")
+        val method = requestLine[0].uppercase()
+        val (path, query) = splitPathAndQuery(requestLine[1])
+        val headers = parseHeaderMap(lines)
+        val contentLength = resolveContentLength(headers)
+            ?: return errorForInvalidBodyHeaders(headers)
 
         val bodyBytes = readExactBody(initialBody, contentLength, readChunk)
             ?: return ParseOutcome.Error(400, "Truncated HTTP request body")
@@ -95,6 +84,35 @@ internal object HttpFrameCodec {
                 body = bodyBytes.decodeToString()
             )
         )
+    }
+
+    private fun parseHeaderMap(lines: List<String>): Map<String, String> {
+        val headers = LinkedHashMap<String, String>(lines.size)
+        for (i in 1 until lines.size) {
+            val line = lines[i]
+            val colonIdx = line.indexOf(':')
+            if (colonIdx <= 0) continue
+            headers[line.substring(0, colonIdx).trim().lowercase()] = line.substring(colonIdx + 1).trim()
+        }
+        return headers
+    }
+
+    private fun resolveContentLength(headers: Map<String, String>): Int? {
+        if (headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true) return null
+        val raw = headers["content-length"] ?: return 0
+        return raw.toIntOrNull()?.takeIf { it in 0..MAX_BODY_BYTES }
+    }
+
+    private fun errorForInvalidBodyHeaders(headers: Map<String, String>): ParseOutcome.Error {
+        if (headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true) {
+            return ParseOutcome.Error(501, "Chunked Transfer-Encoding is not supported")
+        }
+        val raw = headers["content-length"]?.toIntOrNull()
+        return if (raw != null && raw > MAX_BODY_BYTES) {
+            ParseOutcome.Error(413, "Payload exceeds 2 MB limit")
+        } else {
+            ParseOutcome.Error(400, "Invalid Content-Length")
+        }
     }
 
     private fun readExactBody(

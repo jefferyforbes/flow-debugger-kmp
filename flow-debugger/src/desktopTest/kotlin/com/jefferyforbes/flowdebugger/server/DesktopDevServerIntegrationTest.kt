@@ -3,6 +3,9 @@ package com.jefferyforbes.flowdebugger.server
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -11,9 +14,14 @@ import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import com.jefferyforbes.flowdebugger.DesktopFlowDebugger
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.inspector.PlatformScreenCapture
+import com.jefferyforbes.flowdebugger.inspector.ScreenCaptureOutcome
+import java.awt.Dimension
 import java.io.File
 import java.net.Socket
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CompletableFuture
+import javax.swing.JPanel
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -31,7 +39,85 @@ class DesktopDevServerIntegrationTest {
 
     @AfterTest
     fun tearDown() {
+        PlatformScreenCapture.captureOverride = null
         DesktopFlowDebugger.resetForTesting()
+    }
+
+    @Test
+    fun `DesktopDevServer supports screen snapshot, atomic act settlement diff, and PNG capture with overlay restoration`() = runComposeUiTest {
+        var pageTwo by mutableStateOf(false)
+        setContent {
+            if (!pageTwo) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("btn_open_page2")
+                        .clickable { pageTwo = true }
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(20.dp)
+                        .testTag("btn_page2_small")
+                        .clickable { }
+                )
+            }
+        }
+        val owner = onRoot().fetchSemanticsNode().root?.semanticsOwner
+            ?: error("Expected SemanticsOwner")
+        DesktopFlowDebugger.registerSemanticsOwner("act_root", owner)
+
+        val panel = JPanel().apply { size = Dimension(120, 80) }
+        DesktopFlowDebugger.init(rootComponent = panel, minTouchTargetDp = 24)
+        FlowDebuggerController.setLayoutBoundsEnabled(false)
+        FlowDebuggerController.setTouchTargetOverlayEnabled(false)
+
+        val handle = DesktopFlowDebugger.startDevServer(port = 0, discoveryId = "desktop_act")
+        try {
+            val (screenCode, screenBody) = httpCall(handle.port, "GET", "/v1/screen?min_touch=24", handle.token, null)
+            assertEquals(200, screenCode)
+            assertTrue(screenBody.contains("\"screen_fingerprint\""))
+            assertTrue(screenBody.contains("\"test_tag\":\"btn_open_page2\""))
+
+            val actBody = """{"step":{"name":"OpenPage2","type":"tap","selector":{"test_tag":"btn_open_page2"}},"timeout_ms":500,"min_quiet_frames":2,"min_touch":24}"""
+            val actFuture = CompletableFuture.supplyAsync {
+                httpCall(handle.port, "POST", "/v1/act", handle.token, actBody)
+            }
+            while (!actFuture.isDone) {
+                waitForIdle()
+                Thread.sleep(10)
+            }
+            val (actCode, actResp) = actFuture.get()
+            assertEquals(200, actCode)
+            assertTrue(pageTwo)
+            assertTrue(actResp.contains("\"screen_changed\":true"))
+            assertTrue(actResp.contains("\"btn_page2_small\""))
+            assertTrue(actResp.contains("\"btn_open_page2\""))
+            assertTrue(actResp.contains("\"new_touch_violations_count\":1"))
+
+            // Capture real Swing JPanel PNG via Desktop PlatformScreenCapture while verifying overlay state restores.
+            val (capCode, capBody) = httpCall(
+                handle.port,
+                "GET",
+                "/v1/capture?bounds=true&touch=true&keep_overlays=false",
+                handle.token,
+                null
+            )
+            assertEquals(200, capCode)
+            assertTrue(capBody.contains("\"format\":\"png\""))
+            assertTrue(capBody.contains("\"width_px\":120"))
+            assertTrue(capBody.contains("\"height_px\":80"))
+            assertTrue(capBody.contains("\"data\":\"iVBOR"))
+            assertFalse(FlowDebuggerController.isLayoutBoundsEnabled.value)
+            assertFalse(FlowDebuggerController.isTouchTargetOverlayEnabled.value)
+            assertFalse(FlowDebuggerController.isPullTabSuppressed.value)
+
+            PlatformScreenCapture.captureOverride = { ScreenCaptureOutcome.Error("simulated failure") }
+            val (errCode, _) = httpCall(handle.port, "GET", "/v1/capture", handle.token, null)
+            assertEquals(500, errCode)
+        } finally {
+            handle.stop()
+        }
     }
 
     @Test

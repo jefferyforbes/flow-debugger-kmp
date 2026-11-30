@@ -13,6 +13,7 @@ import kotlin.concurrent.Volatile
 import kotlin.coroutines.resume
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Waits for consecutive quiet UI frames without fixed thread sleeps by comparing a fast
@@ -35,13 +36,14 @@ internal object FrameSettlementMonitor {
     ): Boolean {
         val targetQuiet = minQuietFrames.coerceAtLeast(1)
         val deadline = System.nanoTime() + (timeoutMs.coerceAtLeast(16L) * 1_000_000L)
-        var lastSignature = captureLayoutSignature(activity)
+        var lastSignature: Long? = captureLayoutSignature(activity)
         var quietFrames = 0
 
         while (System.nanoTime() <= deadline) {
-            awaitNextFrameOrTick()
+            val remainingMs = ((deadline - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
+            awaitNextFrameOrTick(remainingMs)
             val currentSignature = captureLayoutSignature(activity)
-            if (currentSignature == lastSignature) {
+            if (currentSignature != null && currentSignature == lastSignature) {
                 quietFrames++
                 if (quietFrames >= targetQuiet) return true
             } else {
@@ -52,43 +54,49 @@ internal object FrameSettlementMonitor {
         return false
     }
 
-    private suspend fun awaitNextFrameOrTick() {
+    private suspend fun awaitNextFrameOrTick(remainingMs: Long) {
         val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
         val canAwaitChoreographer = signatureProviderOverride == null && mainLooper != null && Looper.myLooper() != mainLooper
         if (!canAwaitChoreographer) {
-            tickDelayFn(FRAME_INTERVAL_MS)
+            tickDelayFn(minOf(FRAME_INTERVAL_MS, remainingMs))
             return
         }
-        val posted = postChoreographerFrameAndAwait(mainLooper!!)
+        val posted = withTimeoutOrNull(remainingMs) {
+            postChoreographerFrameAndAwait(mainLooper!!)
+        } ?: false
         if (!posted) {
-            tickDelayFn(FRAME_INTERVAL_MS)
+            val postDelayMs = minOf(FRAME_INTERVAL_MS, remainingMs)
+            if (postDelayMs > 0L) tickDelayFn(postDelayMs)
         }
     }
 
     private suspend fun postChoreographerFrameAndAwait(mainLooper: Looper): Boolean =
         suspendCancellableCoroutine { cont ->
             val handler = Handler(mainLooper)
+            val callbackLock = Any()
             var frameCallback: Choreographer.FrameCallback? = null
             var choreographerRef: Choreographer? = null
             cont.invokeOnCancellation {
-                val cb = frameCallback
-                val ch = choreographerRef
+                val (cb, ch) = synchronized(callbackLock) { frameCallback to choreographerRef }
                 if (cb != null && ch != null) {
                     runCatching { handler.post { ch.removeFrameCallback(cb) } }
                 }
             }
             val posted = runCatching {
                 handler.post {
+                    if (!cont.isActive) return@post
                     val choreographer = runCatching { Choreographer.getInstance() }.getOrNull()
                     if (choreographer == null) {
                         if (cont.isActive) cont.resume(false)
                         return@post
                     }
-                    choreographerRef = choreographer
                     val cb = Choreographer.FrameCallback {
                         if (cont.isActive) cont.resume(true)
                     }
-                    frameCallback = cb
+                    synchronized(callbackLock) {
+                        choreographerRef = choreographer
+                        frameCallback = cb
+                    }
                     choreographer.postFrameCallback(cb)
                 }
             }.getOrDefault(false)
@@ -97,7 +105,7 @@ internal object FrameSettlementMonitor {
             }
         }
 
-    internal fun captureLayoutSignature(activity: Activity): Long {
+    internal fun captureLayoutSignature(activity: Activity): Long? {
         signatureProviderOverride?.let { return it(activity) }
         val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
         if (mainLooper != null && Looper.myLooper() != mainLooper) {
@@ -115,7 +123,7 @@ internal object FrameSettlementMonitor {
             if (posted && runCatching { latch.await(50, TimeUnit.MILLISECONDS) }.getOrDefault(false)) {
                 return captured
             }
-            return 0L
+            return null
         }
         return captureLayoutSignatureOnMain(activity)
     }

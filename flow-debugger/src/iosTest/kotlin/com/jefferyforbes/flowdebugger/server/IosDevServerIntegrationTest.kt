@@ -22,13 +22,18 @@ import kotlinx.cinterop.sizeOf
 import kotlinx.cinterop.usePinned
 import platform.posix.AF_INET
 import platform.posix.SOCK_STREAM
+import platform.posix.SOL_SOCKET
+import platform.posix.SO_RCVTIMEO
+import platform.posix.SO_SNDTIMEO
 import platform.posix.close
 import platform.posix.connect
 import platform.posix.recv
 import platform.posix.send
+import platform.posix.setsockopt
 import platform.posix.sockaddr
 import platform.posix.sockaddr_in
 import platform.posix.socket
+import platform.posix.timeval
 
 class IosDevServerIntegrationTest {
 
@@ -57,10 +62,53 @@ class IosDevServerIntegrationTest {
             val (manifestCode, _) = posixHttpCall(handle.port, "POST", "/v1/manifest", handle.token, manifestJson)
             assertEquals(200, manifestCode)
             assertEquals("ios_live", FlowDebuggerController.activePreset.value.id)
+
+            assertTrue(IosFlowDebugger.handleIncomingUrl("flowdebugger://scenario?scenario=vip_ios"))
+            assertEquals("vip_ios", FlowDebuggerController.activeScenario.value)
+            assertTrue(IosFlowDebugger.handleIncomingUrl("flowdebugger://state-toggle?key=banner&value=true"))
+            assertEquals(true, FlowDebuggerController.stateToggles.value["banner"])
+
+            // Stalled idle client must not block concurrent requests
+            val stalledFd = openConnectedSocket(handle.port)
+            try {
+                val (concurrentCode, _) = posixHttpCall(handle.port, "GET", "/v1/health", null, null)
+                assertEquals(200, concurrentCode)
+            } finally {
+                close(stalledFd)
+            }
         } finally {
             handle.stop()
             assertFalse(handle.isRunning)
         }
+    }
+
+    private fun openConnectedSocket(port: Int): Int {
+        val fd = socket(AF_INET, SOCK_STREAM, 0)
+        require(fd >= 0) { "socket() failed" }
+        val connected = memScoped {
+            val tv = alloc<timeval>()
+            tv.tv_sec = 5L
+            tv.tv_usec = 0
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, tv.ptr, sizeOf<timeval>().convert())
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, tv.ptr, sizeOf<timeval>().convert())
+
+            val addr = alloc<sockaddr_in>()
+            addr.sin_len = sizeOf<sockaddr_in>().toUByte()
+            addr.sin_family = AF_INET.convert()
+            val v = port and 0xFFFF
+            addr.sin_port = if (Platform.isLittleEndian) {
+                (((v and 0xFF) shl 8) or ((v ushr 8) and 0xFF)).toUShort()
+            } else {
+                v.toUShort()
+            }
+            addr.sin_addr.s_addr = if (Platform.isLittleEndian) 0x0100007Fu else 0x7F000001u
+            connect(fd, addr.ptr.reinterpret<sockaddr>(), sizeOf<sockaddr_in>().convert()) == 0
+        }
+        if (!connected) {
+            close(fd)
+            error("connect(127.0.0.1:$port) failed")
+        }
+        return fd
     }
 
     private fun posixHttpCall(
@@ -70,23 +118,8 @@ class IosDevServerIntegrationTest {
         token: String?,
         body: String?
     ): Pair<Int, String> {
-        val fd = socket(AF_INET, SOCK_STREAM, 0)
-        require(fd >= 0) { "socket() failed" }
+        val fd = openConnectedSocket(port)
         try {
-            val connected = memScoped {
-                val addr = alloc<sockaddr_in>()
-                addr.sin_len = sizeOf<sockaddr_in>().toUByte()
-                addr.sin_family = AF_INET.convert()
-                val v = port and 0xFFFF
-                addr.sin_port = if (Platform.isLittleEndian) {
-                    (((v and 0xFF) shl 8) or ((v ushr 8) and 0xFF)).toUShort()
-                } else {
-                    v.toUShort()
-                }
-                addr.sin_addr.s_addr = if (Platform.isLittleEndian) 0x0100007Fu else 0x7F000001u
-                connect(fd, addr.ptr.reinterpret<sockaddr>(), sizeOf<sockaddr_in>().convert()) == 0
-            }
-            require(connected) { "connect(127.0.0.1:$port) failed" }
 
             val bodyBytes = (body ?: "").encodeToByteArray()
             val req = buildString {

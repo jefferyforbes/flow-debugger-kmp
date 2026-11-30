@@ -72,6 +72,15 @@ kotlin {
 
     jvm("desktop")
 
+    @OptIn(org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi::class)
+    applyDefaultHierarchyTemplate {
+        common {
+            group("jvmCommon") {
+                withCompilations { it.target.name == "android" || it.target.name == "desktop" }
+            }
+        }
+    }
+
     compilerOptions {
         freeCompilerArgs.add("-Xexpect-actual-classes")
     }
@@ -124,6 +133,10 @@ kotlin {
 }
 
 val pitestConfiguration = configurations.create("pitest")
+
+tasks.withType<Test>().configureEach {
+    maxHeapSize = "1024m"
+}
 
 dependencies {
     pitestConfiguration(libs.pitest.command.line)

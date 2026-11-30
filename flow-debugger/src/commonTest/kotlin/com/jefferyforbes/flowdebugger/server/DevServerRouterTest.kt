@@ -173,4 +173,31 @@ class DevServerRouterTest {
         assertEquals("true", query["play"])
         assertFalse(DevServerRouter.constantTimeEquals("abc", ""))
     }
+
+    @Test
+    fun `HttpFrameCodec handles multi-space request line and rejects invalid Content-Length or chunked encoding`() {
+        fun readBytes(raw: String): HttpFrameCodec.ParseOutcome {
+            val bytes = raw.encodeToByteArray()
+            var pos = 0
+            return HttpFrameCodec.readRequest { buf ->
+                if (pos >= bytes.size) return@readRequest -1
+                val n = minOf(buf.size, bytes.size - pos)
+                for (i in 0 until n) buf[i] = bytes[pos + i]
+                pos += n
+                n
+            }
+        }
+
+        val multiSpace = readBytes("GET   /v1/health   HTTP/1.1\r\n\r\n")
+        assertTrue(multiSpace is HttpFrameCodec.ParseOutcome.Parsed)
+        assertEquals("/v1/health", multiSpace.request.path)
+
+        val invalidLen = readBytes("POST /v1/manifest HTTP/1.1\r\nContent-Length: abc\r\n\r\n")
+        assertTrue(invalidLen is HttpFrameCodec.ParseOutcome.Error)
+        assertEquals(400, invalidLen.statusCode)
+
+        val chunked = readBytes("POST /v1/manifest HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+        assertTrue(chunked is HttpFrameCodec.ParseOutcome.Error)
+        assertEquals(501, chunked.statusCode)
+    }
 }

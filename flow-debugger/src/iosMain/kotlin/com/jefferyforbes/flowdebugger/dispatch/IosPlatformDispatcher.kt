@@ -20,6 +20,7 @@ import platform.Foundation.NSDocumentDirectory
 import platform.Foundation.NSFileManager
 import platform.Foundation.NSNotificationCenter
 import platform.Foundation.NSString
+import platform.Foundation.NSThread
 import platform.Foundation.NSURL
 import platform.Foundation.NSUTF8StringEncoding
 import platform.Foundation.NSUserDomainMask
@@ -27,6 +28,8 @@ import platform.Foundation.create
 import platform.Foundation.writeToFile
 import platform.UIKit.UIApplication
 import platform.UIKit.UIView
+import platform.darwin.dispatch_get_main_queue
+import platform.darwin.dispatch_sync
 
 /**
  * iOS implementation of [PlatformDispatcher].
@@ -86,6 +89,8 @@ actual object PlatformDispatcher {
         }
     }
 
+    internal fun currentRootViewOrNull(): UIView? = rootView
+
     fun setRootView(view: UIView?) {
         rootView = view
     }
@@ -126,7 +131,9 @@ actual object PlatformDispatcher {
         }
         val owners = ComposeSemanticsRegistry.snapshotOwners()
         if (owners.isNotEmpty()) {
-            val outcome = ComposeUiActionExecutor.execute(owners, step, IOS_CAPABILITIES)
+            val outcome = runOnMainSyncIfAppBundle {
+                ComposeUiActionExecutor.execute(owners, step, IOS_CAPABILITIES)
+            }
             if (outcome is PlatformDispatchOutcome.Failed) {
                 controllerBridge?.reportError(outcome.reason)
             }
@@ -256,13 +263,19 @@ actual object PlatformDispatcher {
 
     actual fun auditLayoutOutcome(minTouchTargetDp: Int): PlatformAuditOutcome {
         val effectiveMin = minTouchTargetDp.coerceAtLeast(1)
-        val resolvedRoot = rootView ?: IosLayoutAuditor.findKeyWindow()
-        val hasComposeOwners = ComposeSemanticsRegistry.snapshotOwners().isNotEmpty()
-        if (resolvedRoot == null && !hasComposeOwners) {
+        val auditPair = runOnMainSyncIfAppBundle {
+            val resolvedRoot = rootView ?: IosLayoutAuditor.findKeyWindow()
+            val hasComposeOwners = ComposeSemanticsRegistry.snapshotOwners().isNotEmpty()
+            if (resolvedRoot == null && !hasComposeOwners) {
+                null
+            } else {
+                IosLayoutAuditor.audit(resolvedRoot, effectiveMin)
+            }
+        }
+        val report = auditPair ?: run {
             val raw = """{"error": "No active iOS window or root view"}"""
             return PlatformAuditOutcome.Error("No active iOS window or root view", raw)
         }
-        val report = IosLayoutAuditor.audit(resolvedRoot, effectiveMin)
         if (controllerAuditDepth.value == 0) {
             controllerBridge?.updateLastAuditReport(report)
         }
@@ -330,6 +343,19 @@ actual object PlatformDispatcher {
     }
 
     private fun defaultSetIdleTimer(enabled: Boolean) {
-        UIApplication.sharedApplication.idleTimerDisabled = enabled
+        runOnMainSyncIfAppBundle {
+            UIApplication.sharedApplication.idleTimerDisabled = enabled
+        }
+    }
+
+    private fun <T> runOnMainSyncIfAppBundle(block: () -> T): T {
+        if (NSBundle.mainBundle.bundleIdentifier == null || NSThread.isMainThread) {
+            return block()
+        }
+        var result: Result<T>? = null
+        dispatch_sync(dispatch_get_main_queue()) {
+            result = runCatching(block)
+        }
+        return (result ?: error("Main queue dispatch produced no result")).getOrThrow()
     }
 }

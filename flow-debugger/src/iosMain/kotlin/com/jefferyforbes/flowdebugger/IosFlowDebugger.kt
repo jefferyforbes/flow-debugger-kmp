@@ -6,8 +6,10 @@ import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.inspector.ComposeSemanticsRegistry
 import com.jefferyforbes.flowdebugger.inspector.IosLayoutAuditor
 import com.jefferyforbes.flowdebugger.model.FlowStep
+import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.server.FlowDebuggerDevServer
 import kotlin.concurrent.Volatile
+import kotlinx.serialization.json.Json
 import platform.Foundation.NSURLComponents
 import platform.Foundation.NSURLQueryItem
 import platform.UIKit.UIView
@@ -19,6 +21,7 @@ import platform.UIKit.UIView
 object IosFlowDebugger {
 
     private const val URL_SCHEME = "flowdebugger"
+    private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
 
     @Volatile
     private var devServerHandle: FlowDebuggerDevServer.Handle? = null
@@ -70,21 +73,69 @@ object IosFlowDebugger {
             }
         }
 
-    private fun executeUrlCommand(command: String, params: Map<String, String>): Boolean {
-        return when (command) {
-            "play" -> true.also { FlowDebuggerController.play() }
-            "pause" -> true.also { FlowDebuggerController.pause() }
-            "stop" -> true.also { FlowDebuggerController.stop() }
-            "next" -> true.also { FlowDebuggerController.stepNext() }
-            "prev" -> true.also { FlowDebuggerController.stepPrevious() }
-            "toggle" -> true.also { FlowDebuggerController.toggle() }
-            "clear-toggles", "clear_toggles" -> true.also { FlowDebuggerController.clearScenarioState() }
-            "preset" -> handlePresetCommand(params)
-            "delay" -> handleDelayCommand(params)
-            "audit" -> handleAuditCommand(params)
-            "overlay" -> handleOverlayCommand(params)
-            else -> false
+    private val urlCommandHandlers: Map<String, (Map<String, String>) -> Boolean> = mapOf(
+        "play" to { true.also { FlowDebuggerController.play() } },
+        "pause" to { true.also { FlowDebuggerController.pause() } },
+        "stop" to { true.also { FlowDebuggerController.stop() } },
+        "next" to { true.also { FlowDebuggerController.stepNext() } },
+        "prev" to { true.also { FlowDebuggerController.stepPrevious() } },
+        "toggle" to { true.also { FlowDebuggerController.toggle() } },
+        "clear-toggles" to { true.also { FlowDebuggerController.clearScenarioState() } },
+        "clear_toggles" to { true.also { FlowDebuggerController.clearScenarioState() } },
+        "preset" to ::handlePresetCommand,
+        "delay" to ::handleDelayCommand,
+        "audit" to ::handleAuditCommand,
+        "overlay" to ::handleOverlayCommand,
+        "scenario" to ::handleScenarioCommand,
+        "state-toggle" to ::handleStateToggleCommand,
+        "state_toggle" to ::handleStateToggleCommand,
+        "manifest" to ::handleManifestCommand,
+        "step" to ::handleStepCommand
+    )
+
+    private fun executeUrlCommand(command: String, params: Map<String, String>): Boolean =
+        urlCommandHandlers[command]?.invoke(params) ?: false
+
+    private fun handleScenarioCommand(params: Map<String, String>): Boolean {
+        val reset = params["reset"]?.toBooleanStrictOrNull() ?: false
+        val scenario = params["scenario"] ?: params["id"]
+        if (!reset && scenario.isNullOrBlank()) return false
+        if (reset) {
+            FlowDebuggerController.clearScenarioState()
+        } else if (!scenario.isNullOrBlank()) {
+            FlowDebuggerController.updateScenarioState(scenarioId = scenario)
         }
+        return true
+    }
+
+    private fun handleStateToggleCommand(params: Map<String, String>): Boolean {
+        val reset = params["reset"]?.toBooleanStrictOrNull() ?: false
+        val key = params["key"]
+        if (!reset && key.isNullOrBlank()) return false
+        if (reset) {
+            FlowDebuggerController.clearScenarioState()
+        } else if (!key.isNullOrBlank()) {
+            val rawVal = params["value"].orEmpty()
+            val boolVal = rawVal.lowercase().toBooleanStrictOrNull()
+            if (boolVal != null) {
+                FlowDebuggerController.updateScenarioState(toggles = mapOf(key to boolVal))
+            } else {
+                FlowDebuggerController.updateScenarioState(extras = mapOf(key to rawVal))
+            }
+        }
+        return true
+    }
+
+    private fun handleManifestCommand(params: Map<String, String>): Boolean {
+        val manifestJson = params["json"]?.takeIf { it.isNotBlank() } ?: return false
+        return FlowDebuggerController.loadManifestJson(manifestJson)
+    }
+
+    private fun handleStepCommand(params: Map<String, String>): Boolean {
+        val stepJson = params["json"]?.takeIf { it.isNotBlank() } ?: return false
+        val step = runCatching { json.decodeFromString(FlowStep.serializer(), stepJson) }.getOrNull()
+            ?: return false
+        return PlatformDispatcher.dispatchStepOutcome(step) == PlatformDispatchOutcome.Dispatched
     }
 
     private fun handlePresetCommand(params: Map<String, String>): Boolean {
