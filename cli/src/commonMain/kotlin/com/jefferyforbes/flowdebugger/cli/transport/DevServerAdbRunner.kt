@@ -3,43 +3,53 @@ package com.jefferyforbes.flowdebugger.cli.transport
 import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
 import com.jefferyforbes.flowdebugger.cli.adb.AdbRunner
+import com.jefferyforbes.flowdebugger.cli.crawl.CrawlElement
+import com.jefferyforbes.flowdebugger.cli.crawl.SemanticCrawlActionRunner
 import com.jefferyforbes.flowdebugger.cli.ios.IosSimctlClient
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /**
- * Adapts [DevServerClient] loopback HTTP endpoints to [AdbRunner] so [AutonomousCrawlerEngine]
- * and compare drivers run uniformly against Desktop JVM and iOS Simulator DevServers.
+ * Adapts [DevServerClient] loopback HTTP endpoints to [AdbRunner] and [SemanticCrawlActionRunner]
+ * so [AutonomousCrawlerEngine] and compare drivers run uniformly against Desktop JVM and iOS Simulator DevServers.
  */
 internal class DevServerAdbRunner(
     private val endpoint: DevServerClient.EndpointConfig,
     private val simctlDevice: String? = null,
     private val useSimctlScreenshots: Boolean = false
-) : AdbRunner {
+) : AdbRunner, SemanticCrawlActionRunner {
 
     override fun run(args: List<String>): AdbResult {
-        if (args.isEmpty()) return AdbResult(1, "Empty command")
-        if (args.size >= 4 && args[0] == "shell" && args[1] == "am" && args[2] == "broadcast") {
-            return handleBroadcast(args)
+        val cmd = args.firstOrNull() ?: return AdbResult(1, "Empty command")
+        return when (cmd) {
+            "shell" -> dispatchShell(args)
+            "pull" -> dispatchPull(args)
+            else -> AdbResult(0, "")
         }
-        if (args.size >= 3 && args[0] == "shell" && args[1] == "input") {
-            return handleInput(args)
+    }
+
+    private fun dispatchShell(args: List<String>): AdbResult {
+        val sub = args.getOrNull(1) ?: return AdbResult(0, "")
+        return when {
+            sub == "am" && args.getOrNull(2) == "broadcast" && args.size >= 4 -> handleBroadcast(args)
+            sub == "input" && args.size >= 3 -> handleInput(args)
+            else -> AdbResult(0, "")
         }
-        if (args.size >= 3 && args[0] == "shell" && args[1] == "screencap" && useSimctlScreenshots) {
-            return AdbResult(0, "")
-        }
-        if (args.size >= 3 && args[0] == "pull" && useSimctlScreenshots) {
-            val outPath = args.last()
-            val (code, out) = IosSimctlClient.captureScreenshot(simctlDevice, outPath)
-            return AdbResult(code, out)
-        }
-        return AdbResult(0, "")
+    }
+
+    private fun dispatchPull(args: List<String>): AdbResult {
+        if (!useSimctlScreenshots || args.size < 3) return AdbResult(0, "")
+        val (code, out) = IosSimctlClient.captureScreenshot(simctlDevice, args.last())
+        return AdbResult(code, out)
     }
 
     private fun handleBroadcast(args: List<String>): AdbResult {
         val action = readFlag(args, "-a")?.substringAfterLast('.')?.uppercase().orEmpty()
         return when (action) {
-            "AUDIT" -> toBroadcastResult(DevServerClient.fetchAuditJson(endpoint, readFlag(args, "min_touch_target")?.toIntOrNull() ?: 48))
+            "AUDIT", "AUDIT_LAYOUT" -> toBroadcastResult(
+                DevServerClient.fetchAuditJson(endpoint, readFlag(args, "min_touch_target")?.toIntOrNull() ?: 48)
+            )
             "STATUS" -> toBroadcastResult(DevServerClient.fetchStatusJson(endpoint))
             in PLAYBACK_ACTION_SLUGS -> toSimpleResult(
                 DevServerClient.dispatchSimplePlayback(endpoint, PLAYBACK_ACTION_SLUGS.getValue(action))
@@ -99,6 +109,53 @@ internal class DevServerAdbRunner(
             "tap" -> AdbResult(0, "")
             "keyevent" -> AdbResult(0, "")
             else -> AdbResult(0, "")
+        }
+    }
+
+    override fun fetchAuditJson(minTouchTargetDp: Int): String? {
+        val reply = DevServerClient.fetchAuditJson(endpoint, minTouchTargetDp)
+        return if (reply.statusCode in 200..299) reply.body else null
+    }
+
+    override fun executeCrawlAction(element: CrawlElement, inputValue: String?): AdbResult {
+        val selector = buildSelectorForElement(element)
+        val step = buildJsonObject {
+            put("name", "Crawl_${element.id}")
+            when {
+                element.hasScrollBy -> {
+                    put("type", "scroll")
+                    put("direction", "down")
+                }
+                inputValue != null -> {
+                    put("type", "input")
+                    put("input_text", inputValue)
+                }
+                else -> put("type", "tap")
+            }
+            put("target", element.testTag ?: element.id)
+            put("selector", selector)
+        }.toString()
+        return toSimpleResult(DevServerClient.dispatchActJson(endpoint, step))
+    }
+
+    override fun executeCrawlBacktrack(): AdbResult {
+        val step = buildJsonObject {
+            put("name", "CrawlBacktrack")
+            put("type", "route")
+            put("target", "__back__")
+        }.toString()
+        return toSimpleResult(DevServerClient.dispatchActJson(endpoint, step))
+    }
+
+    private fun buildSelectorForElement(element: CrawlElement): JsonObject = buildJsonObject {
+        val tag = element.testTag?.takeIf { it.isNotBlank() }
+        val desc = element.contentDesc?.takeIf { it.isNotBlank() }
+        val txt = element.text?.takeIf { it.isNotBlank() }
+        when {
+            tag != null -> put("test_tag", tag)
+            desc != null -> put("content_desc", desc)
+            txt != null -> put("text", txt)
+            else -> put("test_tag", element.id)
         }
     }
 

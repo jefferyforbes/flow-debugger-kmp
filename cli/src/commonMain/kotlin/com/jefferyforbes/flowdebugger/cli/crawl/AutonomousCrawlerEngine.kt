@@ -517,7 +517,11 @@ internal object AutonomousCrawlerEngine {
     }
 
     private fun executeBacktrackAction(ctx: ExplorationContext, stateHash: String, targetStateHash: String): PendingAction {
-        val backRes = ctx.adb.run(listOf("shell", "input", "keyevent", "4"))
+        val backRes = if (ctx.adb is SemanticCrawlActionRunner) {
+            ctx.adb.executeCrawlBacktrack()
+        } else {
+            ctx.adb.run(listOf("shell", "input", "keyevent", "4"))
+        }
         if (backRes.exitCode != 0) logWarn("KEYCODE_BACK failed (exit=${backRes.exitCode}) from ${stateHash.take(8)}")
         return PendingAction(stateHash, targetStateHash, ACTION_BACKTRACK, KEYCODE_BACK_ID)
     }
@@ -528,9 +532,21 @@ internal object AutonomousCrawlerEngine {
         snapshot: ParsedAuditSnapshot,
         element: CrawlElement
     ): PendingAction {
+        if (ctx.adb is SemanticCrawlActionRunner) {
+            return executeSemanticElementAction(ctx.adb, session, element)
+        }
         if (element.hasScrollBy) {
             return executeScrollAction(ctx, session, snapshot, element)
         }
+        return executeAdbTapOrInput(ctx, session, snapshot, element)
+    }
+
+    private fun executeAdbTapOrInput(
+        ctx: ExplorationContext,
+        session: CrawlSessionState,
+        snapshot: ParsedAuditSnapshot,
+        element: CrawlElement
+    ): PendingAction {
         val safeDensity = normalizeDensity(snapshot.density)
         val cx = element.centerX(safeDensity, screenPx(snapshot.screenWidthDp, safeDensity))
         val cy = element.centerY(safeDensity, screenPx(snapshot.screenHeightDp, safeDensity))
@@ -550,6 +566,55 @@ internal object AutonomousCrawlerEngine {
             )
         }
         return PendingAction(session.currentStateHash, null, ACTION_TAP, element.id)
+    }
+
+    private fun executeSemanticElementAction(
+        runner: SemanticCrawlActionRunner,
+        session: CrawlSessionState,
+        element: CrawlElement
+    ): PendingAction = if (element.hasScrollBy) {
+        executeSemanticScroll(runner, session, element)
+    } else {
+        executeSemanticTapOrInput(runner, session, element)
+    }
+
+    private fun executeSemanticScroll(
+        runner: SemanticCrawlActionRunner,
+        session: CrawlSessionState,
+        element: CrawlElement
+    ): PendingAction {
+        val attempts = (session.scrollAttemptsPerState[session.currentStateHash] ?: 0) + 1
+        session.scrollAttemptsPerState[session.currentStateHash] = attempts
+        val res = runner.executeCrawlAction(element)
+        val actionType = if (res.exitCode == 0) ACTION_SCROLL else ACTION_SCROLL_FAILED
+        return PendingAction(session.currentStateHash, null, actionType, element.id)
+    }
+
+    private fun executeSemanticTapOrInput(
+        runner: SemanticCrawlActionRunner,
+        session: CrawlSessionState,
+        element: CrawlElement
+    ): PendingAction {
+        val isEditable = element.isEditable || element.isInputField
+        val sampleInput = if (isEditable) {
+            InputMutationGenerator.sampleValue(selectInputPartition(session.inputAttemptIndex++))
+        } else {
+            null
+        }
+        val res = runner.executeCrawlAction(element, sampleInput)
+        val ok = res.exitCode == 0
+        val actionType = when {
+            !ok -> ACTION_TAP_FAILED
+            sampleInput != null -> ACTION_INPUT
+            else -> ACTION_TAP
+        }
+        return PendingAction(
+            fromHash = session.currentStateHash,
+            targetStateHash = null,
+            actionType = actionType,
+            elementId = element.id,
+            inputValue = if (ok) sampleInput else null
+        )
     }
 
     private data class ScrollSwipeEndpoints(val cx: Int, val startY: Int, val endY: Int)
@@ -607,6 +672,10 @@ internal object AutonomousCrawlerEngine {
         if (dp > 0) (dp * density).roundToInt().takeIf { it > 0 } else null
 
     private fun captureAuditSnapshot(ctx: ExplorationContext): ParsedAuditSnapshot? {
+        if (ctx.adb is SemanticCrawlActionRunner) {
+            val raw = ctx.adb.fetchAuditJson(ctx.config.minTouchTargetDp) ?: return null
+            return parseAuditSnapshotFromJson(raw)
+        }
         val fast = ctx.config.delayMs == 0L
         val raw = ctx.adbClient.captureAuditJson(
             pkg = ctx.pkg, minTouchTargetDp = ctx.config.minTouchTargetDp,
@@ -687,7 +756,8 @@ internal object AutonomousCrawlerEngine {
             isEditable = editable,
             actions = actions,
             text = obj.str("text"),
-            contentDesc = obj.str("content_desc")
+            contentDesc = obj.str("content_desc"),
+            testTag = obj.str("test_tag")
         )
     }
 

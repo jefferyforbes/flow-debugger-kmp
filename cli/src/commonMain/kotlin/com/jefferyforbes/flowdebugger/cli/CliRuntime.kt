@@ -31,16 +31,20 @@ internal expect object CliRuntime {
     var processExecutorOverride: ProcessExecutor?
     var sleeperOverride: ((Long) -> Unit)?
     var stdinReaderOverride: (() -> String?)?
+    var stdinBytesReaderOverride: ((Int) -> ByteArray?)?
     var stdoutWriterOverride: ((String) -> Unit)?
 
     fun getenv(name: String): String?
     fun printStderr(message: String)
     fun readStdinLine(): String?
+    fun readStdinBytes(byteCount: Int): ByteArray?
     fun writeStdoutLine(line: String)
+    fun writeStdoutRaw(text: String)
     fun listRegularFiles(dirPath: String): List<String>
     fun isExecutable(path: String): Boolean
     fun fileExists(path: String): Boolean
     fun readFileBytes(path: String): ByteArray?
+    fun writeFileBytes(path: String, bytes: ByteArray): Boolean
     fun renameFile(sourcePath: String, targetPath: String): Boolean
     fun removeFile(path: String): Boolean
     fun removeDir(path: String): Boolean

@@ -20,7 +20,8 @@ data class CrawlElement(
     @SerialName("is_editable") val isEditable: Boolean = false,
     @SerialName("actions") val actions: List<String> = emptyList(),
     @SerialName("text") val text: String? = null,
-    @SerialName("content_desc") val contentDesc: String? = null
+    @SerialName("content_desc") val contentDesc: String? = null,
+    @SerialName("test_tag") val testTag: String? = null
 ) {
     val hasScrollBy: Boolean get() = actions.contains("ScrollBy")
 

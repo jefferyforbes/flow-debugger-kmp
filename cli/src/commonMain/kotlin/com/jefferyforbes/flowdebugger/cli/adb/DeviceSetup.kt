@@ -5,7 +5,7 @@ import com.jefferyforbes.flowdebugger.cli.CliRuntime
 
 internal object DeviceSetup {
     fun apply(adb: AdbRunner, size: String?, density: String?) {
-        println("Configuring device to ${size ?: "-"} @ ${density ?: "-"}dpi portrait")
+        CliRuntime.writeStdoutLine("Configuring device to ${size ?: "-"} @ ${density ?: "-"}dpi portrait")
         adb.run(listOf("shell", "settings", "put", "system", "accelerometer_rotation", "0"))
         adb.run(listOf("shell", "settings", "put", "system", "user_rotation", "0"))
         if (!size.isNullOrBlank()) adb.run(listOf("shell", "wm", "size", CliPlatformUtils.escapeAdbShellArg(size)))

@@ -4,20 +4,32 @@ package com.jefferyforbes.flowdebugger.cli
 
 import com.jefferyforbes.flowdebugger.cli.platform.Proc
 import com.jefferyforbes.flowdebugger.cli.platform.cinterop.fd_create_temp_dir
+import com.jefferyforbes.flowdebugger.cli.platform.cinterop.fd_last_errno
 import com.orion.nativeio.fs.PlatformFileSystem
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.allocArray
+import kotlinx.cinterop.convert
+import kotlinx.cinterop.get
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.pointed
 import kotlinx.cinterop.set
 import kotlinx.cinterop.toKString
+import kotlinx.cinterop.usePinned
+import platform.posix.EINTR
 import platform.posix.X_OK
 import platform.posix.access
+import platform.posix.clearerr
 import platform.posix.closedir
+import platform.posix.fclose
+import platform.posix.ferror
 import platform.posix.fflush
 import platform.posix.fgets
+import platform.posix.fopen
 import platform.posix.fputs
+import platform.posix.fread
+import platform.posix.fwrite
 import platform.posix.getenv as posixGetenv
 import platform.posix.getpid
 import platform.posix.opendir
@@ -25,6 +37,7 @@ import platform.posix.readdir
 import platform.posix.remove
 import platform.posix.rename
 import platform.posix.rmdir
+import platform.posix.size_t
 import platform.posix.stderr
 import platform.posix.stdin
 import platform.posix.stdout
@@ -71,6 +84,9 @@ internal actual object CliRuntime {
     actual var stdinReaderOverride: (() -> String?)? = null
 
     @Volatile
+    actual var stdinBytesReaderOverride: ((Int) -> ByteArray?)? = null
+
+    @Volatile
     actual var stdoutWriterOverride: ((String) -> Unit)? = null
 
     private val nextBackupSeq = AtomicLong(0L)
@@ -87,18 +103,54 @@ internal actual object CliRuntime {
         if (override != null) return override()
         return memScoped {
             val chunk = allocArray<ByteVar>(4096)
-            val line = StringBuilder()
+            val bytes = ArrayList<Byte>(256)
             var readAny = false
             while (fgets(chunk, 4096, stdin) != null) {
                 readAny = true
-                val piece = chunk.toKString()
-                if (piece.endsWith("\n")) {
-                    line.append(piece.trimEnd('\r', '\n'))
-                    return@memScoped line.toString()
+                var sawNewline = false
+                for (i in 0 until 4095) {
+                    val b = chunk[i]
+                    if (b == 0.toByte()) break
+                    if (b == '\n'.code.toByte()) {
+                        sawNewline = true
+                        break
+                    }
+                    bytes.add(b)
                 }
-                line.append(piece)
+                if (sawNewline) break
             }
-            if (readAny) line.toString().trimEnd('\r', '\n') else null
+            if (!readAny) return@memScoped null
+            if (bytes.isNotEmpty() && bytes.last() == '\r'.code.toByte()) {
+                bytes.removeAt(bytes.lastIndex)
+            }
+            bytes.toByteArray().decodeToString()
+        }
+    }
+
+    actual fun readStdinBytes(byteCount: Int): ByteArray? {
+        if (byteCount <= 0) return ByteArray(0)
+        val override = stdinBytesReaderOverride
+        if (override != null) return override(byteCount)
+        val result = ByteArray(byteCount)
+        var offset = 0
+        result.usePinned { pinned ->
+            while (offset < byteCount) {
+                val read = fread(pinned.addressOf(offset), 1.convert(), (byteCount - offset).convert(), stdin).toInt()
+                if (read > 0) {
+                    offset += read
+                    continue
+                }
+                if (ferror(stdin) != 0 && fd_last_errno() == EINTR) {
+                    clearerr(stdin)
+                    continue
+                }
+                break
+            }
+        }
+        return when {
+            offset == 0 -> null
+            offset == byteCount -> result
+            else -> result.copyOf(offset)
         }
     }
 
@@ -108,6 +160,16 @@ internal actual object CliRuntime {
             override(line)
         } else {
             fputs("$line\n", stdout)
+            fflush(stdout)
+        }
+    }
+
+    actual fun writeStdoutRaw(text: String) {
+        val override = stdoutWriterOverride
+        if (override != null) {
+            override(text)
+        } else {
+            fputs(text, stdout)
             fflush(stdout)
         }
     }
@@ -139,6 +201,29 @@ internal actual object CliRuntime {
 
     actual fun readFileBytes(path: String): ByteArray? =
         if (PlatformFileSystem.isRegularFile(path)) Proc.readBytes(path) else null
+
+    actual fun writeFileBytes(path: String, bytes: ByteArray): Boolean {
+        val file = fopen(path, "wb") ?: return false
+        return try {
+            if (bytes.isEmpty()) return true
+            bytes.usePinned { pinned ->
+                var written = 0
+                while (written < bytes.size) {
+                    val count = fwrite(
+                        pinned.addressOf(written),
+                        1.convert<size_t>(),
+                        (bytes.size - written).convert<size_t>(),
+                        file
+                    ).toInt()
+                    if (count <= 0) return false
+                    written += count
+                }
+            }
+            true
+        } finally {
+            fclose(file)
+        }
+    }
 
     actual fun renameFile(sourcePath: String, targetPath: String): Boolean {
         if (hostOs != HostOs.WINDOWS) {

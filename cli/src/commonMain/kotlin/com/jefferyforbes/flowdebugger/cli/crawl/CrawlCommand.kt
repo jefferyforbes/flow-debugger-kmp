@@ -61,26 +61,26 @@ object CrawlCommand {
     }
 
     private fun printCrawlHeader(pkg: String, config: CrawlCommandConfig) {
-        println("================================================================================")
-        println(" AUTONOMOUS UI SEMANTICS CRAWLER: $pkg")
-        println("================================================================================")
-        println("Max States: ${config.maxStates} | Strength: ${config.strength}-way | Delay: ${config.delayMs}ms")
+        CliRuntime.writeStdoutLine("================================================================================")
+        CliRuntime.writeStdoutLine(" AUTONOMOUS UI SEMANTICS CRAWLER: $pkg")
+        CliRuntime.writeStdoutLine("================================================================================")
+        CliRuntime.writeStdoutLine("Max States: ${config.maxStates} | Strength: ${config.strength}-way | Delay: ${config.delayMs}ms")
         if (config.matrixPath != null) {
-            println("Variation Matrix: ${config.matrixPath}")
+            CliRuntime.writeStdoutLine("Variation Matrix: ${config.matrixPath}")
         }
-        println("--------------------------------------------------------------------------------")
-        println("[*] Beginning autonomous exploration...")
+        CliRuntime.writeStdoutLine("--------------------------------------------------------------------------------")
+        CliRuntime.writeStdoutLine("[*] Beginning autonomous exploration...")
     }
 
     private fun printCrawlSummary(result: CrawlResult) {
-        println("[+] Exploration completed.")
-        println("States Discovered:       ${result.totalStatesDiscovered}")
-        println("Total Actions Executed:  ${result.totalStepsExecuted}")
+        CliRuntime.writeStdoutLine("[+] Exploration completed.")
+        CliRuntime.writeStdoutLine("States Discovered:       ${result.totalStatesDiscovered}")
+        CliRuntime.writeStdoutLine("Total Actions Executed:  ${result.totalStepsExecuted}")
         val violationColor = if (result.totalViolationsCount == 0) "\u001B[92m" else "\u001B[91m"
-        println("Touch Target Violations: $violationColor${result.totalViolationsCount}\u001B[0m")
-        println("--------------------------------------------------------------------------------")
-        println("DISCOVERED STATE DIAGRAM:")
-        println(result.graph.toMermaidDiagram())
+        CliRuntime.writeStdoutLine("Touch Target Violations: $violationColor${result.totalViolationsCount}\u001B[0m")
+        CliRuntime.writeStdoutLine("--------------------------------------------------------------------------------")
+        CliRuntime.writeStdoutLine("DISCOVERED STATE DIAGRAM:")
+        CliRuntime.writeStdoutLine(result.graph.toMermaidDiagram())
     }
 
     private fun saveCrawlOutput(result: CrawlResult, outputPath: String): Boolean {
@@ -95,7 +95,7 @@ object CrawlCommand {
         }
         val jsonPayload = prettyJson.encodeToString(result)
         return if (CompareFiles.write(outputPath, jsonPayload)) {
-            println("[+] Crawl state graph saved to: $outputPath")
+            CliRuntime.writeStdoutLine("[+] Crawl state graph saved to: $outputPath")
             true
         } else {
             printError("[-] Error: Failed to write crawl graph to: $outputPath")

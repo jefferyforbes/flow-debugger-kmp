@@ -58,6 +58,7 @@ internal actual object LoopbackSocketClient {
         val responseBody = if (split >= 0) raw.substring(split + 4) else ""
         val statusCode = headerSection.lineSequence().firstOrNull()
             ?.split(' ')
+            ?.filter { it.isNotEmpty() }
             ?.getOrNull(1)
             ?.toIntOrNull()
             ?: -1

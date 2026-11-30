@@ -165,7 +165,7 @@ tasks.register<JavaExec>("pitest") {
         "--targetClasses", "com.jefferyforbes.flowdebugger.cli.*",
         "--targetTests", "com.jefferyforbes.flowdebugger.cli.*Test",
         "--mutableCodePaths", jvmMainClassesDir.absolutePath,
-        "--excludedClasses", "*Test,*Test\$*,*TestKt,*TestKt\$*,*\$\$serializer,*\$\$inlined\$*,com.jefferyforbes.flowdebugger.cli.compare.Fake*",
+        "--excludedClasses", "*Test,*Test\$*,*TestKt,*TestKt\$*,*\$\$serializer,*\$\$inlined\$*,com.jefferyforbes.flowdebugger.cli.fixtures.*",
         "--sourceDirs", "${projectDir}/src/commonMain/kotlin,${projectDir}/src/jvmMain/kotlin",
         "--avoidCallsTo", "java.util.logging,org.apache.log4j,org.apache.logging.log4j,org.slf4j,org.apache.commons.logging,org.jboss.logging",
         "--outputFormats", "HTML,XML,CSV",

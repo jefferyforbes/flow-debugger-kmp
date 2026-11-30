@@ -5,11 +5,15 @@ import com.jefferyforbes.flowdebugger.cli.FlowDebuggerCli
 import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
+import com.jefferyforbes.flowdebugger.cli.ios.IosSimctlClient
 import com.jefferyforbes.flowdebugger.cli.mcp.FlowDebuggerMcpServer
 import com.orion.nativeio.fs.PlatformFileSystem
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -19,6 +23,9 @@ class DevServerCliAndMcpTest {
     fun tearDown() {
         DevServerClient.requestOverride = null
         CliRuntime.processExecutorOverride = null
+        CliRuntime.stdinReaderOverride = null
+        CliRuntime.stdinBytesReaderOverride = null
+        CliRuntime.stdoutWriterOverride = null
         FlowDebuggerCli.driverModeOverride = AdbAuditClient.DRIVER_AUTO
     }
 
@@ -150,13 +157,358 @@ class DevServerCliAndMcpTest {
         val listRes = FlowDebuggerMcpServer.handleJsonRpcRequest(listReq)
         assertNotNull(listRes)
         assertTrue(listRes.contains("fd_audit"))
+        assertTrue(listRes.contains("fd_screen"))
+        assertTrue(listRes.contains("fd_act"))
         assertTrue(listRes.contains("fd_dispatch_step"))
         assertTrue(listRes.contains("fd_push_manifest"))
+        assertTrue(listRes.contains("fd_playback"))
+        assertTrue(listRes.contains("fd_scenario"))
+        assertTrue(listRes.contains("fd_crawl"))
 
         val hugePayload = "X".repeat(5000)
         val bounded = FlowDebuggerMcpServer.boundWithSpillover("fd_audit", 99, hugePayload)
         assertTrue(bounded.length < 4096)
         assertTrue(bounded.contains(".artifacts/flow-debugger/fd_audit_99.txt"))
         PlatformFileSystem.delete(".artifacts/flow-debugger/fd_audit_99.txt")
+    }
+
+    @Test
+    fun `FlowDebuggerMcpServer quarantines CLI stdout and frames UTF-8 Content-Length payloads`() {
+        val dir = PlatformFileSystem.createTempDir("fd_mcp_frame_")
+        val fakeExec = FakeProcessExecutor(
+            onCapture = { argv, _ ->
+                if (argv.contains("get_app_container")) 0 to dir else 0 to ""
+            },
+            onRun = { argv, _, _ ->
+                val outIdx = argv.indexOf("screenshot")
+                if (outIdx >= 0 && outIdx + 1 < argv.size) {
+                    PlatformFileSystem.writeText(argv[outIdx + 1], "PNG")
+                }
+                0
+            }
+        )
+        CliRuntime.processExecutorOverride = fakeExec
+        try {
+            val docsDir = "$dir/Documents"
+            assertTrue(PlatformFileSystem.mkdirs(docsDir))
+            assertTrue(
+                PlatformFileSystem.writeText(
+                    "$docsDir/flow_debugger_devserver.json",
+                    """{"port":45455,"token":"tok-mcp","platform":"ios"}"""
+                )
+            )
+            DevServerClient.requestOverride = { _, method, path, _, _ ->
+                when {
+                    method == "POST" && path == "/v1/overlay" -> LoopbackHttpReply(200, """{"ok":true}""")
+                    else -> LoopbackHttpReply(404, "{}")
+                }
+            }
+
+            // Simulate UTF-8 Content-Length frame with multi-byte character and no trailing newline
+            val overlayJson = """{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"fd_overlay","arguments":{"driver":"simctl","package":"com.example.App","state":"on","type":"bounds"}}}"""
+            val stepJson = """{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"fd_dispatch_step","arguments":{"driver":"simctl","package":"com.example.App","step_json":"{\"name\":\"Café\",\"type\":\"tap\"}"}}}"""
+            val captureOut = "$dir/mcp_cap.png"
+            val captureJson = """{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"fd_capture","arguments":{"driver":"simctl","package":"com.example.App","output_path":"$captureOut"}}}"""
+            val overlayBytes = overlayJson.encodeToByteArray()
+            val stepBytes = stepJson.encodeToByteArray()
+            val captureBytes = captureJson.encodeToByteArray()
+
+            val lines = ArrayDeque(
+                listOf(
+                    "Content-Length: ${overlayBytes.size}",
+                    "",
+                    "Content-Length: ${stepBytes.size}",
+                    "",
+                    "Content-Length: ${captureBytes.size}",
+                    ""
+                )
+            )
+            val byteChunks = ArrayDeque(listOf(overlayBytes, stepBytes, captureBytes))
+            val emittedFrames = mutableListOf<String>()
+
+            CliRuntime.stdinReaderOverride = { if (lines.isEmpty()) null else lines.removeFirst() }
+            CliRuntime.stdinBytesReaderOverride = { count ->
+                val chunk = if (byteChunks.isEmpty()) null else byteChunks.removeFirst()
+                if (chunk == null) null else chunk.copyOf(count.coerceAtMost(chunk.size))
+            }
+            CliRuntime.stdoutWriterOverride = { emittedFrames.add(it) }
+
+            assertEquals(0, FlowDebuggerMcpServer.serve())
+            assertEquals(3, emittedFrames.size)
+            for (frame in emittedFrames) {
+                assertTrue(frame.startsWith("Content-Length: "), "Expected Content-Length header, got: $frame")
+                val headerEnd = frame.indexOf("\r\n\r\n")
+                assertTrue(headerEnd > 0)
+                val body = frame.substring(headerEnd + 4)
+                val parsed = SafeJson.parseObjectOrNull(body)
+                assertNotNull(parsed, "Stdout frame must be valid JSON-RPC without CLI banner pollution: $frame")
+            }
+        } finally {
+            PlatformFileSystem.deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun `FlowDebuggerMcpServer does not return stale audit artifact on failed audit`() {
+        val stalePath = ".artifacts/flow-debugger/mcp_audit_1.json"
+        PlatformFileSystem.mkdirs(".artifacts/flow-debugger")
+        assertTrue(PlatformFileSystem.writeText(stalePath, """{"stale":true}"""))
+        try {
+            val req = SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fd_audit","arguments":{"driver":"devserver","package":"com.missing.App"}}}"""
+            )!!
+            val resp = FlowDebuggerMcpServer.handleJsonRpcRequest(req, seq = 1)
+            assertNotNull(resp)
+            assertFalse(resp.contains("\"stale\":true"))
+        } finally {
+            PlatformFileSystem.delete(stalePath)
+        }
+    }
+
+    @Test
+    fun `IosSimctlClient percentEncode escapes query delimiters`() {
+        val encoded = IosSimctlClient.percentEncode("a&b?c#d e")
+        assertEquals("a%26b%3Fc%23d%20e", encoded)
+    }
+
+    @Test
+    fun `DevServerClient validates desktop discovery tokens against authenticated status`() {
+        val calls = mutableListOf<String>()
+        DevServerClient.requestOverride = { port, method, path, token, _ ->
+            calls.add("$port $method $path $token")
+            if (token == "good-token") LoopbackHttpReply(200, """{"activeScreen":"Main"}""")
+            else LoopbackHttpReply(401, """{"error":"Unauthorized"}""")
+        }
+        val stalePath = PlatformFileSystem.createTempDir("fd_inst_")
+        try {
+            assertTrue(PlatformFileSystem.writeText("$stalePath/1.json", """{"port":44001,"token":"stale-token"}"""))
+            val parsed = DevServerClient.parseEndpointFile("$stalePath/1.json")
+            assertNotNull(parsed)
+            val reply = DevServerClient.fetchStatusJson(parsed)
+            assertEquals(401, reply.statusCode)
+        } finally {
+            PlatformFileSystem.deleteRecursively(stalePath)
+        }
+    }
+
+    @OptIn(ExperimentalEncodingApi::class)
+    @Test
+    fun `DevServer CLI supports screen act PNG capture semantic crawl and MCP inline image tools`() {
+        val dir = PlatformFileSystem.createTempDir("fd_devserver_full_")
+        val fakeExec = FakeProcessExecutor(
+            onCapture = { argv, _ ->
+                if (argv.contains("get_app_container")) 0 to dir else 0 to ""
+            }
+        )
+        CliRuntime.processExecutorOverride = fakeExec
+        try {
+            val docsDir = "$dir/Documents"
+            assertTrue(PlatformFileSystem.mkdirs(docsDir))
+            assertTrue(
+                PlatformFileSystem.writeText(
+                    "$docsDir/flow_debugger_devserver.json",
+                    """{"port":45460,"token":"tok-full","platform":"desktop"}"""
+                )
+            )
+            var currentScreen = "home"
+            val actBodies = mutableListOf<String>()
+            val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3)
+            val pngBase64 = Base64.encode(pngBytes)
+
+            val homeAudit = """
+                {
+                  "activity": "HomeScreen",
+                  "density": 2.0,
+                  "screen_width_dp": 800,
+                  "screen_height_dp": 600,
+                  "target_threshold_dp": 24,
+                  "touch_target_violations_count": 0,
+                  "total_interactive_elements": 1,
+                  "total_views_inspected": 2,
+                  "layout_issues_count": 0,
+                  "interactive_elements": [
+                    {
+                      "id": "go_details",
+                      "class": "ComposeSemanticsNode(Button)",
+                      "width_dp": 120,
+                      "height_dp": 40,
+                      "passes_48dp": true,
+                      "target_threshold_dp": 24,
+                      "test_tag": "go_details",
+                      "text": "Details",
+                      "bounds_dp": {"left": 10, "top": 10, "right": 130, "bottom": 50, "width": 120, "height": 40}
+                    }
+                  ],
+                  "defects": []
+                }
+            """.trimIndent()
+            val detailAudit = """
+                {
+                  "activity": "DetailsScreen",
+                  "density": 2.0,
+                  "screen_width_dp": 800,
+                  "screen_height_dp": 600,
+                  "target_threshold_dp": 24,
+                  "touch_target_violations_count": 1,
+                  "total_interactive_elements": 1,
+                  "total_views_inspected": 3,
+                  "layout_issues_count": 0,
+                  "interactive_elements": [
+                    {
+                      "id": "tiny_badge",
+                      "class": "ComposeSemanticsNode(Button)",
+                      "width_dp": 16,
+                      "height_dp": 16,
+                      "passes_48dp": false,
+                      "target_threshold_dp": 24,
+                      "test_tag": "tiny_badge",
+                      "bounds_dp": {"left": 20, "top": 20, "right": 36, "bottom": 36, "width": 16, "height": 16}
+                    }
+                  ],
+                  "defects": []
+                }
+            """.trimIndent()
+
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/screen") ->
+                        LoopbackHttpReply(200, """{"screen_fingerprint":"abc","activity":"HomeScreen","elements":[]}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, if (currentScreen == "home") homeAudit else detailAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        val payload = body.orEmpty()
+                        actBodies.add(payload)
+                        if (payload.contains("go_details")) currentScreen = "details"
+                        if (payload.contains("__back__")) {
+                            LoopbackHttpReply(501, """{"error":"back unsupported"}""")
+                        } else {
+                            LoopbackHttpReply(200, """{"dispatched":true,"settled":true,"screen_changed":true}""")
+                        }
+                    }
+                    method == "GET" && path.startsWith("/v1/capture") ->
+                        LoopbackHttpReply(200, """{"format":"png","encoding":"base64","width_px":800,"height_px":600,"data":"$pngBase64"}""")
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+
+            // 1. CLI screen & act
+            assertEquals(
+                0,
+                FlowDebuggerCli.dispatchCommand("screen", null, "com.example.App", listOf("--driver", "devserver"))
+            )
+            assertEquals(
+                0,
+                FlowDebuggerCli.dispatchCommand(
+                    "act",
+                    null,
+                    "com.example.App",
+                    listOf("--driver", "devserver", "--timeout-ms", "400", """{"name":"TapGo","type":"tap","selector":{"test_tag":"go_details"}}""")
+                )
+            )
+            assertEquals("details", currentScreen)
+
+            // 2. CLI capture via devserver writes PNG bytes
+            val capFile = "$dir/desktop_cap.png"
+            assertEquals(
+                0,
+                FlowDebuggerCli.dispatchCommand("capture", null, "com.example.App", listOf("--driver", "devserver", "-o", capFile))
+            )
+            val writtenBytes = CliRuntime.readFileBytes(capFile)
+            assertNotNull(writtenBytes)
+            assertTrue(writtenBytes.contentEquals(pngBytes))
+
+            // 3. Semantic crawl via DevServerAdbRunner discovers both states via POST /v1/act
+            currentScreen = "home"
+            actBodies.clear()
+            val crawlOut = "$dir/crawl.json"
+            assertEquals(
+                0,
+                FlowDebuggerCli.dispatchCommand(
+                    "crawl",
+                    null,
+                    "com.example.App",
+                    listOf("--driver", "devserver", "--max-states", "3", "--delay", "0", "-o", crawlOut)
+                )
+            )
+            assertTrue(PlatformFileSystem.exists(crawlOut))
+            assertTrue(actBodies.any { it.contains("\"test_tag\":\"go_details\"") })
+            val crawlJson = PlatformFileSystem.readText(crawlOut).orEmpty()
+            assertTrue(crawlJson.contains("HomeScreen"))
+            assertTrue(crawlJson.contains("DetailsScreen"))
+
+            // 4. MCP inline_image + new parity tools
+            val mcpCaptureReq = SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"fd_capture","arguments":{"driver":"devserver","package":"com.example.App","output_path":"$dir/mcp_inline.png","inline_image":"true"}}}"""
+            )!!
+            val mcpCaptureResp = FlowDebuggerMcpServer.handleJsonRpcRequest(mcpCaptureReq, seq = 20)!!
+            assertTrue(mcpCaptureResp.contains("\"type\":\"image\""))
+            assertTrue(mcpCaptureResp.contains("\"mimeType\":\"image/png\""))
+            assertTrue(mcpCaptureResp.contains(pngBase64))
+
+            val mcpPlaybackReq = SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"fd_playback","arguments":{"driver":"devserver","package":"com.example.App","action":"play"}}}"""
+            )!!
+            assertFalse(FlowDebuggerMcpServer.handleJsonRpcRequest(mcpPlaybackReq, seq = 21)!!.contains("\"isError\":true"))
+
+            val mcpScenarioReq = SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"fd_scenario","arguments":{"driver":"devserver","package":"com.example.App","scenario":"vip"}}}"""
+            )!!
+            assertFalse(FlowDebuggerMcpServer.handleJsonRpcRequest(mcpScenarioReq, seq = 22)!!.contains("\"isError\":true"))
+
+            val mcpCrawlReq = SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"fd_crawl","arguments":{"driver":"devserver","package":"com.example.App","max_states":"2"}}}"""
+            )!!
+            val mcpCrawlResp = FlowDebuggerMcpServer.handleJsonRpcRequest(mcpCrawlReq, seq = 23)!!
+            assertFalse(mcpCrawlResp.contains("\"isError\":true"))
+            assertTrue(mcpCrawlResp.contains("mcp_crawl_23.json"))
+            PlatformFileSystem.delete(".artifacts/flow-debugger/mcp_crawl_23.json")
+
+            // 5. Reordered MIME headers (Content-Type before Content-Length) + oversized frame drain + fd_crawl stdout isolation via serve()
+            val crawlServeJson = """{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"fd_crawl","arguments":{"driver":"devserver","package":"com.example.App","max_states":"2"}}}"""
+            val crawlServeBytes = crawlServeJson.encodeToByteArray()
+            val oversizedLen = FlowDebuggerMcpServer.MAX_FRAME_BYTES + 16
+            val stdinLines = ArrayDeque(
+                listOf(
+                    "Content-Type: application/vscode-jsonrpc; charset=utf-8",
+                    "Content-Length: $oversizedLen",
+                    "",
+                    "Content-Type: application/vscode-jsonrpc; charset=utf-8",
+                    "Content-Length: ${crawlServeBytes.size}",
+                    ""
+                )
+            )
+            val stdinByteQueue = ArrayDeque<ByteArray>()
+            var rem = oversizedLen
+            while (rem > 0) {
+                val n = minOf(rem, 8192)
+                stdinByteQueue.addLast(ByteArray(n) { ' '.code.toByte() })
+                rem -= n
+            }
+            stdinByteQueue.addLast(crawlServeBytes)
+
+            val servedFrames = mutableListOf<String>()
+            CliRuntime.stdinReaderOverride = { if (stdinLines.isEmpty()) null else stdinLines.removeFirst() }
+            CliRuntime.stdinBytesReaderOverride = { count ->
+                if (stdinByteQueue.isEmpty()) null else {
+                    val head = stdinByteQueue.removeFirst()
+                    if (head.size <= count) head else {
+                        stdinByteQueue.addFirst(head.copyOfRange(count, head.size))
+                        head.copyOf(count)
+                    }
+                }
+            }
+            CliRuntime.stdoutWriterOverride = { servedFrames.add(it) }
+
+            assertEquals(0, FlowDebuggerMcpServer.serve())
+            assertEquals(2, servedFrames.size)
+            assertTrue(servedFrames[0].contains("-32700"))
+            val okFrameBody = servedFrames[1].substringAfter("\r\n\r\n")
+            val parsedCrawl = SafeJson.parseObjectOrNull(okFrameBody)
+            assertNotNull(parsedCrawl, "Expected pure JSON-RPC response for fd_crawl without stdout leakage: ${servedFrames[1]}")
+            assertTrue(okFrameBody.contains("mcp_crawl_1.json"))
+            PlatformFileSystem.delete(".artifacts/flow-debugger/mcp_crawl_1.json")
+        } finally {
+            PlatformFileSystem.deleteRecursively(dir)
+        }
     }
 }

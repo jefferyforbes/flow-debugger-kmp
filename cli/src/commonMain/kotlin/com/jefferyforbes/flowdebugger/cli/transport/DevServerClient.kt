@@ -4,6 +4,7 @@ import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.ios.IosSimctlClient
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -27,6 +28,17 @@ internal object DevServerClient {
         return resolveFromDesktopInstances()
     }
 
+    fun resolveAutoEndpoint(
+        device: String? = null,
+        targetPackage: String? = null,
+        hasAdbDevice: () -> Boolean = { false }
+    ): EndpointConfig? {
+        resolveFromEnvironment()?.let { return it }
+        resolveFromSimctlContainer(device, targetPackage)?.let { return it }
+        if (!device.isNullOrBlank() || hasAdbDevice()) return null
+        return resolveFromDesktopInstances()
+    }
+
     private fun resolveFromEnvironment(): EndpointConfig? {
         val envPort = CliRuntime.getenv("FLOW_DEBUGGER_DEVSERVER_PORT")?.trim()?.toIntOrNull() ?: return null
         if (envPort <= 0) return null
@@ -47,7 +59,7 @@ internal object DevServerClient {
         val files = CliRuntime.listRegularFiles(dir)
         for (file in files.asReversed()) {
             val parsed = parseEndpointFile(file)
-            if (parsed != null && isHealthy(parsed.port)) {
+            if (parsed != null && isHealthy(parsed)) {
                 return parsed
             }
         }
@@ -63,8 +75,8 @@ internal object DevServerClient {
         return EndpointConfig(port = port, token = token, platform = platform)
     }
 
-    private fun isHealthy(port: Int): Boolean {
-        val reply = execute(port, "GET", "/v1/health", null, null)
+    private fun isHealthy(endpoint: EndpointConfig): Boolean {
+        val reply = execute(endpoint.port, "GET", "/v1/status", endpoint.token, null)
         return reply.statusCode == 200
     }
 
@@ -82,6 +94,52 @@ internal object DevServerClient {
 
     fun fetchAuditJson(endpoint: EndpointConfig, minTouchTargetDp: Int): LoopbackHttpReply =
         execute(endpoint.port, "GET", "/v1/audit?min_touch=${minTouchTargetDp.coerceAtLeast(1)}", endpoint.token, null)
+
+    fun fetchScreenJson(endpoint: EndpointConfig, minTouchTargetDp: Int): LoopbackHttpReply =
+        execute(endpoint.port, "GET", "/v1/screen?min_touch=${minTouchTargetDp.coerceAtLeast(1)}", endpoint.token, null)
+
+    fun capturePng(
+        endpoint: EndpointConfig,
+        bounds: Boolean?,
+        touch: Boolean?,
+        keepOverlays: Boolean,
+        minTouchTargetDp: Int,
+        keepPullTab: Boolean
+    ): LoopbackHttpReply {
+        val params = buildList {
+            bounds?.let { add("bounds=$it") }
+            touch?.let { add("touch=$it") }
+            add("keep_overlays=$keepOverlays")
+            add("keep_pull_tab=$keepPullTab")
+            if (minTouchTargetDp > 0) add("min_touch=$minTouchTargetDp")
+        }.joinToString("&")
+        return execute(endpoint.port, "GET", "/v1/capture?$params", endpoint.token, null)
+    }
+
+    fun dispatchActJson(
+        endpoint: EndpointConfig,
+        stepJson: String,
+        timeoutMs: Long = 1_500L,
+        minQuietFrames: Int = 2,
+        minTouchTargetDp: Int? = null
+    ): LoopbackHttpReply {
+        val parsed = SafeJson.parseObjectOrNull(stepJson)
+        val payload = if (parsed != null && "step" in parsed) {
+            stepJson
+        } else if (parsed != null) {
+            buildJsonObject {
+                put("step", parsed)
+                put("timeout_ms", timeoutMs.coerceIn(50L, 3_500L))
+                put("min_quiet_frames", minQuietFrames.coerceIn(1, 5))
+                if (minTouchTargetDp != null && minTouchTargetDp > 0) {
+                    put("min_touch", minTouchTargetDp)
+                }
+            }.toString()
+        } else {
+            stepJson
+        }
+        return execute(endpoint.port, "POST", "/v1/act", endpoint.token, payload)
+    }
 
     fun fetchStatusJson(endpoint: EndpointConfig): LoopbackHttpReply =
         execute(endpoint.port, "GET", "/v1/status", endpoint.token, null)

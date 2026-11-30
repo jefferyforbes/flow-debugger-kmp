@@ -1,9 +1,9 @@
 package com.jefferyforbes.flowdebugger.cli
 
-import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
-import java.io.InputStreamReader
+import java.nio.charset.StandardCharsets
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -143,11 +143,10 @@ internal actual object CliRuntime {
     actual var stdinReaderOverride: (() -> String?)? = null
 
     @Volatile
-    actual var stdoutWriterOverride: ((String) -> Unit)? = null
+    actual var stdinBytesReaderOverride: ((Int) -> ByteArray?)? = null
 
-    private val stdinReader: BufferedReader by lazy {
-        BufferedReader(InputStreamReader(System.`in`))
-    }
+    @Volatile
+    actual var stdoutWriterOverride: ((String) -> Unit)? = null
 
     actual fun getenv(name: String): String? = System.getenv(name)
 
@@ -158,7 +157,35 @@ internal actual object CliRuntime {
 
     actual fun readStdinLine(): String? {
         val override = stdinReaderOverride
-        return if (override != null) override() else stdinReader.readLine()
+        if (override != null) return override()
+        val buf = ByteArrayOutputStream()
+        while (true) {
+            val next = System.`in`.read()
+            if (next < 0) {
+                if (buf.size() == 0) return null
+                break
+            }
+            if (next == '\n'.code) break
+            buf.write(next)
+        }
+        val raw = buf.toString(StandardCharsets.UTF_8)
+        return if (raw.endsWith("\r")) raw.dropLast(1) else raw
+    }
+
+    actual fun readStdinBytes(byteCount: Int): ByteArray? {
+        if (byteCount <= 0) return ByteArray(0)
+        val override = stdinBytesReaderOverride
+        if (override != null) return override(byteCount)
+        val result = ByteArray(byteCount)
+        var offset = 0
+        while (offset < byteCount) {
+            val read = System.`in`.read(result, offset, byteCount - offset)
+            if (read < 0) {
+                return if (offset == 0) null else result.copyOf(offset)
+            }
+            offset += read
+        }
+        return result
     }
 
     actual fun writeStdoutLine(line: String) {
@@ -167,6 +194,16 @@ internal actual object CliRuntime {
             override(line)
         } else {
             println(line)
+            System.out.flush()
+        }
+    }
+
+    actual fun writeStdoutRaw(text: String) {
+        val override = stdoutWriterOverride
+        if (override != null) {
+            override(text)
+        } else {
+            System.out.print(text)
             System.out.flush()
         }
     }
@@ -187,6 +224,15 @@ internal actual object CliRuntime {
     actual fun readFileBytes(path: String): ByteArray? {
         val file = File(path)
         return if (file.isFile) file.readBytes() else null
+    }
+
+    actual fun writeFileBytes(path: String, bytes: ByteArray): Boolean = try {
+        val target = Path.of(path)
+        target.parent?.let { Files.createDirectories(it) }
+        Files.write(target, bytes)
+        true
+    } catch (_: IOException) {
+        false
     }
 
     actual fun renameFile(sourcePath: String, targetPath: String): Boolean {

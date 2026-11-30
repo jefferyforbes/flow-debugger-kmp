@@ -5,7 +5,10 @@ import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.FlowDebuggerCli
 import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.transport.CliDevServerBridge
 import com.jefferyforbes.flowdebugger.cli.transport.DevServerClient
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -23,57 +26,109 @@ internal object FlowDebuggerMcpServer {
 
     private const val PROTOCOL_VERSION = "2024-11-05"
     private const val MAX_INLINE_CHARS = 3600
+    private const val MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024
+    internal const val MAX_FRAME_BYTES = 2 * 1024 * 1024
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
+
+    private data class IncomingFrame(val payload: String, val contentLengthFramed: Boolean)
+
+    private data class ToolExecutionResult(
+        val ok: Boolean,
+        val text: String,
+        val inlinePngBase64: String? = null
+    )
 
     fun serve(): Int {
         var spilloverSeq = 0
         while (true) {
             val frame = CliRuntime.readStdinLine()?.trim() ?: break
             if (frame.isEmpty()) continue
-            val requestLine = decodeIncomingFrame(frame) ?: continue
-            processRpcLine(requestLine, ++spilloverSeq)
+            val isHeaderBlock = isHeaderBlockLine(frame)
+            val incoming = decodeIncomingFrame(frame, isHeaderBlock)
+            if (incoming == null) {
+                if (isHeaderBlock) {
+                    emitResponse(errorResponse(null, -32700, "Invalid or truncated Content-Length frame"), contentLengthFramed = true)
+                }
+                continue
+            }
+            processRpcLine(incoming.payload, ++spilloverSeq, incoming.contentLengthFramed)
         }
         return 0
     }
 
-    private fun decodeIncomingFrame(firstLine: String): String? =
-        if (firstLine.startsWith("Content-Length:", ignoreCase = true)) {
-            readContentLengthBody(firstLine)
+    private fun isHeaderBlockLine(line: String): Boolean {
+        if (line.startsWith("{") || line.startsWith("[")) return false
+        val colonIdx = line.indexOf(':')
+        if (colonIdx <= 0) return false
+        return (0 until colonIdx).all { idx ->
+            val ch = line[idx]
+            ch.isLetterOrDigit() || ch == '-'
+        }
+    }
+
+    private fun decodeIncomingFrame(firstLine: String, isHeaderBlock: Boolean): IncomingFrame? =
+        if (isHeaderBlock) {
+            readContentLengthBody(firstLine)?.let { IncomingFrame(it, contentLengthFramed = true) }
         } else {
-            firstLine
+            IncomingFrame(firstLine, contentLengthFramed = false)
         }
 
-    private fun processRpcLine(requestLine: String, seq: Int) {
+    private fun processRpcLine(requestLine: String, seq: Int, contentLengthFramed: Boolean) {
         val request = SafeJson.parseObjectOrNull(requestLine)
         if (request == null) {
-            CliRuntime.writeStdoutLine(errorResponse(null, -32700, "Parse error"))
+            emitResponse(errorResponse(null, -32700, "Parse error"), contentLengthFramed)
             return
         }
-        handleJsonRpcRequest(request, seq)?.let { CliRuntime.writeStdoutLine(it) }
+        handleJsonRpcRequest(request, seq)?.let { emitResponse(it, contentLengthFramed) }
+    }
+
+    private fun emitResponse(response: String, contentLengthFramed: Boolean) {
+        if (contentLengthFramed) {
+            val byteLength = response.encodeToByteArray().size
+            CliRuntime.writeStdoutRaw("Content-Length: $byteLength\r\n\r\n$response")
+        } else {
+            CliRuntime.writeStdoutLine(response)
+        }
     }
 
     private fun readContentLengthBody(firstHeader: String): String? {
         val length = readContentLengthHeaderValue(firstHeader) ?: return null
-        val sb = StringBuilder()
-        while (sb.length < length) {
-            val line = CliRuntime.readStdinLine() ?: break
-            if (sb.isNotEmpty()) sb.append('\n')
-            sb.append(line)
+        if (length <= 0) return null
+        if (length > MAX_FRAME_BYTES) {
+            drainOversizedBody(length)
+            return null
         }
-        return sb.toString()
+        val bytes = CliRuntime.readStdinBytes(length) ?: return null
+        if (bytes.size < length) return null
+        return bytes.decodeToString()
+    }
+
+    private fun drainOversizedBody(totalBytes: Int) {
+        var remaining = totalBytes
+        while (remaining > 0) {
+            val chunkLen = minOf(remaining, 8192)
+            val chunk = CliRuntime.readStdinBytes(chunkLen) ?: break
+            if (chunk.isEmpty()) break
+            remaining -= chunk.size
+        }
     }
 
     private fun readContentLengthHeaderValue(firstHeader: String): Int? {
-        var length = firstHeader.substringAfter(':').trim().toIntOrNull() ?: 0
+        var length: Int? = extractContentLengthIfPresent(firstHeader)
         while (true) {
             val line = CliRuntime.readStdinLine() ?: return null
             if (line.isBlank()) break
-            if (line.startsWith("Content-Length:", ignoreCase = true)) {
-                length = line.substringAfter(':').trim().toIntOrNull() ?: length
-            }
+            extractContentLengthIfPresent(line)?.let { length = it }
         }
-        return length.takeIf { it > 0 }
+        return length?.takeIf { it > 0 }
     }
+
+    private fun extractContentLengthIfPresent(headerLine: String): Int? =
+        if (headerLine.startsWith("Content-Length:", ignoreCase = true)) {
+            headerLine.substringAfter(':').trim().toIntOrNull()
+        } else {
+            null
+        }
 
     internal fun handleJsonRpcRequest(request: JsonObject, seq: Int = 1): String? {
         val idElement = request["id"]
@@ -100,11 +155,16 @@ internal object FlowDebuggerMcpServer {
             "tools",
             buildJsonArray {
                 add(toolDef("fd_status", "Query active screen, preset, overlays, and scenario state", listOf("driver", "device", "package")))
+                add(toolDef("fd_screen", "Fetch compact semantic screen snapshot with actionable UiSelectors", listOf("driver", "device", "package", "min_touch_target")))
+                add(toolDef("fd_act", "Execute a UI action step, await frame settlement, and return screen diff", listOf("driver", "device", "package", "step_json", "timeout_ms", "min_quiet_frames", "min_touch_target")))
                 add(toolDef("fd_audit", "Run layout, touch-target, and accessibility audit (supports baseline diff & format)", listOf("driver", "device", "package", "min_touch_target", "baseline", "format")))
                 add(toolDef("fd_overlay", "Toggle layout bounds or touch-target overlays", listOf("driver", "device", "package", "state", "type")))
-                add(toolDef("fd_capture", "Capture annotated layout screenshot PNG", listOf("driver", "device", "package", "output_path", "banner")))
+                add(toolDef("fd_capture", "Capture annotated layout screenshot PNG (set inline_image=true for MCP image content)", listOf("driver", "device", "package", "output_path", "banner", "inline_image")))
                 add(toolDef("fd_push_manifest", "Hot-reload FlowManifest JSON to running target", listOf("driver", "device", "package", "manifest_path")))
                 add(toolDef("fd_dispatch_step", "Execute a FlowStep JSON action (tap, input, scroll, assert)", listOf("driver", "device", "package", "step_json")))
+                add(toolDef("fd_playback", "Control journey playback (play, pause, stop, next, prev, toggle, preset, delay)", listOf("driver", "device", "package", "action", "preset_id", "delay_seconds")))
+                add(toolDef("fd_scenario", "Set or clear active scenario and state toggles", listOf("driver", "device", "package", "scenario", "key", "value", "reset")))
+                add(toolDef("fd_crawl", "Run autonomous UI semantics crawler and return state graph & violations", listOf("driver", "device", "package", "max_states", "max_depth", "strength", "min_touch_target", "assert_touch")))
             }
         )
     }
@@ -131,8 +191,8 @@ internal object FlowDebuggerMcpServer {
     private fun handleToolCall(params: JsonObject?, seq: Int): JsonObject {
         val toolName = SafeJson.strOrNull(params?.get("name")).orEmpty()
         val args = SafeJson.objOrNull(params?.get("arguments")) ?: buildJsonObject {}
-        val (ok, output) = executeTool(toolName, args, seq)
-        val boundedText = boundWithSpillover(toolName, seq, output)
+        val result = executeTool(toolName, args, seq)
+        val boundedText = boundWithSpillover(toolName, seq, result.text)
         return buildJsonObject {
             put(
                 "content",
@@ -143,26 +203,160 @@ internal object FlowDebuggerMcpServer {
                             put("text", boundedText)
                         }
                     )
+                    if (result.inlinePngBase64 != null) {
+                        add(
+                            buildJsonObject {
+                                put("type", "image")
+                                put("data", result.inlinePngBase64)
+                                put("mimeType", "image/png")
+                            }
+                        )
+                    }
                 }
             )
-            put("isError", !ok)
+            put("isError", !result.ok)
         }
     }
 
-    private fun executeTool(name: String, args: JsonObject, seq: Int): Pair<Boolean, String> {
+    private fun executeTool(name: String, args: JsonObject, seq: Int): ToolExecutionResult {
         val driver = SafeJson.strOrNull(args["driver"])?.takeIf { it.isNotBlank() } ?: "auto"
         val device = SafeJson.strOrNull(args["device"])?.takeIf { it.isNotBlank() }
         val pkg = SafeJson.strOrNull(args["package"])?.takeIf { it.isNotBlank() }
 
         return when (name) {
-            "fd_status" -> executeViaDevServerOrCli("status", driver, device, pkg, listOf("--json"))
-            "fd_audit" -> executeAuditTool(driver, device, pkg, args, seq)
-            "fd_overlay" -> executeOverlayTool(driver, device, pkg, args)
+            "fd_status" -> toResult(executeViaDevServerOrCli("status", driver, device, pkg, listOf("--json")))
+            "fd_screen" -> toResult(executeScreenTool(driver, device, pkg, args))
+            "fd_act" -> toResult(executeActTool(driver, device, pkg, args))
+            "fd_audit" -> toResult(executeAuditTool(driver, device, pkg, args, seq))
+            "fd_overlay" -> toResult(executeOverlayTool(driver, device, pkg, args))
             "fd_capture" -> executeCaptureTool(driver, device, pkg, args, seq)
-            "fd_push_manifest" -> executePushManifestTool(driver, device, pkg, args)
-            "fd_dispatch_step" -> executeDispatchStepTool(driver, device, pkg, args)
-            else -> false to "Unknown MCP tool '$name'"
+            "fd_push_manifest" -> toResult(executePushManifestTool(driver, device, pkg, args))
+            "fd_dispatch_step" -> toResult(executeDispatchStepTool(driver, device, pkg, args))
+            "fd_playback" -> toResult(executePlaybackTool(driver, device, pkg, args))
+            "fd_scenario" -> toResult(executeScenarioTool(driver, device, pkg, args))
+            "fd_crawl" -> toResult(executeCrawlTool(driver, device, pkg, args, seq))
+            else -> ToolExecutionResult(false, "Unknown MCP tool '$name'")
         }
+    }
+
+    private fun toResult(pair: Pair<Boolean, String>): ToolExecutionResult =
+        ToolExecutionResult(pair.first, pair.second)
+
+    private fun executeScreenTool(
+        driver: String,
+        device: String?,
+        pkg: String?,
+        args: JsonObject
+    ): Pair<Boolean, String> {
+        val cmdArgs = mutableListOf<String>()
+        SafeJson.strOrNull(args["min_touch_target"])?.let { cmdArgs.addAll(listOf("--min-touch-target", it)) }
+        val minTouch = SafeJson.strOrNull(args["min_touch_target"])?.toIntOrNull()?.takeIf { it > 0 } ?: 48
+        val endpoint = CliDevServerBridge.tryResolveForSimctlOrDevServer(driver, device, pkg)
+        if (endpoint != null) {
+            val reply = DevServerClient.fetchScreenJson(endpoint, minTouch)
+            return (reply.statusCode in 200..299) to (reply.error ?: reply.body)
+        }
+        if (driver == "devserver") return false to "No active DevServer endpoint found"
+        return executeCliTool("screen", driver, device, pkg, cmdArgs)
+    }
+
+    private fun executeActTool(
+        driver: String,
+        device: String?,
+        pkg: String?,
+        args: JsonObject
+    ): Pair<Boolean, String> {
+        val stepJson = SafeJson.strOrNull(args["step_json"])
+            ?: return false to "Missing required argument 'step_json'"
+        val timeoutMs = SafeJson.strOrNull(args["timeout_ms"])?.toLongOrNull() ?: 1_500L
+        val quietFrames = SafeJson.strOrNull(args["min_quiet_frames"])?.toIntOrNull() ?: 2
+        val minTouch = SafeJson.strOrNull(args["min_touch_target"])?.toIntOrNull()?.takeIf { it > 0 }
+        val endpoint = CliDevServerBridge.tryResolveForSimctlOrDevServer(driver, device, pkg)
+        if (endpoint != null) {
+            val reply = DevServerClient.dispatchActJson(endpoint, stepJson, timeoutMs, quietFrames, minTouch)
+            return (reply.statusCode in 200..299) to (reply.error ?: reply.body)
+        }
+        if (driver == "devserver") return false to "No active DevServer endpoint found"
+        val cmdArgs = mutableListOf(stepJson, "--timeout-ms", timeoutMs.toString(), "--min-quiet-frames", quietFrames.toString())
+        if (minTouch != null) cmdArgs.addAll(listOf("--min-touch-target", minTouch.toString()))
+        return executeCliTool("act", driver, device, pkg, cmdArgs)
+    }
+
+    private fun executePlaybackTool(
+        driver: String,
+        device: String?,
+        pkg: String?,
+        args: JsonObject
+    ): Pair<Boolean, String> {
+        val action = SafeJson.strOrNull(args["action"])?.trim()?.lowercase()
+            ?: return false to "Missing required argument 'action'"
+        return when (action) {
+            "play", "pause", "stop", "next", "prev", "toggle" ->
+                executeCliTool(action, driver, device, pkg, emptyList())
+            "preset" -> {
+                val presetId = SafeJson.strOrNull(args["preset_id"])
+                    ?: return false to "Missing required argument 'preset_id' for preset action"
+                executeCliTool("preset", driver, device, pkg, listOf(presetId, "--play"))
+            }
+            "delay" -> {
+                val seconds = SafeJson.strOrNull(args["delay_seconds"])
+                    ?: return false to "Missing required argument 'delay_seconds' for delay action"
+                executeCliTool("delay", driver, device, pkg, listOf(seconds))
+            }
+            else -> false to "Unsupported playback action '$action'"
+        }
+    }
+
+    private fun executeScenarioTool(
+        driver: String,
+        device: String?,
+        pkg: String?,
+        args: JsonObject
+    ): Pair<Boolean, String> {
+        val reset = SafeJson.strOrNull(args["reset"])?.lowercase() == "true"
+        val scenario = SafeJson.strOrNull(args["scenario"])?.takeIf { it.isNotBlank() }
+        val key = SafeJson.strOrNull(args["key"])?.takeIf { it.isNotBlank() }
+        val value = SafeJson.strOrNull(args["value"])
+        val (command, cmdArgs) = resolveScenarioCommand(reset, scenario, key, value)
+            ?: return false to "Provide 'scenario', 'key'+'value', or 'reset=true'"
+        return executeCliTool(command, driver, device, pkg, cmdArgs)
+    }
+
+    private fun resolveScenarioCommand(
+        reset: Boolean,
+        scenario: String?,
+        key: String?,
+        value: String?
+    ): Pair<String, List<String>>? {
+        if (key != null) {
+            return if (value != null) "state-toggle" to appendResetFlag(listOf(key, value), reset) else null
+        }
+        if (scenario != null) return "scenario" to appendResetFlag(listOf(scenario), reset)
+        return if (reset) "clear-toggles" to emptyList() else null
+    }
+
+    private fun appendResetFlag(base: List<String>, reset: Boolean): List<String> =
+        if (reset) base + "--reset" else base
+
+    private fun executeCrawlTool(
+        driver: String,
+        device: String?,
+        pkg: String?,
+        args: JsonObject,
+        seq: Int
+    ): Pair<Boolean, String> {
+        val outPath = ".artifacts/flow-debugger/mcp_crawl_$seq.json"
+        CompareFiles.mkdirs(".artifacts/flow-debugger")
+        CliRuntime.removeFile(outPath)
+        val cmdArgs = mutableListOf("-o", outPath)
+        SafeJson.strOrNull(args["max_states"])?.let { cmdArgs.addAll(listOf("--max-states", it)) }
+        SafeJson.strOrNull(args["max_depth"])?.let { cmdArgs.addAll(listOf("--max-depth", it)) }
+        SafeJson.strOrNull(args["strength"])?.let { cmdArgs.addAll(listOf("--strength", it)) }
+        SafeJson.strOrNull(args["min_touch_target"])?.let { cmdArgs.addAll(listOf("--min-touch-target", it)) }
+        if (SafeJson.strOrNull(args["assert_touch"])?.lowercase() == "true") cmdArgs.add("--assert-touch")
+        val (ok, msg) = executeCliTool("crawl", driver, device, pkg, cmdArgs)
+        val graphPreview = if (CliRuntime.fileExists(outPath)) "Crawl artifact saved: $outPath\n$msg" else msg
+        return ok to graphPreview
     }
 
     private fun executeAuditTool(
@@ -177,9 +371,11 @@ internal object FlowDebuggerMcpServer {
         SafeJson.strOrNull(args["baseline"])?.let { cmdArgs.addAll(listOf("--baseline", it)) }
         val outPath = ".artifacts/flow-debugger/mcp_audit_$seq.json"
         CompareFiles.mkdirs(".artifacts/flow-debugger")
+        CliRuntime.removeFile(outPath)
         cmdArgs.addAll(listOf("-o", outPath))
         val (ok, msg) = executeCliTool("audit", driver, device, pkg, cmdArgs)
-        return ok to (CompareFiles.read(outPath) ?: msg)
+        val reportText = if (CliRuntime.fileExists(outPath)) CompareFiles.read(outPath) else null
+        return ok to (reportText ?: msg)
     }
 
     private fun executeOverlayTool(
@@ -193,18 +389,28 @@ internal object FlowDebuggerMcpServer {
         return executeCliTool("overlay", driver, device, pkg, listOf(state, "--type", type))
     }
 
+    @OptIn(ExperimentalEncodingApi::class)
     private fun executeCaptureTool(
         driver: String,
         device: String?,
         pkg: String?,
         args: JsonObject,
         seq: Int
-    ): Pair<Boolean, String> {
+    ): ToolExecutionResult {
         val outPath = SafeJson.strOrNull(args["output_path"]) ?: ".artifacts/flow-debugger/mcp_capture_$seq.png"
         val cmdArgs = mutableListOf("-o", outPath)
         SafeJson.strOrNull(args["banner"])?.let { cmdArgs.addAll(listOf("-b", it)) }
         val (ok, msg) = executeCliTool("capture", driver, device, pkg, cmdArgs)
-        return ok to if (ok) "Captured screenshot at $outPath\n$msg" else msg
+        val wantInline = SafeJson.strOrNull(args["inline_image"])?.lowercase() == "true"
+        val pngBase64 = if (ok && wantInline) {
+            CliRuntime.readFileBytes(outPath)
+                ?.takeIf { it.isNotEmpty() && it.size <= MAX_INLINE_IMAGE_BYTES }
+                ?.let { Base64.encode(it) }
+        } else {
+            null
+        }
+        val text = if (ok) "Captured screenshot at $outPath\n$msg" else msg
+        return ToolExecutionResult(ok, text, pngBase64)
     }
 
     private fun executePushManifestTool(
@@ -226,7 +432,7 @@ internal object FlowDebuggerMcpServer {
     ): Pair<Boolean, String> {
         val stepJson = SafeJson.strOrNull(args["step_json"])
             ?: return false to "Missing required argument 'step_json'"
-        val endpoint = DevServerClient.resolveEndpoint(device, pkg)
+        val endpoint = CliDevServerBridge.tryResolveForSimctlOrDevServer(driver, device, pkg)
         if (driver != "devserver" && (driver != "auto" || endpoint == null)) {
             return executeCliTool("dispatch-step", driver, device, pkg, listOf(stepJson))
         }
@@ -242,7 +448,7 @@ internal object FlowDebuggerMcpServer {
         pkg: String?,
         cmdArgs: List<String>
     ): Pair<Boolean, String> {
-        val endpoint = DevServerClient.resolveEndpoint(device, pkg)
+        val endpoint = CliDevServerBridge.tryResolveForSimctlOrDevServer(driver, device, pkg)
         if ((driver == "devserver" || driver == "auto") && endpoint != null && command == "status") {
             val reply = DevServerClient.fetchStatusJson(endpoint)
             return (reply.statusCode in 200..299) to (reply.error ?: reply.body)
@@ -257,13 +463,22 @@ internal object FlowDebuggerMcpServer {
         pkg: String?,
         cmdArgs: List<String>
     ): Pair<Boolean, String> {
-        val prev = FlowDebuggerCli.driverModeOverride
+        val prevDriver = FlowDebuggerCli.driverModeOverride
+        val prevStdout = CliRuntime.stdoutWriterOverride
+        val captured = StringBuilder()
         FlowDebuggerCli.driverModeOverride = driver
+        CliRuntime.stdoutWriterOverride = { chunk ->
+            if (captured.isNotEmpty() && !captured.endsWith("\n")) captured.append('\n')
+            captured.append(chunk)
+        }
         return try {
             val code = FlowDebuggerCli.dispatchCommand(command, device, pkg, cmdArgs)
-            (code == 0) to "Command '$command' exited with code $code."
+            val output = captured.toString().trim()
+            val summary = if (output.isNotEmpty()) output else "Command '$command' exited with code $code."
+            (code == 0) to summary
         } finally {
-            FlowDebuggerCli.driverModeOverride = prev
+            CliRuntime.stdoutWriterOverride = prevStdout
+            FlowDebuggerCli.driverModeOverride = prevDriver
         }
     }
 
@@ -271,9 +486,10 @@ internal object FlowDebuggerMcpServer {
         if (text.length <= MAX_INLINE_CHARS) return text
         CompareFiles.mkdirs(".artifacts/flow-debugger")
         val spillPath = ".artifacts/flow-debugger/${toolName}_$seq.txt"
-        CompareFiles.write(spillPath, text)
+        val wrote = CompareFiles.write(spillPath, text)
         val preview = text.take(MAX_INLINE_CHARS - 200)
-        return "$preview\n...\n[Truncated ${text.length} chars -> full payload saved to $spillPath]"
+        val note = if (wrote) "full payload saved to $spillPath" else "spillover write failed"
+        return "$preview\n...\n[Truncated ${text.length} chars -> $note]"
     }
 
     private fun successResponse(id: JsonElement?, result: JsonObject): String =

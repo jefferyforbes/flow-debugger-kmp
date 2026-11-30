@@ -79,13 +79,36 @@ internal object IosSimctlClient {
     }
 
     internal fun dispatchPreset(device: String?, presetId: String, autoPlay: Boolean): Int {
-        val (code, out) = openUrl(device, "flowdebugger://preset?id=$presetId&play=$autoPlay")
+        val encodedPreset = percentEncode(presetId)
+        val (code, out) = openUrl(device, "flowdebugger://preset?id=$encodedPreset&play=$autoPlay")
         if (code != 0) {
             CliRuntime.printStderr("[-] Error: simctl preset failed: ${out.trim()}")
             return 1
         }
         return 0
     }
+
+    internal fun percentEncode(raw: String): String {
+        val bytes = raw.encodeToByteArray()
+        val out = StringBuilder(bytes.size)
+        for (b in bytes) {
+            val code = b.toInt() and 0xFF
+            val isUnreserved = (code in 'A'.code..'Z'.code) ||
+                (code in 'a'.code..'z'.code) ||
+                (code in '0'.code..'9'.code) ||
+                code == '-'.code || code == '_'.code || code == '.'.code || code == '~'.code
+            if (isUnreserved) {
+                out.append(code.toChar())
+            } else {
+                out.append('%')
+                out.append(HEX_DIGITS[code ushr 4])
+                out.append(HEX_DIGITS[code and 0x0F])
+            }
+        }
+        return out.toString()
+    }
+
+    private const val HEX_DIGITS = "0123456789ABCDEF"
 
     internal fun dispatchDelay(device: String?, seconds: Int): Int {
         val (code, out) = openUrl(device, "flowdebugger://delay?seconds=$seconds")
@@ -116,7 +139,7 @@ internal object IosSimctlClient {
                 return 1
             }
             if (!applyCaptureAnnotationsIfRequested(device, bundleId, options)) return 1
-            println("[+] Annotated iOS simulator screenshot captured: ${options.outputPath}")
+            CliRuntime.writeStdoutLine("[+] Annotated iOS simulator screenshot captured: ${options.outputPath}")
             0
         } finally {
             if (!options.keepOverlays && (options.enableBoundsOverlay || options.enableTouchOverlay)) {

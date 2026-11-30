@@ -1,8 +1,16 @@
 package com.jefferyforbes.flowdebugger.cli.transport
 
+import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.FlowDebuggerCli
+import com.jefferyforbes.flowdebugger.cli.SafeJson
+import com.jefferyforbes.flowdebugger.cli.adb.Adb
 import com.jefferyforbes.flowdebugger.cli.adb.AdbRunner
+import com.jefferyforbes.flowdebugger.cli.capture.CaptureAnnotationRenderer
+import com.jefferyforbes.flowdebugger.cli.capture.CaptureAnnotationResolver
+import com.jefferyforbes.flowdebugger.cli.capture.CaptureCommandOptions
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
 /**
  * High-level command adapter bridging [FlowDebuggerCli] subcommands and [CrawlCommand] onto
@@ -28,7 +36,21 @@ internal object CliDevServerBridge {
     ): DevServerClient.EndpointConfig? = when (driverMode) {
         "devserver" -> requireEndpoint(device, targetPackage)
         "simctl" -> DevServerClient.resolveEndpoint(device, targetPackage)
+        "auto" -> DevServerClient.resolveAutoEndpoint(
+            device = device,
+            targetPackage = targetPackage,
+            hasAdbDevice = { hasConnectedAdbDevice() }
+        )
         else -> null
+    }
+
+    private fun hasConnectedAdbDevice(): Boolean {
+        val (code, out) = CliRuntime.captureProcess(listOf("adb", "devices"), mergeStderr = true)
+        if (code != 0) return false
+        return out.lineSequence().drop(1).any { line ->
+            val trimmed = line.trim()
+            trimmed.isNotEmpty() && trimmed.endsWith("\tdevice")
+        }
     }
 
     fun checkReply(label: String, reply: LoopbackHttpReply): Int {
@@ -50,7 +72,7 @@ internal object CliDevServerBridge {
         }
         val endpoint = requireEndpoint(device, targetPackage) ?: return 1
         val code = checkReply("manifest push", DevServerClient.pushManifest(endpoint, content))
-        if (code == 0) println("[+] Successfully pushed manifest '$filePath' via DevServer.")
+        if (code == 0) CliRuntime.writeStdoutLine("[+] Successfully pushed manifest '$filePath' via DevServer.")
         return code
     }
 
@@ -59,7 +81,7 @@ internal object CliDevServerBridge {
         val reply = DevServerClient.fetchStatusJson(endpoint)
         if (checkReply("status", reply) != 0) return 1
         if (asJson) {
-            println(reply.body)
+            CliRuntime.writeStdoutLine(reply.body)
         } else {
             FlowDebuggerCli.printHumanStatusReport("devserver:${endpoint.platform}", reply.body)
         }
@@ -77,7 +99,7 @@ internal object CliDevServerBridge {
             "state-toggle",
             DevServerClient.dispatchStateToggle(endpoint, kv?.first, kv?.second, reset)
         )
-        if (code == 0) println("[+] State toggle applied via DevServer.")
+        if (code == 0) CliRuntime.writeStdoutLine("[+] State toggle applied via DevServer.")
         return code
     }
 
@@ -89,7 +111,7 @@ internal object CliDevServerBridge {
             return 1
         }
         val code = checkReply("scenario", DevServerClient.dispatchScenario(endpoint, scenario, reset))
-        if (code == 0) println("[+] Active scenario updated via DevServer.")
+        if (code == 0) CliRuntime.writeStdoutLine("[+] Active scenario updated via DevServer.")
         return code
     }
 
@@ -104,8 +126,82 @@ internal object CliDevServerBridge {
             return 1
         }
         val code = checkReply("dispatch-step", DevServerClient.dispatchStepJson(endpoint, rawStep))
-        if (code == 0) println("[+] Step dispatched via DevServer.")
+        if (code == 0) CliRuntime.writeStdoutLine("[+] Step dispatched via DevServer.")
         return code
+    }
+
+    fun printScreen(endpoint: DevServerClient.EndpointConfig, minTouchTargetDp: Int): Int {
+        val reply = DevServerClient.fetchScreenJson(endpoint, minTouchTargetDp)
+        val code = checkReply("screen", reply)
+        if (code == 0) CliRuntime.writeStdoutLine(reply.body)
+        return code
+    }
+
+    fun actAndSettle(
+        endpoint: DevServerClient.EndpointConfig,
+        rawStep: String,
+        timeoutMs: Long = 1_500L,
+        minQuietFrames: Int = 2,
+        minTouchTargetDp: Int? = null
+    ): Int {
+        val reply = DevServerClient.dispatchActJson(endpoint, rawStep, timeoutMs, minQuietFrames, minTouchTargetDp)
+        val code = checkReply("act", reply)
+        if (code == 0) CliRuntime.writeStdoutLine(reply.body)
+        return code
+    }
+
+    @OptIn(ExperimentalEncodingApi::class)
+    fun captureScreenshot(
+        endpoint: DevServerClient.EndpointConfig,
+        options: CaptureCommandOptions
+    ): Int {
+        val reply = DevServerClient.capturePng(
+            endpoint = endpoint,
+            bounds = options.enableBoundsOverlay,
+            touch = options.enableTouchOverlay,
+            keepOverlays = options.keepOverlays,
+            minTouchTargetDp = options.minTouchTargetDp,
+            keepPullTab = options.keepPullTab
+        )
+        if (checkReply("capture", reply) != 0) return 1
+        val obj = SafeJson.parseObjectOrNull(reply.body)
+        val base64 = SafeJson.strOrNull(obj?.get("data"))
+        if (base64.isNullOrBlank()) {
+            FlowDebuggerCli.printError("[-] Error: DevServer capture response missing base64 image data.")
+            return 1
+        }
+        val pngBytes = runCatching { Base64.decode(base64) }.getOrNull()
+        if (pngBytes == null || pngBytes.isEmpty()) {
+            FlowDebuggerCli.printError("[-] Error: DevServer capture returned invalid base64 PNG payload.")
+            return 1
+        }
+        if (!CliRuntime.writeFileBytes(options.outputPath, pngBytes)) {
+            FlowDebuggerCli.printError("[-] Error: Failed to write captured screenshot to '${options.outputPath}'.")
+            return 1
+        }
+        if (options.annotationSpec.hasAnnotations()) {
+            val resolved = resolveDevServerAnnotations(endpoint, options)
+            if (!CaptureAnnotationRenderer.renderOntoImage(options.outputPath, resolved)) {
+                FlowDebuggerCli.printError("[-] Error rendering custom annotations onto ${options.outputPath}")
+                return 1
+            }
+        }
+        CliRuntime.writeStdoutLine("[+] Annotated layout screenshot captured: ${options.outputPath}")
+        return 0
+    }
+
+    private fun resolveDevServerAnnotations(
+        endpoint: DevServerClient.EndpointConfig,
+        options: CaptureCommandOptions
+    ) = if (options.annotationSpec.highlights.any { it.box == null && !it.target.isNullOrBlank() }) {
+        val auditObj = DevServerClient.fetchAuditJson(endpoint, options.minTouchTargetDp)
+            .takeIf { it.statusCode in 200..299 }
+            ?.let { SafeJson.parseObjectOrNull(it.body) }
+        options.annotationSpec.copy(
+            highlights = CaptureAnnotationResolver.resolveHighlights(options.annotationSpec.highlights, auditObj)
+        )
+    } else {
+        options.annotationSpec
     }
 
     fun createCrawlRunnerIfRemoteDriver(
