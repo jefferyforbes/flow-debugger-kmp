@@ -55,6 +55,18 @@ internal object SafeJson {
         }
     }
 
+    fun parseArrayOrNull(raw: String): JsonArray? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        return try {
+            arrayOrNull(json.parseToJsonElement(trimmed))
+        } catch (_: SerializationException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
     internal fun numberToIntOrNull(element: JsonElement?): Int? {
         intOrNull(element)?.let { return it }
         val value = doubleOrNull(element) ?: return null

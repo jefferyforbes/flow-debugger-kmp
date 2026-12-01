@@ -9,6 +9,7 @@ import android.os.Looper
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.controller.ManifestEpoch
 import com.jefferyforbes.flowdebugger.receiver.FlowDebuggerBroadcastReceiver
+import com.jefferyforbes.flowdebugger.server.FlowDebuggerDevServer
 import java.lang.ref.WeakReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableJob
@@ -116,6 +117,16 @@ object FlowDebugger {
     internal var initJob: Job? = null
 
     @Volatile
+    internal var enableDevServer: Boolean = true
+
+    @Volatile
+    internal var devServerHandle: FlowDebuggerDevServer.Handle? = null
+        private set
+
+    @Volatile
+    private var devServerJob: Job? = null
+
+    @Volatile
     internal var lifecycleBridge: FlowDebuggerLifecycleBridge = createDefaultLifecycleBridge()
 
     private val initLock = Any()
@@ -155,6 +166,8 @@ object FlowDebugger {
 
     internal fun resetForTesting() {
         val jobToCancel: Job?
+        val serverJobToCancel: Job?
+        val serverToStop: FlowDebuggerDevServer.Handle?
         val appToUnregister: Application?
         val receiverToUnregister: FlowDebuggerBroadcastReceiver?
         val receiverJobsToCancel: Pair<Job?, CompletableJob>
@@ -162,6 +175,11 @@ object FlowDebugger {
             initGeneration++
             jobToCancel = initJob
             initJob = null
+            serverJobToCancel = devServerJob
+            devServerJob = null
+            serverToStop = devServerHandle
+            devServerHandle = null
+            enableDevServer = true
             appToUnregister = registeredApplicationRef?.get()
             receiverToUnregister = registeredReceiver
             registeredApplicationRef = null
@@ -183,6 +201,8 @@ object FlowDebugger {
             FlowDebuggerController.setTargetAppId(null)
         }
         jobToCancel?.cancel()
+        serverJobToCancel?.cancel()
+        runCatching { serverToStop?.stop() }
         receiverJobsToCancel.first?.cancel()
         receiverJobsToCancel.second.cancel()
         if (appToUnregister != null && receiverToUnregister != null) {
@@ -209,6 +229,7 @@ object FlowDebugger {
         if (!isInitializationAllowed(application, enableInRelease)) return
 
         var jobToLaunch: Job? = null
+        var serverJobToLaunch: Job? = null
         synchronized(initLock) {
             if (hasRegisteredCallbacks && hasRegisteredReceiver) return
             val firstInit = !hasRegisteredCallbacks && !isInitialized
@@ -224,11 +245,48 @@ object FlowDebugger {
             if (firstInit) {
                 jobToLaunch = createInitialManifestLoadJobLocked(application, defaultManifestJson, expectedGeneration)
             }
+            if (isDebuggable && enableDevServer && devServerHandle == null && devServerJob == null) {
+                serverJobToLaunch = createDevServerStartJobLocked(application, expectedGeneration)
+            }
             if (initGeneration == expectedGeneration) {
                 completePlatformRegistrationsLocked(application, isDebuggable)
             }
         }
         startInitialManifestJobIfPresent(jobToLaunch)
+        serverJobToLaunch?.start()
+    }
+
+    private fun createDevServerStartJobLocked(
+        application: Application,
+        expectedGeneration: Long
+    ): Job {
+        devServerJob?.cancel()
+        return scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+            startDevServerSafely(application, expectedGeneration)
+        }.also { devServerJob = it }
+    }
+
+    private fun startDevServerSafely(application: Application, expectedGeneration: Long) {
+        val filesDir = runCatching { application.filesDir }.getOrNull() ?: return
+        val pkg = runCatching { application.packageName }.getOrNull()?.takeIf { it.isNotBlank() } ?: return
+        val started = runCatching {
+            FlowDebuggerDevServer.startWithDiscoveryDir(
+                filesDir = filesDir,
+                packageName = pkg,
+                dispatcher = Dispatchers.IO
+            )
+        }.getOrNull() ?: return
+        val stale = synchronized(initLock) {
+            if (!isInitialized || initGeneration != expectedGeneration || devServerHandle != null) {
+                true
+            } else {
+                devServerHandle = started
+                false
+            }
+        }
+        if (stale) {
+            runCatching { started.stop() }
+        }
     }
 
     private fun createInitialManifestLoadJobLocked(

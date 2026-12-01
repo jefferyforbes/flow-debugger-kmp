@@ -2,6 +2,7 @@ package com.jefferyforbes.flowdebugger.inspector
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.View
@@ -19,7 +20,9 @@ actual object PlatformScreenCapture {
     @Volatile
     internal var captureOverride: (() -> ScreenCaptureOutcome)? = null
 
-    actual fun capturePng(): ScreenCaptureOutcome {
+    actual fun capturePng(): ScreenCaptureOutcome = capturePng(ScreenCaptureOptions())
+
+    actual fun capturePng(options: ScreenCaptureOptions): ScreenCaptureOutcome {
         captureOverride?.let { return it() }
         val activity = PlatformDispatcher.currentActivityOrNull()
             ?: return ScreenCaptureOutcome.Unsupported("No active Android Activity available for capture.")
@@ -31,20 +34,20 @@ actual object PlatformScreenCapture {
         }
         val decorView = window.decorView
             ?: return ScreenCaptureOutcome.Unsupported("Active Window has no decorView.")
-        return captureDecorView(decorView)
+        return captureDecorView(decorView, options)
     }
 
-    private fun captureDecorView(decorView: View): ScreenCaptureOutcome {
+    private fun captureDecorView(decorView: View, options: ScreenCaptureOptions): ScreenCaptureOutcome {
         val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
         if (mainLooper == null || Looper.myLooper() == mainLooper) {
-            return drawViewToPng(decorView)
+            return drawViewToPng(decorView, options)
         }
         var outcome: ScreenCaptureOutcome = ScreenCaptureOutcome.Error("Timed out awaiting Android main thread capture.")
         val latch = CountDownLatch(1)
         val posted = runCatching {
             Handler(mainLooper).post {
                 try {
-                    outcome = drawViewToPng(decorView)
+                    outcome = drawViewToPng(decorView, options)
                 } finally {
                     latch.countDown()
                 }
@@ -59,25 +62,47 @@ actual object PlatformScreenCapture {
         return outcome
     }
 
-    private fun drawViewToPng(decorView: View): ScreenCaptureOutcome {
+    private fun drawViewToPng(decorView: View, options: ScreenCaptureOptions): ScreenCaptureOutcome {
         val width = decorView.width
         val height = decorView.height
         if (width <= 0 || height <= 0) {
             return ScreenCaptureOutcome.Unsupported("DecorView has zero bounds (${width}x$height).")
         }
-        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val scale = options.clampedScale
+        val targetW = (width * scale).toInt().coerceAtLeast(1)
+        val targetH = (height * scale).toInt().coerceAtLeast(1)
+        val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
         return try {
             val canvas = Canvas(bitmap)
+            if (scale < 1.0f) {
+                canvas.scale(scale, scale)
+            }
             decorView.draw(canvas)
             val baos = ByteArrayOutputStream()
-            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, baos)) {
-                return ScreenCaptureOutcome.Error("Bitmap.compress PNG failed.")
+            val (compressFormat, quality) = resolveAndroidCompressFormat(options)
+            if (!bitmap.compress(compressFormat, quality, baos)) {
+                return ScreenCaptureOutcome.Error("Bitmap.compress ${options.format.wireName} failed.")
             }
-            ScreenCaptureOutcome.Captured(baos.toByteArray(), width, height)
+            ScreenCaptureOutcome.Captured(baos.toByteArray(), targetW, targetH, options.format)
         } catch (t: Throwable) {
             ScreenCaptureOutcome.Error(t.message ?: "Android decorView capture failed.")
         } finally {
             bitmap.recycle()
         }
     }
+
+    private fun resolveAndroidCompressFormat(options: ScreenCaptureOptions): Pair<Bitmap.CompressFormat, Int> =
+        when (options.format) {
+            CaptureFormat.PNG -> Bitmap.CompressFormat.PNG to 100
+            CaptureFormat.JPEG -> Bitmap.CompressFormat.JPEG to options.clampedQuality
+            CaptureFormat.WEBP -> {
+                val fmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Bitmap.CompressFormat.WEBP_LOSSY
+                } else {
+                    @Suppress("DEPRECATION")
+                    Bitmap.CompressFormat.WEBP
+                }
+                fmt to options.clampedQuality
+            }
+        }
 }

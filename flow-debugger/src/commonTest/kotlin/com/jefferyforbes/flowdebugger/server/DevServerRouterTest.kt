@@ -200,4 +200,25 @@ class DevServerRouterTest {
         assertTrue(chunked is HttpFrameCodec.ParseOutcome.Error)
         assertEquals(501, chunked.statusCode)
     }
+
+    @Test
+    fun `HttpFrameCodec emits keep-alive connection header when requested and batch act validates bounds`() {
+        val resp = HttpFrameCodec.HttpResponse(200, "OK", """{"status":"ok"}""")
+        val keepAliveBytes = HttpFrameCodec.formatResponse(resp, keepAlive = true).decodeToString()
+        val closeBytes = HttpFrameCodec.formatResponse(resp, keepAlive = false).decodeToString()
+        assertTrue(keepAliveBytes.contains("Connection: keep-alive\r\n\r\n"))
+        assertTrue(closeBytes.contains("Connection: close\r\n\r\n"))
+
+        val emptyBatch = DevServerRouter.handleRequest(
+            HttpFrameCodec.HttpRequest(
+                method = "POST",
+                path = "/v1/act/batch",
+                query = emptyMap(),
+                headers = mapOf("x-flowdebugger-token" to "secret-token"),
+                body = """{"steps":[]}"""
+            ),
+            expectedToken = "secret-token"
+        )
+        assertEquals(400, emptyBatch.statusCode)
+    }
 }

@@ -1,32 +1,165 @@
 package com.jefferyforbes.flowdebugger.cli.transport
 
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 
 internal actual object LoopbackSocketClient {
 
+    private const val MAX_REQUESTS_PER_CONN = 90
+    private const val MAX_HEADER_BYTES = 16 * 1024
+    private const val MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+    private data class PooledConn(
+        val port: Int,
+        val socket: Socket,
+        var requestsUsed: Int = 0
+    )
+
+    private val poolLock = Any()
+    private var cachedConn: PooledConn? = null
+
     actual fun request(
         port: Int,
         method: String,
         path: String,
         token: String?,
-        body: String?
+        body: String?,
+        socketTimeoutMs: Int
     ): LoopbackHttpReply {
-        return try {
-            val bodyBytes = (body ?: "").toByteArray(StandardCharsets.UTF_8)
-            val wire = buildHttpRequestBytes(port, method, path, token, body != null, bodyBytes)
-            Socket().use { socket ->
-                socket.connect(InetSocketAddress("127.0.0.1", port), 3000)
-                socket.soTimeout = 5000
-                socket.getOutputStream().write(wire)
-                socket.getOutputStream().flush()
-                val raw = socket.getInputStream().readAllBytes().toString(StandardCharsets.UTF_8)
-                parseHttpReply(raw)
+        val effectiveTimeoutMs = socketTimeoutMs.coerceAtLeast(1000)
+        val bodyBytes = (body ?: "").toByteArray(StandardCharsets.UTF_8)
+        val wire = buildHttpRequestBytes(port, method, path, token, body != null, bodyBytes)
+        val isIdempotent = method.equals("GET", ignoreCase = true)
+
+        synchronized(poolLock) {
+            val existing = takePooledConnLocked(port)
+            if (existing != null) {
+                val result = runCatching {
+                    existing.socket.soTimeout = effectiveTimeoutMs
+                    executeOnSocket(existing, wire)
+                }.getOrNull()
+                if (result != null && result.reply.statusCode > 0) {
+                    if (result.keepAlive) returnPooledConnLocked(existing) else closeQuietly(existing.socket)
+                    return result.reply
+                }
+                closeQuietly(existing.socket)
+                if (!isIdempotent) {
+                    return result?.reply ?: LoopbackHttpReply(-1, "", "Connection closed during non-idempotent $method")
+                }
             }
-        } catch (t: Throwable) {
-            LoopbackHttpReply(statusCode = -1, body = "", error = t.message ?: t.toString())
+            return executeFresh(port, wire, effectiveTimeoutMs)
         }
+    }
+
+    private data class SocketOutcome(val reply: LoopbackHttpReply, val keepAlive: Boolean)
+
+    private fun executeFresh(port: Int, wire: ByteArray, socketTimeoutMs: Int): LoopbackHttpReply = try {
+        val socket = Socket()
+        socket.connect(InetSocketAddress("127.0.0.1", port), 3000)
+        socket.soTimeout = socketTimeoutMs
+        socket.tcpNoDelay = true
+        val conn = PooledConn(port, socket, requestsUsed = 0)
+        val result = executeOnSocket(conn, wire)
+        if (result.reply.statusCode > 0 && result.keepAlive && conn.requestsUsed < MAX_REQUESTS_PER_CONN) {
+            returnPooledConnLocked(conn)
+        } else {
+            closeQuietly(socket)
+        }
+        result.reply
+    } catch (t: Throwable) {
+        LoopbackHttpReply(statusCode = -1, body = "", error = t.message ?: t.toString())
+    }
+
+    private fun takePooledConnLocked(port: Int): PooledConn? {
+        val conn = cachedConn ?: return null
+        cachedConn = null
+        if (conn.port != port || conn.socket.isClosed || !conn.socket.isConnected || conn.requestsUsed >= MAX_REQUESTS_PER_CONN) {
+            closeQuietly(conn.socket)
+            return null
+        }
+        return conn
+    }
+
+    private fun returnPooledConnLocked(conn: PooledConn) {
+        if (conn.requestsUsed >= MAX_REQUESTS_PER_CONN || conn.socket.isClosed) {
+            closeQuietly(conn.socket)
+            return
+        }
+        cachedConn?.let { closeQuietly(it.socket) }
+        cachedConn = conn
+    }
+
+    private fun executeOnSocket(conn: PooledConn, wire: ByteArray): SocketOutcome {
+        val out = conn.socket.getOutputStream()
+        out.write(wire)
+        out.flush()
+        conn.requestsUsed++
+        return readHttpResponse(conn.socket.getInputStream())
+    }
+
+    private fun readHttpResponse(input: InputStream): SocketOutcome {
+        val headerBuf = ByteArrayOutputStream(512)
+        var prev3 = 0
+        var prev2 = 0
+        var prev1 = 0
+        while (true) {
+            val b = input.read()
+            if (b < 0) throw EOFException("Unexpected EOF reading HTTP headers")
+            headerBuf.write(b)
+            if (headerBuf.size() > MAX_HEADER_BYTES) {
+                return SocketOutcome(LoopbackHttpReply(-1, "", "Response headers exceed limit"), keepAlive = false)
+            }
+            if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) break
+            prev3 = prev2
+            prev2 = prev1
+            prev1 = b
+        }
+        val headerSection = headerBuf.toString(StandardCharsets.UTF_8)
+        val lines = headerSection.split("\r\n")
+        val statusCode = lines.firstOrNull()
+            ?.split(' ')
+            ?.filter { it.isNotEmpty() }
+            ?.getOrNull(1)
+            ?.toIntOrNull()
+            ?: -1
+        val connectionClose = lines.drop(1)
+            .firstOrNull { it.startsWith("Connection:", ignoreCase = true) }
+            ?.substringAfter(':')
+            ?.trim()
+            ?.equals("close", ignoreCase = true) == true
+        val contentLength = lines.drop(1)
+            .firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
+            ?.substringAfter(':')
+            ?.trim()
+            ?.toIntOrNull()
+        val bodyBytes = if (contentLength != null) {
+            if (contentLength > MAX_RESPONSE_BYTES) {
+                return SocketOutcome(LoopbackHttpReply(-1, "", "Response body exceeds limit"), keepAlive = false)
+            }
+            val buf = ByteArray(contentLength)
+            var offset = 0
+            while (offset < contentLength) {
+                val n = input.read(buf, offset, contentLength - offset)
+                if (n < 0) throw EOFException("Truncated HTTP response body")
+                offset += n
+            }
+            buf
+        } else {
+            input.readAllBytes()
+        }
+        val keepAlive = contentLength != null && !connectionClose
+        return SocketOutcome(
+            reply = LoopbackHttpReply(statusCode = statusCode, body = String(bodyBytes, StandardCharsets.UTF_8)),
+            keepAlive = keepAlive
+        )
+    }
+
+    private fun closeQuietly(socket: Socket) {
+        runCatching { socket.close() }
     }
 
     private fun buildHttpRequestBytes(
@@ -47,21 +180,8 @@ internal actual object LoopbackSocketClient {
                 append("Content-Type: application/json; charset=utf-8\r\n")
                 append("Content-Length: ${bodyBytes.size}\r\n")
             }
-            append("Connection: close\r\n\r\n")
+            append("Connection: keep-alive\r\n\r\n")
         }.toByteArray(StandardCharsets.UTF_8)
         return headers + bodyBytes
-    }
-
-    private fun parseHttpReply(raw: String): LoopbackHttpReply {
-        val split = raw.indexOf("\r\n\r\n")
-        val headerSection = if (split >= 0) raw.substring(0, split) else raw
-        val responseBody = if (split >= 0) raw.substring(split + 4) else ""
-        val statusCode = headerSection.lineSequence().firstOrNull()
-            ?.split(' ')
-            ?.filter { it.isNotEmpty() }
-            ?.getOrNull(1)
-            ?.toIntOrNull()
-            ?: -1
-        return LoopbackHttpReply(statusCode = statusCode, body = responseBody)
     }
 }

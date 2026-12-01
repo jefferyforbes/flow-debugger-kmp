@@ -11,6 +11,7 @@ internal expect object LoopbackSocketClient {
         method: String,
         path: String,
         token: String? = null,
-        body: String? = null
+        body: String? = null,
+        socketTimeoutMs: Int = 5000
     ): LoopbackHttpReply
 }

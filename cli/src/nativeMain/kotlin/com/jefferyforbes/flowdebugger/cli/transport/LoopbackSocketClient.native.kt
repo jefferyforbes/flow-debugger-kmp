@@ -1,10 +1,12 @@
-@file:OptIn(ExperimentalForeignApi::class, ExperimentalNativeApi::class)
+@file:OptIn(ExperimentalForeignApi::class, ExperimentalNativeApi::class, ExperimentalAtomicApi::class)
 
 package com.jefferyforbes.flowdebugger.cli.transport
 
 import com.jefferyforbes.flowdebugger.cli.platform.cinterop.fd_configure_socket
 import com.jefferyforbes.flowdebugger.cli.platform.cinterop.fd_last_errno
 import com.jefferyforbes.flowdebugger.cli.platform.cinterop.fd_socket_send_flags
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.experimental.ExperimentalNativeApi
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
@@ -29,48 +31,245 @@ import platform.posix.socket
 
 internal actual object LoopbackSocketClient {
 
-    private const val SOCKET_TIMEOUT_MS = 5000
+    private const val MAX_REQUESTS_PER_CONN = 90
+    private const val MAX_HEADER_BYTES = 16 * 1024
+    private const val MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+    private class PooledConn(
+        val port: Int,
+        val fd: Int,
+        var requestsUsed: Int = 0
+    )
+
+    private data class SocketOutcome(val reply: LoopbackHttpReply, val keepAlive: Boolean)
+
+    private val cachedConn = AtomicReference<PooledConn?>(null)
 
     actual fun request(
         port: Int,
         method: String,
         path: String,
         token: String?,
-        body: String?
+        body: String?,
+        socketTimeoutMs: Int
     ): LoopbackHttpReply {
+        val effectiveTimeoutMs = socketTimeoutMs.coerceAtLeast(1000)
+        val bodyBytes = (body ?: "").encodeToByteArray()
+        val wire = buildWireBytes(port, method, path, token, body != null, bodyBytes)
+        val isIdempotent = method.equals("GET", ignoreCase = true)
+
+        val existing = takePooledConn(port)
+        if (existing != null) {
+            fd_configure_socket(existing.fd, effectiveTimeoutMs)
+            val outcome = executeOnSocket(existing, wire)
+            if (outcome != null && outcome.reply.statusCode > 0) {
+                if (outcome.keepAlive && existing.requestsUsed < MAX_REQUESTS_PER_CONN) {
+                    returnPooledConn(existing)
+                } else {
+                    close(existing.fd)
+                }
+                return outcome.reply
+            }
+            close(existing.fd)
+            if (!isIdempotent) {
+                return outcome?.reply ?: LoopbackHttpReply(-1, "", "Connection closed during non-idempotent $method")
+            }
+        }
+        return executeFresh(port, wire, effectiveTimeoutMs)
+    }
+
+    private fun executeFresh(port: Int, wire: ByteArray, socketTimeoutMs: Int): LoopbackHttpReply {
         val fd = socket(AF_INET, SOCK_STREAM, 0)
         if (fd < 0) return LoopbackHttpReply(-1, "", "Failed to open TCP socket")
-        return try {
-            fd_configure_socket(fd, SOCKET_TIMEOUT_MS)
-            val connected = memScoped {
-                val addr = alloc<sockaddr_in>()
-                memset(addr.ptr, 0, sizeOf<sockaddr_in>().convert())
-                addr.sin_family = AF_INET.convert()
-                addr.sin_port = toNetworkUShort(port)
-                addr.sin_addr.s_addr = if (Platform.isLittleEndian) 0x0100007Fu else 0x7F000001u
-                var rc: Int
-                do {
-                    rc = connect(fd, addr.ptr.reinterpret<sockaddr>(), sizeOf<sockaddr_in>().convert())
-                } while (rc != 0 && fd_last_errno() == EINTR)
-                rc == 0
-            }
-            if (!connected) {
-                return LoopbackHttpReply(-1, "", "Failed to connect to 127.0.0.1:$port")
-            }
-
-            val bodyBytes = (body ?: "").encodeToByteArray()
-            val wire = buildWireBytes(port, method, path, token, body != null, bodyBytes)
-            if (!sendAll(fd, wire)) {
-                return LoopbackHttpReply(-1, "", "Failed to write HTTP request to 127.0.0.1:$port")
-            }
-            val (rawBytes, recvError) = recvAll(fd)
-            if (recvError != null && rawBytes.isEmpty()) {
-                return LoopbackHttpReply(-1, "", recvError)
-            }
-            parseHttpReply(rawBytes.decodeToString(), recvError)
-        } finally {
+        fd_configure_socket(fd, socketTimeoutMs)
+        val connected = memScoped {
+            val addr = alloc<sockaddr_in>()
+            memset(addr.ptr, 0, sizeOf<sockaddr_in>().convert())
+            addr.sin_family = AF_INET.convert()
+            addr.sin_port = toNetworkUShort(port)
+            addr.sin_addr.s_addr = if (Platform.isLittleEndian) 0x0100007Fu else 0x7F000001u
+            var rc: Int
+            do {
+                rc = connect(fd, addr.ptr.reinterpret<sockaddr>(), sizeOf<sockaddr_in>().convert())
+            } while (rc != 0 && fd_last_errno() == EINTR)
+            rc == 0
+        }
+        if (!connected) {
+            close(fd)
+            return LoopbackHttpReply(-1, "", "Failed to connect to 127.0.0.1:$port")
+        }
+        val conn = PooledConn(port, fd, requestsUsed = 0)
+        val outcome = executeOnSocket(conn, wire)
+        if (outcome == null) {
+            close(fd)
+            return LoopbackHttpReply(-1, "", "Failed to write HTTP request to 127.0.0.1:$port")
+        }
+        if (outcome.reply.statusCode > 0 && outcome.keepAlive && conn.requestsUsed < MAX_REQUESTS_PER_CONN) {
+            returnPooledConn(conn)
+        } else {
             close(fd)
         }
+        return outcome.reply
+    }
+
+    private fun takePooledConn(port: Int): PooledConn? {
+        val conn = cachedConn.exchange(null) ?: return null
+        if (conn.port != port || conn.requestsUsed >= MAX_REQUESTS_PER_CONN) {
+            close(conn.fd)
+            return null
+        }
+        return conn
+    }
+
+    private fun returnPooledConn(conn: PooledConn) {
+        if (conn.requestsUsed >= MAX_REQUESTS_PER_CONN) {
+            close(conn.fd)
+            return
+        }
+        if (!cachedConn.compareAndSet(null, conn)) {
+            val previous = cachedConn.exchange(conn)
+            if (previous != null && previous !== conn) {
+                close(previous.fd)
+            }
+        }
+    }
+
+    private fun executeOnSocket(conn: PooledConn, wire: ByteArray): SocketOutcome? {
+        if (!sendAll(conn.fd, wire)) return null
+        conn.requestsUsed++
+        return readHttpResponse(conn.fd)
+    }
+
+    private fun readHttpResponse(fd: Int): SocketOutcome {
+        val headerBuf = ArrayList<Byte>(512)
+        val scratch = ByteArray(4096)
+        var headerEnd = -1
+        var recvError: String? = null
+
+        scratch.usePinned { pinned ->
+            while (headerEnd < 0) {
+                val n = recv(fd, pinned.addressOf(0), scratch.size.convert(), 0).toInt()
+                if (n < 0) {
+                    val err = fd_last_errno()
+                    if (err == EINTR) continue
+                    recvError = "Socket recv failed (errno=$err)"
+                    break
+                }
+                if (n == 0) break
+                for (i in 0 until n) headerBuf.add(scratch[i])
+                if (headerBuf.size > MAX_HEADER_BYTES) {
+                    return SocketOutcome(LoopbackHttpReply(-1, "", "Response headers exceed limit"), keepAlive = false)
+                }
+                headerEnd = findHeaderTerminator(headerBuf)
+            }
+        }
+
+        if (headerEnd < 0) {
+            return SocketOutcome(
+                LoopbackHttpReply(-1, "", recvError ?: "Unexpected EOF reading HTTP headers"),
+                keepAlive = false
+            )
+        }
+
+        val headerBytes = ByteArray(headerEnd) { headerBuf[it] }
+        val headerSection = headerBytes.decodeToString()
+        val bodyStart = headerEnd + 4
+        val leftoverCount = headerBuf.size - bodyStart
+        val initialBody = ByteArray(leftoverCount) { headerBuf[bodyStart + it] }
+
+        val lines = headerSection.split("\r\n")
+        val statusCode = lines.firstOrNull()
+            ?.split(' ')
+            ?.filter { it.isNotEmpty() }
+            ?.getOrNull(1)
+            ?.toIntOrNull()
+            ?: -1
+        val connectionClose = lines.drop(1)
+            .firstOrNull { it.startsWith("Connection:", ignoreCase = true) }
+            ?.substringAfter(':')
+            ?.trim()
+            ?.equals("close", ignoreCase = true) == true
+        val contentLength = lines.drop(1)
+            .firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
+            ?.substringAfter(':')
+            ?.trim()
+            ?.toIntOrNull()
+
+        if (contentLength != null) {
+            if (contentLength < 0 || contentLength > MAX_RESPONSE_BYTES) {
+                return SocketOutcome(LoopbackHttpReply(-1, "", "Response body exceeds limit"), keepAlive = false)
+            }
+            val bodyBytes = readExactBody(fd, initialBody, contentLength)
+                ?: return SocketOutcome(LoopbackHttpReply(-1, "", "Truncated HTTP response body"), keepAlive = false)
+            val keepAlive = !connectionClose
+            return SocketOutcome(
+                reply = LoopbackHttpReply(statusCode = statusCode, body = bodyBytes.decodeToString()),
+                keepAlive = keepAlive
+            )
+        }
+
+        val (rest, eofErr) = recvRemainingToEof(fd, initialBody)
+        return SocketOutcome(
+            reply = LoopbackHttpReply(statusCode = statusCode, body = rest.decodeToString(), error = eofErr),
+            keepAlive = false
+        )
+    }
+
+    private fun readExactBody(fd: Int, initialBody: ByteArray, contentLength: Int): ByteArray? {
+        if (contentLength == 0) return ByteArray(0)
+        val out = ByteArray(contentLength)
+        val copyCount = minOf(initialBody.size, contentLength)
+        for (i in 0 until copyCount) out[i] = initialBody[i]
+        var offset = copyCount
+        if (offset >= contentLength) return out
+
+        out.usePinned { pinned ->
+            while (offset < contentLength) {
+                val n = recv(fd, pinned.addressOf(offset), (contentLength - offset).convert(), 0).toInt()
+                if (n < 0) {
+                    if (fd_last_errno() == EINTR) continue
+                    return null
+                }
+                if (n == 0) return null
+                offset += n
+            }
+        }
+        return out
+    }
+
+    private fun recvRemainingToEof(fd: Int, initialBody: ByteArray): Pair<ByteArray, String?> {
+        val out = ArrayList<Byte>(initialBody.size + 1024)
+        for (b in initialBody) out.add(b)
+        val buf = ByteArray(4096)
+        var recvError: String? = null
+        buf.usePinned { pinned ->
+            while (true) {
+                val n = recv(fd, pinned.addressOf(0), buf.size.convert(), 0).toInt()
+                if (n < 0) {
+                    val err = fd_last_errno()
+                    if (err == EINTR) continue
+                    recvError = "Socket recv failed (errno=$err)"
+                    break
+                }
+                if (n == 0) break
+                for (i in 0 until n) out.add(buf[i])
+            }
+        }
+        return out.toByteArray() to recvError
+    }
+
+    private fun findHeaderTerminator(bytes: List<Byte>): Int {
+        if (bytes.size < 4) return -1
+        for (i in 0..(bytes.size - 4)) {
+            if (bytes[i] == '\r'.code.toByte() &&
+                bytes[i + 1] == '\n'.code.toByte() &&
+                bytes[i + 2] == '\r'.code.toByte() &&
+                bytes[i + 3] == '\n'.code.toByte()
+            ) {
+                return i
+            }
+        }
+        return -1
     }
 
     private fun buildWireBytes(
@@ -91,7 +290,7 @@ internal actual object LoopbackSocketClient {
                 append("Content-Type: application/json; charset=utf-8\r\n")
                 append("Content-Length: ${bodyBytes.size}\r\n")
             }
-            append("Connection: close\r\n\r\n")
+            append("Connection: keep-alive\r\n\r\n")
         }.encodeToByteArray()
         return header + bodyBytes
     }
@@ -111,39 +310,6 @@ internal actual object LoopbackSocketClient {
             }
         }
         return true
-    }
-
-    private fun recvAll(fd: Int): Pair<ByteArray, String?> {
-        val out = ArrayList<Byte>(2048)
-        val buf = ByteArray(2048)
-        var recvError: String? = null
-        buf.usePinned { pinned ->
-            while (true) {
-                val n = recv(fd, pinned.addressOf(0), buf.size.convert(), 0).toInt()
-                if (n < 0) {
-                    val err = fd_last_errno()
-                    if (err == EINTR) continue
-                    recvError = "Socket recv failed (errno=$err)"
-                    break
-                }
-                if (n == 0) break
-                for (i in 0 until n) out.add(buf[i])
-            }
-        }
-        return out.toByteArray() to recvError
-    }
-
-    private fun parseHttpReply(raw: String, recvError: String? = null): LoopbackHttpReply {
-        val split = raw.indexOf("\r\n\r\n")
-        val headerSection = if (split >= 0) raw.substring(0, split) else raw
-        val responseBody = if (split >= 0) raw.substring(split + 4) else ""
-        val statusCode = headerSection.lineSequence().firstOrNull()
-            ?.split(' ')
-            ?.filter { it.isNotEmpty() }
-            ?.getOrNull(1)
-            ?.toIntOrNull()
-            ?: -1
-        return LoopbackHttpReply(statusCode = statusCode, body = responseBody, error = recvError)
     }
 
     private fun toNetworkUShort(value: Int): UShort {

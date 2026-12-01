@@ -7,6 +7,7 @@ import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
 import com.jefferyforbes.flowdebugger.cli.adb.AdbRunner
+import com.jefferyforbes.flowdebugger.cli.transport.DevServerAdbRunner
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlin.math.roundToInt
@@ -294,7 +295,11 @@ internal object AutonomousCrawlerEngine {
         consecutiveRecoveryAttempts: Int,
         explorationSteps: Int
     ): IterationOutcome {
-        val activePkg = ctx.adbClient.resolveActivePackage()
+        val canSkipActivePkgQuery = session.currentStateHash.isNotEmpty() &&
+            session.pendingTransition != null &&
+            !session.pendingTransition!!.isBacktrack &&
+            ctx.adbClient.lastAuditSource == "flow-debugger-sdk"
+        val activePkg = if (canSkipActivePkgQuery) ctx.pkg else ctx.adbClient.resolveActivePackage()
         val isExternal = activePkg != null && activePkg != ctx.pkg
         val snapshot = if (!isExternal) captureAuditSnapshot(ctx) else null
         if (isExternal || snapshot == null) {
@@ -461,18 +466,20 @@ internal object AutonomousCrawlerEngine {
     }
 
     private fun dispatchStepAction(ctx: ExplorationContext, session: CrawlSessionState, snapshot: ParsedAuditSnapshot): Boolean {
+        val skipBlindSleep = ctx.adb is DevServerAdbRunner ||
+            ctx.adbClient.lastAuditSource == "flow-debugger-sdk"
         return when (val action = selectStepAction(snapshot, session, ctx.config.maxDepth)) {
             is StepAction.Forward -> {
                 session.exploredKeys.add("${session.currentStateHash}|${action.element.uniqueKey()}")
                 session.pendingTransition = executeElementAction(ctx, session, snapshot, action.element)
                 session.stepCount++
-                ctx.sleepFn(ctx.config.delayMs)
+                if (!skipBlindSleep) ctx.sleepFn(ctx.config.delayMs)
                 true
             }
             is StepAction.Backtrack -> {
                 session.pendingTransition = executeBacktrackAction(ctx, session.currentStateHash, action.targetStateHash)
                 session.stepCount++
-                ctx.sleepFn(ctx.config.delayMs)
+                if (!skipBlindSleep) ctx.sleepFn(ctx.config.delayMs)
                 true
             }
             is StepAction.Terminate -> false

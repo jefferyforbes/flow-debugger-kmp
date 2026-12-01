@@ -154,18 +154,26 @@ internal object JvmLoopbackDevServer {
             null
         }
 
+    private const val MAX_REQUESTS_PER_CONN = 100
+
     private suspend fun handleClientSocket(socket: Socket, expectedToken: String) {
         socket.use { client ->
             try {
                 client.soTimeout = 5000
+                client.tcpNoDelay = true
                 val input = client.getInputStream()
-                val responseBytes = DevServerRouter.handleRawBytesSuspend(
-                    readChunk = { buf -> input.read(buf) },
-                    expectedToken = expectedToken
-                )
                 val out = client.getOutputStream()
-                out.write(responseBytes)
-                out.flush()
+                var requestsServed = 0
+                while (requestsServed < MAX_REQUESTS_PER_CONN) {
+                    val (responseBytes, keepAlive) = DevServerRouter.handleConnectionFrameSuspend(
+                        readChunk = { buf -> input.read(buf) },
+                        expectedToken = expectedToken
+                    )
+                    out.write(responseBytes)
+                    out.flush()
+                    requestsServed++
+                    if (!keepAlive) break
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
