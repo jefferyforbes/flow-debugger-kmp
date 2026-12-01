@@ -8,7 +8,8 @@ sealed interface ScreenCaptureOutcome {
     class Captured(
         val pngBytes: ByteArray,
         val widthPx: Int,
-        val heightPx: Int
+        val heightPx: Int,
+        val format: CaptureFormat = CaptureFormat.PNG
     ) : ScreenCaptureOutcome
 
     data class Unsupported(val reason: String) : ScreenCaptureOutcome

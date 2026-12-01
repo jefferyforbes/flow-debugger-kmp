@@ -6,4 +6,6 @@ package com.jefferyforbes.flowdebugger.inspector
 expect object PlatformScreenCapture {
 
     fun capturePng(): ScreenCaptureOutcome
+
+    fun capturePng(options: ScreenCaptureOptions): ScreenCaptureOutcome
 }

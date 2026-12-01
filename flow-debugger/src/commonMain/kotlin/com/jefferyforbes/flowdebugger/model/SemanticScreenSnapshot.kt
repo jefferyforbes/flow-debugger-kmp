@@ -34,7 +34,8 @@ data class SemanticScreenSnapshot(
         @SerialName("text") val text: String? = null,
         @SerialName("content_desc") val contentDesc: String? = null,
         @SerialName("test_tag") val testTag: String? = null,
-        @SerialName("node_path") val nodePath: String? = null
+        @SerialName("node_path") val nodePath: String? = null,
+        @SerialName("ref") val ref: String? = null
     )
 
     @Serializable

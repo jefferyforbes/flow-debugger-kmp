@@ -12,6 +12,8 @@ import kotlinx.cinterop.usePinned
 import platform.Foundation.NSData
 import platform.Foundation.NSThread
 import platform.UIKit.UIGraphicsImageRenderer
+import platform.UIKit.UIGraphicsImageRendererFormat
+import platform.UIKit.UIImageJPEGRepresentation
 import platform.UIKit.UIImagePNGRepresentation
 import platform.UIKit.UIView
 import platform.darwin.dispatch_get_main_queue
@@ -23,41 +25,51 @@ actual object PlatformScreenCapture {
     @Volatile
     internal var captureOverride: (() -> ScreenCaptureOutcome)? = null
 
-    actual fun capturePng(): ScreenCaptureOutcome {
+    actual fun capturePng(): ScreenCaptureOutcome = capturePng(ScreenCaptureOptions())
+
+    actual fun capturePng(options: ScreenCaptureOptions): ScreenCaptureOutcome {
         captureOverride?.let { return it() }
         val view = PlatformDispatcher.currentRootViewOrNull() ?: IosLayoutAuditor.findKeyWindow()
             ?: return ScreenCaptureOutcome.Unsupported("No active iOS UIView or UIWindow available for capture.")
 
         return if (NSThread.isMainThread) {
-            captureViewOnMain(view)
+            captureViewOnMain(view, options)
         } else {
             var outcome: ScreenCaptureOutcome = ScreenCaptureOutcome.Error("iOS main-queue capture did not complete.")
             dispatch_sync(dispatch_get_main_queue()) {
-                outcome = captureViewOnMain(view)
+                outcome = captureViewOnMain(view, options)
             }
             outcome
         }
     }
 
-    private fun captureViewOnMain(view: UIView): ScreenCaptureOutcome {
+    private fun captureViewOnMain(view: UIView, options: ScreenCaptureOptions): ScreenCaptureOutcome {
         val (widthPt, heightPt) = view.bounds.useContents { size.width to size.height }
         if (widthPt <= 0.0 || heightPt <= 0.0) {
             return ScreenCaptureOutcome.Unsupported("iOS root view has zero bounds (${widthPt}x$heightPt).")
         }
-        val renderer = UIGraphicsImageRenderer(bounds = view.bounds)
+        val baseScale = view.contentScaleFactor.takeIf { it > 0.0 } ?: 1.0
+        val effectiveScale = (baseScale * options.clampedScale.toDouble()).coerceAtLeast(0.5)
+        val rendererFormat = UIGraphicsImageRendererFormat.defaultFormat().apply {
+            scale = effectiveScale
+        }
+        val renderer = UIGraphicsImageRenderer(bounds = view.bounds, format = rendererFormat)
         val image = renderer.imageWithActions { _ ->
             if (!view.drawViewHierarchyInRect(view.bounds, afterScreenUpdates = true)) {
                 view.drawViewHierarchyInRect(view.bounds, afterScreenUpdates = false)
             }
         }
-        val pngData: NSData = UIImagePNGRepresentation(image)
-            ?: return ScreenCaptureOutcome.Error("UIImagePNGRepresentation returned null.")
-        val bytes = nsDataToByteArray(pngData)
-        val scale = view.contentScaleFactor.takeIf { it > 0.0 } ?: 1.0
+        val actualFormat = if (options.format == CaptureFormat.JPEG) CaptureFormat.JPEG else CaptureFormat.PNG
+        val data: NSData = when (actualFormat) {
+            CaptureFormat.JPEG -> UIImageJPEGRepresentation(image, options.clampedQuality / 100.0)
+            else -> UIImagePNGRepresentation(image)
+        } ?: return ScreenCaptureOutcome.Error("iOS image encoding returned null.")
+        val bytes = nsDataToByteArray(data)
         return ScreenCaptureOutcome.Captured(
             pngBytes = bytes,
-            widthPx = (widthPt * scale).roundToInt().coerceAtLeast(1),
-            heightPx = (heightPt * scale).roundToInt().coerceAtLeast(1)
+            widthPx = (widthPt * effectiveScale).roundToInt().coerceAtLeast(1),
+            heightPx = (heightPt * effectiveScale).roundToInt().coerceAtLeast(1),
+            format = actualFormat
         )
     }
 

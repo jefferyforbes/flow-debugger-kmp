@@ -67,6 +67,52 @@ object FlowDebuggerController {
     private val stateBroadcastDispatchLock = PlatformLock()
     private var manifestEpoch = ManifestEpoch()
 
+    private data class CachedScreenSnapshot(
+        val minTouchTargetDp: Int,
+        val activityName: String?,
+        val version: Long,
+        val snapshot: com.jefferyforbes.flowdebugger.model.SemanticScreenSnapshot
+    )
+
+    @Volatile
+    private var snapshotVersion: Long = 0L
+
+    @Volatile
+    private var cachedScreenSnapshot: CachedScreenSnapshot? = null
+
+    internal fun invalidateScreenSnapshotCache() {
+        snapshotVersion++
+        cachedScreenSnapshot = null
+    }
+
+    internal fun cacheScreenSnapshot(
+        minTouchTargetDp: Int,
+        activityName: String?,
+        snapshot: com.jefferyforbes.flowdebugger.model.SemanticScreenSnapshot
+    ) {
+        cachedScreenSnapshot = CachedScreenSnapshot(
+            minTouchTargetDp = minTouchTargetDp,
+            activityName = activityName,
+            version = snapshotVersion,
+            snapshot = snapshot
+        )
+    }
+
+    internal fun getCachedScreenSnapshot(
+        minTouchTargetDp: Int,
+        activityName: String?
+    ): com.jefferyforbes.flowdebugger.model.SemanticScreenSnapshot? {
+        val cached = cachedScreenSnapshot ?: return null
+        return if (cached.minTouchTargetDp == minTouchTargetDp &&
+            cached.activityName == activityName &&
+            cached.version == snapshotVersion
+        ) {
+            cached.snapshot
+        } else {
+            null
+        }
+    }
+
     private data class ApplyManifestEffects(val detachedJob: Job?, val stateBroadcastStep: FlowStep?, val engagedChange: Boolean?)
     private data class PlaybackStepEffects(val detachedJob: Job?, val stepToDispatch: FlowStep?, val engagedChange: Boolean?)
 

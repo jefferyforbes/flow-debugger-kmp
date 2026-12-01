@@ -202,14 +202,15 @@ internal object HttpFrameCodec {
         return bytes.toByteArray().decodeToString()
     }
 
-    fun formatResponse(response: HttpResponse): ByteArray {
+    fun formatResponse(response: HttpResponse, keepAlive: Boolean = false): ByteArray {
         val bodyBytes = response.bodyJson.encodeToByteArray()
+        val connHeader = if (keepAlive) "keep-alive" else "close"
         val headers = buildString {
             append("HTTP/1.1 ").append(response.statusCode).append(' ').append(response.statusText).append("\r\n")
             append("Content-Type: application/json; charset=utf-8\r\n")
             append("Content-Length: ").append(bodyBytes.size).append("\r\n")
             append("Cache-Control: no-store\r\n")
-            append("Connection: close\r\n\r\n")
+            append("Connection: ").append(connHeader).append("\r\n\r\n")
         }.encodeToByteArray()
         return headers + bodyBytes
     }

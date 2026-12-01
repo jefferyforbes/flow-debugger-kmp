@@ -116,7 +116,6 @@ internal class AdbAuditClient(
         intervalMs: Long,
         normalizedDriver: String
     ): String? {
-        val cursor = captureLogcatCursor()
         clearAuditArtifacts(pkg)
         val broadcastRes = triggerAudit(pkg, minTouchTargetDp, reqId = nextReqId(), ordered = true)
         warnIfFailed("AUDIT_LAYOUT broadcast ($pkg)", broadcastRes)
@@ -129,6 +128,7 @@ internal class AdbAuditClient(
             sdkMissCountByPkg[pkg] = (sdkMissCountByPkg[pkg] ?: 0) + 1
             return captureViaUiAutomator(pkg, minTouchTargetDp)
         }
+        val cursor = if (allowLogcatFallback) captureLogcatCursor() else null
         pollUntil(maxAttempts, intervalMs) { pullAuditJsonOnce(pkg, cursor) }?.let {
             return markSdkSuccess(it, pkg)
         }
@@ -166,17 +166,28 @@ internal class AdbAuditClient(
         }
     }
 
+    private data class CachedDisplayMetrics(
+        val density: Float,
+        val screenWidthDp: Int,
+        val screenHeightDp: Int
+    )
+
+    private var cachedDisplayMetrics: CachedDisplayMetrics? = null
+
+    internal fun invalidateDisplayCache() {
+        cachedDisplayMetrics = null
+    }
+
     internal fun captureViaUiAutomator(pkg: String, minTouchTargetDp: Int = DEFAULT_MIN_TOUCH_TARGET_DP): String? {
         val rawDump = fetchUiAutomatorXml() ?: return null
-        val density = queryDisplayDensity()
-        val (screenW, screenH) = queryScreenSizeDp(density)
+        val metrics = resolveDisplayMetrics()
         return when (
             val parsed = UiAutomatorDumpParser.parseToAuditJson(
                 rawOutput = rawDump,
                 activityName = pkg,
-                density = density,
-                screenWidthDp = screenW,
-                screenHeightDp = screenH,
+                density = metrics.density,
+                screenWidthDp = metrics.screenWidthDp,
+                screenHeightDp = metrics.screenHeightDp,
                 minTouchTargetDp = minTouchTargetDp
             )
         ) {
@@ -190,6 +201,26 @@ internal class AdbAuditClient(
                 null
             }
         }
+    }
+
+    private fun resolveDisplayMetrics(): CachedDisplayMetrics {
+        cachedDisplayMetrics?.let { return it }
+        val combined = adb.run(listOf("shell", "wm density && wm size"))
+        if (combined.exitCode == 0) {
+            val densityMatch = Regex("""density:\s*(\d+)""", RegexOption.IGNORE_CASE).find(combined.stdout)
+            val sizeMatch = Regex("""size:\s*(\d+)x(\d+)""", RegexOption.IGNORE_CASE).find(combined.stdout)
+            val dpi = densityMatch?.groupValues?.get(1)?.toFloatOrNull()
+            val wPx = sizeMatch?.groupValues?.get(1)?.toIntOrNull()
+            val hPx = sizeMatch?.groupValues?.get(2)?.toIntOrNull()
+            if (dpi != null && dpi > 0f && wPx != null && hPx != null) {
+                val density = dpi / 160f
+                return CachedDisplayMetrics(density, (wPx / density).toInt(), (hPx / density).toInt())
+                    .also { cachedDisplayMetrics = it }
+            }
+        }
+        val density = queryDisplayDensity()
+        val (screenW, screenH) = queryScreenSizeDp(density)
+        return CachedDisplayMetrics(density, screenW, screenH).also { cachedDisplayMetrics = it }
     }
 
     private fun fetchUiAutomatorXml(): String? {

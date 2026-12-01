@@ -35,7 +35,8 @@ internal object FlowDebuggerMcpServer {
     private data class ToolExecutionResult(
         val ok: Boolean,
         val text: String,
-        val inlinePngBase64: String? = null
+        val inlinePngBase64: String? = null,
+        val mimeType: String = "image/png"
     )
 
     fun serve(): Int {
@@ -155,11 +156,11 @@ internal object FlowDebuggerMcpServer {
             "tools",
             buildJsonArray {
                 add(toolDef("fd_status", "Query active screen, preset, overlays, and scenario state", listOf("driver", "device", "package")))
-                add(toolDef("fd_screen", "Fetch compact semantic screen snapshot with actionable UiSelectors", listOf("driver", "device", "package", "min_touch_target")))
-                add(toolDef("fd_act", "Execute a UI action step, await frame settlement, and return screen diff", listOf("driver", "device", "package", "step_json", "timeout_ms", "min_quiet_frames", "min_touch_target")))
+                add(toolDef("fd_screen", "Fetch compact semantic screen snapshot with actionable UiSelectors", listOf("driver", "device", "package", "min_touch_target", "interactive_only")))
+                add(toolDef("fd_act", "Execute a UI action step (or steps_json batch), await frame settlement, and return screen diff", listOf("driver", "device", "package", "step_json", "steps_json", "timeout_ms", "min_quiet_frames", "min_touch_target", "stop_on_failure", "settle_between_steps", "diff_only")))
                 add(toolDef("fd_audit", "Run layout, touch-target, and accessibility audit (supports baseline diff & format)", listOf("driver", "device", "package", "min_touch_target", "baseline", "format")))
                 add(toolDef("fd_overlay", "Toggle layout bounds or touch-target overlays", listOf("driver", "device", "package", "state", "type")))
-                add(toolDef("fd_capture", "Capture annotated layout screenshot PNG (set inline_image=true for MCP image content)", listOf("driver", "device", "package", "output_path", "banner", "inline_image")))
+                add(toolDef("fd_capture", "Capture annotated layout screenshot (set inline_image=true for MCP image content; supports scale & format=png|webp|jpeg)", listOf("driver", "device", "package", "output_path", "banner", "inline_image", "scale", "format", "quality")))
                 add(toolDef("fd_push_manifest", "Hot-reload FlowManifest JSON to running target", listOf("driver", "device", "package", "manifest_path")))
                 add(toolDef("fd_dispatch_step", "Execute a FlowStep JSON action (tap, input, scroll, assert)", listOf("driver", "device", "package", "step_json")))
                 add(toolDef("fd_playback", "Control journey playback (play, pause, stop, next, prev, toggle, preset, delay)", listOf("driver", "device", "package", "action", "preset_id", "delay_seconds")))
@@ -208,7 +209,7 @@ internal object FlowDebuggerMcpServer {
                             buildJsonObject {
                                 put("type", "image")
                                 put("data", result.inlinePngBase64)
-                                put("mimeType", "image/png")
+                                put("mimeType", result.mimeType)
                             }
                         )
                     }
@@ -251,9 +252,10 @@ internal object FlowDebuggerMcpServer {
         val cmdArgs = mutableListOf<String>()
         SafeJson.strOrNull(args["min_touch_target"])?.let { cmdArgs.addAll(listOf("--min-touch-target", it)) }
         val minTouch = SafeJson.strOrNull(args["min_touch_target"])?.toIntOrNull()?.takeIf { it > 0 } ?: 48
+        val interactiveOnly = SafeJson.strOrNull(args["interactive_only"])?.lowercase() == "true"
         val endpoint = CliDevServerBridge.tryResolveForSimctlOrDevServer(driver, device, pkg)
         if (endpoint != null) {
-            val reply = DevServerClient.fetchScreenJson(endpoint, minTouch)
+            val reply = DevServerClient.fetchScreenJson(endpoint, minTouch, interactiveOnly)
             return (reply.statusCode in 200..299) to (reply.error ?: reply.body)
         }
         if (driver == "devserver") return false to "No active DevServer endpoint found"
@@ -266,18 +268,40 @@ internal object FlowDebuggerMcpServer {
         pkg: String?,
         args: JsonObject
     ): Pair<Boolean, String> {
-        val stepJson = SafeJson.strOrNull(args["step_json"])
-            ?: return false to "Missing required argument 'step_json'"
+        val stepsJson = SafeJson.strOrNull(args["steps_json"])?.takeIf { it.isNotBlank() }
+        val stepJson = SafeJson.strOrNull(args["step_json"])?.takeIf { it.isNotBlank() }
+        if (stepsJson == null && stepJson == null) {
+            return false to "Missing required argument 'step_json' or 'steps_json'"
+        }
         val timeoutMs = SafeJson.strOrNull(args["timeout_ms"])?.toLongOrNull() ?: 1_500L
         val quietFrames = SafeJson.strOrNull(args["min_quiet_frames"])?.toIntOrNull() ?: 2
         val minTouch = SafeJson.strOrNull(args["min_touch_target"])?.toIntOrNull()?.takeIf { it > 0 }
+        val diffOnly = SafeJson.strOrNull(args["diff_only"])?.lowercase() == "true"
         val endpoint = CliDevServerBridge.tryResolveForSimctlOrDevServer(driver, device, pkg)
         if (endpoint != null) {
-            val reply = DevServerClient.dispatchActJson(endpoint, stepJson, timeoutMs, quietFrames, minTouch)
+            val reply = if (stepsJson != null) {
+                val stopOnFailure = SafeJson.strOrNull(args["stop_on_failure"])?.lowercase() != "false"
+                val settleBetween = SafeJson.strOrNull(args["settle_between_steps"])?.lowercase() != "false"
+                DevServerClient.dispatchActBatchJson(endpoint, stepsJson, timeoutMs, quietFrames, minTouch, stopOnFailure, settleBetween)
+            } else {
+                DevServerClient.dispatchActJson(endpoint, stepJson!!, timeoutMs, quietFrames, minTouch, diffOnly)
+            }
             return (reply.statusCode in 200..299) to (reply.error ?: reply.body)
         }
         if (driver == "devserver") return false to "No active DevServer endpoint found"
-        val cmdArgs = mutableListOf(stepJson, "--timeout-ms", timeoutMs.toString(), "--min-quiet-frames", quietFrames.toString())
+        if (stepsJson != null) {
+            val arr = SafeJson.parseArrayOrNull(stepsJson)
+                ?: return false to "Invalid JSON array in 'steps_json'"
+            var lastResult: Pair<Boolean, String> = true to "No steps executed"
+            for (el in arr) {
+                val cmdArgs = mutableListOf(el.toString(), "--timeout-ms", timeoutMs.toString(), "--min-quiet-frames", quietFrames.toString())
+                if (minTouch != null) cmdArgs.addAll(listOf("--min-touch-target", minTouch.toString()))
+                lastResult = executeCliTool("act", driver, device, pkg, cmdArgs)
+                if (!lastResult.first) return lastResult
+            }
+            return lastResult
+        }
+        val cmdArgs = mutableListOf(stepJson!!, "--timeout-ms", timeoutMs.toString(), "--min-quiet-frames", quietFrames.toString())
         if (minTouch != null) cmdArgs.addAll(listOf("--min-touch-target", minTouch.toString()))
         return executeCliTool("act", driver, device, pkg, cmdArgs)
     }
@@ -397,11 +421,50 @@ internal object FlowDebuggerMcpServer {
         args: JsonObject,
         seq: Int
     ): ToolExecutionResult {
-        val outPath = SafeJson.strOrNull(args["output_path"]) ?: ".artifacts/flow-debugger/mcp_capture_$seq.png"
-        val cmdArgs = mutableListOf("-o", outPath)
-        SafeJson.strOrNull(args["banner"])?.let { cmdArgs.addAll(listOf("-b", it)) }
-        val (ok, msg) = executeCliTool("capture", driver, device, pkg, cmdArgs)
+        val explicitOutPath = SafeJson.strOrNull(args["output_path"])?.takeIf { it.isNotBlank() }
         val wantInline = SafeJson.strOrNull(args["inline_image"])?.lowercase() == "true"
+        val scale = SafeJson.strOrNull(args["scale"])?.toFloatOrNull()
+        val format = SafeJson.strOrNull(args["format"])?.trim()?.lowercase()
+        val quality = SafeJson.strOrNull(args["quality"])?.toIntOrNull()
+        val banner = SafeJson.strOrNull(args["banner"])
+
+        val endpoint = CliDevServerBridge.tryResolveForSimctlOrDevServer(driver, device, pkg)
+        if (endpoint != null && banner == null && endpoint.platform != "ios") {
+            val reply = DevServerClient.capturePng(
+                endpoint = endpoint,
+                bounds = true,
+                touch = true,
+                keepOverlays = false,
+                minTouchTargetDp = 48,
+                keepPullTab = false,
+                scale = scale,
+                format = format,
+                quality = quality
+            )
+            if (reply.statusCode in 200..299) {
+                val obj = SafeJson.parseObjectOrNull(reply.body)
+                val base64 = SafeJson.strOrNull(obj?.get("data"))
+                val mimeType = SafeJson.strOrNull(obj?.get("mime_type")) ?: "image/png"
+                val ext = SafeJson.strOrNull(obj?.get("format")) ?: "png"
+                if (!base64.isNullOrBlank()) {
+                    val outPath = explicitOutPath ?: if (!wantInline) ".artifacts/flow-debugger/mcp_capture_$seq.$ext" else null
+                    val decoded = runCatching { Base64.decode(base64) }.getOrNull()
+                    if (outPath != null && decoded != null) {
+                        CompareFiles.mkdirs(".artifacts/flow-debugger")
+                        CliRuntime.writeFileBytes(outPath, decoded)
+                    }
+                    val inlineData = if (wantInline && decoded != null && decoded.size <= MAX_INLINE_IMAGE_BYTES) base64 else null
+                    val text = if (outPath != null) "Captured $ext screenshot at $outPath (${decoded?.size ?: 0} bytes)" else "Captured $ext screenshot (${decoded?.size ?: 0} bytes)"
+                    return ToolExecutionResult(true, text, inlineData, mimeType)
+                }
+            }
+        }
+        if (driver == "devserver") return ToolExecutionResult(false, "No active DevServer endpoint found")
+
+        val outPath = explicitOutPath ?: ".artifacts/flow-debugger/mcp_capture_$seq.png"
+        val cmdArgs = mutableListOf("-o", outPath)
+        banner?.let { cmdArgs.addAll(listOf("-b", it)) }
+        val (ok, msg) = executeCliTool("capture", driver, device, pkg, cmdArgs)
         val pngBase64 = if (ok && wantInline) {
             CliRuntime.readFileBytes(outPath)
                 ?.takeIf { it.isNotEmpty() && it.size <= MAX_INLINE_IMAGE_BYTES }

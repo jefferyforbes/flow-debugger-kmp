@@ -15,14 +15,14 @@ internal object SemanticScreenSnapshotBuilder {
     private const val FNV_OFFSET_BASIS = -3750763034362895579L
     private const val FNV_PRIME = 1099511628211L
 
-    fun fromReport(report: LayoutAuditReport): SemanticScreenSnapshot {
+    fun fromReport(report: LayoutAuditReport, interactiveOnly: Boolean = false): SemanticScreenSnapshot {
         val viewById = report.views.associateBy { it.id }
-        val elements = report.interactiveElements.map { element ->
+        val elements = report.interactiveElements.mapIndexed { index, element ->
             val matchingView = viewById[element.id]
             val text = element.text ?: matchingView?.text
             val contentDesc = element.contentDesc ?: matchingView?.contentDesc
             val testTag = element.testTag ?: matchingView?.testTag
-            val nodePath = element.nodePath ?: matchingView?.nodePath
+            val nodePath = if (interactiveOnly) null else (element.nodePath ?: matchingView?.nodePath)
             val selector = buildSelector(element, text, contentDesc, testTag)
             val isScrollable = element.actions.any { it.contains("Scroll", ignoreCase = true) }
             SemanticScreenSnapshot.ActionableElement(
@@ -37,16 +37,21 @@ internal object SemanticScreenSnapshotBuilder {
                 text = text,
                 contentDesc = contentDesc,
                 testTag = testTag,
-                nodePath = nodePath
+                nodePath = nodePath,
+                ref = "e${index + 1}"
             )
         }
-        val defects = report.defects.map { defect ->
-            SemanticScreenSnapshot.DefectSummary(
-                type = defect.type,
-                severity = defect.severity,
-                elementId = defect.elementId,
-                message = defect.message
-            )
+        val defects = if (interactiveOnly) {
+            emptyList()
+        } else {
+            report.defects.map { defect ->
+                SemanticScreenSnapshot.DefectSummary(
+                    type = defect.type,
+                    severity = defect.severity,
+                    elementId = defect.elementId,
+                    message = defect.message
+                )
+            }
         }
         return SemanticScreenSnapshot(
             screenFingerprint = computeFingerprint(report, elements),
@@ -68,14 +73,24 @@ internal object SemanticScreenSnapshotBuilder {
         dispatched: Boolean,
         settled: Boolean,
         before: SemanticScreenSnapshot,
-        after: SemanticScreenSnapshot
+        after: SemanticScreenSnapshot,
+        diffOnly: Boolean = false
     ): ActAndSettleResult {
         val beforeIds = before.elements.map { it.id }.toSet()
         val afterIds = after.elements.map { it.id }.toSet()
         val added = afterIds.filter { it !in beforeIds }.sorted()
         val removed = beforeIds.filter { it !in afterIds }.sorted()
+        val addedSet = if (diffOnly) added.toSet() else emptySet()
         val newTouchViolations = (after.touchTargetViolationsCount - before.touchTargetViolationsCount).coerceAtLeast(0)
         val newLayoutIssues = (after.layoutIssuesCount - before.layoutIssuesCount).coerceAtLeast(0)
+        val projectedScreen = if (diffOnly) {
+            after.copy(
+                elements = after.elements.filter { it.id in addedSet },
+                defects = emptyList()
+            )
+        } else {
+            after
+        }
         return ActAndSettleResult(
             dispatched = dispatched,
             stepName = stepName,
@@ -87,7 +102,7 @@ internal object SemanticScreenSnapshotBuilder {
             removedElementIds = removed,
             newTouchViolationsCount = newTouchViolations,
             newLayoutIssuesCount = newLayoutIssues,
-            screen = after
+            screen = projectedScreen
         )
     }
 

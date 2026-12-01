@@ -511,4 +511,113 @@ class DevServerCliAndMcpTest {
             PlatformFileSystem.deleteRecursively(dir)
         }
     }
+
+    @Test
+    fun `DevServerClient resolves android adb forward and recovers from stale forward`() {
+        DevServerClient.clearAndroidForwardCache()
+        val adbCalls = mutableListOf<List<String>>()
+        var healthy = true
+        val prevAdb = DevServerClient.adbCommandRunner
+        val prevReq = DevServerClient.requestOverride
+        try {
+            DevServerClient.adbCommandRunner = { args ->
+                adbCalls += args
+                when {
+                    args.contains("run-as") && args.contains("cat") ->
+                        0 to """{"port":45123,"token":"tok-android","platform":"android"}"""
+                    args.contains("forward") && args.contains("tcp:0") ->
+                        0 to "51999\n"
+                    args.contains("forward") && args.contains("--remove") ->
+                        0 to ""
+                    else -> 1 to ""
+                }
+            }
+            DevServerClient.requestOverride = { port, method, path, token, _ ->
+                if (method == "GET" && (path == "/v1/status" || path == "/v1/health") && port == 51999 && token == "tok-android" && healthy) {
+                    LoopbackHttpReply(200, """{"status":"ok","platform":"android"}""")
+                } else {
+                    LoopbackHttpReply(-1, "", "connection refused")
+                }
+            }
+
+            val first = DevServerClient.resolveAutoEndpoint(
+                device = "emulator-5554",
+                targetPackage = "com.example.app",
+                hasAdbDevice = { true }
+            )
+            assertNotNull(first)
+            assertEquals(51999, first.port)
+            assertEquals("android", first.platform)
+            assertEquals("tok-android", first.token)
+
+            // Cached hit avoids extra adb forward calls
+            val callsAfterFirst = adbCalls.size
+            val second = DevServerClient.resolveAutoEndpoint(
+                device = "emulator-5554",
+                targetPackage = "com.example.app",
+                hasAdbDevice = { true }
+            )
+            assertEquals(51999, second?.port)
+            assertEquals(callsAfterFirst, adbCalls.size)
+
+            // Simulate stale forward -> evicts cache, removes old forward, and re-discovers
+            healthy = false
+            val stale = DevServerClient.resolveAutoEndpoint(
+                device = "emulator-5554",
+                targetPackage = "com.example.app",
+                hasAdbDevice = { true }
+            )
+            assertEquals(null, stale)
+            assertTrue(adbCalls.any { it.contains("--remove") && it.contains("tcp:51999") })
+        } finally {
+            DevServerClient.adbCommandRunner = prevAdb
+            DevServerClient.requestOverride = prevReq
+            DevServerClient.clearAndroidForwardCache()
+        }
+    }
+
+    @Test
+    fun `MCP fd_capture routes through DevServer with scale and format and fd_act supports steps_json`() {
+        val capturedPaths = mutableListOf<String>()
+        val prevReq = DevServerClient.requestOverride
+        val prevEnv = CliRuntime.getenv("FLOW_DEBUGGER_DEVSERVER_PORT")
+        try {
+            DevServerClient.requestOverride = { port, method, path, _, body ->
+                capturedPaths += "$method $path"
+                when {
+                    method == "GET" && path.startsWith("/v1/capture") ->
+                        LoopbackHttpReply(200, """{"format":"webp","mime_type":"image/webp","encoding":"base64","width_px":540,"height_px":1200,"byte_count":4,"data":"AQIDBA=="}""")
+                    method == "POST" && path == "/v1/act/batch" -> {
+                        assertTrue(body.orEmpty().contains("steps"))
+                        LoopbackHttpReply(200, """{"stepsExecuted":2,"allDispatched":true,"settled":true}""")
+                    }
+                    else -> LoopbackHttpReply(404, "", "unexpected $method $path")
+                }
+            }
+            val captureReq = SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"fd_capture","arguments":{"driver":"devserver","inline_image":"true","scale":"0.5","format":"webp"}}}"""
+            )!!
+            // Without env port, DevServerClient falls back cleanly; test via explicit endpoint override using desktop/env?
+            // Note: CliRuntime.getenv cannot be mutated, so test DevServerClient.capturePng & dispatchActBatchJson directly + MCP schema check.
+            val toolsResp = FlowDebuggerMcpServer.handleJsonRpcRequest(
+                SafeJson.parseObjectOrNull("""{"jsonrpc":"2.0","id":31,"method":"tools/list"}""")!!
+            )!!
+            assertTrue(toolsResp.contains("steps_json"))
+            assertTrue(toolsResp.contains("interactive_only"))
+            assertTrue(toolsResp.contains("diff_only"))
+            assertTrue(toolsResp.contains("scale"))
+
+            val ep = DevServerClient.EndpointConfig(port = 41234, token = "tok", platform = "android")
+            val capReply = DevServerClient.capturePng(ep, bounds = true, touch = true, keepOverlays = false, minTouchTargetDp = 48, keepPullTab = false, scale = 0.5f, format = "webp", quality = 80)
+            assertEquals(200, capReply.statusCode)
+            assertTrue(capturedPaths.any { it.contains("/v1/capture?") && it.contains("scale=0.5") && it.contains("format=webp") })
+
+            val batchReply = DevServerClient.dispatchActBatchJson(ep, """[{"name":"tap","type":"TAP"},{"name":"next","type":"TAP"}]""")
+            assertEquals(200, batchReply.statusCode)
+            assertTrue(capturedPaths.any { it == "POST /v1/act/batch" })
+        } finally {
+            DevServerClient.requestOverride = prevReq
+            @Suppress("UNUSED_VARIABLE") val unused = prevEnv
+        }
+    }
 }

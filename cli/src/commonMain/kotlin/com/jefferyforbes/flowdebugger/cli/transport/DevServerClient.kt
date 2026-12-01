@@ -22,9 +22,28 @@ internal object DevServerClient {
 
     var requestOverride: ((Int, String, String, String?, String?) -> LoopbackHttpReply)? = null
 
+    internal var adbCommandRunner: (List<String>) -> Pair<Int, String> = { args ->
+        CliRuntime.captureProcess(args, mergeStderr = true)
+    }
+
+    internal var androidForwardCacheDirOverride: String? = null
+
+    private val androidForwardCache = mutableMapOf<String, EndpointConfig>()
+
+    internal fun clearAndroidForwardCache() {
+        androidForwardCache.clear()
+        val overrideDir = androidForwardCacheDirOverride
+        if (!overrideDir.isNullOrBlank()) {
+            for (file in CliRuntime.listRegularFiles(overrideDir)) {
+                CliRuntime.removeFile(file)
+            }
+        }
+    }
+
     fun resolveEndpoint(device: String? = null, targetPackage: String? = null): EndpointConfig? {
         resolveFromEnvironment()?.let { return it }
         resolveFromSimctlContainer(device, targetPackage)?.let { return it }
+        resolveFromAdbForward(device, targetPackage)?.let { return it }
         return resolveFromDesktopInstances()
     }
 
@@ -35,8 +54,112 @@ internal object DevServerClient {
     ): EndpointConfig? {
         resolveFromEnvironment()?.let { return it }
         resolveFromSimctlContainer(device, targetPackage)?.let { return it }
-        if (!device.isNullOrBlank() || hasAdbDevice()) return null
+        if (!device.isNullOrBlank() || hasAdbDevice()) {
+            return resolveFromAdbForward(device, targetPackage)
+        }
         return resolveFromDesktopInstances()
+    }
+
+    internal fun resolveFromAdbForward(device: String?, targetPackage: String?): EndpointConfig? {
+        val pkg = targetPackage?.takeIf { it.isNotBlank() } ?: return null
+        val cacheKey = "${device.orEmpty()}|$pkg"
+        androidForwardCache[cacheKey]?.let { cached ->
+            if (isHealthy(cached)) return cached
+            androidForwardCache.remove(cacheKey)
+            deletePersistedAndroidForward(device, pkg)
+            runAdbCommand(device, listOf("forward", "--remove", "tcp:${cached.port}"))
+        }
+        readPersistedAndroidForward(device, pkg)?.let { persisted ->
+            if (isHealthy(persisted)) {
+                androidForwardCache[cacheKey] = persisted
+                return persisted
+            }
+            deletePersistedAndroidForward(device, pkg)
+            runAdbCommand(device, listOf("forward", "--remove", "tcp:${persisted.port}"))
+        }
+        val (catCode, catOut) = runAdbCommand(
+            device,
+            listOf("shell", "run-as", pkg, "cat", "files/flow_debugger_devserver.json")
+        )
+        if (catCode != 0 || catOut.isBlank()) return null
+        val obj = SafeJson.parseObjectOrNull(catOut.trim()) ?: return null
+        val devicePort = SafeJson.intOrNull(obj["port"])?.takeIf { it > 0 } ?: return null
+        val token = SafeJson.strOrNull(obj["token"]).orEmpty()
+        val (fwdCode, fwdOut) = runAdbCommand(device, listOf("forward", "tcp:0", "tcp:$devicePort"))
+        if (fwdCode != 0) return null
+        val hostPort = fwdOut.trim().lineSequence().lastOrNull()?.trim()?.toIntOrNull()?.takeIf { it > 0 } ?: return null
+        val endpoint = EndpointConfig(port = hostPort, token = token, platform = "android")
+        if (!isHealthy(endpoint)) {
+            runAdbCommand(device, listOf("forward", "--remove", "tcp:$hostPort"))
+            return null
+        }
+        androidForwardCache[cacheKey] = endpoint
+        persistAndroidForward(device, pkg, endpoint)
+        return endpoint
+    }
+
+    private fun resolveAndroidForwardCacheDir(): String? {
+        androidForwardCacheDirOverride?.takeIf { it.isNotBlank() }?.let { return it.trimEnd('/') }
+        val home = CliRuntime.getenv("HOME")?.takeIf { it.isNotBlank() } ?: return null
+        return "${home.trimEnd('/')}/.flow-debugger/android-forwards"
+    }
+
+    private fun androidForwardCachePath(device: String?, pkg: String): String? {
+        val dir = resolveAndroidForwardCacheDir() ?: return null
+        val rawKey = "${device.orEmpty()}|$pkg"
+        var hash = -3750763034362895579L
+        for (ch in rawKey) {
+            hash = (hash xor ch.code.toLong()) * 1099511628211L
+        }
+        val hexHash = hash.toULong().toString(16).padStart(16, '0')
+        val safePkg = pkg.replace(Regex("[^A-Za-z0-9._-]"), "_").take(48)
+        return "$dir/${safePkg}_$hexHash.json"
+    }
+
+    private fun readPersistedAndroidForward(device: String?, pkg: String): EndpointConfig? {
+        val path = androidForwardCachePath(device, pkg) ?: return null
+        val text = CompareFiles.read(path) ?: return null
+        val obj = SafeJson.parseObjectOrNull(text) ?: return null
+        val cachedPkg = SafeJson.strOrNull(obj["package"])
+        val cachedDevice = SafeJson.strOrNull(obj["device"]).orEmpty()
+        if (cachedPkg != pkg || cachedDevice != device.orEmpty()) return null
+        val port = SafeJson.intOrNull(obj["port"])?.takeIf { it > 0 } ?: return null
+        val token = SafeJson.strOrNull(obj["token"]).orEmpty()
+        val platform = SafeJson.strOrNull(obj["platform"]) ?: "android"
+        return EndpointConfig(port = port, token = token, platform = platform)
+    }
+
+    private fun persistAndroidForward(device: String?, pkg: String, endpoint: EndpointConfig) {
+        val dir = resolveAndroidForwardCacheDir() ?: return
+        val path = androidForwardCachePath(device, pkg) ?: return
+        runCatching {
+            CompareFiles.mkdirs(dir)
+            val json = buildJsonObject {
+                put("device", device.orEmpty())
+                put("package", pkg)
+                put("port", endpoint.port)
+                put("token", endpoint.token)
+                put("platform", endpoint.platform)
+            }.toString()
+            CompareFiles.write(path, json)
+        }
+    }
+
+    private fun deletePersistedAndroidForward(device: String?, pkg: String) {
+        val path = androidForwardCachePath(device, pkg) ?: return
+        CliRuntime.removeFile(path)
+    }
+
+    private fun runAdbCommand(device: String?, args: List<String>): Pair<Int, String> {
+        val fullArgs = buildList {
+            add("adb")
+            if (!device.isNullOrBlank()) {
+                add("-s")
+                add(device)
+            }
+            addAll(args)
+        }
+        return adbCommandRunner(fullArgs)
     }
 
     private fun resolveFromEnvironment(): EndpointConfig? {
@@ -85,18 +208,86 @@ internal object DevServerClient {
         method: String,
         path: String,
         token: String?,
-        body: String?
+        body: String?,
+        socketTimeoutMs: Int = 5000
     ): LoopbackHttpReply {
         val override = requestOverride
         return override?.invoke(port, method, path, token, body)
-            ?: LoopbackSocketClient.request(port, method, path, token, body)
+            ?: LoopbackSocketClient.request(port, method, path, token, body, socketTimeoutMs)
     }
 
     fun fetchAuditJson(endpoint: EndpointConfig, minTouchTargetDp: Int): LoopbackHttpReply =
         execute(endpoint.port, "GET", "/v1/audit?min_touch=${minTouchTargetDp.coerceAtLeast(1)}", endpoint.token, null)
 
-    fun fetchScreenJson(endpoint: EndpointConfig, minTouchTargetDp: Int): LoopbackHttpReply =
-        execute(endpoint.port, "GET", "/v1/screen?min_touch=${minTouchTargetDp.coerceAtLeast(1)}", endpoint.token, null)
+    fun fetchScreenJson(
+        endpoint: EndpointConfig,
+        minTouchTargetDp: Int,
+        interactiveOnly: Boolean = false,
+        includeScreenshot: Boolean = false,
+        scale: Float? = null,
+        format: String? = null,
+        quality: Int? = null
+    ): LoopbackHttpReply {
+        val query = buildList {
+            add("min_touch=${minTouchTargetDp.coerceAtLeast(1)}")
+            if (interactiveOnly) add("interactive_only=true")
+            if (includeScreenshot) {
+                add("include_screenshot=true")
+                scale?.takeIf { it.isFinite() && it in 0.25f..1.0f }?.let { add("scale=$it") }
+                format?.trim()?.lowercase()?.takeIf { it in setOf("png", "jpeg", "jpg", "webp") }?.let { add("format=$it") }
+                quality?.takeIf { it in 10..100 }?.let { add("quality=$it") }
+            }
+        }.joinToString("&")
+        return execute(endpoint.port, "GET", "/v1/screen?$query", endpoint.token, null)
+    }
+
+    fun waitForCondition(
+        endpoint: EndpointConfig,
+        text: String? = null,
+        goneText: String? = null,
+        testTag: String? = null,
+        resourceId: String? = null,
+        contentDesc: String? = null,
+        activity: String? = null,
+        exactText: Boolean = false,
+        screenChanged: Boolean = false,
+        sinceFingerprint: String? = null,
+        settled: Boolean = false,
+        timeoutMs: Long = 5_000L,
+        pollIntervalMs: Long = 100L,
+        minTouchTargetDp: Int = 48,
+        interactiveOnly: Boolean = false,
+        includeScreenshot: Boolean = false,
+        scale: Float? = null,
+        format: String? = null,
+        quality: Int? = null
+    ): LoopbackHttpReply {
+        val clampedTimeout = timeoutMs.coerceIn(50L, 30_000L)
+        val payload = buildJsonObject {
+            text?.takeIf { it.isNotBlank() }?.let { put("text", it) }
+            goneText?.takeIf { it.isNotBlank() }?.let { put("gone_text", it) }
+            testTag?.takeIf { it.isNotBlank() }?.let { put("test_tag", it) }
+            resourceId?.takeIf { it.isNotBlank() }?.let { put("resource_id", it) }
+            contentDesc?.takeIf { it.isNotBlank() }?.let { put("content_desc", it) }
+            activity?.takeIf { it.isNotBlank() }?.let { put("activity", it) }
+            if (exactText) put("exact_text", true)
+            if (screenChanged) put("screen_changed", true)
+            sinceFingerprint?.takeIf { it.isNotBlank() }?.let { put("since_fingerprint", it) }
+            if (settled) put("settled", true)
+            put("timeout_ms", clampedTimeout)
+            put("poll_interval_ms", pollIntervalMs.coerceIn(16L, 1_000L))
+            put("min_touch", minTouchTargetDp.coerceAtLeast(1))
+            if (interactiveOnly) put("interactive_only", true)
+            if (includeScreenshot) {
+                put("include_screenshot", true)
+                scale?.takeIf { it.isFinite() && it in 0.25f..1.0f }?.let { put("scale", it) }
+                format?.trim()?.lowercase()?.takeIf { it in setOf("png", "jpeg", "jpg", "webp") }?.let { put("format", it) }
+                quality?.takeIf { it in 10..100 }?.let { put("quality", it) }
+            }
+        }.toString()
+        val socketTimeout = (clampedTimeout + 3_000L).coerceIn(5_000L, 35_000L).toInt()
+        return execute(endpoint.port, "POST", "/v1/wait", endpoint.token, payload, socketTimeoutMs = socketTimeout)
+    }
 
     fun capturePng(
         endpoint: EndpointConfig,
@@ -104,7 +295,10 @@ internal object DevServerClient {
         touch: Boolean?,
         keepOverlays: Boolean,
         minTouchTargetDp: Int,
-        keepPullTab: Boolean
+        keepPullTab: Boolean,
+        scale: Float? = null,
+        format: String? = null,
+        quality: Int? = null
     ): LoopbackHttpReply {
         val params = buildList {
             bounds?.let { add("bounds=$it") }
@@ -112,6 +306,9 @@ internal object DevServerClient {
             add("keep_overlays=$keepOverlays")
             add("keep_pull_tab=$keepPullTab")
             if (minTouchTargetDp > 0) add("min_touch=$minTouchTargetDp")
+            scale?.takeIf { it.isFinite() && it in 0.25f..1.0f }?.let { add("scale=$it") }
+            format?.trim()?.lowercase()?.takeIf { it in setOf("png", "jpeg", "jpg", "webp") }?.let { add("format=$it") }
+            quality?.takeIf { it in 10..100 }?.let { add("quality=$it") }
         }.joinToString("&")
         return execute(endpoint.port, "GET", "/v1/capture?$params", endpoint.token, null)
     }
@@ -121,11 +318,28 @@ internal object DevServerClient {
         stepJson: String,
         timeoutMs: Long = 1_500L,
         minQuietFrames: Int = 2,
-        minTouchTargetDp: Int? = null
+        minTouchTargetDp: Int? = null,
+        diffOnly: Boolean = false,
+        includeScreenshot: Boolean = false,
+        scale: Float? = null,
+        format: String? = null,
+        quality: Int? = null
     ): LoopbackHttpReply {
         val parsed = SafeJson.parseObjectOrNull(stepJson)
-        val payload = if (parsed != null && "step" in parsed) {
-            stepJson
+        val payload = if (parsed != null && ("step" in parsed || "element_id" in parsed)) {
+            buildJsonObject {
+                for ((k, v) in parsed) put(k, v)
+                if ("timeout_ms" !in parsed) put("timeout_ms", timeoutMs.coerceIn(50L, 3_500L))
+                if ("min_quiet_frames" !in parsed) put("min_quiet_frames", minQuietFrames.coerceIn(1, 5))
+                if (minTouchTargetDp != null && minTouchTargetDp > 0 && "min_touch" !in parsed) {
+                    put("min_touch", minTouchTargetDp)
+                }
+                if (diffOnly && "diff_only" !in parsed) put("diff_only", true)
+                if (includeScreenshot && "include_screenshot" !in parsed) put("include_screenshot", true)
+                scale?.takeIf { it.isFinite() && it in 0.25f..1.0f }?.let { if ("scale" !in parsed) put("scale", it) }
+                format?.trim()?.lowercase()?.takeIf { it in setOf("png", "jpeg", "jpg", "webp") }?.let { if ("format" !in parsed) put("format", it) }
+                quality?.takeIf { it in 10..100 }?.let { if ("quality" !in parsed) put("quality", it) }
+            }.toString()
         } else if (parsed != null) {
             buildJsonObject {
                 put("step", parsed)
@@ -134,11 +348,54 @@ internal object DevServerClient {
                 if (minTouchTargetDp != null && minTouchTargetDp > 0) {
                     put("min_touch", minTouchTargetDp)
                 }
+                if (diffOnly) put("diff_only", true)
+                if (includeScreenshot) put("include_screenshot", true)
+                scale?.takeIf { it.isFinite() && it in 0.25f..1.0f }?.let { put("scale", it) }
+                format?.trim()?.lowercase()?.takeIf { it in setOf("png", "jpeg", "jpg", "webp") }?.let { put("format", it) }
+                quality?.takeIf { it in 10..100 }?.let { put("quality", it) }
             }.toString()
         } else {
             stepJson
         }
         return execute(endpoint.port, "POST", "/v1/act", endpoint.token, payload)
+    }
+
+    fun dispatchActBatchJson(
+        endpoint: EndpointConfig,
+        stepsJson: String,
+        timeoutMs: Long = 1_500L,
+        minQuietFrames: Int = 2,
+        minTouchTargetDp: Int? = null,
+        stopOnFailure: Boolean = true,
+        settleBetweenSteps: Boolean = true,
+        diffOnly: Boolean = false,
+        includeScreenshot: Boolean = false,
+        scale: Float? = null,
+        format: String? = null,
+        quality: Int? = null
+    ): LoopbackHttpReply {
+        val parsedArray = SafeJson.parseArrayOrNull(stepsJson)
+        val payload = if (parsedArray != null) {
+            buildJsonObject {
+                put("steps", parsedArray)
+                put("stop_on_failure", stopOnFailure)
+                put("settle_between_steps", settleBetweenSteps)
+                put("timeout_ms", timeoutMs.coerceIn(50L, 3_500L))
+                put("min_quiet_frames", minQuietFrames.coerceIn(1, 5))
+                if (minTouchTargetDp != null && minTouchTargetDp > 0) {
+                    put("min_touch", minTouchTargetDp)
+                }
+                if (diffOnly) put("diff_only", true)
+                if (includeScreenshot) put("include_screenshot", true)
+                scale?.takeIf { it.isFinite() && it in 0.25f..1.0f }?.let { put("scale", it) }
+                format?.trim()?.lowercase()?.takeIf { it in setOf("png", "jpeg", "jpg", "webp") }?.let { put("format", it) }
+                quality?.takeIf { it in 10..100 }?.let { put("quality", it) }
+            }.toString()
+        } else {
+            stepsJson
+        }
+        val socketTimeout = (parsedArray?.size?.times(timeoutMs) ?: 5_000L).coerceIn(5_000L, 35_000L).toInt()
+        return execute(endpoint.port, "POST", "/v1/act/batch", endpoint.token, payload, socketTimeoutMs = socketTimeout)
     }
 
     fun fetchStatusJson(endpoint: EndpointConfig): LoopbackHttpReply =
