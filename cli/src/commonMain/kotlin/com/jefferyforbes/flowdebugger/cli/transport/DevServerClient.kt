@@ -219,6 +219,22 @@ internal object DevServerClient {
     fun fetchAuditJson(endpoint: EndpointConfig, minTouchTargetDp: Int): LoopbackHttpReply =
         execute(endpoint.port, "GET", "/v1/audit?min_touch=${minTouchTargetDp.coerceAtLeast(1)}", endpoint.token, null)
 
+    fun waitForIdle(
+        endpoint: EndpointConfig,
+        timeoutMs: Long = 5_000L,
+        minQuietFrames: Int = 2
+    ): LoopbackHttpReply {
+        val clampedTimeout = timeoutMs.coerceIn(50L, 30_000L)
+        val clampedQuiet = minQuietFrames.coerceIn(1, 10)
+        return execute(
+            endpoint.port,
+            "GET",
+            "/v1/waitForIdle?timeoutMs=$clampedTimeout&minQuietFrames=$clampedQuiet",
+            endpoint.token,
+            null
+        )
+    }
+
     fun fetchScreenJson(
         endpoint: EndpointConfig,
         minTouchTargetDp: Int,

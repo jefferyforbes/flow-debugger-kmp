@@ -157,6 +157,10 @@ internal object FlowDebuggerMcpServer {
             buildJsonArray {
                 add(toolDef("fd_status", "Query active screen, preset, overlays, and scenario state", listOf("driver", "device", "package")))
                 add(toolDef("fd_screen", "Fetch compact semantic screen snapshot with actionable UiSelectors", listOf("driver", "device", "package", "min_touch_target", "interactive_only")))
+                add(toolDef("fd_wait_for_idle", "Wait deterministically for Compose recomposition and frame settlement", listOf("driver", "device", "package", "timeout_ms", "min_quiet_frames")))
+                add(toolDef("observe_screen", "Observe interactive UI nodes and active defects bounded to <= 4 KB", listOf("driver", "device", "package", "min_touch_target", "compact")))
+                add(toolDef("run_journey", "Execute a multi-step action batch with settlement between steps", listOf("driver", "device", "package", "steps", "stop_on_failure")))
+                add(toolDef("assert_invariants", "Assert touch-target, clipping, and overlap invariants in one call", listOf("driver", "device", "package", "min_touch_target")))
                 add(toolDef("fd_act", "Execute a UI action step (or steps_json batch), await frame settlement, and return screen diff", listOf("driver", "device", "package", "step_json", "steps_json", "timeout_ms", "min_quiet_frames", "min_touch_target", "stop_on_failure", "settle_between_steps", "diff_only")))
                 add(toolDef("fd_audit", "Run layout, touch-target, and accessibility audit (supports baseline diff & format)", listOf("driver", "device", "package", "min_touch_target", "baseline", "format")))
                 add(toolDef("fd_overlay", "Toggle layout bounds or touch-target overlays", listOf("driver", "device", "package", "state", "type")))
@@ -227,6 +231,10 @@ internal object FlowDebuggerMcpServer {
         return when (name) {
             "fd_status" -> toResult(executeViaDevServerOrCli("status", driver, device, pkg, listOf("--json")))
             "fd_screen" -> toResult(executeScreenTool(driver, device, pkg, args))
+            "fd_wait_for_idle" -> toResult(executeWaitForIdleTool(driver, device, pkg, args))
+            "observe_screen" -> toResult(executeObserveScreenTool(driver, device, pkg, args))
+            "run_journey" -> toResult(executeRunJourneyTool(driver, device, pkg, args))
+            "assert_invariants" -> toResult(executeAssertInvariantsTool(driver, device, pkg, args, seq))
             "fd_act" -> toResult(executeActTool(driver, device, pkg, args))
             "fd_audit" -> toResult(executeAuditTool(driver, device, pkg, args, seq))
             "fd_overlay" -> toResult(executeOverlayTool(driver, device, pkg, args))
@@ -260,6 +268,66 @@ internal object FlowDebuggerMcpServer {
         }
         if (driver == "devserver") return false to "No active DevServer endpoint found"
         return executeCliTool("screen", driver, device, pkg, cmdArgs)
+    }
+
+    private fun executeWaitForIdleTool(
+        driver: String,
+        device: String?,
+        pkg: String?,
+        args: JsonObject
+    ): Pair<Boolean, String> {
+        val timeoutMs = SafeJson.strOrNull(args["timeout_ms"])?.toLongOrNull() ?: 5_000L
+        val minQuiet = SafeJson.strOrNull(args["min_quiet_frames"])?.toIntOrNull() ?: 2
+        val endpoint = CliDevServerBridge.tryResolveForSimctlOrDevServer(driver, device, pkg)
+            ?: return false to "No active DevServer endpoint found"
+        val reply = DevServerClient.waitForIdle(endpoint, timeoutMs, minQuiet)
+        return (reply.statusCode in 200..299) to (reply.error ?: reply.body)
+    }
+
+    private fun executeObserveScreenTool(
+        driver: String,
+        device: String?,
+        pkg: String?,
+        args: JsonObject
+    ): Pair<Boolean, String> {
+        val minTouch = SafeJson.strOrNull(args["min_touch_target"])?.toIntOrNull()?.takeIf { it > 0 } ?: 48
+        val compact = SafeJson.strOrNull(args["compact"])?.lowercase() != "false"
+        val (ok, raw) = executeScreenTool(driver, device, pkg, JsonObject(args + ("interactive_only" to JsonPrimitive(compact))))
+        if (!ok) return false to raw
+        val bounded = if (raw.length > 4096) raw.take(4060) + "\n... [truncated to 4KB]" else raw
+        return true to bounded
+    }
+
+    private fun executeRunJourneyTool(
+        driver: String,
+        device: String?,
+        pkg: String?,
+        args: JsonObject
+    ): Pair<Boolean, String> {
+        val endpoint = CliDevServerBridge.tryResolveForSimctlOrDevServer(driver, device, pkg)
+            ?: return false to "No active DevServer endpoint found"
+        val stepsElement = args["steps"] ?: return false to "Missing required 'steps' array"
+        val stopOnFailure = SafeJson.strOrNull(args["stop_on_failure"])?.lowercase() != "false"
+        val payload = buildJsonObject {
+            put("steps", stepsElement)
+            put("stop_on_failure", stopOnFailure)
+            put("settle_between_steps", true)
+        }.toString()
+        val reply = DevServerClient.execute(endpoint.port, "POST", "/v1/act/batch", endpoint.token, payload)
+        return (reply.statusCode in 200..299) to (reply.error ?: reply.body)
+    }
+
+    private fun executeAssertInvariantsTool(
+        driver: String,
+        device: String?,
+        pkg: String?,
+        args: JsonObject,
+        seq: Int
+    ): Pair<Boolean, String> {
+        val (ok, raw) = executeAuditTool(driver, device, pkg, args, seq)
+        if (!ok) return false to raw
+        val bounded = if (raw.length > 4096) raw.take(4060) + "\n... [truncated to 4KB]" else raw
+        return true to bounded
     }
 
     private fun executeActTool(

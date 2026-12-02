@@ -173,3 +173,28 @@ tasks.register<JavaExec>("pitest") {
         "--timestampedReports=false"
     )
 }
+
+tasks.register<JavaExec>("pitestAutonomous") {
+    group = "verification"
+    description = "Executes targeted Pitest mutation testing on autonomous KMP testing components."
+    dependsOn("compileKotlinJvm", "compileTestKotlinJvm")
+
+    val jvmTestTask = tasks.named<Test>("jvmTest")
+    val reportDir = layout.buildDirectory.dir("reports/pitest-autonomous").get().asFile
+    val jvmMainClassesDir = layout.buildDirectory.dir("classes/kotlin/jvm/main").get().asFile
+
+    classpath = pitestConfiguration + files(jvmMainClassesDir) + files({ jvmTestTask.get().classpath })
+    mainClass.set("org.pitest.mutationtest.commandline.MutationCoverageReport")
+
+    args(
+        "--reportDir", reportDir.absolutePath,
+        "--targetClasses", "com.jefferyforbes.flowdebugger.cli.codegen.*,com.jefferyforbes.flowdebugger.cli.parity.*,com.jefferyforbes.flowdebugger.cli.crawl.LazyScrollDriver*",
+        "--targetTests", "com.jefferyforbes.flowdebugger.cli.codegen.*Test,com.jefferyforbes.flowdebugger.cli.AutonomousIntegrationTest",
+        "--mutableCodePaths", jvmMainClassesDir.absolutePath,
+        "--excludedClasses", "*Test,*Test\$*,*TestKt,*TestKt\$*,*\$\$serializer,*\$\$inlined\$*",
+        "--sourceDirs", "${projectDir}/src/commonMain/kotlin,${projectDir}/src/jvmMain/kotlin",
+        "--outputFormats", "HTML,XML,CSV",
+        "--threads", Runtime.getRuntime().availableProcessors().coerceIn(2, 8).toString(),
+        "--timestampedReports=false"
+    )
+}

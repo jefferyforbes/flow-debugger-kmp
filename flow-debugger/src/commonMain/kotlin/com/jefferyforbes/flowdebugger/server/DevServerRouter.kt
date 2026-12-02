@@ -110,6 +110,7 @@ object DevServerRouter {
         if (request.method == "GET" && request.path == "/v1/health") return handleHealth()
         return when ("${request.method} ${request.path}") {
             "GET /v1/screen" -> handleScreen(request.query)
+            "GET /v1/waitForIdle" -> handleWaitForIdle(request.query)
             "POST /v1/act" -> handleAct(request, awaitSettlement = true)
             "POST /v1/act/batch" -> handleActBatch(request, awaitSettlement = true)
             "GET /v1/capture" -> handleCapture(request.query, awaitOverlayRedraw = true)
@@ -268,6 +269,21 @@ object DevServerRouter {
         val parsed = parseActPayload(request)
             ?: return errorResponse(400, "Bad Request", "Invalid FlowStep or act payload")
         return executeAct(parsed, settled = true)
+    }
+
+    private suspend fun handleWaitForIdle(query: Map<String, String>): HttpFrameCodec.HttpResponse {
+        val timeoutMs = query["timeoutMs"]?.toLongOrNull()?.coerceIn(50L, 30_000L) ?: 5_000L
+        val minQuietFrames = query["minQuietFrames"]?.toIntOrNull()?.coerceIn(1, 10) ?: 2
+        val mark = kotlin.time.TimeSource.Monotonic.markNow()
+        val idle = PlatformSettlementMonitor.awaitSettled(timeoutMs, minQuietFrames)
+        val elapsedMs = mark.elapsedNow().inWholeMilliseconds
+        return okJson(
+            buildJsonObject {
+                put("idle", idle)
+                put("elapsed_ms", elapsedMs)
+                put("min_quiet_frames", minQuietFrames)
+            }.toString()
+        )
     }
 
     private suspend fun handleAct(
