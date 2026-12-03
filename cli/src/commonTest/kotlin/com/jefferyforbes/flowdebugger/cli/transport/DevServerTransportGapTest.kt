@@ -267,4 +267,14 @@ class DevServerTransportGapTest {
             PlatformFileSystem.deleteRecursively(tmpDir)
         }
     }
+
+    @Test
+    fun `HTTP keep-alive policy disables pooling for HTTP 1_0 without Connection keep-alive`() {
+        assertFalse(isHttpKeepAliveResponse("HTTP/1.0 200 OK", listOf("Content-Length: 2"), hasContentLength = true))
+        assertTrue(isHttpKeepAliveResponse("HTTP/1.0 200 OK", listOf("Connection: keep-alive"), hasContentLength = true))
+        assertFalse(isHttpKeepAliveResponse("HTTP/1.0 200 OK", listOf("Connection: keep-alive, close"), hasContentLength = true))
+        assertTrue(isHttpKeepAliveResponse("HTTP/1.1 200 OK", listOf("Content-Length: 2"), hasContentLength = true))
+        assertFalse(isHttpKeepAliveResponse("HTTP/1.1 200 OK", listOf("Connection: close"), hasContentLength = true))
+        assertFalse(isHttpKeepAliveResponse("HTTP/1.1 200 OK", emptyList(), hasContentLength = false))
+    }
 }

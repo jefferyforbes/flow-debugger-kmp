@@ -178,18 +178,15 @@ internal actual object LoopbackSocketClient {
         val initialBody = ByteArray(leftoverCount) { headerBuf[bodyStart + it] }
 
         val lines = headerSection.split("\r\n")
-        val statusCode = lines.firstOrNull()
-            ?.split(' ')
-            ?.filter { it.isNotEmpty() }
-            ?.getOrNull(1)
+        val statusLine = lines.firstOrNull().orEmpty()
+        val headerLines = lines.drop(1)
+        val statusCode = statusLine
+            .split(' ')
+            .filter { it.isNotEmpty() }
+            .getOrNull(1)
             ?.toIntOrNull()
             ?: -1
-        val connectionClose = lines.drop(1)
-            .firstOrNull { it.startsWith("Connection:", ignoreCase = true) }
-            ?.substringAfter(':')
-            ?.trim()
-            ?.equals("close", ignoreCase = true) == true
-        val contentLength = lines.drop(1)
+        val contentLength = headerLines
             .firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
             ?.substringAfter(':')
             ?.trim()
@@ -201,7 +198,7 @@ internal actual object LoopbackSocketClient {
             }
             val bodyBytes = readExactBody(fd, initialBody, contentLength)
                 ?: return SocketOutcome(LoopbackHttpReply(-1, "", "Truncated HTTP response body"), keepAlive = false)
-            val keepAlive = !connectionClose
+            val keepAlive = isHttpKeepAliveResponse(statusLine, headerLines, hasContentLength = true)
             return SocketOutcome(
                 reply = LoopbackHttpReply(statusCode = statusCode, body = bodyBytes.decodeToString()),
                 keepAlive = keepAlive

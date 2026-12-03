@@ -427,6 +427,60 @@ class ReproducerBundleWriterTest {
             val expectedQuoted = "'${quotedInfo.flowPath.replace("'", "'\\''")}'"
             assertTrue(quotedManifest.replayCommand.contains("-p $expectedQuotedPkg push $expectedQuoted && "))
             assertTrue(quotedManifest.replayCommand.endsWith("-p $expectedQuotedPkg play"))
+
+            // Case 6: Reject unsafe bundleId values containing traversal or path separators
+            for (badId in listOf("", "   ", "../escape", "sub/dir", "sub\\dir", ".hidden", "trailing.")) {
+                assertFailsWith<IllegalArgumentException> {
+                    ReproducerBundleWriter.emit(
+                        ReproducerBundleWriter.EmitRequest(
+                            bundleRootDir = tmpDir,
+                            bundleId = badId,
+                            reason = ReproducerReason.Crash,
+                            targetPackage = "com.example.app",
+                            graph = graph,
+                            failingStateHash = "h0"
+                        )
+                    )
+                }
+            }
+
+            // Case 7: Distinct cached pre-step PNG vs live capture PNG priority (TouchViolation prefers cached, Crash prefers live)
+            val cachedPng = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 1, 1)
+            val livePng = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 9, 9, 9)
+            val livePngRunner = object : SemanticCrawlActionRunner, AdbRunner {
+                override fun run(args: List<String>) = AdbResult(0, "")
+                override fun fetchAuditJson(minTouchTargetDp: Int) = null
+                override fun executeCrawlAction(element: CrawlElement, inputValue: String?) = AdbResult(0, "")
+                override fun executeCrawlBacktrack() = AdbResult(0, "")
+                override fun capturePngBytes(): ByteArray = livePng
+            }
+            val touchCachedInfo = ReproducerBundleWriter.emit(
+                ReproducerBundleWriter.EmitRequest(
+                    bundleRootDir = tmpDir,
+                    bundleId = "touch_prefers_cached",
+                    reason = ReproducerReason.TouchViolation,
+                    targetPackage = "com.example.app",
+                    graph = graph,
+                    failingStateHash = "h0",
+                    fallbackScreenshotPng = cachedPng,
+                    adb = livePngRunner
+                )
+            )
+            assertTrue(CliRuntime.readFileBytes(touchCachedInfo.capturePath!!)!!.contentEquals(cachedPng))
+
+            val crashLiveInfo = ReproducerBundleWriter.emit(
+                ReproducerBundleWriter.EmitRequest(
+                    bundleRootDir = tmpDir,
+                    bundleId = "crash_prefers_live",
+                    reason = ReproducerReason.Crash,
+                    targetPackage = "com.example.app",
+                    graph = graph,
+                    failingStateHash = "h0",
+                    fallbackScreenshotPng = cachedPng,
+                    adb = livePngRunner
+                )
+            )
+            assertTrue(CliRuntime.readFileBytes(crashLiveInfo.capturePath!!)!!.contentEquals(livePng))
         } finally {
             ToolLocator.ffmpegOverride = prevFfmpeg
             ToolLocator.ffprobeOverride = prevFfprobe

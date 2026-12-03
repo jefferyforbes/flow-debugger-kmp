@@ -46,7 +46,11 @@ internal object ReproducerBundleWriter {
     fun emit(request: EmitRequest): ReproducerBundleInfo {
         val cleanRoot = request.bundleRootDir.trim().trimEnd('/', '\\')
         require(cleanRoot.isNotEmpty()) { "bundleRootDir must not be blank" }
-        val bundleDir = "$cleanRoot/${request.bundleId}"
+        val cleanBundleId = request.bundleId.trim()
+        require(isSafeBundleId(cleanBundleId)) {
+            "Invalid bundleId '${request.bundleId}': must be a single safe directory name"
+        }
+        val bundleDir = "$cleanRoot/$cleanBundleId"
         CompareFiles.mkdirs(bundleDir)
 
         val flowPath = "$bundleDir/flow.json"
@@ -61,7 +65,7 @@ internal object ReproducerBundleWriter {
             targetPackage = request.targetPackage,
             targetStateHash = pathTargetHash,
             terminalStep = request.triggeringTransition,
-            flowId = request.bundleId,
+            flowId = cleanBundleId,
             flowName = "Reproducer (${request.reason.wireName()})",
             rootStateHash = request.rootStateHash
         )
@@ -91,7 +95,7 @@ internal object ReproducerBundleWriter {
             manifest = "bundle.json"
         )
         val manifest = ReproducerBundleManifest(
-            id = request.bundleId,
+            id = cleanBundleId,
             reason = request.reason,
             failingStateHash = request.failingStateHash,
             failingActivity = failingNode?.activityName.orEmpty(),
@@ -105,7 +109,7 @@ internal object ReproducerBundleWriter {
         CompareFiles.write(manifestPath, prettyJson.encodeToString(manifest))
 
         return ReproducerBundleInfo(
-            id = request.bundleId,
+            id = cleanBundleId,
             reason = request.reason,
             bundleDir = bundleDir,
             failingStateHash = request.failingStateHash,
@@ -118,6 +122,15 @@ internal object ReproducerBundleWriter {
             manifestPath = manifestPath,
             errorSummary = request.errorSummary
         )
+    }
+
+    private fun isSafeBundleId(bundleId: String): Boolean {
+        if (bundleId.isEmpty()) return false
+        if (bundleId.contains("..")) return false
+        if (bundleId.contains('/') || bundleId.contains('\\')) return false
+        if (bundleId.startsWith('.') || bundleId.endsWith('.')) return false
+        if (bundleId.any { it.code < 0x20 || it.code == 0x7F }) return false
+        return true
     }
 
     private fun acquireScreenshot(request: EmitRequest, capturePath: String): Boolean {
