@@ -78,8 +78,27 @@ internal class DevServerAdbRunner(
         "DISPATCH_STEP" ->
             toSimpleResult(DevServerClient.dispatchStepJson(endpoint, readFlag(args, "step") ?: ""))
         "ACTION" -> {
-            val preset = readFlag(args, "preset") ?: return AdbResult(0, "")
-            toSimpleResult(DevServerClient.dispatchPreset(endpoint, preset, readFlag(args, "action")?.lowercase() == "play"))
+            val subAction = readFlag(args, "action")?.lowercase()
+            if (subAction == "state_toggle") {
+                val reset = readFlag(args, "reset")?.lowercase() == "true"
+                val rawScenario = readFlag(args, "scenario")
+                if (rawScenario == null) {
+                    if (reset) toSimpleResult(DevServerClient.dispatchStateToggle(endpoint, null, null, reset = true))
+                    else AdbResult(0, "")
+                } else {
+                    val eqIdx = rawScenario.indexOf('=')
+                    if (eqIdx <= 0) {
+                        toSimpleResult(DevServerClient.dispatchStateToggle(endpoint, rawScenario, null, reset = reset))
+                    } else {
+                        val toggleKey = rawScenario.substring(0, eqIdx)
+                        val toggleValue = rawScenario.substring(eqIdx + 1)
+                        toSimpleResult(DevServerClient.dispatchStateToggle(endpoint, toggleKey, toggleValue, reset = reset))
+                    }
+                }
+            } else {
+                val preset = readFlag(args, "preset") ?: return AdbResult(0, "")
+                toSimpleResult(DevServerClient.dispatchPreset(endpoint, preset, subAction == "play"))
+            }
         }
         "SET_DELAY" ->
             toSimpleResult(DevServerClient.dispatchDelay(endpoint, readFlag(args, "delay")?.toIntOrNull() ?: 3))

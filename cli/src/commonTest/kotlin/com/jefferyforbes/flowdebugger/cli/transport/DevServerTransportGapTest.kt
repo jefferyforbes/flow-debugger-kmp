@@ -241,6 +241,26 @@ class DevServerTransportGapTest {
             assertEquals(0, runner.run(listOf("shell", "input", "unknown")).exitCode)
             assertEquals(0, runner.run(listOf("shell", "am", "broadcast", "-a", "ACTION")).exitCode)
             assertEquals(0, runner.run(listOf("shell", "am", "broadcast", "-a", "ACTION", "--es", "preset", "p1", "--es", "action", "play")).exitCode)
+            val toggleBodies = mutableListOf<String?>()
+            val prevToggleOverride = DevServerClient.requestOverride
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                if (method == "POST" && path == "/v1/state-toggle") {
+                    toggleBodies += body
+                }
+                LoopbackHttpReply(200, "{}")
+            }
+            assertEquals(0, runner.run(listOf("shell", "am", "broadcast", "-a", "ACTION", "--es", "action", "state_toggle", "--es", "scenario", "user_role=admin")).exitCode)
+            assertEquals(0, runner.run(listOf("shell", "am", "broadcast", "-a", "ACTION", "--es", "action", "state_toggle", "--es", "scenario", "flag_only", "--ez", "reset", "true")).exitCode)
+            assertEquals(2, toggleBodies.size)
+            val toggleObj = SafeJson.parseObjectOrNull(toggleBodies[0]!!)!!
+            assertEquals("user_role", SafeJson.strOrNull(toggleObj["key"]))
+            assertEquals("admin", SafeJson.strOrNull(toggleObj["value"]))
+            assertEquals(false, SafeJson.boolOrNull(toggleObj["reset"]))
+            val flagObj = SafeJson.parseObjectOrNull(toggleBodies[1]!!)!!
+            assertEquals("flag_only", SafeJson.strOrNull(flagObj["key"]))
+            assertNull(SafeJson.strOrNull(flagObj["value"]))
+            assertEquals(true, SafeJson.boolOrNull(flagObj["reset"]))
+            DevServerClient.requestOverride = prevToggleOverride
             assertEquals(0, runner.run(listOf("shell", "am", "broadcast", "-a", "SET_DELAY", "--ei", "delay", "2")).exitCode)
             assertEquals(0, runner.run(listOf("shell", "am", "broadcast", "-a", "UNKNOWN_ACT")).exitCode)
 

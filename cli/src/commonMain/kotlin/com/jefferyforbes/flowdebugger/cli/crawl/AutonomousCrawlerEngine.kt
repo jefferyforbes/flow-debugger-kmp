@@ -108,7 +108,8 @@ internal object AutonomousCrawlerEngine {
         val sampleInput: String? = null,
         val isFailure: Boolean = false,
         val initialFailureReason: String = "",
-        val inputSent: Boolean = false
+        val inputSent: Boolean = false,
+        val previousText: String? = null
     )
 
     private class CrawlSessionState(
@@ -459,14 +460,21 @@ internal object AutonomousCrawlerEngine {
         if (isExternal || pending == null || session.pendingTransitionRetriesUsed >= ctx.config.transitionRetries) {
             return recoveryIterationOutcome(ctx, session, isExternal, consecutiveRecoveryAttempts)
         }
-        val (retriedCapture, retryExternal) = retryNullSnapshotOnce(ctx, session, pending, canSkipActivePkgQuery)
-        if (retriedCapture != null) {
-            return exploreCapturedSnapshot(ctx, session, retriedCapture, consecutiveRecoveryAttempts > 0, explorationSteps)
+        while (session.pendingTransitionRetriesUsed < ctx.config.transitionRetries) {
+            val (retriedCapture, retryExternal) = retryNullSnapshotOnce(ctx, session, pending, canSkipActivePkgQuery)
+            if (retriedCapture != null) {
+                return exploreCapturedSnapshot(ctx, session, retriedCapture, consecutiveRecoveryAttempts > 0, explorationSteps)
+            }
+            val hasMoreRetries = !retryExternal &&
+                session.pendingTransitionRetriesUsed < ctx.config.transitionRetries
+            if (detectAndHandleFatalFailure(ctx, session, isExternal = retryExternal, snapshotNull = !retryExternal, allowTransientHttp500 = hasMoreRetries)) {
+                return IterationOutcome(nextRecoveryAttempts = 0, shouldBreak = true)
+            }
+            if (retryExternal) {
+                return recoveryIterationOutcome(ctx, session, isExternal = true, consecutiveRecoveryAttempts = consecutiveRecoveryAttempts)
+            }
         }
-        if (detectAndHandleFatalFailure(ctx, session, isExternal = retryExternal, snapshotNull = !retryExternal)) {
-            return IterationOutcome(nextRecoveryAttempts = 0, shouldBreak = true)
-        }
-        return recoveryIterationOutcome(ctx, session, retryExternal, consecutiveRecoveryAttempts)
+        return recoveryIterationOutcome(ctx, session, isExternal = false, consecutiveRecoveryAttempts = consecutiveRecoveryAttempts)
     }
 
     private fun retryNullSnapshotOnce(
@@ -511,7 +519,7 @@ internal object AutonomousCrawlerEngine {
                 targetElementId = pending.elementId,
                 targetElementKey = pending.elementKey,
                 failureReason = failureReason,
-                attemptCount = 1,
+                attemptCount = session.pendingTransitionRetriesUsed.coerceAtLeast(1),
                 recovered = true,
                 detail = detail
             )
@@ -952,7 +960,9 @@ internal object AutonomousCrawlerEngine {
             session.pendingTransitionRetriesUsed++
             session.retriedTransitionsCount++
             session.pendingTransition = attempt.pending
-            if (checkActionFatalAndEmit(ctx, session)) return null
+            val stillCanRetryTransient = ctx.adb is SemanticCrawlActionRunner &&
+                session.pendingTransitionRetriesUsed < ctx.config.transitionRetries
+            if (checkActionFatalAndEmit(ctx, session, allowTransientHttp500 = stillCanRetryTransient)) return null
             if (!attempt.isFailure) {
                 recordRecoveredDispatchFlake(session, reaudit.snapshot.activity, attempt.pending, failureReason, retryIdx + 1)
                 return attempt
@@ -997,7 +1007,8 @@ internal object AutonomousCrawlerEngine {
         val transitioned = reauditHash != session.currentStateHash
         val inputAlreadyApplied = attempt.inputSent &&
             attempt.sampleInput != null &&
-            refreshed?.text == attempt.sampleInput
+            refreshed?.text == attempt.sampleInput &&
+            (attempt.previousText ?: "") != attempt.sampleInput
         if (!transitioned && !inputAlreadyApplied) return null
 
         val upgradedType = upgradedActionType(attempt.pending.actionType, inputAttempted = attempt.inputSent)
@@ -1093,7 +1104,9 @@ internal object AutonomousCrawlerEngine {
             session.pendingTransitionRetriesUsed++
             session.retriedTransitionsCount++
             session.pendingTransition = attempt.pending
-            if (checkActionFatalAndEmit(ctx, session)) return null
+            val stillCanRetryTransient = ctx.adb is SemanticCrawlActionRunner &&
+                session.pendingTransitionRetriesUsed < ctx.config.transitionRetries
+            if (checkActionFatalAndEmit(ctx, session, allowTransientHttp500 = stillCanRetryTransient)) return null
             if (!attempt.isFailure) {
                 recordRecoveredDispatchFlake(session, reaudit.snapshot.activity, attempt.pending, ACTION_BACKTRACK_FAILED, retryIdx + 1)
                 return attempt
@@ -1212,7 +1225,8 @@ internal object AutonomousCrawlerEngine {
             sampleInput = sampleInput,
             isFailure = retryableSkip,
             initialFailureReason = initialFailureReason.ifEmpty { ACTION_INPUT_SKIPPED },
-            inputSent = true
+            inputSent = true,
+            previousText = element.text
         )
     }
 
@@ -1273,7 +1287,8 @@ internal object AutonomousCrawlerEngine {
             sampleInput = sampleInput,
             isFailure = !ok,
             initialFailureReason = options.initialFailureReason.ifEmpty { ACTION_TAP_FAILED },
-            inputSent = sampleInput != null
+            inputSent = sampleInput != null,
+            previousText = element.text
         )
     }
 

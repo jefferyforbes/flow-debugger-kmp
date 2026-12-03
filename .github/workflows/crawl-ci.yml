@@ -169,7 +169,7 @@ permissions:
 jobs:
   crawl-desktop-headless:
     name: Headless Desktop Crawl & Flake Quarantine
-    if: github.event.pull_request.draft != true && inputs.run_desktop != false
+    if: github.event.pull_request.draft != true && (inputs.run_desktop == null || inputs.run_desktop == true)
     runs-on: ${{ inputs.desktop_runs_on || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
@@ -267,8 +267,8 @@ jobs:
           MAX_STATES: ${{ inputs.max_states || '20' }}
           MAX_DEPTH: ${{ inputs.max_depth || '8' }}
           TRANSITION_RETRIES: ${{ inputs.transition_retries || '1' }}
-          ASSERT_TOUCH: ${{ inputs.assert_touch != false }}
-          ASSERT_REGRESSIONS: ${{ inputs.assert_regressions != false }}
+          ASSERT_TOUCH: ${{ inputs.assert_touch == null || inputs.assert_touch == true }}
+          ASSERT_REGRESSIONS: ${{ inputs.assert_regressions == null || inputs.assert_regressions == true }}
         run: |
           ARGS=(
             --driver devserver
@@ -343,7 +343,7 @@ jobs:
 
   crawl-android-emulator:
     name: Android Emulator Crawl & Flake Quarantine
-    if: github.event.pull_request.draft != true && inputs.run_android != false && (inputs.android_apk_path != '' || inputs.android_build_command != '')
+    if: github.event.pull_request.draft != true && (inputs.run_android == null || inputs.run_android == true) && (inputs.android_apk_path != '' || inputs.android_build_command != '')
     runs-on: ${{ inputs.android_runs_on || 'ubuntu-latest' }}
     timeout-minutes: 35
     steps:
@@ -383,6 +383,16 @@ jobs:
 
       - name: Run autonomous Android emulator crawl
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          APK_PATH: ${{ inputs.android_apk_path }}
+          PKG: ${{ inputs.android_package }}
+          ACTIVITY: ${{ inputs.android_activity || '.MainActivity' }}
+          MIN_TOUCH: ${{ inputs.min_touch_target || '48' }}
+          MAX_STATES: ${{ inputs.max_states || '20' }}
+          MAX_DEPTH: ${{ inputs.max_depth || '8' }}
+          TRANSITION_RETRIES: ${{ inputs.transition_retries || '1' }}
+          ASSERT_TOUCH: ${{ inputs.assert_touch == null || inputs.assert_touch == true }}
+          ASSERT_REGRESSIONS: ${{ inputs.assert_regressions == null || inputs.assert_regressions == true }}
         with:
           api-level: ${{ inputs.android_api_level || '34' }}
           arch: x86_64
@@ -390,15 +400,6 @@ jobs:
           disable-animations: true
           script: |
             mkdir -p .artifacts/flow-debugger/reports/android .artifacts/flow-debugger/reproducers/android
-            APK_PATH="${{ inputs.android_apk_path }}"
-            PKG="${{ inputs.android_package }}"
-            ACTIVITY="${{ inputs.android_activity || '.MainActivity' }}"
-            MIN_TOUCH="${{ inputs.min_touch_target || '48' }}"
-            MAX_STATES="${{ inputs.max_states || '20' }}"
-            MAX_DEPTH="${{ inputs.max_depth || '8' }}"
-            TRANSITION_RETRIES="${{ inputs.transition_retries || '1' }}"
-            ASSERT_TOUCH="${{ inputs.assert_touch != false }}"
-            ASSERT_REGRESSIONS="${{ inputs.assert_regressions != false }}"
 
             if [ -z "$APK_PATH" ]; then
               APK_PATH="$(find . -path '*/build/outputs/apk/*' -name '*-debug.apk' -type f | sort | head -n 1 || true)"
