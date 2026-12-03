@@ -12,6 +12,7 @@ import com.jefferyforbes.flowdebugger.cli.adb.Adb
 import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
 import com.jefferyforbes.flowdebugger.cli.adb.AdbCaptureGuard
 import com.jefferyforbes.flowdebugger.cli.adb.AdbTransportError
+import com.jefferyforbes.flowdebugger.cli.crawl.CrawlBaselineDiff
 import com.jefferyforbes.flowdebugger.cli.crawl.CrawlCommand
 import com.jefferyforbes.flowdebugger.cli.ios.IosSimctlClient
 import com.jefferyforbes.flowdebugger.cli.mcp.FlowDebuggerMcpServer
@@ -768,10 +769,14 @@ internal object FlowDebuggerCli {
               --max-states <n>        Maximum unique states to discover (default: 30)
               --t-way <2|3>           Combinatorial interaction testing strength (default: 3)
               --matrix <path>         JSON file specifying combinatorial parameter matrix
-              --assert-touch          Exit with code 1 if <48dp violations found
+              --assert-touch          Exit with code 1 if <48dp violations found (or new violations with --baseline)
+              --assert-regressions    Exit with code 1 if baseline diff finds unreachable screens, dead ends, or new violations
+              --baseline <path>       Compare crawl graph against a previous CrawlResult JSON (or {"crawl":...} envelope)
+              --format <fmt>          Output format: text (default), json, sarif, junit, markdown
+              --json                  Alias for --format json
               --min-touch-target <dp> Minimum touch target threshold in dp (default: 48)
               -P, --platform <name>   Platform preset for touch threshold (android, ios, desktop)
-              -o, --output <path>     Save discovered state graph JSON and Mermaid diagram
+              -o, --output <path>     Save crawl output (JSON/envelope in text mode; formatted report otherwise)
               --bundle-dir <path>     Directory for crash/ANR/touch reproducer bundles (default: .artifacts/flow-debugger/reproducers)
         """.trimIndent())
     }
@@ -1416,10 +1421,17 @@ internal object FlowDebuggerCli {
     }
 
     private fun dispatchCrawlCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
-        val (_, parseError) = CrawlCommand.parseCrawlArgs(commandArgs)
-        if (parseError != null) {
-            printError("[-] Error: $parseError")
+        val (config, parseError) = CrawlCommand.parseCrawlArgs(commandArgs)
+        if (parseError != null || config == null) {
+            printError("[-] Error: ${parseError ?: "Invalid crawl options."}")
             return 1
+        }
+        if (config.baselinePath != null) {
+            val (_, baselineErr) = CrawlBaselineDiff.loadBaseline(config.baselinePath)
+            if (baselineErr != null) {
+                printError("[-] Error: $baselineErr")
+                return 1
+            }
         }
         val devServerRunner = CliDevServerBridge.createCrawlRunnerIfRemoteDriver(driverModeOverride, device, targetPackage)
         if (devServerRunner != null) {

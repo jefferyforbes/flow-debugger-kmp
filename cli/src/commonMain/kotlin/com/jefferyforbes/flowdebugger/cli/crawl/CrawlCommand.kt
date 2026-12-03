@@ -2,18 +2,14 @@ package com.jefferyforbes.flowdebugger.cli.crawl
 
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
-import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.adb.Adb
 import com.jefferyforbes.flowdebugger.cli.adb.AdbRunner
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
+import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 
 /**
  * CLI command dispatcher for autonomous UI crawling, combinatorial test variation, and state graph extraction.
  */
 object CrawlCommand {
-
-    private val prettyJson = Json { prettyPrint = true; encodeDefaults = true }
 
     fun run(
         commandArgs: List<String>,
@@ -33,30 +29,87 @@ object CrawlCommand {
             printError("[-] Error: ${parseError ?: "Invalid crawl options."}")
             return 1
         }
+        val (baselineCrawl, baselineOk) = loadBaselineIfConfigured(config.baselinePath)
+        if (!baselineOk) {
+            return 1
+        }
         val pkg = targetPackage?.takeIf { it.isNotBlank() } ?: run {
             printError("[-] Error: Could not detect target package for crawling. Please specify -p <package>.")
             return 1
         }
 
-        printCrawlHeader(pkg, config)
+        if (config.format.lowercase() == "text") {
+            printCrawlHeader(pkg, config)
+        }
         val result = try {
             AutonomousCrawlerEngine.crawl(pkg, config, adb)
         } catch (e: IllegalArgumentException) {
             printError("[-] Error: ${e.message}")
             return 1
         }
-        printCrawlSummary(result)
-
-        if (!config.outputPath.isNullOrBlank() && !saveCrawlOutput(result, config.outputPath)) {
+        val baselineDiff = baselineCrawl?.let { CrawlBaselineDiff.compare(it, result, config.minTouchTargetDp) }
+        if (!emitCrawlOutput(result, config, baselineDiff)) {
             return 1
         }
-        return evaluateExitCode(result, config)
+        return evaluateExitCode(result, config, baselineDiff)
     }
 
-    private fun evaluateExitCode(result: CrawlResult, config: CrawlCommandConfig): Int {
+    private fun loadBaselineIfConfigured(baselinePath: String?): Pair<CrawlResult?, Boolean> {
+        if (baselinePath == null) return null to true
+        val (loaded, err) = CrawlBaselineDiff.loadBaseline(baselinePath)
+        if (loaded == null) {
+            printError("[-] Error: ${err ?: "Unable to load baseline crawl JSON."}")
+            return null to false
+        }
+        return loaded to true
+    }
+
+    private fun emitCrawlOutput(
+        result: CrawlResult,
+        config: CrawlCommandConfig,
+        baselineDiff: CrawlBaselineDiffResult?
+    ): Boolean {
+        val effectiveFormat = config.format.lowercase()
+        if (effectiveFormat != "text") {
+            val formatted = CrawlReportFormatter.format(result, effectiveFormat, baselineDiff)
+            CliRuntime.writeStdoutLine(formatted)
+            val outPath = config.outputPath
+            if (!outPath.isNullOrBlank()) {
+                return writeOutputFile(outPath, formatted, announce = false)
+            }
+            return true
+        }
+        printCrawlSummary(result, baselineDiff)
+        val outPath = config.outputPath
+        if (!outPath.isNullOrBlank()) {
+            val jsonPayload = CrawlReportFormatter.formatJson(result, baselineDiff)
+            return writeOutputFile(outPath, jsonPayload, announce = true)
+        }
+        return true
+    }
+
+    private fun evaluateExitCode(
+        result: CrawlResult,
+        config: CrawlCommandConfig,
+        baselineDiff: CrawlBaselineDiffResult?
+    ): Int {
         if (!result.isSuccess) {
             printError("[-] Crawl Failed: ${result.errorMessage ?: "Application crash or ANR detected."}")
             return 1
+        }
+        if (baselineDiff != null) {
+            if (config.assertRegressions && baselineDiff.hasRegressions) {
+                printError(
+                    "[-] Regression Assertion Failed: unreachable=${baselineDiff.unreachableScreens.size}, " +
+                        "dead_end=${baselineDiff.deadEndTransitions.size}, new_violations=${baselineDiff.newViolations.size}."
+                )
+                return 1
+            }
+            if (config.assertTouch && baselineDiff.newViolations.isNotEmpty()) {
+                printError("[-] Assertion Failed: Found ${baselineDiff.newViolations.size} new violations compared to baseline.")
+                return 1
+            }
+            return 0
         }
         if (config.assertTouch && result.totalViolationsCount > 0) {
             printError("[-] Assertion Failed: Found ${result.totalViolationsCount} touch target violations across crawled states.")
@@ -76,11 +129,14 @@ object CrawlCommand {
         if (config.bundleDir != null) {
             CliRuntime.writeStdoutLine("Bundle Dir: ${config.bundleDir}")
         }
+        if (config.baselinePath != null) {
+            CliRuntime.writeStdoutLine("Baseline: ${config.baselinePath}")
+        }
         CliRuntime.writeStdoutLine("--------------------------------------------------------------------------------")
         CliRuntime.writeStdoutLine("[*] Beginning autonomous exploration...")
     }
 
-    private fun printCrawlSummary(result: CrawlResult) {
+    private fun printCrawlSummary(result: CrawlResult, baselineDiff: CrawlBaselineDiffResult?) {
         val statusLabel = if (result.isSuccess) "[+] Exploration completed." else "[-] Exploration halted due to failure."
         CliRuntime.writeStdoutLine(statusLabel)
         CliRuntime.writeStdoutLine("States Discovered:       ${result.totalStatesDiscovered}")
@@ -94,11 +150,14 @@ object CrawlCommand {
             }
         }
         CliRuntime.writeStdoutLine("--------------------------------------------------------------------------------")
+        baselineDiff?.let { diff ->
+            CrawlReportFormatter.formatBaselineDeltaLines(diff).forEach { CliRuntime.writeStdoutLine(it) }
+        }
         CliRuntime.writeStdoutLine("DISCOVERED STATE DIAGRAM:")
         CliRuntime.writeStdoutLine(result.graph.toMermaidDiagram())
     }
 
-    private fun saveCrawlOutput(result: CrawlResult, outputPath: String): Boolean {
+    private fun writeOutputFile(outputPath: String, content: String, announce: Boolean): Boolean {
         val parent = CliPlatformUtils.resolveParentDir(outputPath)
         if (parent != "." && parent != "/" && !CompareFiles.fileExists(parent)) {
             val mkdirResult = runCatching { CompareFiles.mkdirs(parent) }
@@ -108,9 +167,10 @@ object CrawlCommand {
                 return false
             }
         }
-        val jsonPayload = prettyJson.encodeToString(result)
-        return if (CompareFiles.write(outputPath, jsonPayload)) {
-            CliRuntime.writeStdoutLine("[+] Crawl state graph saved to: $outputPath")
+        return if (CompareFiles.write(outputPath, content)) {
+            if (announce) {
+                CliRuntime.writeStdoutLine("[+] Crawl state graph saved to: $outputPath")
+            }
             true
         } else {
             printError("[-] Error: Failed to write crawl graph to: $outputPath")
@@ -126,32 +186,54 @@ object CrawlCommand {
             if (err != null) return null to err
             idx = nextIdx
         }
+        if (state.assertRegressions && state.baselinePath == null) {
+            return null to "Option '--assert-regressions' requires '--baseline <path>'."
+        }
         return state.toConfig() to null
     }
 
     private fun consumeCrawlArg(args: List<String>, idx: Int, state: CrawlArgParseState): Pair<Int, String?> {
         val arg = args[idx]
-        if (arg == "--assert-touch") {
-            state.assertTouch = true
-            return (idx + 1) to null
+        when (arg) {
+            "--assert-touch" -> {
+                state.assertTouch = true
+                return (idx + 1) to null
+            }
+            "--assert-regressions" -> {
+                state.assertRegressions = true
+                return (idx + 1) to null
+            }
+            "--json" -> {
+                state.asJson = true
+                return (idx + 1) to null
+            }
         }
         if (arg in GLOBAL_FLAGS) {
             return idx to "Global option '$arg' must be placed before 'crawl' (e.g., flow_debugger $arg <value> crawl ...)."
         }
-        return when (arg) {
-            "--max-depth" -> parseIntOption(args, idx, 0..Int.MAX_VALUE, "an integer >= 0") { state.maxDepth = it }
-            "--max-states" -> parseIntOption(args, idx, 1..Int.MAX_VALUE, "an integer >= 1") { state.maxStates = it }
-            "--t-way", "--strength" -> parseIntOption(args, idx, 1..3, "1, 2, or 3") { state.strength = it }
-            "--min-touch-target", "--target-dp" -> parseIntOption(args, idx, 1..Int.MAX_VALUE, "a positive integer") { state.explicitMinTouchTarget = it }
-            "--delay", "--delay-ms" -> parseNonNegativeLongOption(args, idx, arg) { state.delayMs = it }
-            "-P", "--platform" -> parsePlatformOption(args, idx, arg, state)
-            "-o", "--output" -> parseNonBlankStringOption(args, idx, arg, "Output path") { state.outputPath = it }
-            "--matrix" -> parseNonBlankStringOption(args, idx, arg, "Matrix path") { state.matrixPath = it }
-            "--bundle-dir" -> parseBundleDirOption(args, idx, arg, state)
-            else -> {
-                val kind = if (arg.startsWith("-")) "Unknown option" else "Unexpected argument"
-                idx to "$kind '$arg' for crawl."
-            }
+        return consumeValuedCrawlArg(args, idx, arg, state)
+    }
+
+    private fun consumeValuedCrawlArg(
+        args: List<String>,
+        idx: Int,
+        arg: String,
+        state: CrawlArgParseState
+    ): Pair<Int, String?> = when (arg) {
+        "--max-depth" -> parseIntOption(args, idx, 0..Int.MAX_VALUE, "an integer >= 0") { state.maxDepth = it }
+        "--max-states" -> parseIntOption(args, idx, 1..Int.MAX_VALUE, "an integer >= 1") { state.maxStates = it }
+        "--t-way", "--strength" -> parseIntOption(args, idx, 1..3, "1, 2, or 3") { state.strength = it }
+        "--min-touch-target", "--target-dp" -> parseIntOption(args, idx, 1..Int.MAX_VALUE, "a positive integer") { state.explicitMinTouchTarget = it }
+        "--delay", "--delay-ms" -> parseNonNegativeLongOption(args, idx, arg) { state.delayMs = it }
+        "-P", "--platform" -> parsePlatformOption(args, idx, arg, state)
+        "-o", "--output" -> parseNonBlankStringOption(args, idx, arg, "Output path") { state.outputPath = it }
+        "--matrix" -> parseNonBlankStringOption(args, idx, arg, "Matrix path") { state.matrixPath = it }
+        "--bundle-dir" -> parseBundleDirOption(args, idx, arg, state)
+        "--baseline" -> parseNonBlankStringOption(args, idx, arg, "Baseline path") { state.baselinePath = it }
+        "--format" -> parseFormatOption(args, idx, arg, state)
+        else -> {
+            val kind = if (arg.startsWith("-")) "Unknown option" else "Unexpected argument"
+            idx to "$kind '$arg' for crawl."
         }
     }
 
@@ -234,6 +316,21 @@ object CrawlCommand {
         return (idx + 2) to null
     }
 
+    private fun parseFormatOption(
+        args: List<String>,
+        idx: Int,
+        flag: String,
+        state: CrawlArgParseState
+    ): Pair<Int, String?> {
+        val value = readFlagValue(args, idx) ?: return idx to "Missing value after '$flag'."
+        val normalized = value.trim().lowercase()
+        if (normalized !in CrawlReportFormatter.VALID_FORMATS) {
+            return idx to "Invalid $flag '$value': expected one of text, json, sarif, junit, markdown."
+        }
+        state.explicitFormat = normalized
+        return (idx + 2) to null
+    }
+
     private fun readFlagValue(args: List<String>, idx: Int): String? {
         val nextIdx = idx + 1
         if (nextIdx >= args.size) return null
@@ -250,11 +347,15 @@ object CrawlCommand {
         var strength: Int = 3
         var delayMs: Long = 250L
         var assertTouch: Boolean = false
+        var assertRegressions: Boolean = false
         var explicitMinTouchTarget: Int? = null
         var platformDefault: Int? = null
         var outputPath: String? = null
         var matrixPath: String? = null
         var bundleDir: String? = null
+        var baselinePath: String? = null
+        var explicitFormat: String? = null
+        var asJson: Boolean = false
 
         fun toConfig(): CrawlCommandConfig = CrawlCommandConfig(
             maxDepth = maxDepth,
@@ -265,7 +366,10 @@ object CrawlCommand {
             minTouchTargetDp = explicitMinTouchTarget ?: platformDefault ?: 48,
             outputPath = outputPath,
             matrixPath = matrixPath,
-            bundleDir = bundleDir
+            bundleDir = bundleDir,
+            baselinePath = baselinePath,
+            format = explicitFormat ?: if (asJson) "json" else "text",
+            assertRegressions = assertRegressions
         )
     }
 

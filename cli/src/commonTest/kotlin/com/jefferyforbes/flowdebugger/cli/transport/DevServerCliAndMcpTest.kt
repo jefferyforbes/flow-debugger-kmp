@@ -171,6 +171,8 @@ class DevServerCliAndMcpTest {
         assertTrue(listRes.contains("fd_playback"))
         assertTrue(listRes.contains("fd_scenario"))
         assertTrue(listRes.contains("fd_crawl"))
+        assertTrue(listRes.contains("\"baseline\""))
+        assertTrue(listRes.contains("\"assert_regressions\""))
 
         val hugePayload = "X".repeat(5000)
         val bounded = FlowDebuggerMcpServer.boundWithSpillover("fd_audit", 99, hugePayload)
@@ -740,6 +742,102 @@ class DevServerCliAndMcpTest {
             assertTrue(CompareFiles.read(logsFile)!!.contains("DesktopClick.kt:42"))
         } finally {
             ToolLocator.ffmpegOverride = prevFfmpeg
+            PlatformFileSystem.deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun `fd_crawl MCP tool supports baseline format and assert_regressions`() {
+        val dir = PlatformFileSystem.createTempDir("fd_mcp_crawl_diff_")
+        val prevFwdDir = DevServerClient.androidForwardCacheDirOverride
+        DevServerClient.androidForwardCacheDirOverride = dir
+        try {
+            val docsDir = "$dir/Documents"
+            assertTrue(PlatformFileSystem.mkdirs(docsDir))
+            assertTrue(
+                PlatformFileSystem.writeText(
+                    "$docsDir/flow_debugger_devserver.json",
+                    """{"port":51901,"token":"tok-diff","platform":"desktop"}"""
+                )
+            )
+            CliRuntime.processExecutorOverride = FakeProcessExecutor(
+                onCapture = { argv, _ ->
+                    if (argv.contains("get_app_container")) 0 to dir else 0 to ""
+                }
+            )
+
+            val homeClean = """
+                {
+                  "activity": "HomeScreen",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "total_interactive_elements": 1,
+                  "total_views_inspected": 1,
+                  "interactive_elements": [
+                    {"id": "btn_ok", "class": "Button", "left_dp": 0, "top_dp": 0, "width_dp": 120, "height_dp": 48, "passes_48dp": true}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+
+            var returnViolation = false
+            val homeRegressed = """
+                {
+                  "activity": "HomeScreen",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 1,
+                  "total_interactive_elements": 1,
+                  "total_views_inspected": 1,
+                  "interactive_elements": [
+                    {"id": "btn_ok", "class": "Button", "left_dp": 0, "top_dp": 0, "width_dp": 20, "height_dp": 20, "passes_48dp": false}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+
+            DevServerClient.requestOverride = { _, method, path, _, _ ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, if (returnViolation) homeRegressed else homeClean)
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+
+            val baseReq = SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"fd_crawl","arguments":{"driver":"devserver","package":"devserver.app","max_states":"1","format":"json"}}}"""
+            )!!
+            val baseResp = FlowDebuggerMcpServer.handleJsonRpcRequest(baseReq, seq = 41)!!
+            assertFalse(baseResp.contains("\"isError\":true"))
+            val baselinePath = "$dir/baseline_crawl.json"
+            assertTrue(PlatformFileSystem.writeText(baselinePath, CompareFiles.read(".artifacts/flow-debugger/mcp_crawl_41.json")!!))
+            PlatformFileSystem.delete(".artifacts/flow-debugger/mcp_crawl_41.json")
+
+            // Same state -> passes with JSON boolean assert_regressions=true
+            val cleanDiffReq = SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"fd_crawl","arguments":{"driver":"devserver","package":"devserver.app","max_states":"1","baseline":"$baselinePath","format":"json","assert_regressions":true}}}"""
+            )!!
+            val cleanDiffResp = FlowDebuggerMcpServer.handleJsonRpcRequest(cleanDiffReq, seq = 42)!!
+            assertFalse(cleanDiffResp.contains("\"isError\":true"))
+            assertTrue(cleanDiffResp.contains("baseline_diff"))
+            PlatformFileSystem.delete(".artifacts/flow-debugger/mcp_crawl_42.json")
+
+            // Regressed state -> fails with isError=true when assert_regressions="true"
+            returnViolation = true
+            val regDiffReq = SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":43,"method":"tools/call","params":{"name":"fd_crawl","arguments":{"driver":"devserver","package":"devserver.app","max_states":"1","baseline":"$baselinePath","format":"markdown","assert_regressions":"true"}}}"""
+            )!!
+            val regDiffResp = FlowDebuggerMcpServer.handleJsonRpcRequest(regDiffReq, seq = 43)!!
+            assertTrue(regDiffResp.contains("\"isError\":true"))
+            assertTrue(regDiffResp.contains("Flow Debugger Crawl"))
+            PlatformFileSystem.delete(".artifacts/flow-debugger/mcp_crawl_43.json")
+        } finally {
+            DevServerClient.androidForwardCacheDirOverride = prevFwdDir
             PlatformFileSystem.deleteRecursively(dir)
         }
     }
