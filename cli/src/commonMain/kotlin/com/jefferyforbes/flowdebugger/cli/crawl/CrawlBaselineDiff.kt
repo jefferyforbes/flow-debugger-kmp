@@ -25,6 +25,19 @@ internal object CrawlBaselineDiff {
         val canonicalEnv: String
     )
 
+    private data class ActivityEnvKey(
+        val activity: String,
+        val canonicalEnv: String
+    )
+
+    private data class Phase3Candidate(
+        val bHash: String,
+        val cHash: String,
+        val intersection: Int,
+        val union: Int,
+        val sameViewport: Boolean
+    )
+
     private data class ScreenMatching(
         val baseToCurr: Map<String, String>,
         val currToBase: Map<String, String>
@@ -203,7 +216,97 @@ internal object CrawlBaselineDiff {
                 currToBase[cHash] = bHash
             }
         }
+        matchUnmatchedByElementSimilarity(baseGraph, currGraph, baseToCurr, currToBase)
         return ScreenMatching(baseToCurr, currToBase)
+    }
+
+    private fun matchUnmatchedByElementSimilarity(
+        baseGraph: CrawlStateGraph,
+        currGraph: CrawlStateGraph,
+        baseToCurr: MutableMap<String, String>,
+        currToBase: MutableMap<String, String>
+    ) {
+        val baseByAct = groupUnmatchedByActivityEnv(baseGraph.nodes.values, baseToCurr.keys)
+        val currByAct = groupUnmatchedByActivityEnv(currGraph.nodes.values, currToBase.keys)
+        for ((key, baseList) in baseByAct) {
+            val currList = currByAct[key] ?: continue
+            val candidates = collectPhase3Candidates(baseList, currList)
+            for (cand in candidates) {
+                if (cand.bHash in baseToCurr || cand.cHash in currToBase) continue
+                baseToCurr[cand.bHash] = cand.cHash
+                currToBase[cand.cHash] = cand.bHash
+            }
+        }
+    }
+
+    private fun collectPhase3Candidates(
+        baseList: List<CrawlStateNode>,
+        currList: List<CrawlStateNode>
+    ): List<Phase3Candidate> {
+        val baseSigs = baseList.associate { it.hash to elementMultiset(it) }
+        val currSigs = currList.associate { it.hash to elementMultiset(it) }
+        val candidates = ArrayList<Phase3Candidate>()
+        for (bNode in baseList) {
+            val bSize = bNode.interactiveElements.size
+            if (bSize == 0) continue
+            val bMap = baseSigs.getValue(bNode.hash)
+            for (cNode in currList) {
+                val cSize = cNode.interactiveElements.size
+                if (cSize == 0) continue
+                val intersection = multisetIntersection(bMap, currSigs.getValue(cNode.hash))
+                val union = bSize + cSize - intersection
+                if (intersection > 0 && intersection * 2 >= union) {
+                    val sameVp = bNode.screenWidthDp == cNode.screenWidthDp &&
+                        bNode.screenHeightDp == cNode.screenHeightDp
+                    candidates.add(Phase3Candidate(bNode.hash, cNode.hash, intersection, union, sameVp))
+                }
+            }
+        }
+        candidates.sortWith { a, b ->
+            val simCmp = (b.intersection.toLong() * a.union.toLong()).compareTo(
+                a.intersection.toLong() * b.union.toLong()
+            )
+            when {
+                simCmp != 0 -> simCmp
+                a.sameViewport != b.sameViewport -> if (a.sameViewport) -1 else 1
+                else -> a.bHash.compareTo(b.bHash).let { if (it != 0) it else a.cHash.compareTo(b.cHash) }
+            }
+        }
+        return candidates
+    }
+
+    private fun groupUnmatchedByActivityEnv(
+        nodes: Collection<CrawlStateNode>,
+        matchedHashes: Set<String>
+    ): Map<ActivityEnvKey, List<CrawlStateNode>> {
+        val grouped = LinkedHashMap<ActivityEnvKey, MutableList<CrawlStateNode>>()
+        for (node in nodes) {
+            if (node.hash in matchedHashes || node.activityName.isBlank()) continue
+            val key = ActivityEnvKey(
+                activity = node.activityName,
+                canonicalEnv = canonicalEnv(node.environment)
+            )
+            grouped.getOrPut(key) { mutableListOf() }.add(node)
+        }
+        return grouped
+    }
+
+    private fun elementMultiset(node: CrawlStateNode): Map<String, Int> {
+        val counts = LinkedHashMap<String, Int>()
+        for (elem in node.interactiveElements) {
+            val sig = "${elem.id}|${elem.className}"
+            counts[sig] = (counts[sig] ?: 0) + 1
+        }
+        return counts
+    }
+
+    private fun multisetIntersection(a: Map<String, Int>, b: Map<String, Int>): Int {
+        var total = 0
+        for ((sig, countA) in a) {
+            val countB = b[sig] ?: continue
+            total += minOf(countA, countB)
+        }
+        return total
     }
 
     private fun groupUnmatchedByStructure(

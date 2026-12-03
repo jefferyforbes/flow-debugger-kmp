@@ -635,4 +635,108 @@ class CrawlBaselineDiffTest {
         assertEquals("btn_refresh", entry.targetElementId)
         assertEquals(refreshBtn.uniqueKey(), entry.targetElementKey)
     }
+
+    @Test
+    fun `compare pairs screen when touch target fix crosses four dp quantum and reports zero regressions`() {
+        val smallBtn = elem("btn_primary", passes48dp = false, widthDp = 32, heightDp = 32)
+        val fixedBtn = elem("btn_primary", passes48dp = true, widthDp = 56, heightDp = 56)
+        val baseScreen = node("state_0", "MainActivity", listOf(smallBtn, elem("btn_secondary")))
+        val currScreen = node("state_0", "MainActivity", listOf(fixedBtn, elem("btn_secondary")))
+
+        val diff = CrawlBaselineDiff.compare(resultOf(listOf(baseScreen)), resultOf(listOf(currScreen)))
+
+        assertFalse(diff.hasRegressions)
+        assertTrue(diff.unreachableScreens.isEmpty())
+        assertTrue(diff.newScreens.isEmpty())
+        assertTrue(diff.newViolations.isEmpty())
+        assertEquals(1, diff.structurallyMatchedScreensCount)
+        assertEquals(1, diff.fixedViolations.size)
+        assertEquals("btn_primary", diff.fixedViolations[0].elementId)
+    }
+
+    @Test
+    fun `compare pairs screen when touch target shrinks across four dp quantum and reports violation and dead end transition`() {
+        val largeBtn = elem("to_checkout", passes48dp = true, widthDp = 56, heightDp = 56)
+        val smallBtn = elem("to_checkout", passes48dp = false, widthDp = 28, heightDp = 28)
+        val baseCatalog = node("state_0", "CatalogActivity", listOf(largeBtn, elem("btn_filter")))
+        val baseCheckout = node("state_1", "CheckoutActivity", listOf(elem("btn_pay")))
+        val currCatalog = node("state_0", "CatalogActivity", listOf(smallBtn, elem("btn_filter")))
+
+        val baseResult = resultOf(
+            nodes = listOf(baseCatalog, baseCheckout),
+            transitions = listOf(
+                CrawlTransition(
+                    fromHash = baseCatalog.hash,
+                    toHash = baseCheckout.hash,
+                    actionType = "tap",
+                    targetElementId = "to_checkout",
+                    targetElementKey = largeBtn.uniqueKey()
+                )
+            )
+        )
+        val currResult = resultOf(nodes = listOf(currCatalog), transitions = emptyList())
+
+        val diff = CrawlBaselineDiff.compare(baseResult, currResult)
+
+        assertTrue(diff.hasRegressions)
+        assertEquals(1, diff.structurallyMatchedScreensCount)
+        assertEquals(1, diff.newViolations.size)
+        assertEquals("to_checkout", diff.newViolations[0].elementId)
+        assertEquals(1, diff.deadEndTransitions.size)
+        assertEquals("to_checkout", diff.deadEndTransitions[0].targetElementId)
+        assertEquals(1, diff.unreachableScreens.size)
+        assertEquals("CheckoutActivity", diff.unreachableScreens[0].activity)
+    }
+
+    @Test
+    fun `compare does not pair distinct screens on same activity when element overlap is zero or below half`() {
+        val home = node("state_0", "MainActivity", listOf(elem("nav_home"), elem("nav_settings")))
+
+        val baseZeroOverlap = node(
+            "state_1",
+            "MainActivity",
+            listOf(elem("checkout_pay"), elem("checkout_total"))
+        )
+        val currZeroOverlap = node(
+            "state_1",
+            "MainActivity",
+            listOf(elem("promo_claim"), elem("promo_dismiss"))
+        )
+        val zeroDiff = CrawlBaselineDiff.compare(
+            resultOf(
+                nodes = listOf(home, baseZeroOverlap),
+                transitions = listOf(CrawlTransition(home.hash, baseZeroOverlap.hash, "tap", "nav_settings"))
+            ),
+            resultOf(
+                nodes = listOf(home, currZeroOverlap),
+                transitions = listOf(CrawlTransition(home.hash, currZeroOverlap.hash, "tap", "nav_settings"))
+            )
+        )
+        assertTrue(zeroDiff.unreachableScreens.any { it.hash == baseZeroOverlap.hash && it.reason == "missing_from_current" })
+        assertTrue(zeroDiff.newScreens.any { it.hash == currZeroOverlap.hash })
+
+        // 1 shared element + 2 distinct in base + 2 distinct in curr => intersection = 1, union = 5 (1/5 = 0.2 < 0.5)
+        val baseLowOverlap = node(
+            "state_1",
+            "MainActivity",
+            listOf(elem("header_back"), elem("profile_edit"), elem("profile_logout"))
+        )
+        val currLowOverlap = node(
+            "state_1",
+            "MainActivity",
+            listOf(elem("header_back"), elem("billing_card"), elem("billing_invoice"))
+        )
+        val lowDiff = CrawlBaselineDiff.compare(
+            resultOf(
+                nodes = listOf(home, baseLowOverlap),
+                transitions = listOf(CrawlTransition(home.hash, baseLowOverlap.hash, "tap", "nav_settings"))
+            ),
+            resultOf(
+                nodes = listOf(home, currLowOverlap),
+                transitions = listOf(CrawlTransition(home.hash, currLowOverlap.hash, "tap", "nav_settings"))
+            )
+        )
+        assertTrue(lowDiff.unreachableScreens.any { it.hash == baseLowOverlap.hash && it.reason == "missing_from_current" })
+        assertTrue(lowDiff.newScreens.any { it.hash == currLowOverlap.hash })
+    }
 }
