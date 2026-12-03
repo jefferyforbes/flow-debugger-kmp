@@ -2798,4 +2798,223 @@ class AutonomousCrawlerEngineTest {
             PlatformFileSystem.deleteRecursively(tmpDir)
         }
     }
+
+    @Test
+    fun `devserver transient five hundred on audit and action retries once while persistent failures and new status errors emit crash bundle`() {
+        val prevOverride = DevServerClient.requestOverride
+        val prevExec = CliRuntime.processExecutorOverride
+        val tmpDir = PlatformFileSystem.createTempDir("fd_crawl_devserver_500_retry_")
+        try {
+            CliRuntime.processExecutorOverride = FakeProcessExecutor()
+            val homeAudit = """
+                {
+                  "activity": "HomeScreen",
+                  "density": 1.0,
+                  "screen_width_dp": 480,
+                  "screen_height_dp": 800,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"btn_nav","class":"Button","test_tag":"btn_nav","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val detailAudit = """
+                {
+                  "activity": "DetailScreen",
+                  "density": 1.0,
+                  "screen_width_dp": 480,
+                  "screen_height_dp": 800,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [],
+                  "views": []
+                }
+            """.trimIndent()
+            val ep = DevServerClient.EndpointConfig(45504, "tok-500", "desktop")
+
+            // 1. Transient /v1/audit 1x HTTP 500 on non-root transition -> recovers on 1x retry
+            var onDetail = false
+            var detailAuditCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") -> {
+                        if (!onDetail) {
+                            LoopbackHttpReply(200, homeAudit)
+                        } else {
+                            detailAuditCalls++
+                            if (detailAuditCalls == 1) {
+                                LoopbackHttpReply(500, """{"error":"transient audit 500"}""")
+                            } else {
+                                LoopbackHttpReply(200, detailAudit)
+                            }
+                        }
+                    }
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        val target = stepObj?.let { SafeJson.strOrNull(it["target"]) }.orEmpty()
+                        if (target == "__back__") {
+                            onDetail = false
+                            LoopbackHttpReply(501, """{"error":"Unsupported"}""")
+                        } else {
+                            onDetail = true
+                            LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val transientAuditRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.audit500.transient",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b1"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(transientAuditRes.isSuccess)
+            assertEquals(1, transientAuditRes.retriedTransitionsCount)
+            assertEquals(1, transientAuditRes.quarantinedFlakes.size)
+            assertEquals(AutonomousCrawlerEngine.FAILURE_TRANSIENT_NULL_SNAPSHOT, transientAuditRes.quarantinedFlakes.single().failureReason)
+
+            // 2. Persistent /v1/audit 2x HTTP 500 -> exhausts 1x retry and emits crash bundle
+            onDetail = false
+            detailAuditCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") -> {
+                        if (!onDetail) {
+                            LoopbackHttpReply(200, homeAudit)
+                        } else {
+                            detailAuditCalls++
+                            LoopbackHttpReply(500, """{"error":"persistent audit 500"}""")
+                        }
+                    }
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        val target = stepObj?.let { SafeJson.strOrNull(it["target"]) }.orEmpty()
+                        if (target == "__back__") {
+                            LoopbackHttpReply(501, """{"error":"Unsupported"}""")
+                        } else {
+                            onDetail = true
+                            LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val persistentAuditRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.audit500.persistent",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b2"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertFalse(persistentAuditRes.isSuccess)
+            assertEquals(2, detailAuditCalls)
+            assertEquals(1, persistentAuditRes.retriedTransitionsCount)
+            assertEquals(0, persistentAuditRes.quarantinedFlakes.size)
+            assertEquals(1, persistentAuditRes.reproducerBundles.size)
+
+            // 3. Transient /v1/act 1x HTTP 500 (no lastError) -> recovers on 1x retry
+            onDetail = false
+            var actCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, if (onDetail) detailAudit else homeAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        val target = stepObj?.let { SafeJson.strOrNull(it["target"]) }.orEmpty()
+                        if (target == "__back__") {
+                            LoopbackHttpReply(501, """{"error":"Unsupported"}""")
+                        } else {
+                            actCalls++
+                            if (actCalls == 1) {
+                                LoopbackHttpReply(500, """{"error":"transient act 500"}""")
+                            } else {
+                                onDetail = true
+                                LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                            }
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val transientActRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.act500.transient",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b3"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(transientActRes.isSuccess)
+            assertEquals(2, actCalls)
+            assertEquals(1, transientActRes.retriedTransitionsCount)
+            assertEquals(1, transientActRes.quarantinedFlakes.size)
+            assertEquals(AutonomousCrawlerEngine.ACTION_TAP_FAILED, transientActRes.quarantinedFlakes.single().failureReason)
+
+            // 4. Persistent /v1/act 2x HTTP 500 (no lastError) -> 2 attempts, 1 retry, emits crash bundle
+            actCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, homeAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        val target = stepObj?.let { SafeJson.strOrNull(it["target"]) }.orEmpty()
+                        if (target == "__back__") {
+                            LoopbackHttpReply(501, """{"error":"Unsupported"}""")
+                        } else {
+                            actCalls++
+                            LoopbackHttpReply(500, """{"error":"persistent act 500"}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val persistentActRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.act500.persistent",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b4"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertFalse(persistentActRes.isSuccess)
+            assertEquals(2, actCalls)
+            assertEquals(1, persistentActRes.retriedTransitionsCount)
+            assertEquals(0, persistentActRes.quarantinedFlakes.size)
+            assertEquals(1, persistentActRes.reproducerBundles.size)
+
+            // 5. /v1/act HTTP 500 + lastError = "FATAL EXCEPTION: main - NullPointerException" -> immediate abort
+            actCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, _ ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") -> {
+                        val lastErr = if (actCalls > 0) """"FATAL EXCEPTION: main - NullPointerException"""" else "null"
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","lastError":$lastErr}""")
+                    }
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, homeAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        actCalls++
+                        LoopbackHttpReply(500, """{"error":"FATAL EXCEPTION: main - NullPointerException"}""")
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val fatalActRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.act500.fatal",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b5"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertFalse(fatalActRes.isSuccess)
+            assertEquals(1, actCalls)
+            assertEquals(0, fatalActRes.retriedTransitionsCount)
+            assertEquals(0, fatalActRes.quarantinedFlakes.size)
+            assertEquals(1, fatalActRes.reproducerBundles.size)
+        } finally {
+            DevServerClient.requestOverride = prevOverride
+            CliRuntime.processExecutorOverride = prevExec
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
 }

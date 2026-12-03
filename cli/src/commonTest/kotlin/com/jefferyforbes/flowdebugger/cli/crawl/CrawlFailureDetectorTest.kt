@@ -548,4 +548,67 @@ class CrawlFailureDetectorTest {
             CrawlFailureDetector.detectAndroidFailure(logcatAdb(targetFatalSignalNoTombstone), "com.example.app", null, "h0", false)?.reason
         )
     }
+
+    @Test
+    fun `devserver transient five hundred is ignored only when allowed with healthy status and no new error`() {
+        class StubRunner(
+            private val reply: LoopbackHttpReply?,
+            private val status: String?
+        ) : SemanticCrawlActionRunner {
+            override fun fetchAuditJson(minTouchTargetDp: Int) = null
+            override fun executeCrawlAction(element: CrawlElement, inputValue: String?) = AdbResult(0, "")
+            override fun executeCrawlBacktrack() = AdbResult(0, "")
+            override fun lastHttpReply(): LoopbackHttpReply? = reply
+            override fun fetchStatusJson(): String? = status
+        }
+
+        val transientReply = LoopbackHttpReply(500, """{"error":"Temporary audit/action failure"}""")
+        val healthyStatus = """{"activeScreen":"Main","playbackState":"stopped"}"""
+        val fatalStatus = """{"activeScreen":"Main","lastError":"FATAL EXCEPTION: main - NullPointerException"}"""
+
+        for (duringAction in listOf(false, true)) {
+            assertNull(
+                CrawlFailureDetector.detectDevServerFailure(
+                    runner = StubRunner(transientReply, healthyStatus),
+                    initialLastError = null,
+                    pkg = "devserver.app",
+                    stateHash = "h0",
+                    duringAction = duringAction,
+                    allowTransientHttp500 = true
+                )
+            )
+            assertNotNull(
+                CrawlFailureDetector.detectDevServerFailure(
+                    runner = StubRunner(transientReply, healthyStatus),
+                    initialLastError = null,
+                    pkg = "devserver.app",
+                    stateHash = "h0",
+                    duringAction = duringAction,
+                    allowTransientHttp500 = false
+                )
+            )
+            assertEquals(
+                ReproducerReason.Crash,
+                CrawlFailureDetector.detectDevServerFailure(
+                    runner = StubRunner(transientReply, fatalStatus),
+                    initialLastError = null,
+                    pkg = "devserver.app",
+                    stateHash = "h0",
+                    duringAction = duringAction,
+                    allowTransientHttp500 = true
+                )?.reason
+            )
+            assertEquals(
+                ReproducerReason.Crash,
+                CrawlFailureDetector.detectDevServerFailure(
+                    runner = StubRunner(transientReply, null),
+                    initialLastError = null,
+                    pkg = "devserver.app",
+                    stateHash = "h0",
+                    duringAction = duringAction,
+                    allowTransientHttp500 = true
+                )?.reason
+            )
+        }
+    }
 }

@@ -449,7 +449,10 @@ internal object AutonomousCrawlerEngine {
         consecutiveRecoveryAttempts: Int,
         explorationSteps: Int
     ): IterationOutcome {
-        if (detectAndHandleFatalFailure(ctx, session, isExternal = isExternal, snapshotNull = !isExternal)) {
+        val canRetryTransient = !isExternal &&
+            session.pendingTransition != null &&
+            session.pendingTransitionRetriesUsed < ctx.config.transitionRetries
+        if (detectAndHandleFatalFailure(ctx, session, isExternal = isExternal, snapshotNull = !isExternal, allowTransientHttp500 = canRetryTransient)) {
             return IterationOutcome(nextRecoveryAttempts = 0, shouldBreak = true)
         }
         val pending = session.pendingTransition
@@ -758,7 +761,10 @@ internal object AutonomousCrawlerEngine {
             val (settledCapture, aborted) = maybeReauditUnsettledDevServer(ctx, session, initialCapture)
             return if (aborted) null else settledCapture
         }
-        if (detectAndHandleFatalFailure(ctx, session, isExternal = isExternal, snapshotNull = !isExternal)) {
+        val canRetryTransient = !isExternal &&
+            session.pendingTransition != null &&
+            session.pendingTransitionRetriesUsed < ctx.config.transitionRetries
+        if (detectAndHandleFatalFailure(ctx, session, isExternal = isExternal, snapshotNull = !isExternal, allowTransientHttp500 = canRetryTransient)) {
             return null
         }
         if (isExternal || session.pendingTransitionRetriesUsed >= ctx.config.transitionRetries) {
@@ -875,7 +881,11 @@ internal object AutonomousCrawlerEngine {
         ctx.sleepFn(settleMs)
     }
 
-    private fun checkActionFatalAndEmit(ctx: ExplorationContext, session: CrawlSessionState): Boolean {
+    private fun checkActionFatalAndEmit(
+        ctx: ExplorationContext,
+        session: CrawlSessionState,
+        allowTransientHttp500: Boolean = false
+    ): Boolean {
         val stateHash = session.pendingTransition?.fromHash ?: session.currentStateHash
         val failure = if (ctx.adb is SemanticCrawlActionRunner) {
             CrawlFailureDetector.detectDevServerFailure(
@@ -883,7 +893,8 @@ internal object AutonomousCrawlerEngine {
                 initialLastError = ctx.initialLastError,
                 pkg = ctx.pkg,
                 stateHash = stateHash,
-                duringAction = true
+                duringAction = true,
+                allowTransientHttp500 = allowTransientHttp500
             )
         } else {
             CrawlFailureDetector.detectAndroidFailure(
@@ -908,7 +919,9 @@ internal object AutonomousCrawlerEngine {
         session.stepCount++
         if (!attempt.isFailure) return attempt
         session.pendingTransition = attempt.pending
-        if (checkActionFatalAndEmit(ctx, session)) return null
+        val canRetryTransient = ctx.adb is SemanticCrawlActionRunner &&
+            session.pendingTransitionRetriesUsed < ctx.config.transitionRetries
+        if (checkActionFatalAndEmit(ctx, session, allowTransientHttp500 = canRetryTransient)) return null
         if (ctx.config.transitionRetries <= 0) return attempt
 
         while (session.pendingTransitionRetriesUsed < ctx.config.transitionRetries) {
@@ -1045,7 +1058,9 @@ internal object AutonomousCrawlerEngine {
         if (!attempt.isFailure) return attempt
         if ((ctx.adb as? SemanticCrawlActionRunner)?.lastHttpReply()?.statusCode == 501) return attempt
         session.pendingTransition = attempt.pending
-        if (checkActionFatalAndEmit(ctx, session)) return null
+        val canRetryTransient = ctx.adb is SemanticCrawlActionRunner &&
+            session.pendingTransitionRetriesUsed < ctx.config.transitionRetries
+        if (checkActionFatalAndEmit(ctx, session, allowTransientHttp500 = canRetryTransient)) return null
         if (ctx.config.transitionRetries <= 0) return attempt
 
         while (session.pendingTransitionRetriesUsed < ctx.config.transitionRetries) {
@@ -1415,7 +1430,8 @@ internal object AutonomousCrawlerEngine {
         ctx: ExplorationContext,
         session: CrawlSessionState,
         isExternal: Boolean,
-        snapshotNull: Boolean
+        snapshotNull: Boolean,
+        allowTransientHttp500: Boolean = false
     ): Boolean {
         val stateHash = session.pendingTransition?.fromHash ?: session.currentStateHash
         val failure = when {
@@ -1424,7 +1440,8 @@ internal object AutonomousCrawlerEngine {
                 initialLastError = ctx.initialLastError,
                 pkg = ctx.pkg,
                 stateHash = stateHash,
-                duringAction = false
+                duringAction = false,
+                allowTransientHttp500 = allowTransientHttp500
             )
             isExternal || snapshotNull -> CrawlFailureDetector.detectAndroidFailure(
                 adb = ctx.adb,

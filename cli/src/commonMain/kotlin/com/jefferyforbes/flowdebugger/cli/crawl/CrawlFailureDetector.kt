@@ -109,7 +109,8 @@ internal object CrawlFailureDetector {
         initialLastError: String?,
         pkg: String,
         stateHash: String,
-        duringAction: Boolean = false
+        duringAction: Boolean = false,
+        allowTransientHttp500: Boolean = false
     ): DetectedFailure? {
         val lastReply = runner.lastHttpReply()
         val statusJson = runner.fetchStatusJson()
@@ -127,22 +128,36 @@ internal object CrawlFailureDetector {
             hasNewStatusError = statusError != null && statusError != initialLastError,
             isHttp500 = lastReply?.statusCode == 500
         )
-        return if (duringAction) detectDevServerActionFailure(probe) else detectDevServerProbeFailure(probe)
+        return if (duringAction) {
+            detectDevServerActionFailure(probe, allowTransientHttp500)
+        } else {
+            detectDevServerProbeFailure(probe, allowTransientHttp500)
+        }
     }
 
-    private fun detectDevServerActionFailure(probe: DevServerProbeContext): DetectedFailure? {
+    private fun detectDevServerActionFailure(
+        probe: DevServerProbeContext,
+        allowTransientHttp500: Boolean = false
+    ): DetectedFailure? {
+        val isFatalHttp500 = probe.isHttp500 &&
+            (!allowTransientHttp500 || probe.hasNewStatusError || probe.statusJson == null)
         val is422Exception = probe.lastReply?.statusCode == 422 &&
             probe.hasNewStatusError &&
             isUnhandledExceptionError(probe.statusError.orEmpty())
-        if (!probe.isHttp500 && !is422Exception) return null
+        if (!isFatalHttp500 && !is422Exception) return null
         val msg = probe.statusError ?: extractReplyError(probe.lastReply) ?: "DevServer error (HTTP ${probe.lastReply?.statusCode ?: -1})"
         return devServerCrash(probe.pkg, probe.stateHash, "DevServer error: $msg", probe.lastReply, probe.statusJson)
     }
 
-    private fun detectDevServerProbeFailure(probe: DevServerProbeContext): DetectedFailure? {
+    private fun detectDevServerProbeFailure(
+        probe: DevServerProbeContext,
+        allowTransientHttp500: Boolean = false
+    ): DetectedFailure? {
+        val isFatalHttp500 = probe.isHttp500 &&
+            (!allowTransientHttp500 || probe.hasNewStatusError || probe.statusJson == null)
         val hasUnhandledStatusError = probe.hasNewStatusError &&
             isUnhandledExceptionError(probe.statusError.orEmpty())
-        if (probe.isHttp500 || hasUnhandledStatusError) {
+        if (isFatalHttp500 || hasUnhandledStatusError) {
             val msg = probe.statusError ?: extractReplyError(probe.lastReply) ?: "DevServer error (HTTP ${probe.lastReply?.statusCode ?: -1})"
             return devServerCrash(probe.pkg, probe.stateHash, "DevServer error: $msg", probe.lastReply, probe.statusJson)
         }
