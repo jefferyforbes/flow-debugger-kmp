@@ -1,6 +1,9 @@
 package com.jefferyforbes.flowdebugger.cli.crawl
 
 import com.jefferyforbes.flowdebugger.cli.SafeJson
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -157,6 +160,85 @@ class CrawlReportFormatterTest {
         assertTrue(directSarif.contains("FD-CRAWL-FAILURE"))
         assertTrue(directSarif.contains("FD-TOUCH-TARGET"))
         assertTrue(directSarif.contains("FD-CRAWL-LAYOUT-DEFECT"))
+
+        for (sarifText in listOf(diffSarif, directSarif)) {
+            val sarifRoot = SafeJson.parseObjectOrNull(sarifText)!!
+            val results = sarifRoot["runs"]!!.jsonArray[0].jsonObject["results"]!!.jsonArray
+            assertTrue(results.isNotEmpty())
+            for (resEl in results) {
+                val loc = resEl.jsonObject["locations"]!!.jsonArray[0].jsonObject
+                val phys = loc["physicalLocation"]!!.jsonObject
+                val uri = phys["artifactLocation"]!!.jsonObject["uri"]!!.jsonPrimitive.content
+                assertTrue(uri.isNotBlank(), "Expected non-blank SARIF physicalLocation.artifactLocation.uri")
+                assertFalse(uri.startsWith("/"), "Expected relative SARIF uri, got $uri")
+                assertFalse(uri.contains(".."), "Unexpected traversal in SARIF uri: $uri")
+                val startLine = phys["region"]!!.jsonObject["startLine"]!!.jsonPrimitive.content.toInt()
+                assertTrue(startLine >= 1)
+                assertTrue(loc["logicalLocations"]!!.jsonArray.isNotEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun `format junit strips illegal xml control characters and format markdown normalizes newlines and backticks`() {
+        val evilElement = CrawlElement(
+            id = "btn\u001B[31m`bad\u0000\u0007\u007F\uFFFE\n# Heading",
+            className = "Button",
+            leftDp = 0,
+            topDp = 0,
+            widthDp = 24,
+            heightDp = 24,
+            passes48dp = false
+        )
+        val evilNode = CrawlStateNode(
+            id = "state_0",
+            hash = "h_evil_1234",
+            activityName = "Act\u001B`Name\nLine2",
+            screenWidthDp = 412,
+            screenHeightDp = 892,
+            density = 2.0f,
+            interactiveElements = listOf(evilElement),
+            touchTargetViolationsCount = 1
+        )
+        val evilResult = CrawlResult(
+            graph = CrawlStateGraph(nodes = linkedMapOf(evilNode.hash to evilNode)),
+            totalStepsExecuted = 1,
+            totalStatesDiscovered = 1,
+            totalViolationsCount = 1,
+            isSuccess = false,
+            errorMessage = "Err\u0000\u001B[31m & < > \" '\nnext line"
+        )
+        val evilDiff = CrawlBaselineDiffResult(
+            newViolations = listOf(
+                ViolationDiffEntry(
+                    kind = "touch_target",
+                    stateHash = evilNode.hash,
+                    activity = evilNode.activityName,
+                    elementId = evilElement.id,
+                    detail = "Line1\n### Injected\r\nwith `backtick` & \u001B[0m"
+                )
+            ),
+            hasRegressions = true
+        )
+
+        val xml = CrawlReportFormatter.format(evilResult, "junit", evilDiff)
+        for (forbidden in listOf('\u0000', '\u0007', '\u001B', '\u007F', '\uFFFE', '\uFFFF')) {
+            assertFalse(forbidden in xml, "Forbidden XML 1.0 char U+${forbidden.code.toString(16)} leaked into JUnit XML")
+        }
+        assertTrue(xml.contains("&amp;"))
+        assertTrue(xml.contains("&lt;"))
+        assertTrue(xml.contains("&gt;"))
+
+        val mdDiff = CrawlReportFormatter.format(evilResult, "markdown", evilDiff)
+        val diffListLines = mdDiff.lineSequence().filter { it.startsWith("- ") }.toList()
+        assertEquals(1, diffListLines.size)
+        assertFalse(mdDiff.contains("\n### Injected"))
+        assertFalse(diffListLines[0].contains("`backtick`"))
+
+        val mdDirect = CrawlReportFormatter.format(evilResult, "markdown", null)
+        val directListLines = mdDirect.lineSequence().filter { it.startsWith("- ") }.toList()
+        assertEquals(1, directListLines.size)
+        assertFalse(mdDirect.contains("\n# Heading"))
     }
 
     @Test

@@ -739,4 +739,178 @@ class CrawlBaselineDiffTest {
         assertTrue(lowDiff.unreachableScreens.any { it.hash == baseLowOverlap.hash && it.reason == "missing_from_current" })
         assertTrue(lowDiff.newScreens.any { it.hash == currLowOverlap.hash })
     }
+
+    @Test
+    fun `parseBaseline tolerates null optional list fields in legacy or external baseline json`() {
+        val nullListsJson = """
+            {
+              "graph": {
+                "nodes": {
+                  "h0": {
+                    "id": "state_0",
+                    "hash": "h0",
+                    "activity": "HomeActivity",
+                    "screen_width_dp": 412,
+                    "screen_height_dp": 892,
+                    "density": 2.0,
+                    "interactive_elements": null,
+                    "touch_target_violations_count": 0
+                  }
+                },
+                "transitions": null
+              },
+              "total_steps_executed": 0,
+              "total_states_discovered": 1,
+              "total_violations_count": 0,
+              "is_success": true,
+              "reproducer_bundles": null,
+              "quarantined_flakes": null
+            }
+        """.trimIndent()
+        val (parsed, err) = CrawlBaselineDiff.parseBaseline(nullListsJson)
+        assertNull(err, "Expected null list fields to coerce to emptyList, got: $err")
+        assertNotNull(parsed)
+        assertTrue(parsed.reproducerBundles.isEmpty())
+        assertTrue(parsed.graph.transitions.isEmpty())
+        assertTrue(parsed.graph.nodes["h0"]!!.interactiveElements.isEmpty())
+
+        val envelopeJson = """{"crawl": $nullListsJson, "baseline_diff": {"has_regressions": false}}"""
+        val (envParsed, envErr) = CrawlBaselineDiff.parseBaseline(envelopeJson)
+        assertNull(envErr, "Expected envelope with null list fields to parse, got: $envErr")
+        assertNotNull(envParsed)
+        assertTrue(envParsed.reproducerBundles.isEmpty())
+    }
+
+    @Test
+    fun `Phase 3 candidate tie breakers prefer higher Jaccard similarity then matching viewport then hash order`() {
+        fun screenWithViewport(
+            id: String,
+            width: Int,
+            height: Int,
+            elements: List<CrawlElement>
+        ): CrawlStateNode {
+            val fp = StateFingerprintEngine.fingerprint("TieAct", width, height, elements)
+            return CrawlStateNode(
+                id = id,
+                hash = fp.combinedHash,
+                activityName = "TieAct",
+                screenWidthDp = width,
+                screenHeightDp = height,
+                density = 2.0f,
+                interactiveElements = elements,
+                touchTargetViolationsCount = elements.count { !it.passes48dp },
+                structuralHash = fp.structuralHash,
+                contentHash = fp.contentHash
+            )
+        }
+
+        val root = node("state_0", "RootAct", listOf(elem("nav_root")))
+
+        // 1. Similarity tie-breaker: base (a,b,c @64dp) should pair with currHigh (a,b,c @80dp -> 3/3) over currLow (a,b @80dp -> 2/3)
+        val base1 = screenWithViewport("b1", 412, 892, listOf(elem("a", widthDp = 64), elem("b", widthDp = 64), elem("c", widthDp = 64)))
+        val currHigh = screenWithViewport("c_hi", 412, 892, listOf(elem("a", widthDp = 80), elem("b", widthDp = 80), elem("c", widthDp = 80)))
+        val currLow = screenWithViewport("c_lo", 412, 892, listOf(elem("a", widthDp = 80), elem("b", widthDp = 80)))
+        val simDiff = CrawlBaselineDiff.compare(
+            resultOf(
+                listOf(root, base1),
+                listOf(CrawlTransition(root.hash, base1.hash, "tap", "nav_root"))
+            ),
+            resultOf(
+                listOf(root, currLow, currHigh),
+                listOf(
+                    CrawlTransition(root.hash, currLow.hash, "tap", "nav_1"),
+                    CrawlTransition(root.hash, currHigh.hash, "tap", "nav_2")
+                )
+            )
+        )
+        assertEquals(1, simDiff.structurallyMatchedScreensCount)
+        assertEquals(listOf(currLow.hash), simDiff.newScreens.map { it.hash })
+
+        // 2. Viewport tie-breaker: equal Jaccard (2/3), currSameVp (412x892) beats currDiffVp (800x1200)
+        val baseVp = screenWithViewport("b_vp", 412, 892, listOf(elem("x", widthDp = 64), elem("y", widthDp = 64)))
+        val currDiffVp = screenWithViewport("c_diff", 800, 1200, listOf(elem("x", widthDp = 80), elem("y", widthDp = 80), elem("z1", widthDp = 80)))
+        val currSameVp = screenWithViewport("c_same", 412, 892, listOf(elem("x", widthDp = 80), elem("y", widthDp = 80), elem("z2", widthDp = 80)))
+        val vpDiff = CrawlBaselineDiff.compare(
+            resultOf(
+                listOf(root, baseVp),
+                listOf(CrawlTransition(root.hash, baseVp.hash, "tap", "nav_root"))
+            ),
+            resultOf(
+                listOf(root, currDiffVp, currSameVp),
+                listOf(
+                    CrawlTransition(root.hash, currDiffVp.hash, "tap", "nav_1"),
+                    CrawlTransition(root.hash, currSameVp.hash, "tap", "nav_2")
+                )
+            )
+        )
+        assertEquals(1, vpDiff.structurallyMatchedScreensCount)
+        assertEquals(listOf(currDiffVp.hash), vpDiff.newScreens.map { it.hash })
+
+        // 3. Deterministic hash tie-breaker when similarity and viewport are equal
+        val currCand1 = screenWithViewport("c_1", 412, 892, listOf(elem("x", widthDp = 80), elem("y", widthDp = 80), elem("opt_a", widthDp = 80)))
+        val currCand2 = screenWithViewport("c_2", 412, 892, listOf(elem("x", widthDp = 80), elem("y", widthDp = 80), elem("opt_b", widthDp = 80)))
+        val expectedWinner = minOf(currCand1.hash, currCand2.hash)
+        val expectedLoser = maxOf(currCand1.hash, currCand2.hash)
+        val hashDiff = CrawlBaselineDiff.compare(
+            resultOf(
+                listOf(root, baseVp),
+                listOf(CrawlTransition(root.hash, baseVp.hash, "tap", "nav_root"))
+            ),
+            resultOf(
+                listOf(root, currCand2, currCand1),
+                listOf(
+                    CrawlTransition(root.hash, currCand2.hash, "tap", "nav_1"),
+                    CrawlTransition(root.hash, currCand1.hash, "tap", "nav_2")
+                )
+            )
+        )
+        assertEquals(1, hashDiff.structurallyMatchedScreensCount)
+        assertEquals(listOf(expectedLoser), hashDiff.newScreens.map { it.hash })
+        assertFalse(hashDiff.newScreens.any { it.hash == expectedWinner })
+    }
+
+    @Test
+    fun `failed transition matching handles new screens quantized keys unkeyed fallback and malformed element keys`() {
+        val home = node("state_0", "HomeAct", listOf(elem("btn_go", leftDp = 10, topDp = 10, widthDp = 50, heightDp = 50)))
+        val newScreen = node("state_1", "NewAct", listOf(elem("btn_new")))
+
+        // 1. baseFrom == null (failed transition on newly added screen) -> reported as deadEndTransition
+        // 2. Quantized match: baseline btn_go@10,10,50x50 vs current btn_go@11,11,51x51 (same 4dp quantum) -> suppressed
+        // 3. Unkeyed baseline fallback: baseline has null targetElementKey for btn_unkeyed -> suppresses keyed current btn_unkeyed@200,200,64x48
+        // 4. Keyed baseline matched by unkeyed current (byId)
+        val baseNodes = listOf(home)
+        val baseTransitions = listOf(
+            CrawlTransition(home.hash, home.hash, "tap_failed", "btn_go", targetElementKey = "btn_go@10,10,50x50"),
+            CrawlTransition(home.hash, home.hash, "tap_failed", "btn_unkeyed", targetElementKey = null),
+            CrawlTransition(home.hash, home.hash, "scroll_failed", "list_1", targetElementKey = "list_1@0,0,100x200"),
+            CrawlTransition(home.hash, home.hash, "tap_failed", "btn_malformed", targetElementKey = "no_at_sign")
+        )
+        val currNodes = listOf(home, newScreen)
+        val currTransitions = listOf(
+            CrawlTransition(home.hash, newScreen.hash, "tap", "btn_go"),
+            CrawlTransition(newScreen.hash, newScreen.hash, "tap_failed", "btn_new", targetElementKey = "btn_new@0,0,64x48"),
+            CrawlTransition(home.hash, home.hash, "tap_failed", "btn_go", targetElementKey = "btn_go@11,11,51x51"),
+            CrawlTransition(home.hash, home.hash, "tap_failed", "btn_unkeyed", targetElementKey = "btn_unkeyed@200,200,64x48"),
+            CrawlTransition(home.hash, home.hash, "scroll_failed", "list_1", targetElementKey = null),
+            // Malformed keys exercise quantizeElementKey rejection branches without crashing
+            CrawlTransition(home.hash, home.hash, "tap_failed", "btn_malformed", targetElementKey = "@10,10,50x50"),
+            CrawlTransition(home.hash, home.hash, "tap_failed", "btn_malformed", targetElementKey = "btn@"),
+            CrawlTransition(home.hash, home.hash, "tap_failed", "btn_malformed", targetElementKey = "btn@10,10"),
+            CrawlTransition(home.hash, home.hash, "tap_failed", "btn_malformed", targetElementKey = "btn@x,10,50x50"),
+            CrawlTransition(home.hash, home.hash, "tap_failed", "btn_malformed", targetElementKey = "btn@10,y,50x50"),
+            CrawlTransition(home.hash, home.hash, "tap_failed", "btn_malformed", targetElementKey = "btn@10,10,50"),
+            CrawlTransition(home.hash, home.hash, "tap_failed", "btn_malformed", targetElementKey = "btn@10,10,ax50"),
+            CrawlTransition(home.hash, home.hash, "tap_failed", "btn_malformed", targetElementKey = "btn@10,10,50xb")
+        )
+
+        val diff = CrawlBaselineDiff.compare(
+            resultOf(baseNodes, baseTransitions),
+            resultOf(currNodes, currTransitions)
+        )
+        assertTrue(diff.deadEndTransitions.any { it.targetElementId == "btn_new" && it.reason == "failed_transition" })
+        assertFalse(diff.deadEndTransitions.any { it.targetElementId == "btn_go" })
+        assertFalse(diff.deadEndTransitions.any { it.targetElementId == "btn_unkeyed" })
+        assertFalse(diff.deadEndTransitions.any { it.targetElementId == "list_1" })
+        assertEquals(8, diff.deadEndTransitions.count { it.targetElementId == "btn_malformed" })
+    }
 }

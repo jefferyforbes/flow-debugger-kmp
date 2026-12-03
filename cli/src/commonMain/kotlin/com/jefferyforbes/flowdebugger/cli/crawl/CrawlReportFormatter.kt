@@ -217,12 +217,30 @@ internal object CrawlReportFormatter {
         put("ruleId", ruleId)
         put("level", level)
         put("message", buildJsonObject { put("text", message) })
-        put("locations", buildLogicalLocations(fqn))
+        put("locations", buildLocations(fqn))
     }
 
-    private fun buildLogicalLocations(fqn: String): JsonArray = buildJsonArray {
+    private fun buildLocations(fqn: String): JsonArray = buildJsonArray {
+        val artifactUri = sanitizeSarifArtifactUri(fqn)
         add(
             buildJsonObject {
+                put(
+                    "physicalLocation",
+                    buildJsonObject {
+                        put(
+                            "artifactLocation",
+                            buildJsonObject {
+                                put("uri", artifactUri)
+                            }
+                        )
+                        put(
+                            "region",
+                            buildJsonObject {
+                                put("startLine", 1)
+                            }
+                        )
+                    }
+                )
                 put(
                     "logicalLocations",
                     buildJsonArray {
@@ -236,6 +254,20 @@ internal object CrawlReportFormatter {
                 )
             }
         )
+    }
+
+    private fun sanitizeSarifArtifactUri(fqn: String): String {
+        val cleaned = fqn
+            .replace('\\', '/')
+            .split('/')
+            .filter { it.isNotBlank() && it != "." && it != ".." }
+            .joinToString("/") { segment ->
+                segment.map { ch ->
+                    if (ch.isLetterOrDigit() || ch == '.' || ch == '_' || ch == '-' || ch == ':') ch else '_'
+                }.joinToString("").trim('.')
+            }
+            .trim('/')
+        return if (cleaned.isBlank()) "flow-debugger/crawl/crawl-report.json" else "flow-debugger/crawl/$cleaned"
     }
 
     fun formatJunitXml(
@@ -382,30 +414,31 @@ internal object CrawlReportFormatter {
             appendLine()
             appendLine("### Unreachable Screens (${diff.unreachableScreens.size})")
             diff.unreachableScreens.take(MAX_MARKDOWN_ITEMS).forEach { s ->
-                appendLine("- **`${s.activity}`** (`${s.hash.take(8)}`) — `${s.reason}`")
+                appendLine("- **`${escapeMarkdownInline(s.activity)}`** (`${escapeMarkdownInline(s.hash.take(8))}`) — `${escapeMarkdownInline(s.reason)}`")
             }
         }
         if (diff.deadEndTransitions.isNotEmpty()) {
             appendLine()
             appendLine("### Dead-End Transitions (${diff.deadEndTransitions.size})")
             diff.deadEndTransitions.take(MAX_MARKDOWN_ITEMS).forEach { t ->
-                val act = t.fromActivity.ifBlank { t.fromHash.take(8) }
-                appendLine("- **`$act`** `${t.actionType}` on `${t.targetElementId}` — `${t.reason}`")
+                val act = escapeMarkdownInline(t.fromActivity.ifBlank { t.fromHash.take(8) })
+                appendLine("- **`$act`** `${escapeMarkdownInline(t.actionType)}` on `${escapeMarkdownInline(t.targetElementId)}` — `${escapeMarkdownInline(t.reason)}`")
             }
         }
         if (diff.newViolations.isNotEmpty()) {
             appendLine()
             appendLine("### New Violations (${diff.newViolations.size})")
             diff.newViolations.take(MAX_MARKDOWN_ITEMS).forEach { v ->
-                val target = v.elementId ?: v.stateHash.take(8)
-                appendLine("- **[${v.kind}]** `${v.activity}` / `$target`: ${v.detail ?: v.kind}")
+                val target = escapeMarkdownInline(v.elementId ?: v.stateHash.take(8))
+                val detailText = escapeMarkdownInline(v.detail ?: v.kind)
+                appendLine("- **[${escapeMarkdownInline(v.kind)}]** `${escapeMarkdownInline(v.activity)}` / `$target`: $detailText")
             }
         }
         if (diff.newScreens.isNotEmpty()) {
             appendLine()
             appendLine("### New Screens (${diff.newScreens.size})")
             diff.newScreens.take(MAX_MARKDOWN_ITEMS).forEach { s ->
-                appendLine("- **`${s.activity}`** (`${s.hash.take(8)}`)")
+                appendLine("- **`${escapeMarkdownInline(s.activity)}`** (`${escapeMarkdownInline(s.hash.take(8))}`)")
             }
         }
     }
@@ -415,7 +448,7 @@ internal object CrawlReportFormatter {
             for (node in result.graph.nodes.values) {
                 for (elem in node.interactiveElements) {
                     if (!elem.passes48dp) {
-                        add("`${node.activityName}` / `${elem.id}`: `${elem.widthDp}x${elem.heightDp}dp`")
+                        add("`${escapeMarkdownInline(node.activityName)}` / `${escapeMarkdownInline(elem.id)}`: `${elem.widthDp}x${elem.heightDp}dp`")
                     }
                 }
             }
@@ -433,12 +466,30 @@ internal object CrawlReportFormatter {
         appendLine()
         appendLine("### Reproducer Bundles (${bundles.size})")
         bundles.take(MAX_MARKDOWN_ITEMS).forEach { b ->
-            appendLine("- **[${b.reason.wireName()}]** `${b.bundleDir}` (steps=${b.stepCount}, manifest=`${b.manifestPath}`)")
+            appendLine("- **[${escapeMarkdownInline(b.reason.wireName())}]** `${escapeMarkdownInline(b.bundleDir)}` (steps=${b.stepCount}, manifest=`${escapeMarkdownInline(b.manifestPath)}`)")
         }
     }
 
+    private fun escapeMarkdownInline(raw: String): String = buildString(raw.length) {
+        for (ch in raw) {
+            val code = ch.code
+            when {
+                ch == '\r' || ch == '\n' || ch == '\t' -> append(' ')
+                code < 0x20 || code == 0x7F -> Unit
+                ch == '`' -> append('\'')
+                else -> append(ch)
+            }
+        }
+    }.trim()
+
     private fun escapeXml(raw: String): String = buildString(raw.length) {
         for (ch in raw) {
+            val code = ch.code
+            val isIllegalXml10 = (code < 0x20 && ch != '\t' && ch != '\n' && ch != '\r') ||
+                code == 0x7F ||
+                code == 0xFFFE ||
+                code == 0xFFFF
+            if (isIllegalXml10) continue
             when (ch) {
                 '&' -> append("&amp;")
                 '<' -> append("&lt;")

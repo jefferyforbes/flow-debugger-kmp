@@ -14,6 +14,7 @@ internal object CrawlBaselineDiff {
     private val lenientJson = Json {
         ignoreUnknownKeys = true
         isLenient = true
+        coerceInputValues = true
     }
 
     private val NON_NAVIGABLE_ACTIONS = setOf("tap_failed", "scroll_failed", "input_skipped")

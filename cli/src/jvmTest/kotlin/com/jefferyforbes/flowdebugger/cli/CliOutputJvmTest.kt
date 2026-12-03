@@ -10,6 +10,11 @@ import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
 import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
 import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
 import com.jefferyforbes.flowdebugger.cli.crawl.CrawlCommand
+import com.jefferyforbes.flowdebugger.cli.crawl.CrawlElement
+import com.jefferyforbes.flowdebugger.cli.crawl.CrawlReportFormatter
+import com.jefferyforbes.flowdebugger.cli.crawl.CrawlResult
+import com.jefferyforbes.flowdebugger.cli.crawl.CrawlStateGraph
+import com.jefferyforbes.flowdebugger.cli.crawl.CrawlStateNode
 import com.jefferyforbes.flowdebugger.cli.ffmpeg.DrawGraph
 import com.jefferyforbes.flowdebugger.cli.ffmpeg.FfmpegImage
 import com.jefferyforbes.flowdebugger.cli.mcp.FlowDebuggerMcpServer
@@ -19,9 +24,12 @@ import com.orion.nativeio.fs.PlatformFileSystem
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.PrintStream
+import java.io.StringReader
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Base64
+import javax.xml.parsers.DocumentBuilderFactory
+import org.xml.sax.InputSource
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -697,5 +705,46 @@ class CliOutputJvmTest {
             PlatformFileSystem.delete(".artifacts/flow-debugger/mcp_crawl_1.json")
             PlatformFileSystem.deleteRecursively(tmpDir)
         }
+    }
+
+    @Test
+    fun `formatJunitXml produces valid XML 1_0 parseable by DocumentBuilderFactory with control characters and special chars`() {
+        val badElem = CrawlElement(
+            id = "btn\u001B[31m_bad\u0000&<>'\"",
+            className = "Button",
+            leftDp = 0,
+            topDp = 0,
+            widthDp = 24,
+            heightDp = 24,
+            passes48dp = false
+        )
+        val node = CrawlStateNode(
+            id = "state_0",
+            hash = "h_xml_1",
+            activityName = "Main\u001B[0mActivity",
+            screenWidthDp = 412,
+            screenHeightDp = 892,
+            density = 2.0f,
+            interactiveElements = listOf(badElem),
+            touchTargetViolationsCount = 1
+        )
+        val res = CrawlResult(
+            graph = CrawlStateGraph(nodes = linkedMapOf(node.hash to node)),
+            totalStepsExecuted = 1,
+            totalStatesDiscovered = 1,
+            totalViolationsCount = 1,
+            isSuccess = false,
+            errorMessage = "Crash\u0000\u001B[31m\nDetail & <>'\""
+        )
+        val xml = CrawlReportFormatter.formatJunitXml(res)
+        val doc = DocumentBuilderFactory.newInstance()
+            .newDocumentBuilder()
+            .parse(InputSource(StringReader(xml)))
+        assertEquals("testsuite", doc.documentElement.tagName)
+        assertEquals("2", doc.documentElement.getAttribute("failures"))
+        val failures = doc.getElementsByTagName("failure")
+        assertEquals(2, failures.length)
+        assertTrue(failures.item(0).attributes.getNamedItem("message").nodeValue.contains("Detail & <>'\""))
+        assertTrue(failures.item(1).attributes.getNamedItem("message").nodeValue.contains("btn[31m_bad&<>'\""))
     }
 }
