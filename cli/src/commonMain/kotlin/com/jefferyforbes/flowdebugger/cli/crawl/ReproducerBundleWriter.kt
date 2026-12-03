@@ -237,9 +237,10 @@ internal object ReproducerBundleWriter {
 
     private fun buildReplayCommand(driverMode: String, targetPackage: String, flowPath: String): String {
         val driverFlag = if (driverMode == "devserver" || driverMode == "simctl") "--driver $driverMode " else ""
+        val quotedTargetPackage = shellQuoteIfNeeded(targetPackage)
         val quotedFlowPath = shellQuoteIfNeeded(flowPath)
-        return "flow_debugger ${driverFlag}-p $targetPackage push $quotedFlowPath && " +
-            "flow_debugger ${driverFlag}-p $targetPackage play"
+        return "flow_debugger ${driverFlag}-p $quotedTargetPackage push $quotedFlowPath && " +
+            "flow_debugger ${driverFlag}-p $quotedTargetPackage play"
     }
 
     internal fun shellQuoteIfNeeded(arg: String): String {

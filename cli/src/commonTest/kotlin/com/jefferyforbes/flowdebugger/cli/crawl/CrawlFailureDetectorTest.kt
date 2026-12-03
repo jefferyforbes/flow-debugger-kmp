@@ -439,4 +439,113 @@ class CrawlFailureDetectorTest {
         assertTrue(isolatedCrash.logsExcerpt.contains("real target crash"))
         assertFalse(isolatedCrash.logsExcerpt.contains("com.other.unrelated"))
     }
+
+    @Test
+    fun `detectDevServerFailure ignores apostrophe target labels and benign 422 action messages while catching real crashes`() {
+        class StubRunner(
+            private val reply: LoopbackHttpReply?,
+            private val status: String?
+        ) : SemanticCrawlActionRunner {
+            override fun fetchAuditJson(minTouchTargetDp: Int) = null
+            override fun executeCrawlAction(element: CrawlElement, inputValue: String?) = AdbResult(0, "")
+            override fun executeCrawlBacktrack() = AdbResult(0, "")
+            override fun lastHttpReply(): LoopbackHttpReply? = reply
+            override fun fetchStatusJson(): String? = status
+        }
+
+        val benignMessages = listOf(
+            "Target 'User's IllegalStateException: Retry' does not expose an OnClick semantics action",
+            "No View or Compose host to tap 'User's RuntimeException: Go'",
+            "Expected text 'IllegalStateException: Expected' on 'User's Error: Btn', found 'NullPointerException: Actual'",
+            "Target 'User's IllegalStateException: Retry' failed action check"
+        )
+        for (msg in benignMessages) {
+            assertFalse(CrawlFailureDetector.isUnhandledExceptionError(msg), "Expected benign=false for: $msg")
+            val escaped = msg.replace("\"", "\\\"")
+            assertNull(
+                CrawlFailureDetector.detectDevServerFailure(
+                    runner = StubRunner(LoopbackHttpReply(422, """{"error":"$escaped"}"""), """{"lastError":"$escaped"}"""),
+                    initialLastError = null,
+                    pkg = "devserver.app",
+                    stateHash = "h0",
+                    duringAction = true
+                ),
+                "Expected null duringAction for benign 422: $msg"
+            )
+            assertNull(
+                CrawlFailureDetector.detectDevServerFailure(
+                    runner = StubRunner(LoopbackHttpReply(200, "{}"), """{"lastError":"$escaped"}"""),
+                    initialLastError = null,
+                    pkg = "devserver.app",
+                    stateHash = "h0",
+                    duringAction = false
+                ),
+                "Expected null during probe for prior benign 422: $msg"
+            )
+        }
+
+        assertTrue(CrawlFailureDetector.isUnhandledExceptionError("IllegalStateException: Can't open User's screen"))
+    }
+
+    @Test
+    fun `detectAndroidFailure blocks foreign input timeout ANR bleed and foreign Fatal signal pid headers`() {
+        fun logcatAdb(logcat: String) = FakeAdbRunner { args ->
+            if (args.joinToString(" ").contains("logcat")) AdbResult(0, logcat) else AdbResult(0, "")
+        }
+
+        // 1. Foreign ANR in <otherPkg> + Input dispatching timed out + unrelated info heartbeat -> ignored
+        val foreignAnrWithHeartbeat = """
+            12-03 18:00:00 E ActivityManager: ANR in com.other.app (com.other.app/.MainActivity)
+            12-03 18:00:00 E InputDispatcher: Input dispatching timed out (Waiting to send non-key event)
+            12-03 18:00:00 I MyTag: com.example.app heartbeat ok
+        """.trimIndent()
+        assertNull(CrawlFailureDetector.detectAndroidFailure(logcatAdb(foreignAnrWithHeartbeat), "com.example.app", null, "h0", false))
+
+        // 2. Foreign ANR in <otherPkg> in ±4 window even with WindowManager mention of target pkg -> ignored
+        val foreignAnrWithSystemNeighbor = """
+            12-03 18:00:00 E ActivityManager: ANR in com.other.app (com.other.app/.MainActivity)
+            12-03 18:00:00 E InputDispatcher: Input dispatching timed out (Waiting to send non-key event)
+            12-03 18:00:00 W WindowManager: Focused window com.example.app/.MainActivity
+        """.trimIndent()
+        assertNull(CrawlFailureDetector.detectAndroidFailure(logcatAdb(foreignAnrWithSystemNeighbor), "com.example.app", null, "h0", false))
+
+        // 3. Input dispatching timed out with ONLY unrelated I/MyTag heartbeat in ±4 window -> ignored
+        val isolatedTimeoutWithHeartbeat = """
+            12-03 18:00:00 E InputDispatcher: Input dispatching timed out (Waiting to send non-key event)
+            12-03 18:00:00 I MyTag: com.example.app heartbeat ok
+        """.trimIndent()
+        assertNull(CrawlFailureDetector.detectAndroidFailure(logcatAdb(isolatedTimeoutWithHeartbeat), "com.example.app", null, "h0", false))
+
+        // 4. Input dispatching timed out attributing target package on system line or same line -> ANR detected
+        val sameLineTimeout = "12-03 18:00:00 E InputDispatcher: Input dispatching timed out (com.example.app/.MainActivity)"
+        assertEquals(
+            ReproducerReason.Anr,
+            CrawlFailureDetector.detectAndroidFailure(logcatAdb(sameLineTimeout), "com.example.app", null, "h0", false)?.reason
+        )
+        val reasonLineTimeout = "12-03 18:00:00 E InputDispatcher: Input dispatching timed out\nReason: com.example.app not responding"
+        assertEquals(
+            ReproducerReason.Anr,
+            CrawlFailureDetector.detectAndroidFailure(logcatAdb(reasonLineTimeout), "com.example.app", null, "h0", false)?.reason
+        )
+
+        // 5. Foreign Fatal signal pid (<otherPkg>) without >>> ... <<< tombstone header -> ignored even with nearby target stack log
+        val foreignFatalSignalNoTombstone = """
+            12-03 18:00:00 F libc: Fatal signal 11 (SIGSEGV), code 1, tid 999 (RenderThread), pid 999 (com.other.app)
+            12-03 18:00:00 I MyTag: at com.example.app.Foo.bar(Foo.kt:1)
+        """.trimIndent()
+        assertNull(CrawlFailureDetector.detectAndroidFailure(logcatAdb(foreignFatalSignalNoTombstone), "com.example.app", null, "h0", false))
+
+        val prefixFatalSignalNoTombstone = """
+            12-03 18:00:00 F libc: Fatal signal 11 (SIGSEGV), code 1, tid 999 (RenderThread), pid 999 (com.example.app2)
+            12-03 18:00:00 I MyTag: at com.example.app.Foo.bar(Foo.kt:1)
+        """.trimIndent()
+        assertNull(CrawlFailureDetector.detectAndroidFailure(logcatAdb(prefixFatalSignalNoTombstone), "com.example.app", null, "h0", false))
+
+        val targetFatalSignalNoTombstone =
+            "12-03 18:00:00 F libc: Fatal signal 11 (SIGSEGV), code 1, tid 999 (RenderThread), pid 999 (com.example.app)"
+        assertEquals(
+            ReproducerReason.Crash,
+            CrawlFailureDetector.detectAndroidFailure(logcatAdb(targetFatalSignalNoTombstone), "com.example.app", null, "h0", false)?.reason
+        )
+    }
 }

@@ -39,7 +39,20 @@ internal object CrawlFailureDetector {
         "more than one device"
     )
 
-    private val QUOTED_SEGMENT_REGEX = Regex("'[^']*'|\"[^\"]*\"")
+    private val DOUBLE_QUOTED_LABEL_REGEX = Regex(""""[^"]*"""")
+    private val SINGLE_QUOTED_LABEL_REGEX = Regex(
+        """(^|[\s(:])'(?:[^'\n]|'[A-Za-z0-9])*'(?=$|[\s,.):;!?\]])"""
+    )
+    private val FATAL_SIGNAL_PID_REGEX = Regex("""Fatal signal\b.*\bpid\s+\d+\s+\(([^)]+)\)""")
+    private val ANR_SYSTEM_LINE_MARKERS = listOf(
+        "ActivityManager",
+        "WindowManager",
+        "InputDispatcher",
+        "ANR in",
+        "Reason:",
+        "Parent:",
+        "Window:"
+    )
     private val EXCEPTION_TYPE_PREFIX_REGEX = Regex(
         """(?:^|[\s:(])(?:[A-Za-z0-9_.]+\.(?:Exception|Error|Throwable)|(?:[A-Za-z0-9_.]+\.)?[A-Z][A-Za-z0-9_]+(?:Exception|Error)|Exception|Throwable):"""
     )
@@ -50,6 +63,9 @@ internal object CrawlFailureDetector {
         "has no ",
         "returned false",
         "does not accept text input",
+        "does not expose",
+        "no view or compose host",
+        "expected text",
         "not scrollable",
         "was not consumed",
         "no active compose semantics tree"
@@ -284,17 +300,19 @@ internal object CrawlFailureDetector {
         val pkgRegex = packageBoundaryRegex(pkg)
         val lines = logcat.lines()
         for (i in lines.indices) {
-            val line = lines[i]
-            val matchesAnrIn = line.contains("ANR in ") && pkgRegex.containsMatchIn(line)
-            val matchesInputTimeout = line.contains("Input dispatching timed out") &&
-                windowContainsPackage(lines, i, pkgRegex)
-            if (matchesAnrIn || matchesInputTimeout) {
+            if (anrLineMatchesPackage(lines, i, pkgRegex)) {
                 val start = (i - 2).coerceAtLeast(0)
                 val end = (i + 35).coerceAtMost(lines.size)
                 return lines.subList(start, end).joinToString("\n")
             }
         }
         return null
+    }
+
+    private fun anrLineMatchesPackage(lines: List<String>, index: Int, pkgRegex: Regex): Boolean {
+        val line = lines[index]
+        if (line.contains("ANR in ")) return pkgRegex.containsMatchIn(line)
+        return line.contains("Input dispatching timed out") && inputTimeoutMatchesPackage(lines, index, pkgRegex)
     }
 
     private fun extractLogcatCrashExcerpt(logcat: String, pkg: String): String? {
@@ -338,12 +356,17 @@ internal object CrawlFailureDetector {
         return lines.subList(startIdx, end)
     }
 
+    private fun isCrashProcessHeaderLine(line: String): Boolean =
+        line.contains("Process: ") ||
+            line.contains(">>> ") ||
+            FATAL_SIGNAL_PID_REGEX.containsMatchIn(line)
+
     private fun crashBlockMatchesPackage(
         block: List<String>,
         pkgRegex: Regex,
         stackRegex: Regex
     ): Boolean {
-        val processLines = block.filter { it.contains("Process: ") || it.contains(">>> ") }
+        val processLines = block.filter(::isCrashProcessHeaderLine)
         if (processLines.isNotEmpty()) {
             return processLines.any { pkgRegex.containsMatchIn(it) }
         }
@@ -354,11 +377,20 @@ internal object CrawlFailureDetector {
         }
     }
 
-    private fun windowContainsPackage(lines: List<String>, centerIdx: Int, pkgRegex: Regex): Boolean {
+    private fun inputTimeoutMatchesPackage(lines: List<String>, centerIdx: Int, pkgRegex: Regex): Boolean {
         val start = (centerIdx - 4).coerceAtLeast(0)
         val end = (centerIdx + 5).coerceAtMost(lines.size)
-        return (start until end).any { pkgRegex.containsMatchIn(lines[it]) }
+        val hasForeignAnrIn = (start until end).any {
+            lines[it].contains("ANR in ") && !pkgRegex.containsMatchIn(lines[it])
+        }
+        if (hasForeignAnrIn) return false
+        return (start until end).any { idx ->
+            isAnrAttributionLine(lines[idx], idx == centerIdx) && pkgRegex.containsMatchIn(lines[idx])
+        }
     }
+
+    private fun isAnrAttributionLine(line: String, isCenterLine: Boolean): Boolean =
+        isCenterLine || ANR_SYSTEM_LINE_MARKERS.any { line.contains(it) }
 
     private fun packageBoundaryRegex(pkg: String): Regex =
         Regex("""(?:^|[^A-Za-z0-9_.])${Regex.escape(pkg)}(?:$|[^A-Za-z0-9_.])""")
@@ -374,7 +406,9 @@ internal object CrawlFailureDetector {
     internal fun isUnhandledExceptionError(error: String): Boolean {
         if (error.isBlank()) return false
         if (error.contains("\n\tat ") || error.contains("\tat ")) return true
-        val unquoted = error.replace(QUOTED_SEGMENT_REGEX, "")
+        val unquoted = error
+            .replace(DOUBLE_QUOTED_LABEL_REGEX, "")
+            .replace(SINGLE_QUOTED_LABEL_REGEX, "$1")
         val lowerUnquoted = unquoted.lowercase()
         if (BENIGN_ACTION_FAILURE_MARKERS.any { lowerUnquoted.contains(it) }) return false
         return EXCEPTION_TYPE_PREFIX_REGEX.containsMatchIn(unquoted)

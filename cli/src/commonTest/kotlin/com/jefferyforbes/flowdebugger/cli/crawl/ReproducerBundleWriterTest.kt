@@ -410,21 +410,23 @@ class ReproducerBundleWriterTest {
             assertEquals(0, screencapFailAdb.count("pull"))
             assertEquals(1, screencapFailAdb.count("rm -f"))
 
-            // Case 5: Bundle path containing spaces & apostrophe is shell-quoted in replay_command
+            // Case 5: Bundle path and targetPackage containing spaces & apostrophe are shell-quoted in replay_command
             val quotedRoot = "$tmpDir/dir with spaces/sub's"
             val quotedInfo = ReproducerBundleWriter.emit(
                 ReproducerBundleWriter.EmitRequest(
                     bundleRootDir = quotedRoot,
                     bundleId = "crash_quoted_1",
                     reason = ReproducerReason.Crash,
-                    targetPackage = "com.example.app",
+                    targetPackage = "My App's Target",
                     graph = graph,
                     failingStateHash = "h0"
                 )
             )
             val quotedManifest = json.decodeFromString<ReproducerBundleManifest>(CompareFiles.read(quotedInfo.manifestPath)!!)
+            val expectedQuotedPkg = "'My App'\\''s Target'"
             val expectedQuoted = "'${quotedInfo.flowPath.replace("'", "'\\''")}'"
-            assertTrue(quotedManifest.replayCommand.contains("push $expectedQuoted && "))
+            assertTrue(quotedManifest.replayCommand.contains("-p $expectedQuotedPkg push $expectedQuoted && "))
+            assertTrue(quotedManifest.replayCommand.endsWith("-p $expectedQuotedPkg play"))
         } finally {
             ToolLocator.ffmpegOverride = prevFfmpeg
             ToolLocator.ffprobeOverride = prevFfprobe
