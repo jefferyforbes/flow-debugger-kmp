@@ -400,6 +400,16 @@ jobs:
             ASSERT_TOUCH="${{ inputs.assert_touch != false }}"
             ASSERT_REGRESSIONS="${{ inputs.assert_regressions != false }}"
 
+            if [ -z "$APK_PATH" ]; then
+              APK_PATH="$(find . -path '*/build/outputs/apk/*' -name '*-debug.apk' -type f | sort | head -n 1 || true)"
+              if [ -z "$APK_PATH" ]; then
+                APK_PATH="$(find . -path '*/build/outputs/apk/*' -name '*.apk' -type f | sort | head -n 1 || true)"
+              fi
+            fi
+            if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+              echo "::error::Android APK not found (pass android_apk_path or ensure android_build_command outputs an APK under */build/outputs/apk/)." >&2
+              exit 1
+            fi
             adb install -r "$APK_PATH"
             if [ -n "$PKG" ]; then
               adb shell am start -W -n "${PKG}/${ACTIVITY}" || true
