@@ -39,6 +39,22 @@ internal object CrawlFailureDetector {
         "more than one device"
     )
 
+    private val QUOTED_SEGMENT_REGEX = Regex("'[^']*'|\"[^\"]*\"")
+    private val EXCEPTION_TYPE_PREFIX_REGEX = Regex(
+        """(?:^|[\s:(])(?:[A-Za-z0-9_.]+\.(?:Exception|Error|Throwable)|(?:[A-Za-z0-9_.]+\.)?[A-Z][A-Za-z0-9_]+(?:Exception|Error)|Exception|Throwable):"""
+    )
+    private val BENIGN_ACTION_FAILURE_MARKERS = listOf(
+        "not found",
+        "is disabled",
+        "not clickable",
+        "has no ",
+        "returned false",
+        "does not accept text input",
+        "not scrollable",
+        "was not consumed",
+        "no active compose semantics tree"
+    )
+
     internal data class DetectedFailure(
         val reason: ReproducerReason,
         val errorMessage: String,
@@ -108,7 +124,9 @@ internal object CrawlFailureDetector {
     }
 
     private fun detectDevServerProbeFailure(probe: DevServerProbeContext): DetectedFailure? {
-        if (probe.isHttp500 || probe.hasNewStatusError) {
+        val hasUnhandledStatusError = probe.hasNewStatusError &&
+            isUnhandledExceptionError(probe.statusError.orEmpty())
+        if (probe.isHttp500 || hasUnhandledStatusError) {
             val msg = probe.statusError ?: extractReplyError(probe.lastReply) ?: "DevServer error (HTTP ${probe.lastReply?.statusCode ?: -1})"
             return devServerCrash(probe.pkg, probe.stateHash, "DevServer error: $msg", probe.lastReply, probe.statusJson)
         }
@@ -214,8 +232,9 @@ internal object CrawlFailureDetector {
             )
         }
         val rawLogcat = readBoundedLogcat(adb, startLogcatCursor, LOGCAT_TOUCH_LINES)
+        val pkgRegex = packageBoundaryRegex(pkg)
         val filtered = rawLogcat.lines()
-            .filter { line -> line.contains(pkg) || line.contains("AndroidRuntime") }
+            .filter { line -> pkgRegex.containsMatchIn(line) || line.contains("AndroidRuntime") }
             .takeLast(60)
             .joinToString("\n")
         val header = buildString {
@@ -262,12 +281,13 @@ internal object CrawlFailureDetector {
 
     private fun extractLogcatAnrExcerpt(logcat: String, pkg: String): String? {
         if (logcat.isBlank()) return null
+        val pkgRegex = packageBoundaryRegex(pkg)
         val lines = logcat.lines()
         for (i in lines.indices) {
             val line = lines[i]
-            val matchesAnrIn = line.contains("ANR in $pkg")
+            val matchesAnrIn = line.contains("ANR in ") && pkgRegex.containsMatchIn(line)
             val matchesInputTimeout = line.contains("Input dispatching timed out") &&
-                windowContainsPackage(lines, i, pkg)
+                windowContainsPackage(lines, i, pkgRegex)
             if (matchesAnrIn || matchesInputTimeout) {
                 val start = (i - 2).coerceAtLeast(0)
                 val end = (i + 35).coerceAtMost(lines.size)
@@ -279,18 +299,19 @@ internal object CrawlFailureDetector {
 
     private fun extractLogcatCrashExcerpt(logcat: String, pkg: String): String? {
         if (logcat.isBlank()) return null
+        val pkgRegex = packageBoundaryRegex(pkg)
+        val stackRegex = stackFramePackageRegex(pkg)
         val lines = logcat.lines()
         for (i in lines.indices) {
             val line = lines[i]
-            if (line.contains("Force finishing activity $pkg/")) {
+            if (line.contains("Force finishing activity ") && pkgRegex.containsMatchIn(line)) {
                 val start = (i - 5).coerceAtLeast(0)
                 val end = (i + 25).coerceAtMost(lines.size)
                 return lines.subList(start, end).joinToString("\n")
             }
             if (line.contains("FATAL EXCEPTION") || line.contains("Fatal signal")) {
-                val end = (i + 40).coerceAtMost(lines.size)
-                val block = lines.subList(i, end)
-                if (crashBlockMatchesPackage(block, pkg)) {
+                val block = collectBoundedCrashBlock(lines, i)
+                if (crashBlockMatchesPackage(block, pkgRegex, stackRegex)) {
                     return block.joinToString("\n")
                 }
             }
@@ -298,30 +319,66 @@ internal object CrawlFailureDetector {
         return null
     }
 
-    private fun crashBlockMatchesPackage(block: List<String>, pkg: String): Boolean {
-        if (block.any { it.contains(pkg) }) return true
-        val hasForeignProcess = block.any { line ->
-            (line.contains("Process: ") || line.contains(">>> ")) && !line.contains(pkg)
+    private fun collectBoundedCrashBlock(lines: List<String>, startIdx: Int): List<String> {
+        val maxEnd = (startIdx + 40).coerceAtMost(lines.size)
+        var sawProcessHeader = lines[startIdx].contains("Process: ") || lines[startIdx].contains(">>> ")
+        var end = startIdx + 1
+        while (end < maxEnd) {
+            val candidate = lines[end]
+            if (candidate.contains("FATAL EXCEPTION") || candidate.contains("Fatal signal")) {
+                break
+            }
+            val isProcessHeader = candidate.contains("Process: ") || candidate.contains(">>> ")
+            if (isProcessHeader) {
+                if (sawProcessHeader) break
+                sawProcessHeader = true
+            }
+            end++
         }
-        return !hasForeignProcess
+        return lines.subList(startIdx, end)
     }
 
-    private fun windowContainsPackage(lines: List<String>, centerIdx: Int, pkg: String): Boolean {
+    private fun crashBlockMatchesPackage(
+        block: List<String>,
+        pkgRegex: Regex,
+        stackRegex: Regex
+    ): Boolean {
+        val processLines = block.filter { it.contains("Process: ") || it.contains(">>> ") }
+        if (processLines.isNotEmpty()) {
+            return processLines.any { pkgRegex.containsMatchIn(it) }
+        }
+        if (pkgRegex.containsMatchIn(block.first())) return true
+        return block.any { line ->
+            (line.contains("Force finishing activity ") && pkgRegex.containsMatchIn(line)) ||
+                stackRegex.containsMatchIn(line)
+        }
+    }
+
+    private fun windowContainsPackage(lines: List<String>, centerIdx: Int, pkgRegex: Regex): Boolean {
         val start = (centerIdx - 4).coerceAtLeast(0)
         val end = (centerIdx + 5).coerceAtMost(lines.size)
-        return (start until end).any { lines[it].contains(pkg) }
+        return (start until end).any { pkgRegex.containsMatchIn(lines[it]) }
     }
+
+    private fun packageBoundaryRegex(pkg: String): Regex =
+        Regex("""(?:^|[^A-Za-z0-9_.])${Regex.escape(pkg)}(?:$|[^A-Za-z0-9_.])""")
+
+    private fun stackFramePackageRegex(pkg: String): Regex =
+        Regex("""(?:^|\s)at\s+${Regex.escape(pkg)}(?:\.|[^A-Za-z0-9_.]|$)""")
 
     private fun isAdbTransportFailure(stdout: String): Boolean {
         val lower = stdout.lowercase()
         return TRANSPORT_FAILURE_MARKERS.any { lower.contains(it) }
     }
 
-    private fun isUnhandledExceptionError(error: String): Boolean =
-        error.contains("\n\tat ") ||
-            error.contains("Exception:") ||
-            error.contains("Error:") ||
-            error.contains("Throwable:")
+    internal fun isUnhandledExceptionError(error: String): Boolean {
+        if (error.isBlank()) return false
+        if (error.contains("\n\tat ") || error.contains("\tat ")) return true
+        val unquoted = error.replace(QUOTED_SEGMENT_REGEX, "")
+        val lowerUnquoted = unquoted.lowercase()
+        if (BENIGN_ACTION_FAILURE_MARKERS.any { lowerUnquoted.contains(it) }) return false
+        return EXCEPTION_TYPE_PREFIX_REGEX.containsMatchIn(unquoted)
+    }
 
     private fun extractReplyError(reply: LoopbackHttpReply?): String? {
         if (reply == null) return null

@@ -22,6 +22,7 @@ import kotlin.math.roundToInt
 internal object ReproducerBundleWriter {
 
     private const val MAX_VIOLATION_HIGHLIGHTS = 5
+    private val SAFE_SHELL_ARG_REGEX = Regex("^[A-Za-z0-9_./:@%+=,-]+$")
     private val prettyJson = Json { prettyPrint = true; encodeDefaults = true }
 
     internal data class EmitRequest(
@@ -31,6 +32,7 @@ internal object ReproducerBundleWriter {
         val targetPackage: String,
         val graph: CrawlStateGraph,
         val failingStateHash: String,
+        val rootStateHash: String? = null,
         val triggeringTransition: CrawlTransition? = null,
         val failingElementId: String? = null,
         val rawAuditJson: String? = null,
@@ -60,7 +62,8 @@ internal object ReproducerBundleWriter {
             targetStateHash = pathTargetHash,
             terminalStep = request.triggeringTransition,
             flowId = request.bundleId,
-            flowName = "Reproducer (${request.reason.wireName()})"
+            flowName = "Reproducer (${request.reason.wireName()})",
+            rootStateHash = request.rootStateHash
         )
         CompareFiles.write(flowPath, flowPayload.manifestJson)
 
@@ -78,13 +81,7 @@ internal object ReproducerBundleWriter {
             false
         }
 
-        val driverFlag = if (request.driverMode == "devserver" || request.driverMode == "simctl") {
-            "--driver ${request.driverMode} "
-        } else {
-            ""
-        }
-        val replayCommand = "flow_debugger ${driverFlag}-p ${request.targetPackage} push $flowPath && " +
-            "flow_debugger ${driverFlag}-p ${request.targetPackage} play"
+        val replayCommand = buildReplayCommand(request.driverMode, request.targetPackage, flowPath)
 
         val files = ReproducerBundleFiles(
             flow = "flow.json",
@@ -236,6 +233,18 @@ internal object ReproducerBundleWriter {
             )
         }
         return emptyList()
+    }
+
+    private fun buildReplayCommand(driverMode: String, targetPackage: String, flowPath: String): String {
+        val driverFlag = if (driverMode == "devserver" || driverMode == "simctl") "--driver $driverMode " else ""
+        val quotedFlowPath = shellQuoteIfNeeded(flowPath)
+        return "flow_debugger ${driverFlag}-p $targetPackage push $quotedFlowPath && " +
+            "flow_debugger ${driverFlag}-p $targetPackage play"
+    }
+
+    internal fun shellQuoteIfNeeded(arg: String): String {
+        if (arg.isNotEmpty() && SAFE_SHELL_ARG_REGEX.matches(arg)) return arg
+        return "'" + arg.replace("'", "'\\''") + "'"
     }
 
     private fun elementPixelBox(elem: CrawlElement, density: Float): List<Int>? {

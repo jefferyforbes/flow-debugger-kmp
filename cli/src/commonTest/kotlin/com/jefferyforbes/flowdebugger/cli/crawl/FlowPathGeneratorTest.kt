@@ -238,4 +238,52 @@ class FlowPathGeneratorTest {
         assertEquals("tap", SafeJson.strOrNull(skippedTap["type"]))
         assertNotNull(skippedTap["selector"]!!.jsonObject["test_tag"])
     }
+
+    @Test
+    fun `empty testTag falls back to id during duplicate sibling index disambiguation and rootStateHash scopes matrix BFS`() {
+        val sib1 = element(id = "dup_id", testTag = "", className = "ComposeSemanticsNode", topDp = 10)
+        val sib2 = element(id = "dup_id", testTag = "", className = "ComposeSemanticsNode", topDp = 80)
+        val sib3 = element(id = "dup_id", testTag = "   ", className = "ComposeSemanticsNode", topDp = 150)
+
+        val env0Root = node("state_0", "env0_root", listOf(element(id = "btn_env0", text = "Env0")))
+        val env0Detail = node("state_1", "env0_detail", emptyList())
+        val env1Root = node("state_2", "env1_root", listOf(element(id = "btn_open_detail", text = "Open Detail")))
+        val env1Detail = node("state_3", "env1_detail", listOf(sib1, sib2, sib3))
+
+        val graph = CrawlStateGraph(
+            nodes = linkedMapOf(
+                "env0_root" to env0Root,
+                "env0_detail" to env0Detail,
+                "env1_root" to env1Root,
+                "env1_detail" to env1Detail
+            ),
+            transitions = listOf(
+                CrawlTransition("env0_root", "env0_detail", "tap", "btn_env0"),
+                CrawlTransition("env1_root", "env1_detail", "tap", "btn_open_detail")
+            )
+        )
+
+        // Without rootStateHash, env1_detail is unreachable from env0_root; with rootStateHash="env1_root", full path + index=2 is emitted
+        assertTrue(FlowPathGenerator.findShortestPath(graph, "env1_detail").isEmpty())
+        val scopedPath = FlowPathGenerator.findShortestPath(graph, "env1_detail", rootStateHash = "env1_root")
+        assertEquals(listOf("btn_open_detail"), scopedPath.map { it.targetElementId })
+
+        val payload = FlowPathGenerator.generateManifestJson(
+            graph = graph,
+            targetPackage = "com.example.shop",
+            targetStateHash = "env1_detail",
+            terminalStep = CrawlTransition("env1_detail", "env1_detail", "tap", sib3.id, targetElementKey = sib3.uniqueKey()),
+            rootStateHash = "env1_root"
+        )
+        assertEquals(2, payload.stepCount)
+        val steps = SafeJson.parseObjectOrNull(payload.manifestJson)!!["flows"]!!.jsonArray[0].jsonObject["steps"]!!.jsonArray
+        assertEquals("btn_open_detail", SafeJson.strOrNull(steps[0].jsonObject["target"]))
+        val dupSel = steps[1].jsonObject["selector"]!!.jsonObject
+        assertEquals("dup_id", SafeJson.strOrNull(dupSel["test_tag"]))
+        assertEquals(2, SafeJson.intOrNull(dupSel["index"]))
+
+        // Unknown rootStateHash falls back to first graph node
+        val fallbackPath = FlowPathGenerator.findShortestPath(graph, "env0_detail", rootStateHash = "missing_hash")
+        assertEquals(listOf("btn_env0"), fallbackPath.map { it.targetElementId })
+    }
 }

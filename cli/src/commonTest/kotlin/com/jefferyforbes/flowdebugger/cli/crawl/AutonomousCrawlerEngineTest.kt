@@ -1873,4 +1873,110 @@ class AutonomousCrawlerEngineTest {
             PlatformFileSystem.deleteRecursively(tmpDir)
         }
     }
+
+    @Test
+    fun `matrix crawl failure in second row preserves full shortest path from row root in flow json`() {
+        val tmpDir = PlatformFileSystem.createTempDir("crawl_matrix_row2_path_")
+        val prevFfmpeg = ToolLocator.ffmpegOverride
+        ToolLocator.ffmpegOverride = ""
+        try {
+            val matrixPath = "$tmpDir/matrix.json"
+            CompareFiles.write(matrixPath, """{"parameters":[{"name":"night_mode","values":["light","dark"]}]}""")
+
+            val homeJson = """
+                {
+                  "activity": "HomeActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"btn_open_detail","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"text":"Open Detail","bounds_dp":{"left":10,"top":10,"width":120,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val detailJson = """
+                {
+                  "activity": "DetailActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"btn_crash_dark","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"text":"Crash Dark","bounds_dp":{"left":10,"top":100,"width":120,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+
+            var isDarkRow = false
+            var screen = "home"
+            var crashed = false
+            val adb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("cmd uimode night yes") -> {
+                        isDarkRow = true
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("cmd uimode night no") -> {
+                        isDarkRow = false
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("monkey -p com.example.testapp") -> {
+                        screen = "home"
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("dumpsys window") ->
+                        AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/com.example.testapp.${if (screen == "home") "HomeActivity" else "DetailActivity"}}")
+                    cmd.contains("input tap") -> {
+                        val y = args.getOrNull(4)?.toIntOrNull() ?: 0
+                        if (screen == "home" && y < 150) {
+                            screen = "detail"
+                        } else if (screen == "detail" && isDarkRow) {
+                            crashed = true
+                        }
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("input keyevent 4") -> {
+                        screen = "home"
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("cat files/layout_audit.json") -> {
+                        if (crashed) AdbResult(1, "process dead")
+                        else AdbResult(0, if (screen == "home") homeJson else detailJson)
+                    }
+                    cmd.contains("logcat") && crashed ->
+                        AdbResult(0, "FATAL EXCEPTION: main\nProcess: com.example.testapp, PID: 77\njava.lang.IllegalStateException: Dark crash")
+                    else -> AdbResult(0, "")
+                }
+            }
+
+            val result = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(
+                    maxDepth = 4,
+                    maxStates = 10,
+                    delayMs = 0L,
+                    matrixPath = matrixPath,
+                    bundleDir = "$tmpDir/bundles"
+                ),
+                adb = adb
+            )
+            assertFalse(result.isSuccess)
+            assertEquals(1, result.reproducerBundles.size)
+            val bundle = result.reproducerBundles.single()
+            assertEquals(ReproducerReason.Crash, bundle.reason)
+            assertEquals(2, bundle.stepCount)
+            val flowObj = SafeJson.parseObjectOrNull(CompareFiles.read(bundle.flowPath)!!)!!
+            val steps = flowObj["flows"]!!.jsonArray[0].jsonObject["steps"]!!.jsonArray
+            assertEquals(2, steps.size)
+            assertEquals("Open Detail", SafeJson.strOrNull(steps[0].jsonObject["selector"]!!.jsonObject["text"]))
+            assertEquals("Crash Dark", SafeJson.strOrNull(steps[1].jsonObject["selector"]!!.jsonObject["text"]))
+        } finally {
+            ToolLocator.ffmpegOverride = prevFfmpeg
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
 }

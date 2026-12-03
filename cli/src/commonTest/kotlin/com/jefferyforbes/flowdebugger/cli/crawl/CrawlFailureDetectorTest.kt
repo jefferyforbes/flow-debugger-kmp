@@ -6,6 +6,7 @@ import com.jefferyforbes.flowdebugger.cli.fixtures.FakeAdbRunner
 import com.jefferyforbes.flowdebugger.cli.transport.LoopbackHttpReply
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -310,5 +311,132 @@ class CrawlFailureDetectorTest {
         }
         val dialogAnr = CrawlFailureDetector.detectAndroidFailure(dialogAnrAdb, "com.example.app", null, "h_anr", true)!!
         assertTrue(dialogAnr.logsExcerpt.contains("Window Dialog: Window{1 u0 Application Not Responding: com.example.app}"))
+    }
+
+    @Test
+    fun `detectDevServerFailure ignores benign 422 labels containing Error or Exception on both action and subsequent probe`() {
+        class StubRunner(
+            private val reply: LoopbackHttpReply?,
+            private val status: String?
+        ) : SemanticCrawlActionRunner {
+            override fun fetchAuditJson(minTouchTargetDp: Int) = null
+            override fun executeCrawlAction(element: CrawlElement, inputValue: String?) = AdbResult(0, "")
+            override fun executeCrawlBacktrack() = AdbResult(0, "")
+            override fun lastHttpReply(): LoopbackHttpReply? = reply
+            override fun fetchStatusJson(): String? = status
+        }
+
+        val benignMessages = listOf(
+            "TAP target 'Error: Retry' not found",
+            "TAP target 'sub's Error: Retry' not found",
+            "INPUT target 'Exception: Field' is disabled",
+            "TAP target 'Throwable: Go' has no clickable action",
+            "TAP target \"NullPointerException: Fake\" not clickable"
+        )
+        for (msg in benignMessages) {
+            val escaped = msg.replace("\"", "\\\"")
+            assertFalse(CrawlFailureDetector.isUnhandledExceptionError(msg), "Expected false for benign message: $msg")
+            assertNull(
+                CrawlFailureDetector.detectDevServerFailure(
+                    runner = StubRunner(LoopbackHttpReply(422, """{"error":"$escaped"}"""), """{"lastError":"$escaped"}"""),
+                    initialLastError = null,
+                    pkg = "devserver.app",
+                    stateHash = "h0",
+                    duringAction = true
+                ),
+                "Expected null duringAction for benign 422: $msg"
+            )
+            // Subsequent null-audit probe (duringAction = false) with 200 status holding prior benign 422 must NOT escalate to Crash
+            assertNull(
+                CrawlFailureDetector.detectDevServerFailure(
+                    runner = StubRunner(LoopbackHttpReply(200, "{}"), """{"activeScreen":"Home","lastError":"$escaped"}"""),
+                    initialLastError = null,
+                    pkg = "devserver.app",
+                    stateHash = "h0",
+                    duringAction = false
+                ),
+                "Expected null during probe for prior benign 422: $msg"
+            )
+        }
+
+        // Real exceptions (stack trace or JVM exception prefix) still trigger Crash on probe as well as action
+        assertTrue(CrawlFailureDetector.isUnhandledExceptionError("IllegalStateException: Element 'btn' not found\n\tat Foo.kt:12"))
+        assertTrue(CrawlFailureDetector.isUnhandledExceptionError("NullPointerException: null object reference"))
+        assertTrue(CrawlFailureDetector.isUnhandledExceptionError("java.lang.AssertionError: bad state"))
+        assertNotNull(
+            CrawlFailureDetector.detectDevServerFailure(
+                runner = StubRunner(LoopbackHttpReply(200, "{}"), """{"lastError":"IllegalStateException: Boom\n\tat App.kt:9"}"""),
+                initialLastError = null,
+                pkg = "devserver.app",
+                stateHash = "h0",
+                duringAction = false
+            )
+        )
+        // Unreachable /v1/status (statusJson == null) during probe still triggers Crash
+        val unreachable = CrawlFailureDetector.detectDevServerFailure(
+            runner = StubRunner(LoopbackHttpReply(200, "{}"), null),
+            initialLastError = null,
+            pkg = "devserver.app",
+            stateHash = "h0",
+            duringAction = false
+        )
+        assertNotNull(unreachable)
+        assertTrue(unreachable.errorMessage.contains("DevServer unreachable"))
+    }
+
+    @Test
+    fun `detectAndroidFailure enforces logcat package boundaries and isolates foreign crash blocks`() {
+        fun logcatAdb(logcat: String) = FakeAdbRunner { args ->
+            if (args.joinToString(" ").contains("logcat")) AdbResult(0, logcat) else AdbResult(0, "")
+        }
+
+        // 1. Prefix collision: com.example.app2 must NOT trigger Crash or ANR for com.example.app
+        assertNull(CrawlFailureDetector.detectAndroidFailure(logcatAdb("FATAL EXCEPTION: main\nProcess: com.example.app2, PID: 999\njava.lang.RuntimeException: boom"), "com.example.app", null, "h0", false))
+        assertNull(CrawlFailureDetector.detectAndroidFailure(logcatAdb("Fatal signal 11 (SIGSEGV)\n>>> com.example.app2 <<<"), "com.example.app", null, "h0", false))
+        assertNull(CrawlFailureDetector.detectAndroidFailure(logcatAdb("W ActivityTaskManager: Force finishing activity com.example.app2/.MainActivity"), "com.example.app", null, "h0", false))
+        assertNull(CrawlFailureDetector.detectAndroidFailure(logcatAdb("E ActivityManager: ANR in com.example.app2 (com.example.app2/.MainActivity)"), "com.example.app", null, "h0", false))
+        assertNull(CrawlFailureDetector.detectAndroidFailure(logcatAdb("E InputDispatcher: Input dispatching timed out\nWindow: com.example.app2/MainActivity"), "com.example.app", null, "h0", false))
+
+        // Input dispatching timed out WITH exact package in window -> ANR
+        val windowAnr = CrawlFailureDetector.detectAndroidFailure(
+            logcatAdb("E InputDispatcher: Input dispatching timed out\nWindow: com.example.app/MainActivity"),
+            "com.example.app",
+            null,
+            "h0",
+            false
+        )
+        assertNotNull(windowAnr)
+        assertEquals(ReproducerReason.Anr, windowAnr.reason)
+
+        // 2. Foreign crash block followed by unrelated heartbeat info log for target pkg -> ignored
+        val foreignPlusHeartbeat = """
+            12-03 17:00:00.001 E AndroidRuntime: FATAL EXCEPTION: main
+            12-03 17:00:00.001 E AndroidRuntime: Process: com.other.unrelated, PID: 888
+            12-03 17:00:00.001 E AndroidRuntime: java.lang.RuntimeException: foreign crash
+            12-03 17:00:00.500 I Tag: com.example.app heartbeat ok
+        """.trimIndent()
+        assertNull(CrawlFailureDetector.detectAndroidFailure(logcatAdb(foreignPlusHeartbeat), "com.example.app", null, "h0", false))
+
+        // 3. Crash block without Process header still ignores unrelated info line, while matching stack line at <pkg>
+        val noProcessWithInfo = "FATAL EXCEPTION: main\njava.lang.RuntimeException: foreign\nI Tag: com.example.app heartbeat ok"
+        assertNull(CrawlFailureDetector.detectAndroidFailure(logcatAdb(noProcessWithInfo), "com.example.app", null, "h0", false))
+        val stackOnlyPrefix = "FATAL EXCEPTION: main\njava.lang.RuntimeException: other\n\tat com.example.app2.Main.onClick(Main.kt:1)"
+        assertNull(CrawlFailureDetector.detectAndroidFailure(logcatAdb(stackOnlyPrefix), "com.example.app", null, "h0", false))
+        val stackOnlyTarget = "FATAL EXCEPTION: main\njava.lang.RuntimeException: boom\n\tat com.example.app.Main.onClick(Main.kt:1)"
+        assertNotNull(CrawlFailureDetector.detectAndroidFailure(logcatAdb(stackOnlyTarget), "com.example.app", null, "h0", false))
+
+        // 4. Foreign crash followed by target crash -> extracts ONLY the target crash block
+        val foreignThenTarget = """
+            FATAL EXCEPTION: main
+            Process: com.other.unrelated, PID: 111
+            java.lang.RuntimeException: unrelated
+            FATAL EXCEPTION: main
+            Process: com.example.app, PID: 222
+            java.lang.IllegalStateException: real target crash
+        """.trimIndent()
+        val isolatedCrash = CrawlFailureDetector.detectAndroidFailure(logcatAdb(foreignThenTarget), "com.example.app", null, "h0", false)!!
+        assertEquals(ReproducerReason.Crash, isolatedCrash.reason)
+        assertTrue(isolatedCrash.logsExcerpt.contains("real target crash"))
+        assertFalse(isolatedCrash.logsExcerpt.contains("com.other.unrelated"))
     }
 }

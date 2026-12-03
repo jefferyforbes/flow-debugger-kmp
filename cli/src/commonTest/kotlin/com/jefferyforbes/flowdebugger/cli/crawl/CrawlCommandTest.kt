@@ -124,6 +124,9 @@ class CrawlCommandTest {
             listOf("--matrix", "  ") to "must not be blank",
             listOf("--bundle-dir", "") to "must not be blank",
             listOf("--bundle-dir", "  ") to "must not be blank",
+            listOf("--bundle-dir", "/") to "must not be blank",
+            listOf("--bundle-dir", "///") to "must not be blank",
+            listOf("--bundle-dir", " \\ ") to "must not be blank",
             listOf("--bogus") to "Unknown option",
             listOf("-x") to "Unknown option",
             listOf("unexpected_positional") to "Unexpected argument",
@@ -147,6 +150,7 @@ class CrawlCommandTest {
         )
 
         assertEquals(1, CrawlCommand.runWithRunner(listOf("--t-way", "9"), null, "com.example.app", fakeAdb))
+        assertEquals(1, CrawlCommand.runWithRunner(listOf("--bundle-dir", "/"), null, "com.example.app", fakeAdb))
         assertEquals(1, CrawlCommand.runWithRunner(emptyList(), null, null, fakeAdb))
         assertEquals(1, CrawlCommand.runWithRunner(emptyList(), null, "   ", fakeAdb))
         assertEquals(0, fakeAdb.callCount)

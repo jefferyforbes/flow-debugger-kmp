@@ -47,12 +47,13 @@ object CrawlCommand {
         }
         printCrawlSummary(result)
 
-        if (!config.outputPath.isNullOrBlank()) {
-            if (!saveCrawlOutput(result, config.outputPath)) {
-                return 1
-            }
+        if (!config.outputPath.isNullOrBlank() && !saveCrawlOutput(result, config.outputPath)) {
+            return 1
         }
+        return evaluateExitCode(result, config)
+    }
 
+    private fun evaluateExitCode(result: CrawlResult, config: CrawlCommandConfig): Int {
         if (!result.isSuccess) {
             printError("[-] Crawl Failed: ${result.errorMessage ?: "Application crash or ANR detected."}")
             return 1
@@ -146,7 +147,7 @@ object CrawlCommand {
             "-P", "--platform" -> parsePlatformOption(args, idx, arg, state)
             "-o", "--output" -> parseNonBlankStringOption(args, idx, arg, "Output path") { state.outputPath = it }
             "--matrix" -> parseNonBlankStringOption(args, idx, arg, "Matrix path") { state.matrixPath = it }
-            "--bundle-dir" -> parseNonBlankStringOption(args, idx, arg, "Bundle directory") { state.bundleDir = it }
+            "--bundle-dir" -> parseBundleDirOption(args, idx, arg, state)
             else -> {
                 val kind = if (arg.startsWith("-")) "Unknown option" else "Unexpected argument"
                 idx to "$kind '$arg' for crawl."
@@ -215,6 +216,21 @@ object CrawlCommand {
             return idx to "$label after '$flag' must not be blank."
         }
         assign(value)
+        return (idx + 2) to null
+    }
+
+    private fun parseBundleDirOption(
+        args: List<String>,
+        idx: Int,
+        flag: String,
+        state: CrawlArgParseState
+    ): Pair<Int, String?> {
+        val value = readFlagValue(args, idx) ?: return idx to "Missing value after '$flag'."
+        val trimmedNonSlash = value.trim().trimEnd('/', '\\')
+        if (trimmedNonSlash.isEmpty()) {
+            return idx to "Bundle directory after '$flag' must not be blank or root-only."
+        }
+        state.bundleDir = value
         return (idx + 2) to null
     }
 

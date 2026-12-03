@@ -36,9 +36,10 @@ internal object FlowPathGenerator {
      */
     fun findShortestPath(
         graph: CrawlStateGraph,
-        targetStateHash: String
+        targetStateHash: String,
+        rootStateHash: String? = null
     ): List<CrawlTransition> {
-        val rootHash = graph.nodes.keys.firstOrNull() ?: return emptyList()
+        val rootHash = rootStateHash?.takeIf { graph.hasNode(it) } ?: graph.nodes.keys.firstOrNull() ?: return emptyList()
         if (rootHash == targetStateHash) return emptyList()
         bfsPath(graph, rootHash, targetStateHash, FORWARD_ACTIONS)?.let { return it }
         return bfsPath(graph, rootHash, targetStateHash, ALL_REPLAYABLE_ACTIONS) ?: emptyList()
@@ -54,10 +55,11 @@ internal object FlowPathGenerator {
         targetStateHash: String,
         terminalStep: CrawlTransition? = null,
         flowId: String = "repro_flow",
-        flowName: String = "Reproducer Flow"
+        flowName: String = "Reproducer Flow",
+        rootStateHash: String? = null
     ): FlowJsonPayload {
         val pathTargetHash = terminalStep?.fromHash ?: targetStateHash
-        val basePath = findShortestPath(graph, pathTargetHash)
+        val basePath = findShortestPath(graph, pathTargetHash, rootStateHash)
         val transitions = if (terminalStep != null) {
             basePath + normalizeTerminalTransition(terminalStep)
         } else {
@@ -236,7 +238,7 @@ internal object FlowPathGenerator {
 
     private fun matchesSingleSelector(element: CrawlElement, field: String, value: String): Boolean =
         when (field) {
-            "test_tag" -> (element.testTag ?: element.id) == value
+            "test_tag" -> (element.testTag?.takeIf { it.isNotBlank() } ?: element.id) == value
             "resource_id" -> element.id == value
             "content_desc" -> element.contentDesc == value
             "text" -> element.text == value

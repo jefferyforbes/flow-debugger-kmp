@@ -386,6 +386,45 @@ class ReproducerBundleWriterTest {
             assertTrue(CliRuntime.readFileBytes(fallbackInfo.capturePath!!)!!.contentEquals(minimalPng))
             val simctlManifest = SafeJson.parseObjectOrNull(CompareFiles.read(fallbackInfo.manifestPath)!!)!!
             assertTrue(SafeJson.strOrNull(simctlManifest["replay_command"])!!.contains("--driver simctl"))
+
+            // Case 4: ADB screencap non-zero exit skips pull, cleans up temp file, and uses fallback PNG
+            val screencapFailAdb = FakeAdbRunner(
+                handler = { args ->
+                    if (args.contains("screencap")) AdbResult(1, "screencap failed") else AdbResult(0, "")
+                }
+            )
+            val screencapFailInfo = ReproducerBundleWriter.emit(
+                ReproducerBundleWriter.EmitRequest(
+                    bundleRootDir = tmpDir,
+                    bundleId = "crash_screencap_fail",
+                    reason = ReproducerReason.Crash,
+                    targetPackage = "com.example.app",
+                    graph = graph,
+                    failingStateHash = "h0",
+                    fallbackScreenshotPng = minimalPng,
+                    adb = screencapFailAdb
+                )
+            )
+            assertNotNull(screencapFailInfo.capturePath)
+            assertTrue(CliRuntime.readFileBytes(screencapFailInfo.capturePath!!)!!.contentEquals(minimalPng))
+            assertEquals(0, screencapFailAdb.count("pull"))
+            assertEquals(1, screencapFailAdb.count("rm -f"))
+
+            // Case 5: Bundle path containing spaces & apostrophe is shell-quoted in replay_command
+            val quotedRoot = "$tmpDir/dir with spaces/sub's"
+            val quotedInfo = ReproducerBundleWriter.emit(
+                ReproducerBundleWriter.EmitRequest(
+                    bundleRootDir = quotedRoot,
+                    bundleId = "crash_quoted_1",
+                    reason = ReproducerReason.Crash,
+                    targetPackage = "com.example.app",
+                    graph = graph,
+                    failingStateHash = "h0"
+                )
+            )
+            val quotedManifest = json.decodeFromString<ReproducerBundleManifest>(CompareFiles.read(quotedInfo.manifestPath)!!)
+            val expectedQuoted = "'${quotedInfo.flowPath.replace("'", "'\\''")}'"
+            assertTrue(quotedManifest.replayCommand.contains("push $expectedQuoted && "))
         } finally {
             ToolLocator.ffmpegOverride = prevFfmpeg
             ToolLocator.ffprobeOverride = prevFfprobe
