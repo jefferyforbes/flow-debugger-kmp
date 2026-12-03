@@ -290,14 +290,6 @@ object HeadlessDesktopSmokeHarness {
                         text = "Screen: Settings",
                         modifier = Modifier.testTag("lbl_screen_title")
                     )
-                    Box(
-                        modifier = Modifier
-                            .size(width = 140.dp, height = 48.dp)
-                            .testTag("btn_settings_back")
-                            .clickable { currentScreen = "home" }
-                    ) {
-                        Text("Back Home")
-                    }
                     if (violationActive) {
                         Box(
                             modifier = Modifier
@@ -315,6 +307,14 @@ object HeadlessDesktopSmokeHarness {
                         ) {
                             Text("Trigger Crash")
                         }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(width = 140.dp, height = 48.dp)
+                            .testTag("btn_settings_back")
+                            .clickable { currentScreen = "home" }
+                    ) {
+                        Text("Back Home")
                     }
                 }
             }

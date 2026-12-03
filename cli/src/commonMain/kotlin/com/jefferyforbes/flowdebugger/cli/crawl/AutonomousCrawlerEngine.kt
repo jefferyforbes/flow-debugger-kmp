@@ -770,6 +770,7 @@ internal object AutonomousCrawlerEngine {
             return if (aborted) null else settledCapture
         }
         val canRetryTransient = !isExternal &&
+            ctx.adb is SemanticCrawlActionRunner &&
             session.pendingTransition != null &&
             session.pendingTransitionRetriesUsed < ctx.config.transitionRetries
         if (detectAndHandleFatalFailure(ctx, session, isExternal = isExternal, snapshotNull = !isExternal, allowTransientHttp500 = canRetryTransient)) {
@@ -778,9 +779,22 @@ internal object AutonomousCrawlerEngine {
         if (isExternal || session.pendingTransitionRetriesUsed >= ctx.config.transitionRetries) {
             return null
         }
-        val (retriedCapture, retryExternal) = retryNullSnapshotOnce(ctx, session, pending, canSkipActivePkgQuery = false)
-        if (retriedCapture != null) return retriedCapture
-        detectAndHandleFatalFailure(ctx, session, isExternal = retryExternal, snapshotNull = !retryExternal)
+        while (session.pendingTransitionRetriesUsed < ctx.config.transitionRetries) {
+            val (retriedCapture, retryExternal) = retryNullSnapshotOnce(ctx, session, pending, canSkipActivePkgQuery = false)
+            if (retriedCapture != null) {
+                val (settledCapture, aborted) = maybeReauditUnsettledDevServer(ctx, session, retriedCapture)
+                return if (aborted) null else settledCapture
+            }
+            val hasMoreRetries = !retryExternal &&
+                ctx.adb is SemanticCrawlActionRunner &&
+                session.pendingTransitionRetriesUsed < ctx.config.transitionRetries
+            if (detectAndHandleFatalFailure(ctx, session, isExternal = retryExternal, snapshotNull = !retryExternal, allowTransientHttp500 = hasMoreRetries)) {
+                return null
+            }
+            if (retryExternal) {
+                return null
+            }
+        }
         return null
     }
 
