@@ -5,6 +5,7 @@ import com.jefferyforbes.flowdebugger.cli.FlowDebuggerCli
 import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
 import com.jefferyforbes.flowdebugger.cli.crawl.AutonomousCrawlerEngine
+import com.jefferyforbes.flowdebugger.cli.crawl.CrawlCommand
 import com.jefferyforbes.flowdebugger.cli.crawl.CrawlCommandConfig
 import com.jefferyforbes.flowdebugger.cli.crawl.ReproducerReason
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
@@ -838,6 +839,141 @@ class DevServerCliAndMcpTest {
             PlatformFileSystem.delete(".artifacts/flow-debugger/mcp_crawl_43.json")
         } finally {
             DevServerClient.androidForwardCacheDirOverride = prevFwdDir
+            PlatformFileSystem.deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun `DevServerAdbRunner multi-row matrix crawl switches scenarios and detects row 2 regression against baseline`() {
+        val dir = PlatformFileSystem.createTempDir("fd_devserver_matrix_")
+        val prevStdout = CliRuntime.stdoutWriterOverride
+        val prevSleep = CliRuntime.sleeperOverride
+        CliRuntime.sleeperOverride = {}
+        try {
+            val matrixPath = "$dir/matrix.json"
+            assertTrue(
+                PlatformFileSystem.writeText(
+                    matrixPath,
+                    """{"parameters":[{"name":"scenario","values":["row_a","row_b"]}]}"""
+                )
+            )
+            val endpoint = DevServerClient.EndpointConfig(port = 51902, token = "tok-matrix", platform = "desktop")
+            var currentScenario = "row_a"
+            var onDetail = false
+            var regressRowB = false
+            val recordedCalls = mutableListOf<String>()
+
+            fun auditPayload(activity: String, buttonId: String?): String = if (buttonId != null) {
+                """{"activity":"$activity","density":2.0,"screen_width_dp":412,"screen_height_dp":892,"touch_target_violations_count":0,"total_interactive_elements":1,"total_views_inspected":1,"interactive_elements":[{"id":"$buttonId","class":"Button","left_dp":10,"top_dp":100,"width_dp":120,"height_dp":48,"passes_48dp":true}],"views":[]}"""
+            } else {
+                """{"activity":"$activity","density":2.0,"screen_width_dp":412,"screen_height_dp":892,"touch_target_violations_count":0,"total_interactive_elements":0,"total_views_inspected":0,"interactive_elements":[],"views":[]}"""
+            }
+
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                recordedCalls += "$method $path ${body.orEmpty()}"
+                when {
+                    method == "POST" && path == "/v1/scenario" -> {
+                        val obj = body?.let { SafeJson.parseObjectOrNull(it) }
+                        currentScenario = obj?.let { SafeJson.strOrNull(it["scenario"]) } ?: "row_a"
+                        onDetail = false
+                        LoopbackHttpReply(200, """{"ok":true}""")
+                    }
+                    method == "POST" && path == "/v1/clear-toggles" -> {
+                        onDetail = false
+                        LoopbackHttpReply(200, """{"ok":true}""")
+                    }
+                    method == "GET" && path.startsWith("/v1/status") -> {
+                        val active = when {
+                            currentScenario == "row_a" && onDetail -> "RowADetail"
+                            currentScenario == "row_a" -> "RowAHome"
+                            onDetail -> "RowBDetail"
+                            else -> "RowBHome"
+                        }
+                        LoopbackHttpReply(200, """{"activeScreen":"$active","playbackState":"stopped"}""")
+                    }
+                    method == "GET" && path.startsWith("/v1/audit") -> {
+                        val bodyJson = when {
+                            currentScenario == "row_a" && !onDetail -> auditPayload("RowAHome", "btn_detail_a")
+                            currentScenario == "row_a" && onDetail -> auditPayload("RowADetail", null)
+                            currentScenario == "row_b" && !onDetail -> auditPayload("RowBHome", "btn_detail_b")
+                            else -> auditPayload("RowBDetail", null)
+                        }
+                        LoopbackHttpReply(200, bodyJson)
+                    }
+                    method == "POST" && path == "/v1/act" -> {
+                        val obj = body?.let { SafeJson.parseObjectOrNull(it) }
+                        val target = obj?.let { SafeJson.strOrNull(it["target"]) }.orEmpty()
+                        when {
+                            target == "__back__" -> {
+                                onDetail = false
+                                LoopbackHttpReply(200, """{"ok":true}""")
+                            }
+                            currentScenario == "row_b" && regressRowB ->
+                                LoopbackHttpReply(422, """{"error":"Element not found"}""")
+                            else -> {
+                                onDetail = true
+                                LoopbackHttpReply(200, """{"ok":true}""")
+                            }
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+
+            val runner = DevServerAdbRunner(endpoint)
+            assertEquals(0, runner.run(listOf("shell", "am", "broadcast", "-a", "com.jefferyforbes.flowdebugger.CLEAR_TOGGLES")).exitCode)
+            assertTrue(recordedCalls.any { it.startsWith("POST /v1/clear-toggles") })
+
+            val baseOutPath = "$dir/matrix_base.json"
+            val baseStdout = mutableListOf<String>()
+            CliRuntime.stdoutWriterOverride = { baseStdout += it }
+            val rcBase = CrawlCommand.runWithRunner(
+                listOf("--matrix", matrixPath, "--t-way", "1", "--max-depth", "2", "--max-states", "8", "--delay", "0", "--format", "json", "-o", baseOutPath),
+                null,
+                "devserver.app",
+                runner
+            )
+            assertEquals(0, rcBase)
+            assertTrue(recordedCalls.any { it.contains("POST /v1/scenario") && it.contains("\"row_a\"") })
+            assertTrue(recordedCalls.any { it.contains("POST /v1/scenario") && it.contains("\"row_b\"") })
+            val baseJson = SafeJson.parseObjectOrNull(CompareFiles.read(baseOutPath)!!)!!
+            assertEquals(4, SafeJson.intOrNull(baseJson["total_states_discovered"]))
+
+            // Matching matrix crawl passes --assert-regressions with 4 unchanged screens
+            val cleanChunks = mutableListOf<String>()
+            CliRuntime.stdoutWriterOverride = { cleanChunks += it }
+            val rcClean = CrawlCommand.runWithRunner(
+                listOf("--matrix", matrixPath, "--t-way", "1", "--max-depth", "2", "--max-states", "8", "--delay", "0", "--baseline", baseOutPath, "--format", "json", "--assert-regressions"),
+                null,
+                "devserver.app",
+                runner
+            )
+            assertEquals(0, rcClean)
+            val cleanEnv = SafeJson.parseObjectOrNull(cleanChunks.joinToString("\n"))!!
+            val cleanDiff = SafeJson.objOrNull(cleanEnv["baseline_diff"])!!
+            assertEquals(4, SafeJson.intOrNull(cleanDiff["unchanged_screens_count"]))
+            assertEquals(false, SafeJson.boolOrNull(cleanDiff["has_regressions"]))
+
+            // Regress row_b's detail transition -> row_b detail becomes unreachable and assert-regressions exits 1
+            regressRowB = true
+            val regChunks = mutableListOf<String>()
+            CliRuntime.stdoutWriterOverride = { regChunks += it }
+            val rcReg = CrawlCommand.runWithRunner(
+                listOf("--matrix", matrixPath, "--t-way", "1", "--max-depth", "2", "--max-states", "8", "--delay", "0", "--baseline", baseOutPath, "--format", "json", "--assert-regressions"),
+                null,
+                "devserver.app",
+                runner
+            )
+            assertEquals(1, rcReg)
+            val regEnv = SafeJson.parseObjectOrNull(regChunks.joinToString("\n"))!!
+            val regDiff = SafeJson.objOrNull(regEnv["baseline_diff"])!!
+            assertEquals(true, SafeJson.boolOrNull(regDiff["has_regressions"]))
+            val unreachable = regDiff["unreachable_screens"]?.jsonArray.orEmpty()
+            assertEquals(1, unreachable.size)
+            assertEquals("RowBDetail", SafeJson.strOrNull(unreachable[0].jsonObject["activity"]))
+        } finally {
+            CliRuntime.stdoutWriterOverride = prevStdout
+            CliRuntime.sleeperOverride = prevSleep
             PlatformFileSystem.deleteRecursively(dir)
         }
     }

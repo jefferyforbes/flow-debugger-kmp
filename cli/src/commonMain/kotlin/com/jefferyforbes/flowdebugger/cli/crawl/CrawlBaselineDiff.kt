@@ -30,6 +30,51 @@ internal object CrawlBaselineDiff {
         val currToBase: Map<String, String>
     )
 
+    private class BaseFailedIndex(
+        val exact: Set<String>,
+        val quantized: Set<String>,
+        val unkeyed: Set<String>,
+        val byId: Set<String>
+    )
+
+    private class ElementBucketPairing(
+        private val baseList: List<CrawlElement>,
+        private val currList: List<CrawlElement>
+    ) {
+        private val matchedBaseForCurr = IntArray(currList.size) { -1 }
+        private val usedBase = BooleanArray(baseList.size)
+
+        fun runPass(predicate: (CrawlElement, CrawlElement) -> Boolean) {
+            for (cIdx in currList.indices) {
+                if (matchedBaseForCurr[cIdx] >= 0) continue
+                val cElem = currList[cIdx]
+                for (bIdx in baseList.indices) {
+                    if (usedBase[bIdx]) continue
+                    if (predicate(baseList[bIdx], cElem)) {
+                        matchedBaseForCurr[cIdx] = bIdx
+                        usedBase[bIdx] = true
+                        break
+                    }
+                }
+            }
+        }
+
+        fun toPairs(): List<Pair<CrawlElement?, CrawlElement?>> {
+            val pairs = ArrayList<Pair<CrawlElement?, CrawlElement?>>(currList.size + baseList.size)
+            for (cIdx in currList.indices) {
+                val bIdx = matchedBaseForCurr[cIdx]
+                val bElem = if (bIdx >= 0) baseList[bIdx] else null
+                pairs.add(bElem to currList[cIdx])
+            }
+            for (bIdx in baseList.indices) {
+                if (!usedBase[bIdx]) {
+                    pairs.add(baseList[bIdx] to null)
+                }
+            }
+            return pairs
+        }
+    }
+
     private class DiffContext(
         val baseGraph: CrawlStateGraph,
         val currGraph: CrawlStateGraph,
@@ -39,6 +84,7 @@ internal object CrawlBaselineDiff {
         val reachableBase: Set<String> = computeReachable(baseGraph)
         val reachableCurr: Set<String> = computeReachable(currGraph)
         val currOutByFrom: Map<String, List<CrawlTransition>> = currGraph.transitions.groupBy { it.fromHash }
+        val baseForwardCounts: Map<String, Int> = buildBaseForwardCounts(baseGraph)
         val unreachableScreens = mutableListOf<ScreenDiffEntry>()
         val newScreens = mutableListOf<ScreenDiffEntry>()
         val deadEndTransitions = mutableListOf<TransitionDiffEntry>()
@@ -51,7 +97,8 @@ internal object CrawlBaselineDiff {
         var structurallyMatchedScreensCount: Int = 0
 
         fun recordTransition(entry: TransitionDiffEntry) {
-            val dedupKey = "${entry.fromHash}|${entry.actionType}|${entry.targetElementId}|${entry.reason}"
+            val targetKey = transitionTargetKey(entry.targetElementId, entry.targetElementKey)
+            val dedupKey = "${entry.fromHash}|${entry.actionType.lowercase()}|$targetKey|${entry.reason}"
             if (seenTransitionKeys.add(dedupKey)) {
                 deadEndTransitions.add(entry)
                 statesWithDeadEnds.add(entry.fromHash)
@@ -266,12 +313,13 @@ internal object CrawlBaselineDiff {
             if (!isForwardAction(bt.actionType)) continue
             val currFromHash = ctx.matching.baseToCurr[bt.fromHash] ?: continue
             val currOut = ctx.currOutByFrom[currFromHash].orEmpty()
+            val matchedCurr = filterMatchedTransitions(bt, currOut, ctx)
             val fromActivity = ctx.currGraph.getNode(currFromHash)?.activityName.orEmpty()
 
             if (bt.fromHash != bt.toHash) {
-                evaluateNonSelfLoopBaselineTransition(bt, currFromHash, fromActivity, ctx)
+                evaluateNonSelfLoopBaselineTransition(bt, matchedCurr, currFromHash, ctx)
             } else {
-                val failedEdge = findMatchingFailedEdge(currOut, bt.actionType, bt.targetElementId)
+                val failedEdge = matchedCurr.firstOrNull { it.actionType.lowercase() in FAILED_ACTIONS }
                 if (failedEdge != null) {
                     recordFailedTransition(failedEdge, fromActivity, bt.targetElementKey, ctx)
                 }
@@ -281,18 +329,16 @@ internal object CrawlBaselineDiff {
 
     private fun evaluateNonSelfLoopBaselineTransition(
         bt: CrawlTransition,
+        matchedCurr: List<CrawlTransition>,
         currFromHash: String,
-        fromActivity: String,
         ctx: DiffContext
     ) {
-        val currOut = ctx.currOutByFrom[currFromHash].orEmpty()
-        val sameAction = currOut.filter {
-            it.actionType.equals(bt.actionType, ignoreCase = true) && it.targetElementId == bt.targetElementId
-        }
+        val fromActivity = ctx.currGraph.getNode(currFromHash)?.activityName.orEmpty()
+        val sameAction = matchedCurr.filter { it.actionType.equals(bt.actionType, ignoreCase = true) }
         val hasProgress = sameAction.any { it.toHash != it.fromHash && ctx.currGraph.hasNode(it.toHash) }
         if (hasProgress) return
 
-        val failedEdge = findMatchingFailedEdge(currOut, bt.actionType, bt.targetElementId)
+        val failedEdge = matchedCurr.firstOrNull { it.actionType.lowercase() in FAILED_ACTIONS }
         if (failedEdge != null) {
             recordFailedTransition(failedEdge, fromActivity, bt.targetElementKey, ctx)
             return
@@ -311,22 +357,46 @@ internal object CrawlBaselineDiff {
         )
     }
 
-    private fun findMatchingFailedEdge(
+    private fun filterMatchedTransitions(
+        bt: CrawlTransition,
         currOut: List<CrawlTransition>,
+        ctx: DiffContext
+    ): List<CrawlTransition> {
+        val actionLower = bt.actionType.lowercase()
+        val expectedFail = expectedFailedAction(actionLower)
+        val allCandidates = currOut.filter { ct ->
+            ct.targetElementId == bt.targetElementId && isMatchingOrFailedAction(ct, bt.actionType, expectedFail)
+        }
+        val btKey = bt.targetElementKey?.takeIf { it.isNotBlank() } ?: return allCandidates
+        val exact = allCandidates.filter { it.targetElementKey == btKey }
+        if (exact.isNotEmpty()) return exact
+        val btQuantized = quantizeElementKey(btKey)
+        if (btQuantized != null) {
+            val quantized = allCandidates.filter {
+                !it.targetElementKey.isNullOrBlank() && quantizeElementKey(it.targetElementKey) == btQuantized
+            }
+            if (quantized.isNotEmpty()) return quantized
+        }
+        val unkeyed = allCandidates.filter { it.targetElementKey.isNullOrBlank() }
+        if (unkeyed.isNotEmpty()) return unkeyed
+        val baseCount = ctx.baseForwardCounts["${bt.fromHash}|$actionLower|${bt.targetElementId}"] ?: 0
+        return if (baseCount <= 1 && allCandidates.size == 1) allCandidates else emptyList()
+    }
+
+    private fun expectedFailedAction(actionLower: String): String? = when (actionLower) {
+        "tap" -> "tap_failed"
+        "scroll" -> "scroll_failed"
+        else -> null
+    }
+
+    private fun isMatchingOrFailedAction(
+        ct: CrawlTransition,
         baseActionType: String,
-        targetElementId: String
-    ): CrawlTransition? {
-        val expectedFail = when (baseActionType.lowercase()) {
-            "tap" -> "tap_failed"
-            "scroll" -> "scroll_failed"
-            else -> null
-        }
-        return currOut.firstOrNull { ct ->
-            val ctLower = ct.actionType.lowercase()
-            ct.targetElementId == targetElementId &&
-                ctLower in FAILED_ACTIONS &&
-                (expectedFail == null || ctLower == expectedFail)
-        }
+        expectedFail: String?
+    ): Boolean {
+        if (ct.actionType.equals(baseActionType, ignoreCase = true)) return true
+        val ctLower = ct.actionType.lowercase()
+        return ctLower in FAILED_ACTIONS && (expectedFail == null || ctLower == expectedFail)
     }
 
     private fun recordFailedTransition(
@@ -335,7 +405,8 @@ internal object CrawlBaselineDiff {
         fallbackKey: String?,
         ctx: DiffContext
     ) {
-        val failKey = "${failedEdge.fromHash}|${failedEdge.actionType.lowercase()}|${failedEdge.targetElementId}"
+        val targetKey = transitionTargetKey(failedEdge.targetElementId, failedEdge.targetElementKey)
+        val failKey = "${failedEdge.fromHash}|${failedEdge.actionType.lowercase()}|$targetKey"
         ctx.handledFailedKeys.add(failKey)
         ctx.recordTransition(
             TransitionDiffEntry(
@@ -351,18 +422,17 @@ internal object CrawlBaselineDiff {
     }
 
     private fun collectNewFailedTransitions(ctx: DiffContext) {
-        val baseFailedSet = ctx.baseGraph.transitions
-            .filter { it.actionType.lowercase() in FAILED_ACTIONS }
-            .mapTo(HashSet()) { "${it.fromHash}|${it.actionType.lowercase()}|${it.targetElementId}" }
+        val baseFailed = buildBaseFailedIndex(ctx.baseGraph)
 
         for (ct in ctx.currGraph.transitions) {
             val actionLower = ct.actionType.lowercase()
             if (actionLower !in FAILED_ACTIONS) continue
-            val handledKey = "${ct.fromHash}|$actionLower|${ct.targetElementId}"
+            val targetKey = transitionTargetKey(ct.targetElementId, ct.targetElementKey)
+            val handledKey = "${ct.fromHash}|$actionLower|$targetKey"
             if (handledKey in ctx.handledFailedKeys) continue
 
             val baseFrom = ctx.matching.currToBase[ct.fromHash]
-            if (baseFrom != null && "$baseFrom|$actionLower|${ct.targetElementId}" in baseFailedSet) {
+            if (isBaselineFailedTransition(ct, baseFrom, baseFailed)) {
                 continue
             }
             val fromActivity = ctx.currGraph.getNode(ct.fromHash)?.activityName.orEmpty()
@@ -378,6 +448,75 @@ internal object CrawlBaselineDiff {
                 )
             )
         }
+    }
+
+    private fun buildBaseFailedIndex(baseGraph: CrawlStateGraph): BaseFailedIndex {
+        val exact = HashSet<String>()
+        val quantized = HashSet<String>()
+        val unkeyed = HashSet<String>()
+        val byId = HashSet<String>()
+        for (t in baseGraph.transitions) {
+            val actionLower = t.actionType.lowercase()
+            if (actionLower !in FAILED_ACTIONS) continue
+            byId.add("${t.fromHash}|$actionLower|${t.targetElementId}")
+            val key = t.targetElementKey?.takeIf { it.isNotBlank() }
+            if (key == null) {
+                unkeyed.add("${t.fromHash}|$actionLower|${t.targetElementId}")
+            } else {
+                exact.add("${t.fromHash}|$actionLower|$key")
+                quantizeElementKey(key)?.let { quantized.add("${t.fromHash}|$actionLower|$it") }
+            }
+        }
+        return BaseFailedIndex(exact, quantized, unkeyed, byId)
+    }
+
+    private fun isBaselineFailedTransition(
+        ct: CrawlTransition,
+        baseFrom: String?,
+        baseFailed: BaseFailedIndex
+    ): Boolean {
+        if (baseFrom == null) return false
+        val actionLower = ct.actionType.lowercase()
+        val ctKey = ct.targetElementKey?.takeIf { it.isNotBlank() }
+        if (ctKey == null) {
+            return "$baseFrom|$actionLower|${ct.targetElementId}" in baseFailed.byId
+        }
+        if ("$baseFrom|$actionLower|$ctKey" in baseFailed.exact) return true
+        val qKey = quantizeElementKey(ctKey)
+        if (qKey != null && "$baseFrom|$actionLower|$qKey" in baseFailed.quantized) return true
+        return "$baseFrom|$actionLower|${ct.targetElementId}" in baseFailed.unkeyed
+    }
+
+    private fun buildBaseForwardCounts(graph: CrawlStateGraph): Map<String, Int> {
+        val counts = HashMap<String, Int>()
+        for (t in graph.transitions) {
+            if (!isForwardAction(t.actionType)) continue
+            val key = "${t.fromHash}|${t.actionType.lowercase()}|${t.targetElementId}"
+            counts[key] = (counts[key] ?: 0) + 1
+        }
+        return counts
+    }
+
+    private fun transitionTargetKey(targetElementId: String, targetElementKey: String?): String =
+        targetElementKey?.takeIf { it.isNotBlank() } ?: targetElementId
+
+    private fun quantizeElementKey(key: String): String? {
+        val atIdx = key.lastIndexOf('@')
+        if (atIdx <= 0 || atIdx >= key.length - 1) return null
+        val prefix = key.substring(0, atIdx)
+        val commaParts = key.substring(atIdx + 1).split(',')
+        if (commaParts.size != 3) return null
+        val left = commaParts[0].toIntOrNull() ?: return null
+        val top = commaParts[1].toIntOrNull() ?: return null
+        val sizeParts = commaParts[2].split('x')
+        if (sizeParts.size != 2) return null
+        val width = sizeParts[0].toIntOrNull() ?: return null
+        val height = sizeParts[1].toIntOrNull() ?: return null
+        val ql = StateFingerprintEngine.quantizeDp(left)
+        val qt = StateFingerprintEngine.quantizeDp(top)
+        val qw = StateFingerprintEngine.quantizeDp(width)
+        val qh = StateFingerprintEngine.quantizeDp(height)
+        return "$prefix@$ql,$qt,${qw}x$qh"
     }
 
     private fun collectNewlyTerminalStates(ctx: DiffContext) {
@@ -423,41 +562,86 @@ internal object CrawlBaselineDiff {
         }
     }
 
+    private class TouchDeltaCounter(
+        var newCount: Int = 0,
+        var fixedCount: Int = 0
+    )
+
     private fun diffMatchedNodeViolations(
         bNode: CrawlStateNode,
         cNode: CrawlStateNode,
         ctx: DiffContext
     ) {
         val cStruct = effectiveStructuralHash(cNode)
-        val baseMap = indexStateTouchViolations(bNode)
-        val currMap = indexStateTouchViolations(cNode)
-        var elementNewCount = 0
-        var elementFixedCount = 0
+        val baseBuckets = bNode.interactiveElements.groupBy { "${it.id}|${it.className}" }
+        val currBuckets = cNode.interactiveElements.groupBy { "${it.id}|${it.className}" }
+        val allBucketKeys = LinkedHashSet<String>().apply {
+            addAll(currBuckets.keys)
+            addAll(baseBuckets.keys)
+        }
+        val counts = TouchDeltaCounter()
 
-        for ((key, cElem) in currMap) {
-            val bElem = baseMap[key]
-            if (bElem == null) {
-                elementNewCount++
+        for (bucketKey in allBucketKeys) {
+            val pairs = pairBucketElements(baseBuckets[bucketKey].orEmpty(), currBuckets[bucketKey].orEmpty())
+            for (pair in pairs) {
+                evaluatePairedElementViolation(cNode, pair, counts, ctx)
+            }
+        }
+
+        appendTouchCountDeltas(bNode, cNode, counts.newCount to counts.fixedCount, ctx)
+        appendLayoutDefectCountDeltas(bNode, cNode, cStruct, ctx)
+    }
+
+    private fun evaluatePairedElementViolation(
+        cNode: CrawlStateNode,
+        pair: Pair<CrawlElement?, CrawlElement?>,
+        counts: TouchDeltaCounter,
+        ctx: DiffContext
+    ) {
+        val (bElem, cElem) = pair
+        if (cElem != null && !cElem.passes48dp) {
+            if (bElem == null || bElem.passes48dp) {
+                counts.newCount++
                 val detail = "New touch target violation ${cElem.widthDp}x${cElem.heightDp}dp (< ${ctx.minTouchTargetDp}dp)"
                 ctx.newViolations.add(touchViolationEntry("touch_target", cNode, cElem, detail))
-            } else if (ctx.minTouchTargetDp > 0 && touchDeficit(cElem, ctx.minTouchTargetDp) > touchDeficit(bElem, ctx.minTouchTargetDp)) {
+            } else if (isTouchDeficitWorsened(bElem, cElem, ctx.minTouchTargetDp)) {
                 val detail = "Touch target shrank from ${bElem.widthDp}x${bElem.heightDp}dp to ${cElem.widthDp}x${cElem.heightDp}dp"
                 ctx.newViolations.add(touchViolationEntry("touch_target_worsened", cNode, cElem, detail))
             }
+        } else if (bElem != null && !bElem.passes48dp) {
+            counts.fixedCount++
+            ctx.fixedViolations.add(
+                touchViolationEntry("touch_target", cNode, bElem, "Touch target violation fixed (${bElem.widthDp}x${bElem.heightDp}dp)")
+            )
         }
-
-        for ((key, bElem) in baseMap) {
-            if (key !in currMap) {
-                elementFixedCount++
-                ctx.fixedViolations.add(
-                    touchViolationEntry("touch_target", cNode, bElem, "Touch target violation fixed (${bElem.widthDp}x${bElem.heightDp}dp)")
-                )
-            }
-        }
-
-        appendTouchCountDeltas(bNode, cNode, elementNewCount to elementFixedCount, ctx)
-        appendLayoutDefectCountDeltas(bNode, cNode, cStruct, ctx)
     }
+
+    private fun isTouchDeficitWorsened(bElem: CrawlElement, cElem: CrawlElement, minTouchTargetDp: Int): Boolean =
+        minTouchTargetDp > 0 && touchDeficit(cElem, minTouchTargetDp) > touchDeficit(bElem, minTouchTargetDp)
+
+    private fun pairBucketElements(
+        baseList: List<CrawlElement>,
+        currList: List<CrawlElement>
+    ): List<Pair<CrawlElement?, CrawlElement?>> {
+        if (baseList.isEmpty()) return currList.map { null to it }
+        if (currList.isEmpty()) return baseList.map { it to null }
+        if (baseList.size == 1 && currList.size == 1 && tagsCompatible(baseList[0], currList[0])) {
+            return listOf(baseList[0] to currList[0])
+        }
+        val pairing = ElementBucketPairing(baseList, currList)
+        pairing.runPass { b, c -> !b.testTag.isNullOrBlank() && b.testTag == c.testTag && sameQuantizedOrigin(b, c) }
+        pairing.runPass { b, c -> !b.testTag.isNullOrBlank() && b.testTag == c.testTag }
+        pairing.runPass { b, c -> tagsCompatible(b, c) && sameQuantizedOrigin(b, c) }
+        pairing.runPass { b, c -> tagsCompatible(b, c) }
+        return pairing.toPairs()
+    }
+
+    private fun tagsCompatible(b: CrawlElement, c: CrawlElement): Boolean =
+        b.testTag.isNullOrBlank() || c.testTag.isNullOrBlank() || b.testTag == c.testTag
+
+    private fun sameQuantizedOrigin(b: CrawlElement, c: CrawlElement): Boolean =
+        StateFingerprintEngine.quantizeDp(b.leftDp) == StateFingerprintEngine.quantizeDp(c.leftDp) &&
+            StateFingerprintEngine.quantizeDp(b.topDp) == StateFingerprintEngine.quantizeDp(c.topDp)
 
     private fun appendTouchCountDeltas(
         bNode: CrawlStateNode,
@@ -532,8 +716,8 @@ internal object CrawlBaselineDiff {
 
     private fun collectUnmatchedCurrentViolations(cNode: CrawlStateNode, ctx: DiffContext) {
         val cStruct = effectiveStructuralHash(cNode)
-        val currViolations = indexStateTouchViolations(cNode)
-        for (cElem in currViolations.values) {
+        val currViolations = cNode.interactiveElements.filter { !it.passes48dp }
+        for (cElem in currViolations) {
             val detail = "Touch target violation on new screen ${cElem.widthDp}x${cElem.heightDp}dp (< ${ctx.minTouchTargetDp}dp)"
             ctx.newViolations.add(touchViolationEntry("touch_target", cNode, cElem, detail))
         }
@@ -581,19 +765,6 @@ internal object CrawlBaselineDiff {
         heightDp = elem.heightDp,
         detail = detail
     )
-
-    private fun indexStateTouchViolations(node: CrawlStateNode): Map<String, CrawlElement> {
-        val indexed = LinkedHashMap<String, CrawlElement>()
-        val counts = HashMap<String, Int>()
-        for (elem in node.interactiveElements) {
-            if (elem.passes48dp) continue
-            val baseKey = "${elem.id}|${elem.className}"
-            val seq = (counts[baseKey] ?: 0) + 1
-            counts[baseKey] = seq
-            indexed["$baseKey#$seq"] = elem
-        }
-        return indexed
-    }
 
     private fun touchDeficit(elem: CrawlElement, minTouchTargetDp: Int): Int {
         if (minTouchTargetDp <= 0) return 0

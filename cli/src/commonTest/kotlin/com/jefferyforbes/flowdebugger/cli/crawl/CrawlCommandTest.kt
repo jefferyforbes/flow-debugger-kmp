@@ -483,4 +483,73 @@ class CrawlCommandTest {
             PlatformFileSystem.deleteRecursively(tmpDir)
         }
     }
+
+    @Test
+    fun `crawl baseline detects isolated layout_issues_count increase without touch violations in sarif and json`() {
+        val prevStdout = CliRuntime.stdoutWriterOverride
+        val prevExec = CliRuntime.processExecutorOverride
+        val tmpDir = PlatformFileSystem.createTempDir("crawl_cmd_layout_only_")
+        try {
+            CliRuntime.processExecutorOverride = FakeProcessExecutor()
+            fun auditWithLayout(layoutIssues: Int): String = """
+                {
+                  "activity": "MainActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "layout_issues_count": $layoutIssues,
+                  "total_interactive_elements": 1,
+                  "total_views_inspected": 1,
+                  "interactive_elements": [
+                    {"id": "btn_primary", "class": "Button", "width_dp": 120, "height_dp": 48, "passes_48dp": true}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+
+            val baseAdb = FakeAdbRunner(responses = mapOf("files/layout_audit.json" to AdbResult(0, auditWithLayout(0))))
+            val basePath = "$tmpDir/baseline_layout0.json"
+            assertEquals(
+                0,
+                CrawlCommand.runWithRunner(
+                    listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "--format", "json", "-o", basePath),
+                    null,
+                    "com.example.app",
+                    baseAdb
+                )
+            )
+
+            val regAdb = FakeAdbRunner(responses = mapOf("files/layout_audit.json" to AdbResult(0, auditWithLayout(2))))
+            val sarifChunks = mutableListOf<String>()
+            CliRuntime.stdoutWriterOverride = { sarifChunks += it }
+            val rcSarif = CrawlCommand.runWithRunner(
+                listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "--baseline", basePath, "--format", "sarif", "--assert-regressions"),
+                null,
+                "com.example.app",
+                regAdb
+            )
+            assertEquals(1, rcSarif)
+            val sarifOut = sarifChunks.joinToString("\n")
+            assertTrue(sarifOut.contains("FD-CRAWL-LAYOUT-DEFECT"))
+            assertFalse(sarifOut.contains("FD-TOUCH-TARGET"))
+
+            val jsonChunks = mutableListOf<String>()
+            CliRuntime.stdoutWriterOverride = { jsonChunks += it }
+            val rcJson = CrawlCommand.runWithRunner(
+                listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "--baseline", basePath, "--format", "json", "--assert-regressions"),
+                null,
+                "com.example.app",
+                regAdb
+            )
+            assertEquals(1, rcJson)
+            val jsonOut = jsonChunks.joinToString("\n")
+            assertTrue(jsonOut.contains("layout_defect_count_increase"))
+            assertFalse(jsonOut.contains("\"kind\": \"touch_target\""))
+        } finally {
+            CliRuntime.stdoutWriterOverride = prevStdout
+            CliRuntime.processExecutorOverride = prevExec
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
 }

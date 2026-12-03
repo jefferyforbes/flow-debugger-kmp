@@ -1,5 +1,6 @@
 package com.jefferyforbes.flowdebugger.cli.ffmpeg
 
+import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.platform.ArgvProcess
 import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
 
@@ -19,7 +20,7 @@ object FfmpegImage {
             "-frames:v", "1", outPath,
         )
         val res = ArgvProcess.run(argv)
-        if (!res.ok) println("[-] ffmpeg failed for $outPath: ${res.output.take(300)}")
+        if (!res.ok) CliRuntime.printStderr("[-] ffmpeg failed for $outPath: ${res.output.take(300)}")
         return res.ok
     }
 }

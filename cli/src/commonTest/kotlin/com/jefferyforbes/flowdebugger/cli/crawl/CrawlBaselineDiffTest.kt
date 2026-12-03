@@ -19,7 +19,8 @@ class CrawlBaselineDiffTest {
         text: String? = id,
         cls: String = "Button",
         leftDp: Int = 0,
-        topDp: Int = 0
+        topDp: Int = 0,
+        testTag: String? = null
     ): CrawlElement = CrawlElement(
         id = id,
         className = cls,
@@ -28,7 +29,8 @@ class CrawlBaselineDiffTest {
         widthDp = widthDp,
         heightDp = heightDp,
         passes48dp = passes48dp,
-        text = text
+        text = text,
+        testTag = testTag
     )
 
     private fun node(
@@ -448,5 +450,189 @@ class CrawlBaselineDiffTest {
         val decDiff = CrawlBaselineDiff.compare(resultOf(listOf(baseHome)), resultOf(listOf(currFixedLayout)))
         assertTrue(decDiff.fixedViolations.any { it.kind == "layout_defect_count_decrease" })
         assertTrue(decDiff.fixedViolations.any { it.kind == "touch_target_count_decrease" })
+    }
+
+    @Test
+    fun `compare distinguishes duplicate targetElementId transitions by targetElementKey`() {
+        val cta1 = elem("item_cta", leftDp = 10, topDp = 100, widthDp = 100, heightDp = 48)
+        val cta2 = elem("item_cta", leftDp = 10, topDp = 200, widthDp = 100, heightDp = 48)
+        val home = node("state_0", "HomeActivity", listOf(cta1, cta2))
+        val screenA = node("state_1", "ScreenAActivity", listOf(elem("btn_next_b", leftDp = 10, topDp = 100)))
+        val screenB = node("state_2", "ScreenBActivity", listOf(elem("btn_done", leftDp = 10, topDp = 100)))
+
+        val key1 = cta1.uniqueKey()
+        val key2 = cta2.uniqueKey()
+        val base = resultOf(
+            nodes = listOf(home, screenA, screenB),
+            transitions = listOf(
+                CrawlTransition(home.hash, screenA.hash, "tap", "item_cta", targetElementKey = key1),
+                CrawlTransition(home.hash, screenB.hash, "tap", "item_cta", targetElementKey = key2),
+                CrawlTransition(screenA.hash, screenB.hash, "tap", "btn_next_b", targetElementKey = "btn_next_b@10,100,64x48")
+            )
+        )
+
+        // (a) Second sibling becomes a no-op while first still navigates and ScreenB remains reachable via ScreenA
+        val noopCurr = resultOf(
+            nodes = listOf(home, screenA, screenB),
+            transitions = listOf(
+                CrawlTransition(home.hash, screenA.hash, "tap", "item_cta", targetElementKey = key1),
+                CrawlTransition(home.hash, home.hash, "tap", "item_cta", targetElementKey = key2),
+                CrawlTransition(screenA.hash, screenB.hash, "tap", "btn_next_b", targetElementKey = "btn_next_b@10,100,64x48")
+            )
+        )
+        val noopDiff = CrawlBaselineDiff.compare(base, noopCurr)
+        assertTrue(noopDiff.hasRegressions)
+        assertTrue(noopDiff.unreachableScreens.isEmpty())
+        assertEquals(1, noopDiff.deadEndTransitions.size)
+        assertEquals("transition_became_noop", noopDiff.deadEndTransitions[0].reason)
+        assertEquals(key2, noopDiff.deadEndTransitions[0].targetElementKey)
+
+        // (b) Second sibling turns into tap_failed even when first sibling was already tap_failed in baseline
+        val baseWithFirstFailed = resultOf(
+            nodes = listOf(home, screenA, screenB),
+            transitions = listOf(
+                CrawlTransition(home.hash, home.hash, "tap_failed", "item_cta", targetElementKey = key1),
+                CrawlTransition(home.hash, screenB.hash, "tap", "item_cta", targetElementKey = key2)
+            )
+        )
+        val currSecondFailed = resultOf(
+            nodes = listOf(home, screenA, screenB),
+            transitions = listOf(
+                CrawlTransition(home.hash, home.hash, "tap_failed", "item_cta", targetElementKey = key1),
+                CrawlTransition(home.hash, home.hash, "tap_failed", "item_cta", targetElementKey = key2)
+            )
+        )
+        val failedDiff = CrawlBaselineDiff.compare(baseWithFirstFailed, currSecondFailed)
+        assertTrue(failedDiff.hasRegressions)
+        assertEquals(1, failedDiff.deadEndTransitions.size)
+        assertEquals("failed_transition", failedDiff.deadEndTransitions[0].reason)
+        assertEquals(key2, failedDiff.deadEndTransitions[0].targetElementKey)
+
+        // (c) Second sibling transition is deleted completely
+        val missingCurr = resultOf(
+            nodes = listOf(home, screenA, screenB),
+            transitions = listOf(
+                CrawlTransition(home.hash, screenA.hash, "tap", "item_cta", targetElementKey = key1),
+                CrawlTransition(screenA.hash, screenB.hash, "tap", "btn_next_b", targetElementKey = "btn_next_b@10,100,64x48")
+            )
+        )
+        val missingDiff = CrawlBaselineDiff.compare(base, missingCurr)
+        assertTrue(missingDiff.hasRegressions)
+        assertEquals(1, missingDiff.deadEndTransitions.size)
+        assertEquals("missing_transition", missingDiff.deadEndTransitions[0].reason)
+        assertEquals(key2, missingDiff.deadEndTransitions[0].targetElementKey)
+
+        // (d) Both siblings become tap_failed simultaneously -> both must be reported without dedup collision
+        val bothFailedCurr = resultOf(
+            nodes = listOf(home, screenA, screenB),
+            transitions = listOf(
+                CrawlTransition(home.hash, home.hash, "tap_failed", "item_cta", targetElementKey = key1),
+                CrawlTransition(home.hash, home.hash, "tap_failed", "item_cta", targetElementKey = key2),
+                CrawlTransition(screenA.hash, screenB.hash, "tap", "btn_next_b", targetElementKey = "btn_next_b@10,100,64x48")
+            )
+        )
+        val bothFailedDiff = CrawlBaselineDiff.compare(base, bothFailedCurr)
+        assertEquals(2, bothFailedDiff.deadEndTransitions.size)
+        assertEquals(setOf(key1, key2), bothFailedDiff.deadEndTransitions.mapNotNull { it.targetElementKey }.toSet())
+
+        // (e) Single button resized 46x46 -> 48x48 still matches via 4dp-quantized key with zero false missing_transition
+        val smallBtn = elem("btn_resize", passes48dp = false, leftDp = 10, topDp = 100, widthDp = 46, heightDp = 46)
+        val fixedBtn = elem("btn_resize", passes48dp = true, leftDp = 10, topDp = 100, widthDp = 48, heightDp = 48)
+        val resizeBaseHome = node("state_0", "ResizeHome", listOf(smallBtn))
+        val resizeCurrHome = node("state_0", "ResizeHome", listOf(fixedBtn))
+        val resizeDiff = CrawlBaselineDiff.compare(
+            resultOf(listOf(resizeBaseHome, screenA), listOf(CrawlTransition(resizeBaseHome.hash, screenA.hash, "tap", "btn_resize", targetElementKey = smallBtn.uniqueKey()))),
+            resultOf(listOf(resizeCurrHome, screenA), listOf(CrawlTransition(resizeCurrHome.hash, screenA.hash, "tap", "btn_resize", targetElementKey = fixedBtn.uniqueKey())))
+        )
+        assertFalse(resizeDiff.hasRegressions)
+        assertTrue(resizeDiff.deadEndTransitions.isEmpty())
+    }
+
+    @Test
+    fun `compare pairs same id touch violations across all elements without seq shift false positives`() {
+        fun assertCleanFix(baseElems: List<CrawlElement>, currElems: List<CrawlElement>) {
+            val baseNode = node("state_0", "HomeActivity", baseElems)
+            val currNode = node("state_0", "HomeActivity", currElems)
+            val diff = CrawlBaselineDiff.compare(resultOf(listOf(baseNode)), resultOf(listOf(currNode)))
+            assertFalse(diff.hasRegressions)
+            assertTrue(diff.newViolations.isEmpty())
+            assertEquals(1, diff.fixedViolations.size)
+            assertEquals("icon_btn", diff.fixedViolations[0].elementId)
+            assertEquals(46, diff.fixedViolations[0].widthDp)
+        }
+
+        // Case 1: With testTag
+        assertCleanFix(
+            listOf(
+                elem("icon_btn", passes48dp = false, widthDp = 46, heightDp = 46, testTag = "a"),
+                elem("icon_btn", passes48dp = false, widthDp = 30, heightDp = 30, testTag = "b")
+            ),
+            listOf(
+                elem("icon_btn", passes48dp = true, widthDp = 48, heightDp = 48, testTag = "a"),
+                elem("icon_btn", passes48dp = false, widthDp = 30, heightDp = 30, testTag = "b")
+            )
+        )
+
+        // Case 2: Without testTag, distinct coordinates
+        assertCleanFix(
+            listOf(
+                elem("icon_btn", passes48dp = false, leftDp = 10, topDp = 100, widthDp = 46, heightDp = 46),
+                elem("icon_btn", passes48dp = false, leftDp = 10, topDp = 200, widthDp = 30, heightDp = 30)
+            ),
+            listOf(
+                elem("icon_btn", passes48dp = true, leftDp = 10, topDp = 100, widthDp = 48, heightDp = 48),
+                elem("icon_btn", passes48dp = false, leftDp = 10, topDp = 200, widthDp = 30, heightDp = 30)
+            )
+        )
+
+        // Case 3: Without testTag, distinct coordinates, swapped order
+        assertCleanFix(
+            listOf(
+                elem("icon_btn", passes48dp = false, leftDp = 10, topDp = 100, widthDp = 46, heightDp = 46),
+                elem("icon_btn", passes48dp = false, leftDp = 10, topDp = 200, widthDp = 30, heightDp = 30)
+            ),
+            listOf(
+                elem("icon_btn", passes48dp = false, leftDp = 10, topDp = 200, widthDp = 30, heightDp = 30),
+                elem("icon_btn", passes48dp = true, leftDp = 10, topDp = 100, widthDp = 48, heightDp = 48)
+            )
+        )
+
+        // Case 4: Without testTag, identical (0, 0) coordinates
+        assertCleanFix(
+            listOf(
+                elem("icon_btn", passes48dp = false, leftDp = 0, topDp = 0, widthDp = 46, heightDp = 46),
+                elem("icon_btn", passes48dp = false, leftDp = 0, topDp = 0, widthDp = 30, heightDp = 30)
+            ),
+            listOf(
+                elem("icon_btn", passes48dp = true, leftDp = 0, topDp = 0, widthDp = 48, heightDp = 48),
+                elem("icon_btn", passes48dp = false, leftDp = 0, topDp = 0, widthDp = 30, heightDp = 30)
+            )
+        )
+    }
+
+    @Test
+    fun `compare detects baseline self loop turning into tap_failed with null current targetElementKey`() {
+        val refreshBtn = elem("btn_refresh", leftDp = 10, topDp = 10, widthDp = 80, heightDp = 48)
+        val home = node("state_0", "HomeActivity", listOf(refreshBtn))
+        val base = resultOf(
+            nodes = listOf(home),
+            transitions = listOf(
+                CrawlTransition(home.hash, home.hash, "tap", "btn_refresh", targetElementKey = refreshBtn.uniqueKey())
+            )
+        )
+        val curr = resultOf(
+            nodes = listOf(home),
+            transitions = listOf(
+                CrawlTransition(home.hash, home.hash, "tap_failed", "btn_refresh", targetElementKey = null)
+            )
+        )
+
+        val diff = CrawlBaselineDiff.compare(base, curr)
+        assertTrue(diff.hasRegressions)
+        assertEquals(1, diff.deadEndTransitions.size)
+        val entry = diff.deadEndTransitions[0]
+        assertEquals("failed_transition", entry.reason)
+        assertEquals("btn_refresh", entry.targetElementId)
+        assertEquals(refreshBtn.uniqueKey(), entry.targetElementKey)
     }
 }
