@@ -913,4 +913,73 @@ class CrawlBaselineDiffTest {
         assertFalse(diff.deadEndTransitions.any { it.targetElementId == "list_1" })
         assertEquals(8, diff.deadEndTransitions.count { it.targetElementId == "btn_malformed" })
     }
+
+    @Test
+    fun `pairBucketElements handles removed buckets single incompatible tags and multi element tag origin disambiguation`() {
+        val root = node("state_0", "RootAct", listOf(elem("btn_open")))
+
+        // 1. Removed violating bucket (currList.isEmpty) + 1-to-1 incompatible testTags + 1-to-1 compatible blank tag
+        val baseElements1 = listOf(
+            elem("removed_viol", passes48dp = false, widthDp = 24, heightDp = 24),
+            elem("single_tag", passes48dp = false, widthDp = 24, heightDp = 24, testTag = "tag_old"),
+            elem("single_blank", passes48dp = false, widthDp = 24, heightDp = 24, testTag = " ")
+        )
+        val currElements1 = listOf(
+            elem("single_tag", passes48dp = false, widthDp = 36, heightDp = 36, testTag = "tag_new"),
+            elem("single_blank", passes48dp = false, widthDp = 36, heightDp = 36, testTag = "tag_added")
+        )
+        val baseScreen1 = node("s1", "DetailAct", baseElements1).copy(structuralHash = "struct_s1")
+        val currScreen1 = node("s1", "DetailAct", currElements1).copy(structuralHash = "struct_s1")
+        val diff1 = CrawlBaselineDiff.compare(
+            resultOf(listOf(root, baseScreen1), listOf(CrawlTransition(root.hash, baseScreen1.hash, "tap", "btn_open"))),
+            resultOf(listOf(root, currScreen1), listOf(CrawlTransition(root.hash, currScreen1.hash, "tap", "btn_open")))
+        )
+        assertTrue(diff1.fixedViolations.any { it.elementId == "removed_viol" })
+        assertTrue(diff1.fixedViolations.any { it.elementId == "single_tag" })
+        assertTrue(diff1.newViolations.any { it.elementId == "single_tag" })
+        assertFalse(diff1.newViolations.any { it.elementId == "single_blank" })
+        assertFalse(diff1.fixedViolations.any { it.elementId == "single_blank" })
+
+        // 2. Multi-element bucket exercising all 4 passes of pairBucketElements + tagsCompatible rejection
+        val baseMulti = listOf(
+            // Pass 1: same testTag + same quantized origin (b1->c1 fixed, b2->c2 new)
+            elem("dup_p1", passes48dp = false, widthDp = 24, heightDp = 24, leftDp = 10, topDp = 10, testTag = "tag_a"),
+            elem("dup_p1", passes48dp = true, widthDp = 64, heightDp = 48, leftDp = 200, topDp = 200, testTag = "tag_a"),
+            // Pass 2: same testTag across moved origin (bMoved->cMoved worsened, bBlank->cBlank unchanged)
+            elem("dup_p2", passes48dp = false, widthDp = 24, heightDp = 24, leftDp = 10, topDp = 300, testTag = "tag_moved"),
+            elem("dup_p2", passes48dp = true, widthDp = 64, heightDp = 48, leftDp = 10, topDp = 420, testTag = null),
+            // Pass 3: compatible null/blank tag + same quantized origin (bNullOrig->cNullOrig fixed, bOtherOrig->cOtherOrig new)
+            elem("dup_p3", passes48dp = false, widthDp = 24, heightDp = 24, leftDp = 10, topDp = 500, testTag = null),
+            elem("dup_p3", passes48dp = true, widthDp = 64, heightDp = 48, leftDp = 10, topDp = 600, testTag = ""),
+            // Pass 4: compatible null tags across moved origin (worsened) + incompatible non-blank tags (unpaired)
+            elem("dup_p4", passes48dp = false, widthDp = 32, heightDp = 32, leftDp = 10, topDp = 700, testTag = null),
+            elem("dup_p4", passes48dp = false, widthDp = 24, heightDp = 24, leftDp = 10, topDp = 800, testTag = "tag_only_base")
+        )
+        val currMulti = listOf(
+            // Reversed order so wrong pass priority would cross-pair
+            elem("dup_p1", passes48dp = false, widthDp = 36, heightDp = 36, leftDp = 200, topDp = 200, testTag = "tag_a"),
+            elem("dup_p1", passes48dp = true, widthDp = 64, heightDp = 48, leftDp = 12, topDp = 12, testTag = "tag_a"),
+            elem("dup_p2", passes48dp = false, widthDp = 20, heightDp = 20, leftDp = 10, topDp = 420, testTag = "tag_moved"),
+            elem("dup_p2", passes48dp = true, widthDp = 64, heightDp = 48, leftDp = 10, topDp = 300, testTag = null),
+            elem("dup_p3", passes48dp = false, widthDp = 36, heightDp = 36, leftDp = 10, topDp = 600, testTag = "tag_x"),
+            elem("dup_p3", passes48dp = true, widthDp = 64, heightDp = 48, leftDp = 12, topDp = 502, testTag = "tag_x"),
+            elem("dup_p4", passes48dp = false, widthDp = 20, heightDp = 20, leftDp = 10, topDp = 750, testTag = null),
+            elem("dup_p4", passes48dp = false, widthDp = 36, heightDp = 36, leftDp = 10, topDp = 850, testTag = "tag_only_curr")
+        )
+        val baseScreen2 = node("s2", "MultiAct", baseMulti).copy(structuralHash = "struct_s2")
+        val currScreen2 = node("s2", "MultiAct", currMulti).copy(structuralHash = "struct_s2")
+        val diff2 = CrawlBaselineDiff.compare(
+            resultOf(listOf(root, baseScreen2), listOf(CrawlTransition(root.hash, baseScreen2.hash, "tap", "btn_open"))),
+            resultOf(listOf(root, currScreen2), listOf(CrawlTransition(root.hash, currScreen2.hash, "tap", "btn_open")))
+        )
+        assertEquals(1, diff2.fixedViolations.count { it.elementId == "dup_p1" })
+        assertEquals(1, diff2.newViolations.count { it.elementId == "dup_p1" && it.kind == "touch_target" })
+        assertEquals(1, diff2.newViolations.count { it.elementId == "dup_p2" && it.kind == "touch_target_worsened" })
+        assertEquals(0, diff2.fixedViolations.count { it.elementId == "dup_p2" })
+        assertEquals(1, diff2.fixedViolations.count { it.elementId == "dup_p3" })
+        assertEquals(1, diff2.newViolations.count { it.elementId == "dup_p3" && it.kind == "touch_target" })
+        assertEquals(1, diff2.newViolations.count { it.elementId == "dup_p4" && it.kind == "touch_target_worsened" })
+        assertEquals(1, diff2.newViolations.count { it.elementId == "dup_p4" && it.kind == "touch_target" })
+        assertEquals(1, diff2.fixedViolations.count { it.elementId == "dup_p4" })
+    }
 }
