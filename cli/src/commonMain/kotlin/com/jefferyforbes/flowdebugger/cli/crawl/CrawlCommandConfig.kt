@@ -11,5 +11,10 @@ data class CrawlCommandConfig(
     val assertTouch: Boolean = false,
     val minTouchTargetDp: Int = 48,
     val outputPath: String? = null,
-    val matrixPath: String? = null
-)
+    val matrixPath: String? = null,
+    val bundleDir: String? = null
+) {
+    companion object {
+        const val DEFAULT_BUNDLE_DIR = ".artifacts/flow-debugger/reproducers"
+    }
+}

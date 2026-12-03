@@ -18,6 +18,7 @@ import com.jefferyforbes.flowdebugger.model.StepType
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.time.TimeSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -108,14 +109,37 @@ object DevServerRouter {
         val authError = authorizeRequest(request, expectedToken)
         if (authError != null) return authError
         if (request.method == "GET" && request.path == "/v1/health") return handleHealth()
-        return when ("${request.method} ${request.path}") {
-            "GET /v1/screen" -> handleScreen(request.query)
-            "GET /v1/waitForIdle" -> handleWaitForIdle(request.query)
-            "POST /v1/act" -> handleAct(request, awaitSettlement = true)
-            "POST /v1/act/batch" -> handleActBatch(request, awaitSettlement = true)
-            "GET /v1/capture" -> handleCapture(request.query, awaitOverlayRedraw = true)
-            else -> dispatchAuthenticatedRoute(request)
+        return try {
+            when ("${request.method} ${request.path}") {
+                "GET /v1/screen" -> handleScreen(request.query)
+                "GET /v1/waitForIdle" -> handleWaitForIdle(request.query)
+                "POST /v1/act" -> handleAct(request, awaitSettlement = true)
+                "POST /v1/act/batch" -> handleActBatch(request, awaitSettlement = true)
+                "GET /v1/capture" -> handleCapture(request.query, awaitOverlayRedraw = true)
+                else -> dispatchAuthenticatedRoute(request)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            val formatted = formatUnhandledThrowable(t)
+            FlowDebuggerController.reportError(formatted)
+            val errMsg = "${t::class.simpleName ?: "Throwable"}: ${t.message ?: "Unhandled DevServer exception"}"
+            HttpFrameCodec.HttpResponse(
+                statusCode = 500,
+                statusText = "Internal Server Error",
+                bodyJson = buildJsonObject {
+                    put("error", errMsg)
+                    put("stack_trace", formatted)
+                }.toString()
+            )
         }
+    }
+
+    private fun formatUnhandledThrowable(t: Throwable): String {
+        val typeName = t::class.simpleName ?: "Throwable"
+        val message = t.message ?: "Unhandled DevServer exception"
+        val topFrames = t.stackTraceToString().lineSequence().take(25).joinToString("\n")
+        return "$typeName: $message\n$topFrames"
     }
 
     internal fun handleRequest(

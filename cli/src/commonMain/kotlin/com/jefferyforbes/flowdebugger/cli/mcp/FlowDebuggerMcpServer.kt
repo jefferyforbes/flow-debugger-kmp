@@ -169,7 +169,7 @@ internal object FlowDebuggerMcpServer {
                 add(toolDef("fd_dispatch_step", "Execute a FlowStep JSON action (tap, input, scroll, assert)", listOf("driver", "device", "package", "step_json")))
                 add(toolDef("fd_playback", "Control journey playback (play, pause, stop, next, prev, toggle, preset, delay)", listOf("driver", "device", "package", "action", "preset_id", "delay_seconds")))
                 add(toolDef("fd_scenario", "Set or clear active scenario and state toggles", listOf("driver", "device", "package", "scenario", "key", "value", "reset")))
-                add(toolDef("fd_crawl", "Run autonomous UI semantics crawler and return state graph & violations", listOf("driver", "device", "package", "max_states", "max_depth", "strength", "min_touch_target", "assert_touch")))
+                add(toolDef("fd_crawl", "Run autonomous UI semantics crawler and return state graph & violations", listOf("driver", "device", "package", "max_states", "max_depth", "strength", "min_touch_target", "assert_touch", "bundle_dir")))
             }
         )
     }
@@ -445,6 +445,7 @@ internal object FlowDebuggerMcpServer {
         SafeJson.strOrNull(args["max_depth"])?.let { cmdArgs.addAll(listOf("--max-depth", it)) }
         SafeJson.strOrNull(args["strength"])?.let { cmdArgs.addAll(listOf("--strength", it)) }
         SafeJson.strOrNull(args["min_touch_target"])?.let { cmdArgs.addAll(listOf("--min-touch-target", it)) }
+        SafeJson.strOrNull(args["bundle_dir"])?.let { cmdArgs.addAll(listOf("--bundle-dir", it)) }
         if (SafeJson.strOrNull(args["assert_touch"])?.lowercase() == "true") cmdArgs.add("--assert-touch")
         val (ok, msg) = executeCliTool("crawl", driver, device, pkg, cmdArgs)
         val graphPreview = if (CliRuntime.fileExists(outPath)) "Crawl artifact saved: $outPath\n$msg" else msg

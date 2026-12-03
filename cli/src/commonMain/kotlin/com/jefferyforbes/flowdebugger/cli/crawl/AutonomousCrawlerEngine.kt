@@ -30,6 +30,8 @@ internal object AutonomousCrawlerEngine {
     private const val FAST_AUDIT_MAX_ATTEMPTS = 3
     private const val DEVICE_AUDIT_MAX_ATTEMPTS = 10
     private const val DEVICE_AUDIT_INTERVAL_MS = 200L
+    private const val MAX_CACHED_RAW_SNAPSHOTS = 64
+    private const val MAX_CACHED_RAW_BYTES = 8 * 1024 * 1024
 
     private val INPUT_PARTITION_ROTATION = listOf(
         InputPartition.Standard, InputPartition.Empty, InputPartition.MaxBoundary,
@@ -45,6 +47,11 @@ internal object AutonomousCrawlerEngine {
         val violationsCount: Int,
         val elements: List<CrawlElement>,
         val layoutDefectsCount: Int = 0
+    )
+
+    private data class CapturedAudit(
+        val rawJson: String,
+        val snapshot: ParsedAuditSnapshot
     )
 
     private data class ViewBoundsEntry(
@@ -64,7 +71,9 @@ internal object AutonomousCrawlerEngine {
         val adb: AdbRunner,
         val adbClient: AdbAuditClient,
         val environment: Map<String, String> = emptyMap(),
-        val sleepFn: (Long) -> Unit = {}
+        val sleepFn: (Long) -> Unit = {},
+        val startLogcatCursor: String? = null,
+        val initialLastError: String? = null
     )
 
     private data class PendingAction(
@@ -72,13 +81,27 @@ internal object AutonomousCrawlerEngine {
         val targetStateHash: String?,
         val actionType: String,
         val elementId: String,
-        val inputValue: String? = null
+        val inputValue: String? = null,
+        val elementKey: String? = null
     ) {
         val isBacktrack: Boolean get() = actionType == ACTION_BACKTRACK
-        fun toTransition(toHash: String) = CrawlTransition(fromHash, toHash, actionType, elementId, inputValue, 0L)
+        fun toTransition(toHash: String) = CrawlTransition(
+            fromHash = fromHash,
+            toHash = toHash,
+            actionType = actionType,
+            targetElementId = elementId,
+            inputValue = inputValue,
+            timestampMs = 0L,
+            targetElementKey = elementKey
+        )
     }
 
-    private class CrawlSessionState(var graph: CrawlStateGraph, var stepCount: Int, var inputAttemptIndex: Int) {
+    private class CrawlSessionState(
+        var graph: CrawlStateGraph,
+        var stepCount: Int,
+        var inputAttemptIndex: Int,
+        initialBundleSeq: Int = 0
+    ) {
         val exploredKeys = mutableSetOf<String>()
         val historyStack = mutableListOf<String>()
         val deadBacktrackStates = mutableSetOf<String>()
@@ -88,6 +111,39 @@ internal object AutonomousCrawlerEngine {
         val scrollNoOpStates = mutableSetOf<String>()
         var pendingTransition: PendingAction? = null
         var currentStateHash: String = ""
+        var rootStateHash: String? = null
+        val rawSnapshotsByHash = LinkedHashMap<String, String>()
+        private var rawSnapshotsBytesApprox: Int = 0
+        var lastPreStepStateHash: String? = null
+        var lastPreStepRawJson: String? = null
+        var lastPreStepCapturePng: ByteArray? = null
+        var lastCapturedPngStateHash: String? = null
+        val reproducerBundles = mutableListOf<ReproducerBundleInfo>()
+        val emittedTouchBundleHashes = mutableSetOf<String>()
+        var bundleSequence: Int = initialBundleSeq
+        var fatalFailure: CrawlFailureDetector.DetectedFailure? = null
+
+        fun retainRawSnapshot(stateHash: String, rawJson: String) {
+            rawSnapshotsByHash.remove(stateHash)?.let { prev ->
+                rawSnapshotsBytesApprox = (rawSnapshotsBytesApprox - prev.length).coerceAtLeast(0)
+            }
+            rawSnapshotsByHash[stateHash] = rawJson
+            rawSnapshotsBytesApprox += rawJson.length
+            while (rawSnapshotsByHash.size > MAX_CACHED_RAW_SNAPSHOTS || rawSnapshotsBytesApprox > MAX_CACHED_RAW_BYTES) {
+                val evictKey = rawSnapshotsByHash.keys.firstOrNull { key ->
+                    key != rootStateHash && key != currentStateHash && key != stateHash
+                } ?: break
+                val removed = rawSnapshotsByHash.remove(evictKey)
+                if (removed != null) {
+                    rawSnapshotsBytesApprox = (rawSnapshotsBytesApprox - removed.length).coerceAtLeast(0)
+                }
+            }
+        }
+
+        fun nextBundleId(reason: ReproducerReason, stateHash: String): String {
+            val shortHash = stateHash.take(8).ifEmpty { "root" }
+            return "${reason.wireName()}_${shortHash}_${++bundleSequence}"
+        }
     }
 
     private sealed interface StepAction {
@@ -111,7 +167,19 @@ internal object AutonomousCrawlerEngine {
             driverMode = FlowDebuggerCli.driverModeOverride,
             allowLogcatFallback = FlowDebuggerCli.allowLogcatFallbackOverride
         )
-        val baseContext = ExplorationContext(pkg, config, adb, adbClient, sleepFn = guardedSleep)
+        val startLogcatCursor = if (adb !is SemanticCrawlActionRunner) adbClient.captureLogcatCursor() else null
+        val initialLastError = (adb as? SemanticCrawlActionRunner)
+            ?.fetchStatusJson()
+            ?.let(CrawlFailureDetector::extractStatusLastError)
+        val baseContext = ExplorationContext(
+            pkg = pkg,
+            config = config,
+            adb = adb,
+            adbClient = adbClient,
+            sleepFn = guardedSleep,
+            startLogcatCursor = startLogcatCursor,
+            initialLastError = initialLastError
+        )
         val testEnvironments = resolveTestEnvironments(config)
         return if (testEnvironments.any { it.isNotEmpty() }) {
             runMatrixCrawl(baseContext, testEnvironments)
@@ -130,23 +198,45 @@ internal object AutonomousCrawlerEngine {
         var currentGraph = CrawlStateGraph()
         var totalSteps = 0
         var inputAttemptIndex = 0
+        val allBundles = mutableListOf<ReproducerBundleInfo>()
+        var anyFailed = false
+        var firstError: String? = null
         val baseline = baseContext.adbClient.captureDisplayBaseline()
         try {
             for ((envIndex, env) in testEnvironments.withIndex()) {
                 if (envIndex > 0) resetAppBeforeMatrixRow(baseContext, envIndex, baseline)
                 applyEnvironment(baseContext, env)
                 val envContext = buildMatrixEnvContext(baseContext, env, testEnvironments.size - envIndex, currentGraph.totalStates())
-                val session = CrawlSessionState(currentGraph, totalSteps, inputAttemptIndex)
+                val session = CrawlSessionState(
+                    graph = currentGraph,
+                    stepCount = totalSteps,
+                    inputAttemptIndex = inputAttemptIndex,
+                    initialBundleSeq = allBundles.size
+                )
                 val subResult = exploreStateSpace(envContext, session)
                 currentGraph = subResult.graph
                 totalSteps = subResult.totalStepsExecuted
                 inputAttemptIndex = session.inputAttemptIndex
+                allBundles.addAll(subResult.reproducerBundles)
+                if (!subResult.isSuccess) {
+                    anyFailed = true
+                    if (firstError == null) firstError = subResult.errorMessage
+                    break
+                }
                 if (currentGraph.totalStates() >= baseContext.config.maxStates) break
             }
         } finally {
             if (!baseContext.adbClient.restoreDisplayBaseline(baseContext.pkg, baseline)) logWarn("Failed restoring final display baseline")
         }
-        return buildCrawlResult(currentGraph, totalSteps)
+        return CrawlResult(
+            graph = currentGraph,
+            totalStepsExecuted = totalSteps,
+            totalStatesDiscovered = currentGraph.totalStates(),
+            totalViolationsCount = currentGraph.totalViolations(),
+            isSuccess = !anyFailed,
+            errorMessage = firstError,
+            reproducerBundles = allBundles
+        )
     }
 
     private fun resetAppBeforeMatrixRow(
@@ -254,12 +344,7 @@ internal object AutonomousCrawlerEngine {
 
     private fun exploreStateSpace(ctx: ExplorationContext, session: CrawlSessionState): CrawlResult {
         if (ctx.config.maxDepth <= 0 || ctx.config.maxStates <= 0) {
-            val snapshot = captureAuditSnapshot(ctx)
-            if (snapshot != null) {
-                val hash = computeSnapshotHash(snapshot, ctx.environment)
-                session.graph = recordStateNodeIfNeeded(session.graph, snapshot, hash, ctx.environment)
-            }
-            return buildCrawlResult(session.graph, session.stepCount)
+            return handleZeroBudgetCrawl(ctx, session)
         }
 
         val explorationLimit = (ctx.config.maxStates * MAX_STEPS_MULTIPLIER).coerceAtLeast(1)
@@ -271,16 +356,31 @@ internal object AutonomousCrawlerEngine {
             totalIterations++
             val outcome = stepExplorationIteration(ctx, session, consecutiveRecoveryAttempts, explorationSteps)
             consecutiveRecoveryAttempts = outcome.nextRecoveryAttempts
-            if (outcome.recoveredStep) {
-                continue
-            }
-            if (outcome.shouldBreak) {
-                break
-            }
+            if (outcome.recoveredStep) continue
+            if (outcome.shouldBreak) break
             explorationSteps++
         }
-        resolveFinalPendingTransition(ctx, session)
-        return buildCrawlResult(session.graph, session.stepCount)
+        if (session.fatalFailure == null) {
+            resolveFinalPendingTransition(ctx, session)
+        }
+        return buildCrawlResult(session)
+    }
+
+    private fun handleZeroBudgetCrawl(ctx: ExplorationContext, session: CrawlSessionState): CrawlResult {
+        val captured = captureAuditWithRaw(ctx)
+        if (captured == null) {
+            detectAndHandleFatalFailure(ctx, session, isExternal = false, snapshotNull = true)
+            return buildCrawlResult(session)
+        }
+        val hash = computeSnapshotHash(captured.snapshot, ctx.environment)
+        if (session.rootStateHash == null) session.rootStateHash = hash
+        session.currentStateHash = hash
+        session.retainRawSnapshot(hash, captured.rawJson)
+        val wasNew = !session.graph.hasNode(hash)
+        session.graph = recordStateNodeIfNeeded(session.graph, captured.snapshot, hash, ctx.environment)
+        cachePreStepDesktopFrame(ctx, session, captured.rawJson, hash)
+        if (wasNew) maybeEmitTouchViolationBundle(ctx, session, captured, hash)
+        return buildCrawlResult(session)
     }
 
     private data class IterationOutcome(
@@ -301,26 +401,55 @@ internal object AutonomousCrawlerEngine {
             ctx.adbClient.lastAuditSource == "flow-debugger-sdk"
         val activePkg = if (canSkipActivePkgQuery) ctx.pkg else ctx.adbClient.resolveActivePackage()
         val isExternal = activePkg != null && activePkg != ctx.pkg
-        val snapshot = if (!isExternal) captureAuditSnapshot(ctx) else null
-        if (isExternal || snapshot == null) {
+        val captured = if (!isExternal) captureAuditWithRaw(ctx) else null
+        if (isExternal || captured == null) {
+            if (detectAndHandleFatalFailure(ctx, session, isExternal = isExternal, snapshotNull = captured == null)) {
+                return IterationOutcome(nextRecoveryAttempts = 0, shouldBreak = true)
+            }
             return recoveryIterationOutcome(ctx, session, isExternal, consecutiveRecoveryAttempts)
         }
-        return exploreCapturedSnapshot(ctx, session, snapshot, consecutiveRecoveryAttempts > 0, explorationSteps)
+        return exploreCapturedSnapshot(ctx, session, captured, consecutiveRecoveryAttempts > 0, explorationSteps)
     }
 
     private fun exploreCapturedSnapshot(
         ctx: ExplorationContext,
         session: CrawlSessionState,
-        snapshot: ParsedAuditSnapshot,
+        captured: CapturedAudit,
         wasRecovering: Boolean,
         explorationSteps: Int
     ): IterationOutcome {
-        session.currentStateHash = resolveAndRecordCurrentState(ctx, session, snapshot)
+        val snapshot = captured.snapshot
+        val stateHash = computeSnapshotHash(snapshot, ctx.environment)
+        val wasNewState = !session.graph.hasNode(stateHash)
+        if (session.rootStateHash == null) session.rootStateHash = stateHash
+        resolvePendingTransition(session, stateHash)
+        session.graph = recordStateNodeIfNeeded(session.graph, snapshot, stateHash, ctx.environment)
+        session.currentStateHash = stateHash
+        session.retainRawSnapshot(stateHash, captured.rawJson)
+        cachePreStepDesktopFrame(ctx, session, captured.rawJson, stateHash)
+        if (wasNewState) {
+            maybeEmitTouchViolationBundle(ctx, session, captured, stateHash)
+        }
         if (wasRecovering) unwindHistoryStackTo(session.historyStack, session.currentStateHash)
         val reachedLimit = session.graph.totalStates() >= ctx.config.maxStates &&
             (ctx.config.maxStates > 1 || explorationSteps > 0)
-        val shouldBreak = reachedLimit || !dispatchStepAction(ctx, session, snapshot)
-        return IterationOutcome(nextRecoveryAttempts = 0, shouldBreak = shouldBreak)
+        if (reachedLimit || !dispatchStepAction(ctx, session, snapshot)) {
+            return IterationOutcome(nextRecoveryAttempts = 0, shouldBreak = true)
+        }
+        if (ctx.adb is SemanticCrawlActionRunner) {
+            val postStepFailure = CrawlFailureDetector.detectDevServerFailure(
+                runner = ctx.adb,
+                initialLastError = ctx.initialLastError,
+                pkg = ctx.pkg,
+                stateHash = stateHash,
+                duringAction = true
+            )
+            if (postStepFailure != null) {
+                recordFatalFailureAndEmitBundle(ctx, session, postStepFailure)
+                return IterationOutcome(nextRecoveryAttempts = 0, shouldBreak = true)
+            }
+        }
+        return IterationOutcome(nextRecoveryAttempts = 0, shouldBreak = false)
     }
 
     private fun recoveryIterationOutcome(
@@ -387,13 +516,6 @@ internal object AutonomousCrawlerEngine {
         if (launch.exitCode != 0) {
             logWarn("Recovery foreground relaunch failed for ${ctx.pkg} (exit=${launch.exitCode})")
         }
-    }
-
-    private fun resolveAndRecordCurrentState(ctx: ExplorationContext, session: CrawlSessionState, snapshot: ParsedAuditSnapshot): String {
-        val stateHash = computeSnapshotHash(snapshot, ctx.environment)
-        resolvePendingTransition(session, stateHash)
-        session.graph = recordStateNodeIfNeeded(session.graph, snapshot, stateHash, ctx.environment)
-        return stateHash
     }
 
     private fun computeSnapshotHash(snapshot: ParsedAuditSnapshot, environment: Map<String, String>): String =
@@ -488,16 +610,29 @@ internal object AutonomousCrawlerEngine {
 
     private fun resolveFinalPendingTransition(ctx: ExplorationContext, session: CrawlSessionState) {
         val pending = session.pendingTransition ?: return
-        session.pendingTransition = null
         val activePkg = ctx.adbClient.resolveActivePackage()
-        if (activePkg != null && activePkg != ctx.pkg) return
-        val finalSnapshot = captureAuditSnapshot(ctx) ?: return
+        val isExternal = activePkg != null && activePkg != ctx.pkg
+        val finalCaptured = if (!isExternal) captureAuditWithRaw(ctx) else null
+        if (isExternal || finalCaptured == null) {
+            detectAndHandleFatalFailure(ctx, session, isExternal = isExternal, snapshotNull = finalCaptured == null)
+            session.pendingTransition = null
+            return
+        }
+        session.pendingTransition = null
+        val finalSnapshot = finalCaptured.snapshot
         val finalHash = computeSnapshotHash(finalSnapshot, ctx.environment)
-        if (!session.graph.hasNode(finalHash) && session.graph.totalStates() < ctx.config.maxStates) {
+        session.retainRawSnapshot(finalHash, finalCaptured.rawJson)
+        val wasNew = !session.graph.hasNode(finalHash)
+        if (wasNew && session.graph.totalStates() < ctx.config.maxStates) {
             session.graph = recordStateNodeIfNeeded(session.graph, finalSnapshot, finalHash, ctx.environment)
         }
         if (session.graph.hasNode(finalHash)) {
             session.graph = session.graph.withTransition(pending.toTransition(finalHash))
+        }
+        if (wasNew && session.graph.hasNode(finalHash)) {
+            session.currentStateHash = finalHash
+            cachePreStepDesktopFrame(ctx, session, finalCaptured.rawJson, finalHash)
+            maybeEmitTouchViolationBundle(ctx, session, finalCaptured, finalHash)
         }
     }
 
@@ -560,7 +695,7 @@ internal object AutonomousCrawlerEngine {
         val tapRes = ctx.adb.run(listOf("shell", "input", "tap", cx.toString(), cy.toString()))
         if (tapRes.exitCode != 0) {
             logWarn("Tap failed (exit=${tapRes.exitCode}) on '${element.id}' at ($cx,$cy)")
-            return PendingAction(session.currentStateHash, null, ACTION_TAP_FAILED, element.id)
+            return PendingAction(session.currentStateHash, null, ACTION_TAP_FAILED, element.id, elementKey = element.uniqueKey())
         }
         if (element.isEditable || element.isInputField) {
             ctx.sleepFn(INPUT_FOCUS_DELAY_MS)
@@ -569,10 +704,11 @@ internal object AutonomousCrawlerEngine {
             return PendingAction(
                 fromHash = session.currentStateHash, targetStateHash = null,
                 actionType = if (applied) ACTION_INPUT else ACTION_INPUT_SKIPPED,
-                elementId = element.id, inputValue = if (applied) sampleInput else null
+                elementId = element.id, inputValue = if (applied) sampleInput else null,
+                elementKey = element.uniqueKey()
             )
         }
-        return PendingAction(session.currentStateHash, null, ACTION_TAP, element.id)
+        return PendingAction(session.currentStateHash, null, ACTION_TAP, element.id, elementKey = element.uniqueKey())
     }
 
     private fun executeSemanticElementAction(
@@ -594,7 +730,7 @@ internal object AutonomousCrawlerEngine {
         session.scrollAttemptsPerState[session.currentStateHash] = attempts
         val res = runner.executeCrawlAction(element)
         val actionType = if (res.exitCode == 0) ACTION_SCROLL else ACTION_SCROLL_FAILED
-        return PendingAction(session.currentStateHash, null, actionType, element.id)
+        return PendingAction(session.currentStateHash, null, actionType, element.id, elementKey = element.uniqueKey())
     }
 
     private fun executeSemanticTapOrInput(
@@ -620,7 +756,8 @@ internal object AutonomousCrawlerEngine {
             targetStateHash = null,
             actionType = actionType,
             elementId = element.id,
-            inputValue = if (ok) sampleInput else null
+            inputValue = if (ok) sampleInput else null,
+            elementKey = element.uniqueKey()
         )
     }
 
@@ -641,9 +778,9 @@ internal object AutonomousCrawlerEngine {
         )
         if (res.exitCode != 0) {
             logWarn("Scroll swipe failed (exit=${res.exitCode}) on '${element.id}' at (${swipe.cx},${swipe.startY})->(${swipe.cx},${swipe.endY})")
-            return PendingAction(session.currentStateHash, null, ACTION_SCROLL_FAILED, element.id)
+            return PendingAction(session.currentStateHash, null, ACTION_SCROLL_FAILED, element.id, elementKey = element.uniqueKey())
         }
-        return PendingAction(session.currentStateHash, null, ACTION_SCROLL, element.id)
+        return PendingAction(session.currentStateHash, null, ACTION_SCROLL, element.id, elementKey = element.uniqueKey())
     }
 
     private fun computeScrollSwipeEndpoints(snapshot: ParsedAuditSnapshot, element: CrawlElement): ScrollSwipeEndpoints {
@@ -678,18 +815,153 @@ internal object AutonomousCrawlerEngine {
     private fun screenPx(dp: Int, density: Float): Int? =
         if (dp > 0) (dp * density).roundToInt().takeIf { it > 0 } else null
 
-    private fun captureAuditSnapshot(ctx: ExplorationContext): ParsedAuditSnapshot? {
-        if (ctx.adb is SemanticCrawlActionRunner) {
-            val raw = ctx.adb.fetchAuditJson(ctx.config.minTouchTargetDp) ?: return null
-            return parseAuditSnapshotFromJson(raw)
+    private fun captureAuditWithRaw(ctx: ExplorationContext): CapturedAudit? {
+        val raw = if (ctx.adb is SemanticCrawlActionRunner) {
+            ctx.adb.fetchAuditJson(ctx.config.minTouchTargetDp)
+        } else {
+            val fast = ctx.config.delayMs == 0L
+            ctx.adbClient.captureAuditJson(
+                pkg = ctx.pkg,
+                minTouchTargetDp = ctx.config.minTouchTargetDp,
+                maxAttempts = if (fast) FAST_AUDIT_MAX_ATTEMPTS else DEVICE_AUDIT_MAX_ATTEMPTS,
+                intervalMs = if (fast) 0L else DEVICE_AUDIT_INTERVAL_MS
+            )
+        } ?: return null
+        val parsed = parseAuditSnapshotFromJson(raw) ?: return null
+        return CapturedAudit(raw, parsed)
+    }
+
+    private fun cachePreStepDesktopFrame(
+        ctx: ExplorationContext,
+        session: CrawlSessionState,
+        rawJson: String,
+        stateHash: String
+    ) {
+        session.lastPreStepStateHash = stateHash
+        session.lastPreStepRawJson = rawJson
+        if (ctx.adb is SemanticCrawlActionRunner && stateHash != session.lastCapturedPngStateHash) {
+            ctx.adb.capturePngBytes()?.let { bytes ->
+                session.lastPreStepCapturePng = bytes
+                session.lastCapturedPngStateHash = stateHash
+            }
         }
-        val fast = ctx.config.delayMs == 0L
-        val raw = ctx.adbClient.captureAuditJson(
-            pkg = ctx.pkg, minTouchTargetDp = ctx.config.minTouchTargetDp,
-            maxAttempts = if (fast) FAST_AUDIT_MAX_ATTEMPTS else DEVICE_AUDIT_MAX_ATTEMPTS,
-            intervalMs = if (fast) 0L else DEVICE_AUDIT_INTERVAL_MS
-        ) ?: return null
-        return parseAuditSnapshotFromJson(raw)
+    }
+
+    private fun maybeEmitTouchViolationBundle(
+        ctx: ExplorationContext,
+        session: CrawlSessionState,
+        captured: CapturedAudit,
+        stateHash: String
+    ) {
+        if (!ctx.config.assertTouch || captured.snapshot.violationsCount <= 0) return
+        if (!session.emittedTouchBundleHashes.add(stateHash)) return
+        val failingElem = captured.snapshot.elements.firstOrNull { !it.passes48dp }
+        val summary = "Found ${captured.snapshot.violationsCount} touch target violations on ${captured.snapshot.activity}"
+        val logs = CrawlFailureDetector.buildTouchViolationLogsExcerpt(
+            adb = ctx.adb,
+            pkg = ctx.pkg,
+            activity = captured.snapshot.activity,
+            stateHash = stateHash,
+            violationsCount = captured.snapshot.violationsCount,
+            startLogcatCursor = ctx.startLogcatCursor
+        )
+        val fallbackPng = if (ctx.adb is SemanticCrawlActionRunner && session.lastCapturedPngStateHash == stateHash) {
+            session.lastPreStepCapturePng
+        } else {
+            null
+        }
+        val info = ReproducerBundleWriter.emit(
+            ReproducerBundleWriter.EmitRequest(
+                bundleRootDir = effectiveBundleDir(ctx.config),
+                bundleId = session.nextBundleId(ReproducerReason.TouchViolation, stateHash),
+                reason = ReproducerReason.TouchViolation,
+                targetPackage = ctx.pkg,
+                graph = session.graph,
+                failingStateHash = stateHash,
+                triggeringTransition = null,
+                failingElementId = failingElem?.id,
+                rawAuditJson = captured.rawJson,
+                fallbackScreenshotPng = fallbackPng,
+                logsExcerpt = logs,
+                errorSummary = summary,
+                adb = ctx.adb,
+                driverMode = resolveDriverMode(ctx.adb)
+            )
+        )
+        session.reproducerBundles.add(info)
+    }
+
+    private fun detectAndHandleFatalFailure(
+        ctx: ExplorationContext,
+        session: CrawlSessionState,
+        isExternal: Boolean,
+        snapshotNull: Boolean
+    ): Boolean {
+        val stateHash = session.pendingTransition?.fromHash ?: session.currentStateHash
+        val failure = when {
+            ctx.adb is SemanticCrawlActionRunner -> CrawlFailureDetector.detectDevServerFailure(
+                runner = ctx.adb,
+                initialLastError = ctx.initialLastError,
+                pkg = ctx.pkg,
+                stateHash = stateHash,
+                duringAction = false
+            )
+            isExternal || snapshotNull -> CrawlFailureDetector.detectAndroidFailure(
+                adb = ctx.adb,
+                pkg = ctx.pkg,
+                startLogcatCursor = ctx.startLogcatCursor,
+                stateHash = stateHash,
+                hasPriorActivity = session.pendingTransition != null || session.graph.totalStates() > 0
+            )
+            else -> null
+        } ?: return false
+        recordFatalFailureAndEmitBundle(ctx, session, failure)
+        return true
+    }
+
+    private fun recordFatalFailureAndEmitBundle(
+        ctx: ExplorationContext,
+        session: CrawlSessionState,
+        failure: CrawlFailureDetector.DetectedFailure
+    ) {
+        session.fatalFailure = failure
+        val pending = session.pendingTransition
+        session.pendingTransition = null
+        val failingHash = pending?.fromHash ?: session.currentStateHash.ifEmpty { session.rootStateHash ?: "root" }
+        val rawAudit = session.rawSnapshotsByHash[failingHash] ?: session.lastPreStepRawJson
+        val triggerTransition = pending?.toTransition(failingHash)
+        val fallbackPng = if (ctx.adb is SemanticCrawlActionRunner) session.lastPreStepCapturePng else null
+        val info = ReproducerBundleWriter.emit(
+            ReproducerBundleWriter.EmitRequest(
+                bundleRootDir = effectiveBundleDir(ctx.config),
+                bundleId = session.nextBundleId(failure.reason, failingHash),
+                reason = failure.reason,
+                targetPackage = ctx.pkg,
+                graph = session.graph,
+                failingStateHash = failingHash,
+                triggeringTransition = triggerTransition,
+                failingElementId = pending?.elementId,
+                rawAuditJson = rawAudit,
+                fallbackScreenshotPng = fallbackPng,
+                logsExcerpt = failure.logsExcerpt,
+                errorSummary = failure.errorMessage,
+                adb = ctx.adb,
+                driverMode = resolveDriverMode(ctx.adb)
+            )
+        )
+        session.reproducerBundles.add(info)
+        logWarn("${failure.reason.wireName()} detected: ${failure.errorMessage}")
+    }
+
+    private fun effectiveBundleDir(config: CrawlCommandConfig): String =
+        config.bundleDir?.takeIf { it.isNotBlank() } ?: CrawlCommandConfig.DEFAULT_BUNDLE_DIR
+
+    private fun resolveDriverMode(adb: AdbRunner): String {
+        if (adb !is SemanticCrawlActionRunner) return "adb"
+        return when (FlowDebuggerCli.driverModeOverride) {
+            "simctl" -> "simctl"
+            else -> "devserver"
+        }
     }
 
     internal fun parseAuditSnapshotFromJson(rawJson: String): ParsedAuditSnapshot? {
@@ -825,9 +1097,14 @@ internal object AutonomousCrawlerEngine {
             id.contains("input", ignoreCase = true)
     }
 
-    private fun buildCrawlResult(graph: CrawlStateGraph, totalSteps: Int) = CrawlResult(
-        graph = graph, totalStepsExecuted = totalSteps,
-        totalStatesDiscovered = graph.totalStates(), totalViolationsCount = graph.totalViolations(), isSuccess = true
+    private fun buildCrawlResult(session: CrawlSessionState) = CrawlResult(
+        graph = session.graph,
+        totalStepsExecuted = session.stepCount,
+        totalStatesDiscovered = session.graph.totalStates(),
+        totalViolationsCount = session.graph.totalViolations(),
+        isSuccess = session.fatalFailure == null,
+        errorMessage = session.fatalFailure?.errorMessage,
+        reproducerBundles = session.reproducerBundles.toList()
     )
 
     private fun logWarn(message: String) {

@@ -4,10 +4,17 @@ import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.FlowDebuggerCli
 import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
+import com.jefferyforbes.flowdebugger.cli.crawl.AutonomousCrawlerEngine
+import com.jefferyforbes.flowdebugger.cli.crawl.CrawlCommandConfig
+import com.jefferyforbes.flowdebugger.cli.crawl.ReproducerReason
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.ios.IosSimctlClient
 import com.jefferyforbes.flowdebugger.cli.mcp.FlowDebuggerMcpServer
+import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
 import com.orion.nativeio.fs.PlatformFileSystem
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.AfterTest
@@ -514,6 +521,9 @@ class DevServerCliAndMcpTest {
 
     @Test
     fun `DevServerClient resolves android adb forward and recovers from stale forward`() {
+        val fwdCacheDir = PlatformFileSystem.createTempDir("fd_fwd_cache_")
+        val prevCacheDir = DevServerClient.androidForwardCacheDirOverride
+        DevServerClient.androidForwardCacheDirOverride = fwdCacheDir
         DevServerClient.clearAndroidForwardCache()
         val adbCalls = mutableListOf<List<String>>()
         var healthy = true
@@ -573,6 +583,8 @@ class DevServerCliAndMcpTest {
             DevServerClient.adbCommandRunner = prevAdb
             DevServerClient.requestOverride = prevReq
             DevServerClient.clearAndroidForwardCache()
+            DevServerClient.androidForwardCacheDirOverride = prevCacheDir
+            PlatformFileSystem.deleteRecursively(fwdCacheDir)
         }
     }
 
@@ -618,6 +630,117 @@ class DevServerCliAndMcpTest {
         } finally {
             DevServerClient.requestOverride = prevReq
             @Suppress("UNUSED_VARIABLE") val unused = prevEnv
+        }
+    }
+
+    @Test
+    fun `DevServerAdbRunner crawl detects 500 error and disconnect with pre-step capture fallback and MCP bundle_dir`() {
+        val dir = PlatformFileSystem.createTempDir("fd_devserver_crash_")
+        val prevFfmpeg = ToolLocator.ffmpegOverride
+        ToolLocator.ffmpegOverride = ""
+        try {
+            val docsDir = "$dir/Documents"
+            assertTrue(PlatformFileSystem.mkdirs(docsDir))
+            assertTrue(
+                PlatformFileSystem.writeText(
+                    "$docsDir/flow_debugger_devserver.json",
+                    """{"port":45461,"token":"tok-crash","platform":"desktop"}"""
+                )
+            )
+            CliRuntime.processExecutorOverride = FakeProcessExecutor(
+                onCapture = { argv, _ ->
+                    if (argv.contains("get_app_container")) 0 to dir else 0 to ""
+                }
+            )
+
+            val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3)
+            val pngB64 = Base64.encode(pngBytes)
+            val homeAudit = """
+                {
+                  "activity": "HomeScreen",
+                  "density": 2.0,
+                  "screen_width_dp": 800,
+                  "screen_height_dp": 600,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {
+                      "id": "btn_crash_desktop",
+                      "class": "ComposeSemanticsNode(Button)",
+                      "width_dp": 120,
+                      "height_dp": 48,
+                      "passes_48dp": true,
+                      "test_tag": "btn_crash_desktop",
+                      "bounds_dp": {"left": 10, "top": 10, "width": 120, "height": 48}
+                    }
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+
+            // Case 1: DevServer disconnects mid-step (-1) -> pre-step cached semantics.json & capture.png fallback
+            var crashed = false
+            DevServerClient.requestOverride = { _, method, path, _, _ ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        if (crashed) LoopbackHttpReply(-1, "", "Connection reset") else LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","lastError":null}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        if (crashed) LoopbackHttpReply(-1, "", "Connection reset") else LoopbackHttpReply(200, homeAudit)
+                    method == "GET" && path.startsWith("/v1/capture") ->
+                        if (crashed) LoopbackHttpReply(-1, "", "Connection reset") else LoopbackHttpReply(200, """{"format":"png","encoding":"base64","data":"$pngB64"}""")
+                    method == "POST" && path == "/v1/act" -> {
+                        crashed = true
+                        LoopbackHttpReply(-1, "", "Connection closed unexpectedly")
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+
+            val ep = DevServerClient.EndpointConfig(45461, "tok-crash", "desktop")
+            val runner = DevServerAdbRunner(ep)
+            val disconnectRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.app",
+                config = CrawlCommandConfig(maxDepth = 3, maxStates = 5, delayMs = 0L, bundleDir = "$dir/disconnect_bundles"),
+                adb = runner
+            )
+            assertFalse(disconnectRes.isSuccess)
+            assertEquals(1, disconnectRes.reproducerBundles.size)
+            val dBundle = disconnectRes.reproducerBundles.single()
+            assertEquals(ReproducerReason.Crash, dBundle.reason)
+            assertEquals(1, dBundle.stepCount)
+            assertNotNull(dBundle.capturePath)
+            assertTrue(CliRuntime.readFileBytes(dBundle.capturePath!!)!!.contentEquals(pngBytes))
+            assertTrue(CompareFiles.read(dBundle.semanticsPath)!!.contains("btn_crash_desktop"))
+            assertTrue(CompareFiles.read(dBundle.logsPath!!)!!.contains("Connection"))
+
+            // Case 2: DevServer returns 500 + lastError -> MCP fd_crawl with bundle_dir emits bundle with stack_trace
+            DevServerClient.requestOverride = { _, method, path, _, _ ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","playbackState":"stopped","lastError":"IllegalStateException: Boom\n\tat DesktopClick.kt:42"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, homeAudit)
+                    method == "GET" && path.startsWith("/v1/capture") ->
+                        LoopbackHttpReply(200, """{"format":"png","encoding":"base64","data":"$pngB64"}""")
+                    method == "POST" && path == "/v1/act" ->
+                        LoopbackHttpReply(500, """{"error":"IllegalStateException: Boom","stack_trace":"IllegalStateException: Boom\n\tat DesktopClick.kt:42"}""")
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val mcpBundleDir = "$dir/mcp_bundles"
+            val mcpReq = SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"fd_crawl","arguments":{"driver":"devserver","package":"devserver.app","max_states":"3","bundle_dir":"$mcpBundleDir"}}}"""
+            )!!
+            val mcpResp = FlowDebuggerMcpServer.handleJsonRpcRequest(mcpReq, seq = 32)!!
+            assertTrue(mcpResp.contains("\"isError\":true"))
+            assertTrue(mcpResp.contains("Reproducer Bundles"))
+            PlatformFileSystem.delete(".artifacts/flow-debugger/mcp_crawl_32.json")
+
+            val logsFile = "$mcpBundleDir/crash_${disconnectRes.graph.nodes.keys.first().take(8)}_1/logs.txt"
+            assertTrue(CliRuntime.fileExists(logsFile))
+            assertTrue(CompareFiles.read(logsFile)!!.contains("DesktopClick.kt:42"))
+        } finally {
+            ToolLocator.ffmpegOverride = prevFfmpeg
+            PlatformFileSystem.deleteRecursively(dir)
         }
     }
 }

@@ -242,5 +242,20 @@ class DesktopPlatformDispatcherTest {
         // Blank deeplink target returns Failed
         val blankDl = PlatformDispatcher.dispatchStepOutcome(FlowStep("BlankDl", StepType.DEEPLINK, "   "))
         assertTrue(blankDl is PlatformDispatchOutcome.Failed)
+
+        // Nested withControllerAuditScope suppresses bridge update inside scope and restores outside
+        val panel = JPanel().apply { setSize(100, 100) }
+        DesktopFlowDebugger.init(rootComponent = panel, minTouchTargetDp = 24)
+        FlowDebuggerController.clearError()
+        PlatformDispatcher.withControllerAuditScope {
+            val inner = PlatformDispatcher.withControllerAuditScope {
+                PlatformDispatcher.auditLayoutOutcome(24)
+            }
+            assertTrue(inner is PlatformAuditOutcome.Supported)
+        }
+        assertNull(FlowDebuggerController.lastAuditReport.value)
+        val outer = PlatformDispatcher.auditLayoutOutcome(24)
+        assertTrue(outer is PlatformAuditOutcome.Supported)
+        assertNotNull(FlowDebuggerController.lastAuditReport.value)
     }
 }

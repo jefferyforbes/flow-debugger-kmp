@@ -9,6 +9,9 @@ import com.jefferyforbes.flowdebugger.cli.ios.IosSimctlClient
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlin.concurrent.Volatile
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
 /**
  * Adapts [DevServerClient] loopback HTTP endpoints to [AdbRunner] and [SemanticCrawlActionRunner]
@@ -19,6 +22,9 @@ internal class DevServerAdbRunner(
     private val simctlDevice: String? = null,
     private val useSimctlScreenshots: Boolean = false
 ) : AdbRunner, SemanticCrawlActionRunner {
+
+    @Volatile
+    private var lastReply: LoopbackHttpReply? = null
 
     override fun run(args: List<String>): AdbResult {
         val cmd = args.firstOrNull() ?: return AdbResult(1, "Empty command")
@@ -114,6 +120,7 @@ internal class DevServerAdbRunner(
 
     override fun fetchAuditJson(minTouchTargetDp: Int): String? {
         val reply = DevServerClient.fetchAuditJson(endpoint, minTouchTargetDp)
+        lastReply = reply
         return if (reply.statusCode in 200..299) reply.body else null
     }
 
@@ -135,7 +142,9 @@ internal class DevServerAdbRunner(
             put("target", element.testTag ?: element.id)
             put("selector", selector)
         }.toString()
-        return toSimpleResult(DevServerClient.dispatchActJson(endpoint, step))
+        val reply = DevServerClient.dispatchActJson(endpoint, step)
+        lastReply = reply
+        return toSimpleResult(reply)
     }
 
     override fun executeCrawlBacktrack(): AdbResult {
@@ -144,7 +153,32 @@ internal class DevServerAdbRunner(
             put("type", "route")
             put("target", "__back__")
         }.toString()
-        return toSimpleResult(DevServerClient.dispatchActJson(endpoint, step))
+        val reply = DevServerClient.dispatchActJson(endpoint, step)
+        lastReply = reply
+        return toSimpleResult(reply)
+    }
+
+    override fun lastHttpReply(): LoopbackHttpReply? = lastReply
+
+    override fun fetchStatusJson(): String? {
+        val reply = DevServerClient.fetchStatusJson(endpoint)
+        return if (reply.statusCode in 200..299) reply.body else null
+    }
+
+    @OptIn(ExperimentalEncodingApi::class)
+    override fun capturePngBytes(): ByteArray? {
+        val reply = DevServerClient.capturePng(
+            endpoint = endpoint,
+            bounds = null,
+            touch = null,
+            keepOverlays = false,
+            minTouchTargetDp = 48,
+            keepPullTab = false
+        )
+        if (reply.statusCode !in 200..299) return null
+        val obj = SafeJson.parseObjectOrNull(reply.body) ?: return null
+        val base64 = SafeJson.strOrNull(obj["data"])?.takeIf { it.isNotBlank() } ?: return null
+        return runCatching { Base64.decode(base64) }.getOrNull()?.takeIf { it.isNotEmpty() }
     }
 
     private fun buildSelectorForElement(element: CrawlElement): JsonObject = buildJsonObject {

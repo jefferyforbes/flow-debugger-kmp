@@ -53,6 +53,10 @@ object CrawlCommand {
             }
         }
 
+        if (!result.isSuccess) {
+            printError("[-] Crawl Failed: ${result.errorMessage ?: "Application crash or ANR detected."}")
+            return 1
+        }
         if (config.assertTouch && result.totalViolationsCount > 0) {
             printError("[-] Assertion Failed: Found ${result.totalViolationsCount} touch target violations across crawled states.")
             return 1
@@ -68,16 +72,26 @@ object CrawlCommand {
         if (config.matrixPath != null) {
             CliRuntime.writeStdoutLine("Variation Matrix: ${config.matrixPath}")
         }
+        if (config.bundleDir != null) {
+            CliRuntime.writeStdoutLine("Bundle Dir: ${config.bundleDir}")
+        }
         CliRuntime.writeStdoutLine("--------------------------------------------------------------------------------")
         CliRuntime.writeStdoutLine("[*] Beginning autonomous exploration...")
     }
 
     private fun printCrawlSummary(result: CrawlResult) {
-        CliRuntime.writeStdoutLine("[+] Exploration completed.")
+        val statusLabel = if (result.isSuccess) "[+] Exploration completed." else "[-] Exploration halted due to failure."
+        CliRuntime.writeStdoutLine(statusLabel)
         CliRuntime.writeStdoutLine("States Discovered:       ${result.totalStatesDiscovered}")
         CliRuntime.writeStdoutLine("Total Actions Executed:  ${result.totalStepsExecuted}")
         val violationColor = if (result.totalViolationsCount == 0) "\u001B[92m" else "\u001B[91m"
         CliRuntime.writeStdoutLine("Touch Target Violations: $violationColor${result.totalViolationsCount}\u001B[0m")
+        if (result.reproducerBundles.isNotEmpty()) {
+            CliRuntime.writeStdoutLine("Reproducer Bundles:      ${result.reproducerBundles.size}")
+            for (bundle in result.reproducerBundles) {
+                CliRuntime.writeStdoutLine("  - [${bundle.reason.wireName()}] ${bundle.bundleDir} (steps=${bundle.stepCount}, manifest=${bundle.manifestPath})")
+            }
+        }
         CliRuntime.writeStdoutLine("--------------------------------------------------------------------------------")
         CliRuntime.writeStdoutLine("DISCOVERED STATE DIAGRAM:")
         CliRuntime.writeStdoutLine(result.graph.toMermaidDiagram())
@@ -132,6 +146,7 @@ object CrawlCommand {
             "-P", "--platform" -> parsePlatformOption(args, idx, arg, state)
             "-o", "--output" -> parseNonBlankStringOption(args, idx, arg, "Output path") { state.outputPath = it }
             "--matrix" -> parseNonBlankStringOption(args, idx, arg, "Matrix path") { state.matrixPath = it }
+            "--bundle-dir" -> parseNonBlankStringOption(args, idx, arg, "Bundle directory") { state.bundleDir = it }
             else -> {
                 val kind = if (arg.startsWith("-")) "Unknown option" else "Unexpected argument"
                 idx to "$kind '$arg' for crawl."
@@ -223,6 +238,7 @@ object CrawlCommand {
         var platformDefault: Int? = null
         var outputPath: String? = null
         var matrixPath: String? = null
+        var bundleDir: String? = null
 
         fun toConfig(): CrawlCommandConfig = CrawlCommandConfig(
             maxDepth = maxDepth,
@@ -232,7 +248,8 @@ object CrawlCommand {
             assertTouch = assertTouch,
             minTouchTargetDp = explicitMinTouchTarget ?: platformDefault ?: 48,
             outputPath = outputPath,
-            matrixPath = matrixPath
+            matrixPath = matrixPath,
+            bundleDir = bundleDir
         )
     }
 

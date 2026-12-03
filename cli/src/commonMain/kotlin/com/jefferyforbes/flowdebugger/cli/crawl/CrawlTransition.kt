@@ -13,5 +13,6 @@ data class CrawlTransition(
     @SerialName("action_type") val actionType: String,
     @SerialName("target_element_id") val targetElementId: String,
     @SerialName("input_value") val inputValue: String? = null,
-    @SerialName("timestamp_ms") val timestampMs: Long = 0L
+    @SerialName("timestamp_ms") val timestampMs: Long = 0L,
+    @SerialName("target_element_key") val targetElementKey: String? = null
 )
