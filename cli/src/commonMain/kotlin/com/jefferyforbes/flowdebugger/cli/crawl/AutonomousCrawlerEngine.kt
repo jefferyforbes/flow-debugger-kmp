@@ -704,7 +704,7 @@ internal object AutonomousCrawlerEngine {
             return PendingAction(
                 fromHash = session.currentStateHash, targetStateHash = null,
                 actionType = if (applied) ACTION_INPUT else ACTION_INPUT_SKIPPED,
-                elementId = element.id, inputValue = if (applied) sampleInput else null,
+                elementId = element.id, inputValue = sampleInput,
                 elementKey = element.uniqueKey()
             )
         }
@@ -756,7 +756,7 @@ internal object AutonomousCrawlerEngine {
             targetStateHash = null,
             actionType = actionType,
             elementId = element.id,
-            inputValue = if (ok) sampleInput else null,
+            inputValue = sampleInput,
             elementKey = element.uniqueKey()
         )
     }

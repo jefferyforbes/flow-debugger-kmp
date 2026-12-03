@@ -133,12 +133,17 @@ internal object FlowPathGenerator {
     }
 
     private fun normalizeTerminalTransition(transition: CrawlTransition): CrawlTransition {
-        val normalizedAction = when (transition.actionType) {
-            AutonomousCrawlerEngine.ACTION_TAP_FAILED -> AutonomousCrawlerEngine.ACTION_TAP
-            AutonomousCrawlerEngine.ACTION_SCROLL_FAILED -> AutonomousCrawlerEngine.ACTION_SCROLL
-            AutonomousCrawlerEngine.ACTION_INPUT_SKIPPED ->
-                if (transition.inputValue != null) AutonomousCrawlerEngine.ACTION_INPUT
-                else AutonomousCrawlerEngine.ACTION_TAP
+        val normalizedAction = when {
+            transition.actionType == AutonomousCrawlerEngine.ACTION_TAP_FAILED && transition.inputValue != null ->
+                AutonomousCrawlerEngine.ACTION_INPUT
+            transition.actionType == AutonomousCrawlerEngine.ACTION_TAP_FAILED ->
+                AutonomousCrawlerEngine.ACTION_TAP
+            transition.actionType == AutonomousCrawlerEngine.ACTION_SCROLL_FAILED ->
+                AutonomousCrawlerEngine.ACTION_SCROLL
+            transition.actionType == AutonomousCrawlerEngine.ACTION_INPUT_SKIPPED && transition.inputValue != null ->
+                AutonomousCrawlerEngine.ACTION_INPUT
+            transition.actionType == AutonomousCrawlerEngine.ACTION_INPUT_SKIPPED ->
+                AutonomousCrawlerEngine.ACTION_TAP
             else -> transition.actionType
         }
         return transition.copy(actionType = normalizedAction)

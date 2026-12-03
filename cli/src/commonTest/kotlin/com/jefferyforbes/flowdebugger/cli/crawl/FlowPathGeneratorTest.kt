@@ -286,4 +286,50 @@ class FlowPathGeneratorTest {
         val fallbackPath = FlowPathGenerator.findShortestPath(graph, "env0_detail", rootStateHash = "missing_hash")
         assertEquals(listOf("btn_env0"), fallbackPath.map { it.targetElementId })
     }
+
+    @Test
+    fun `terminal failed tap on input element preserves input type and input text in generated manifest`() {
+        val inputElem = element(id = "txt_query", className = "ComposeSemanticsNode(TextField)", testTag = "txt_query")
+        val btnElem = element(id = "btn_plain", className = "Button", testTag = "btn_plain")
+        val graph = CrawlStateGraph(
+            nodes = linkedMapOf("h0" to node("state_0", "h0", listOf(inputElem, btnElem)))
+        )
+
+        val inputCrashPayload = FlowPathGenerator.generateManifestJson(
+            graph = graph,
+            targetPackage = "devserver.app",
+            targetStateHash = "h0",
+            terminalStep = CrawlTransition(
+                fromHash = "h0",
+                toHash = "h0",
+                actionType = AutonomousCrawlerEngine.ACTION_TAP_FAILED,
+                targetElementId = "txt_query",
+                inputValue = "FlowDebuggerTest",
+                targetElementKey = inputElem.uniqueKey()
+            )
+        )
+        val inputStep = SafeJson.parseObjectOrNull(inputCrashPayload.manifestJson)!!["flows"]!!
+            .jsonArray[0].jsonObject["steps"]!!.jsonArray[0].jsonObject
+        assertEquals("input", SafeJson.strOrNull(inputStep["type"]))
+        assertEquals("FlowDebuggerTest", SafeJson.strOrNull(inputStep["input_text"]))
+        assertEquals("Step_1_input_txt_query", SafeJson.strOrNull(inputStep["name"]))
+
+        val plainTapCrashPayload = FlowPathGenerator.generateManifestJson(
+            graph = graph,
+            targetPackage = "devserver.app",
+            targetStateHash = "h0",
+            terminalStep = CrawlTransition(
+                fromHash = "h0",
+                toHash = "h0",
+                actionType = AutonomousCrawlerEngine.ACTION_TAP_FAILED,
+                targetElementId = "btn_plain",
+                inputValue = null,
+                targetElementKey = btnElem.uniqueKey()
+            )
+        )
+        val tapStep = SafeJson.parseObjectOrNull(plainTapCrashPayload.manifestJson)!!["flows"]!!
+            .jsonArray[0].jsonObject["steps"]!!.jsonArray[0].jsonObject
+        assertEquals("tap", SafeJson.strOrNull(tapStep["type"]))
+        assertNull(tapStep["input_text"])
+    }
 }
