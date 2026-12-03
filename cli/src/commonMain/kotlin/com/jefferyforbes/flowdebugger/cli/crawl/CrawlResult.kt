@@ -14,5 +14,7 @@ data class CrawlResult(
     @SerialName("total_violations_count") val totalViolationsCount: Int,
     @SerialName("is_success") val isSuccess: Boolean,
     @SerialName("error_message") val errorMessage: String? = null,
-    @SerialName("reproducer_bundles") val reproducerBundles: List<ReproducerBundleInfo> = emptyList()
+    @SerialName("reproducer_bundles") val reproducerBundles: List<ReproducerBundleInfo> = emptyList(),
+    @SerialName("quarantined_flakes") val quarantinedFlakes: List<CrawlFlakeRecord> = emptyList(),
+    @SerialName("retried_transitions_count") val retriedTransitionsCount: Int = 0
 )

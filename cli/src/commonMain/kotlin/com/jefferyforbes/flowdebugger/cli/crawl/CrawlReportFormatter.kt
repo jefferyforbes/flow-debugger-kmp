@@ -58,6 +58,10 @@ internal object CrawlReportFormatter {
         appendLine("States Discovered:       ${result.totalStatesDiscovered}")
         appendLine("Total Actions Executed:  ${result.totalStepsExecuted}")
         appendLine("Touch Target Violations: ${result.totalViolationsCount}")
+        if (result.retriedTransitionsCount > 0 || result.quarantinedFlakes.isNotEmpty()) {
+            appendLine("Retried Transitions:     ${result.retriedTransitionsCount}")
+            appendLine("Quarantined Flakes:      ${result.quarantinedFlakes.size}")
+        }
         if (!result.isSuccess && !result.errorMessage.isNullOrBlank()) {
             appendLine("Error:                   ${result.errorMessage}")
         }
@@ -115,6 +119,7 @@ internal object CrawlReportFormatter {
             } else {
                 appendDirectCrawlSarifResults(result)
             }
+            appendQuarantinedFlakeSarifResults(result.quarantinedFlakes)
         }
         val root = buildJsonObject {
             put("\$schema", "https://json.schemastore.org/sarif-2.1.0.json")
@@ -205,6 +210,20 @@ internal object CrawlReportFormatter {
                     )
                 )
             }
+        }
+    }
+
+    private fun JsonArrayBuilder.appendQuarantinedFlakeSarifResults(flakes: List<CrawlFlakeRecord>) {
+        for (flake in flakes) {
+            val act = flake.activity.ifBlank { "UnknownScreen" }
+            add(
+                buildSarifEntry(
+                    ruleId = "FD-CRAWL-FLAKE-QUARANTINED",
+                    level = "note",
+                    message = "Quarantined transient ${flake.actionType} flake on '${flake.targetElementId}' (${flake.failureReason}, attempts=${flake.attemptCount}, recovered=${flake.recovered}).",
+                    fqn = "$act/${flake.targetElementId}"
+                )
+            )
         }
     }
 
@@ -391,6 +410,8 @@ internal object CrawlReportFormatter {
         appendLine("| Actions Executed | ${result.totalStepsExecuted} |")
         appendLine("| Touch Target Violations | ${result.totalViolationsCount} |")
         appendLine("| Reproducer Bundles | ${result.reproducerBundles.size} |")
+        appendLine("| Retried Transitions | ${result.retriedTransitionsCount} |")
+        appendLine("| Quarantined Flakes | ${result.quarantinedFlakes.size} |")
         baselineDiff?.let { diff ->
             appendLine("| Unreachable Screens | ${diff.unreachableScreens.size} |")
             appendLine("| Dead-End Transitions | ${diff.deadEndTransitions.size} |")
@@ -407,6 +428,7 @@ internal object CrawlReportFormatter {
             appendMarkdownDirectViolations(result)
         }
         appendMarkdownBundlesSection(result.reproducerBundles)
+        appendMarkdownFlakesSection(result.quarantinedFlakes)
     }.trimEnd()
 
     private fun StringBuilder.appendMarkdownDiffSections(diff: CrawlBaselineDiffResult) {
@@ -467,6 +489,16 @@ internal object CrawlReportFormatter {
         appendLine("### Reproducer Bundles (${bundles.size})")
         bundles.take(MAX_MARKDOWN_ITEMS).forEach { b ->
             appendLine("- **[${escapeMarkdownInline(b.reason.wireName())}]** `${escapeMarkdownInline(b.bundleDir)}` (steps=${b.stepCount}, manifest=`${escapeMarkdownInline(b.manifestPath)}`)")
+        }
+    }
+
+    private fun StringBuilder.appendMarkdownFlakesSection(flakes: List<CrawlFlakeRecord>) {
+        if (flakes.isEmpty()) return
+        appendLine()
+        appendLine("### Quarantined Flakes (${flakes.size})")
+        flakes.take(MAX_MARKDOWN_ITEMS).forEach { f ->
+            val screen = escapeMarkdownInline(f.activity.ifBlank { f.fromHash.take(8) })
+            appendLine("- **`$screen`** `${escapeMarkdownInline(f.actionType)}` on `${escapeMarkdownInline(f.targetElementId)}` (`${escapeMarkdownInline(f.failureReason)}`, attempts=${f.attemptCount}, recovered=${f.recovered})")
         }
     }
 

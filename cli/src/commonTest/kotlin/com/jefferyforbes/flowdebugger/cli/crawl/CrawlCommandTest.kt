@@ -552,4 +552,117 @@ class CrawlCommandTest {
             PlatformFileSystem.deleteRecursively(tmpDir)
         }
     }
+
+    @Test
+    fun `parseCrawlArgs validates transition-retries summary-out sarif-out and emits sidecar CI files with clean exit on quarantined flakes`() {
+        val (defaultCfg, defaultErr) = CrawlCommand.parseCrawlArgs(emptyList())
+        assertNull(defaultErr)
+        assertEquals(1, defaultCfg?.transitionRetries)
+
+        val (customCfg, customErr) = CrawlCommand.parseCrawlArgs(
+            listOf("--transition-retries", "2", "--summary-out", "out/summary.md", "--sarif-out", "out/report.sarif")
+        )
+        assertNull(customErr)
+        assertEquals(2, customCfg?.transitionRetries)
+        assertEquals("out/summary.md", customCfg?.summaryOutPath)
+        assertEquals("out/report.sarif", customCfg?.sarifOutPath)
+
+        val invalidCases = listOf(
+            listOf("--transition-retries"),
+            listOf("--transition-retries", "-1"),
+            listOf("--transition-retries", "abc"),
+            listOf("--summary-out"),
+            listOf("--summary-out", "   "),
+            listOf("--summary-out", "/"),
+            listOf("--sarif-out"),
+            listOf("--sarif-out", "/")
+        )
+        for (bad in invalidCases) {
+            val (cfg, err) = CrawlCommand.parseCrawlArgs(bad)
+            assertNull(cfg, "Expected null config for $bad")
+            assertNotNull(err, "Expected error for $bad")
+        }
+
+        val prevStdout = CliRuntime.stdoutWriterOverride
+        val prevExec = CliRuntime.processExecutorOverride
+        val tmpDir = PlatformFileSystem.createTempDir("crawl_cmd_ci_sidecars_")
+        try {
+            CliRuntime.processExecutorOverride = FakeProcessExecutor()
+            CliRuntime.stdoutWriterOverride = {}
+            val homeAudit = """
+                {
+                  "activity": "HomeActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id": "btn_next", "class": "Button", "width_dp": 100, "height_dp": 48, "passes_48dp": true, "bounds_dp": {"left": 10, "top": 10, "width": 100, "height": 48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val detailAudit = """
+                {
+                  "activity": "DetailActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [],
+                  "views": []
+                }
+            """.trimIndent()
+            var tapAttempts = 0
+            var onDetail = false
+            val flakyAdb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("dumpsys window") -> AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.app/.HomeActivity}")
+                    cmd.contains("cat files/layout_audit.json") -> AdbResult(0, if (onDetail) detailAudit else homeAudit)
+                    cmd.contains("input tap") -> {
+                        tapAttempts++
+                        if (tapAttempts == 1) {
+                            AdbResult(1, "transient adb hiccup")
+                        } else {
+                            onDetail = true
+                            AdbResult(0, "")
+                        }
+                    }
+                    else -> AdbResult(0, "")
+                }
+            }
+            val jsonOut = "$tmpDir/reports/crawl-report.json"
+            val summaryOut = "$tmpDir/reports/crawl-summary.md"
+            val sarifOut = "$tmpDir/reports/crawl-report.sarif"
+            val rc = CrawlCommand.runWithRunner(
+                listOf(
+                    "--max-depth", "2", "--max-states", "4", "--delay", "0",
+                    "--transition-retries", "1", "--assert-touch",
+                    "--bundle-dir", "$tmpDir/bundles",
+                    "--format", "text",
+                    "-o", jsonOut,
+                    "--summary-out", summaryOut,
+                    "--sarif-out", sarifOut
+                ),
+                null,
+                "com.example.app",
+                flakyAdb
+            )
+            assertEquals(0, rc)
+            val reportJson = CompareFiles.read(jsonOut)!!
+            val summaryMd = CompareFiles.read(summaryOut)!!
+            val sarifText = CompareFiles.read(sarifOut)!!
+            assertTrue(reportJson.contains("\"retried_transitions_count\": 1"))
+            assertTrue(reportJson.contains("\"quarantined_flakes\""))
+            assertTrue(summaryMd.contains("## Flow Debugger Crawl"))
+            assertTrue(summaryMd.contains("### Quarantined Flakes (1)"))
+            assertTrue(sarifText.contains("FD-CRAWL-FLAKE-QUARANTINED"))
+            assertTrue(sarifText.contains("\"level\": \"note\""))
+        } finally {
+            CliRuntime.stdoutWriterOverride = prevStdout
+            CliRuntime.processExecutorOverride = prevExec
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
 }

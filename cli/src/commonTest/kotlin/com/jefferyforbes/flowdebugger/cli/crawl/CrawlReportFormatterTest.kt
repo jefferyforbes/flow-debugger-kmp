@@ -284,4 +284,47 @@ class CrawlReportFormatterTest {
         assertTrue(text.contains("Unreachable Screens: 1 | Dead-End Transitions: 1 | New Violations: 2"))
         assertTrue(text.contains("stateDiagram-v2"))
     }
+
+    @Test
+    fun `formatters surface quarantined_flakes in json text markdown bounded and sarif note without failing junit`() {
+        val flakes = (1..25).map { idx ->
+            CrawlFlakeRecord(
+                fromHash = "from_$idx",
+                toHash = "to_$idx",
+                activity = "FlakyScreen_$idx",
+                actionType = "tap",
+                targetElementId = "btn_$idx",
+                failureReason = "tap_failed",
+                attemptCount = 2,
+                recovered = true
+            )
+        }
+        val res = sampleResult().copy(
+            quarantinedFlakes = flakes,
+            retriedTransitionsCount = 25
+        )
+
+        val jsonOut = CrawlReportFormatter.format(res, "json")
+        assertTrue(jsonOut.contains("\"retried_transitions_count\": 25"))
+        assertTrue(jsonOut.contains("\"quarantined_flakes\""))
+        assertTrue(jsonOut.contains("\"FlakyScreen_1\""))
+
+        val textOut = CrawlReportFormatter.format(res, "text")
+        assertTrue(textOut.contains("Retried Transitions:     25"))
+        assertTrue(textOut.contains("Quarantined Flakes:      25"))
+
+        val sarifOut = CrawlReportFormatter.format(res, "sarif")
+        assertTrue(sarifOut.contains("FD-CRAWL-FLAKE-QUARANTINED"))
+        assertTrue(sarifOut.contains("\"level\": \"note\""))
+
+        val mdOut = CrawlReportFormatter.format(res, "markdown")
+        assertTrue(mdOut.contains("| Retried Transitions | 25 |"))
+        assertTrue(mdOut.contains("| Quarantined Flakes | 25 |"))
+        assertTrue(mdOut.contains("### Quarantined Flakes (25)"))
+        assertTrue(mdOut.contains("FlakyScreen_20"))
+        assertFalse(mdOut.contains("FlakyScreen_21"))
+
+        val junitOut = CrawlReportFormatter.format(res, "junit")
+        assertTrue(junitOut.contains("""<testsuite name="flow_debugger.crawl" tests="1" failures="0" errors="0">"""))
+    }
 }

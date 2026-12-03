@@ -837,6 +837,53 @@ class DevServerCliAndMcpTest {
             assertTrue(regDiffResp.contains("\"isError\":true"))
             assertTrue(regDiffResp.contains("Flow Debugger Crawl"))
             PlatformFileSystem.delete(".artifacts/flow-debugger/mcp_crawl_43.json")
+
+            // Verify fd_crawl MCP tool passes transition_retries (string or int), summary_out, and sarif_out
+            var tapFlakes = 0
+            var onDetail = false
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"Home","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") -> {
+                        val jsonPayload = if (onDetail) {
+                            """{"activity":"Detail","density":2.0,"screen_width_dp":412,"screen_height_dp":892,"touch_target_violations_count":0,"interactive_elements":[],"views":[]}"""
+                        } else {
+                            """{"activity":"Home","density":2.0,"screen_width_dp":412,"screen_height_dp":892,"touch_target_violations_count":0,"interactive_elements":[{"id":"btn_go","class":"Button","width_dp":100,"height_dp":48,"passes_48dp":true,"test_tag":"btn_go","bounds_dp":{"left":0,"top":0,"width":100,"height":48}}],"views":[]}"""
+                        }
+                        LoopbackHttpReply(200, jsonPayload)
+                    }
+                    method == "POST" && path == "/v1/act" -> {
+                        val bodyObj = body?.let { SafeJson.parseObjectOrNull(it) }
+                        val stepObj = bodyObj?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        val target = stepObj?.let { SafeJson.strOrNull(it["target"]) }.orEmpty()
+                        if (target == "__back__") {
+                            onDetail = false
+                            LoopbackHttpReply(501, """{"error":"Unsupported"}""")
+                        } else {
+                            tapFlakes++
+                            if (tapFlakes == 1) {
+                                LoopbackHttpReply(422, """{"error":"Element transiently detached"}""")
+                            } else {
+                                onDetail = true
+                                LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                            }
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val mcpSummary = "$dir/mcp_summary.md"
+            val mcpSarif = "$dir/mcp_report.sarif"
+            val retryReq = SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":44,"method":"tools/call","params":{"name":"fd_crawl","arguments":{"driver":"devserver","package":"devserver.app","max_states":"4","transition_retries":1,"summary_out":"$mcpSummary","sarif_out":"$mcpSarif","format":"json"}}}"""
+            )!!
+            val retryResp = FlowDebuggerMcpServer.handleJsonRpcRequest(retryReq, seq = 44)!!
+            assertFalse(retryResp.contains("\"isError\":true"))
+            assertTrue(CompareFiles.read(".artifacts/flow-debugger/mcp_crawl_44.json")?.contains("\"retried_transitions_count\": 1") == true)
+            assertTrue(CompareFiles.read(mcpSummary)?.contains("### Quarantined Flakes (1)") == true)
+            assertTrue(CompareFiles.read(mcpSarif)?.contains("FD-CRAWL-FLAKE-QUARANTINED") == true)
+            PlatformFileSystem.delete(".artifacts/flow-debugger/mcp_crawl_44.json")
         } finally {
             DevServerClient.androidForwardCacheDirOverride = prevFwdDir
             PlatformFileSystem.deleteRecursively(dir)

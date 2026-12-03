@@ -774,9 +774,12 @@ internal object FlowDebuggerCli {
               --baseline <path>       Compare crawl graph against a previous CrawlResult JSON (or {"crawl":...} envelope)
               --format <fmt>          Output format: text (default), json, sarif, junit, markdown
               --json                  Alias for --format json
+              --transition-retries <n> Retry transient transition flakes up to N times (default: 1, 0 disables)
               --min-touch-target <dp> Minimum touch target threshold in dp (default: 48)
               -P, --platform <name>   Platform preset for touch threshold (android, ios, desktop)
               -o, --output <path>     Save crawl output (JSON/envelope in text mode; formatted report otherwise)
+              --summary-out <path>    Also write a Markdown PR/CI summary report to <path>
+              --sarif-out <path>      Also write a SARIF 2.1.0 report to <path>
               --bundle-dir <path>     Directory for crash/ANR/touch reproducer bundles (default: .artifacts/flow-debugger/reproducers)
         """.trimIndent())
     }

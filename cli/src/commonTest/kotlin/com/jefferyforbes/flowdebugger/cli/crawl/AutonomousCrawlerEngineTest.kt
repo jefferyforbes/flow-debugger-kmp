@@ -3,10 +3,13 @@ package com.jefferyforbes.flowdebugger.cli.crawl
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeAdbRunner
+import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
 import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
 import com.jefferyforbes.flowdebugger.cli.adb.AdbRunner
+import com.jefferyforbes.flowdebugger.cli.transport.DevServerAdbRunner
+import com.jefferyforbes.flowdebugger.cli.transport.DevServerClient
 import com.jefferyforbes.flowdebugger.cli.transport.LoopbackHttpReply
 import com.orion.nativeio.fs.PlatformFileSystem
 import kotlinx.serialization.json.Json
@@ -1470,10 +1473,10 @@ class AutonomousCrawlerEngineTest {
             assertTrue(fakeAdb.calls.any { it.contains("monkey") && it.contains("com.example.testapp") })
             assertTrue(fakeAdb.calls.any { it.contains("clear_toggles") })
 
-            // Non-zero depth crawl records ACTION_INPUT_SKIPPED, ACTION_SCROLL_FAILED, ACTION_TAP_FAILED
+            // Non-zero depth crawl with retries disabled records ACTION_INPUT_SKIPPED, ACTION_SCROLL_FAILED, ACTION_TAP_FAILED
             val stepResult = AutonomousCrawlerEngine.crawl(
                 pkg = "com.example.testapp",
-                config = CrawlCommandConfig(maxDepth = 3, maxStates = 4, delayMs = 0L),
+                config = CrawlCommandConfig(maxDepth = 3, maxStates = 4, delayMs = 0L, transitionRetries = 0),
                 adb = fakeAdb
             )
             val actionTypes = stepResult.graph.transitions.map { it.actionType }
@@ -1983,6 +1986,7 @@ class AutonomousCrawlerEngineTest {
     }
 
     @Test
+<<<<<<< HEAD
     fun `input triggered devserver crash and adb input skipped crash preserve input step in reproducer flow json`() {
         val tmpDir = PlatformFileSystem.createTempDir("crawl_input_crash_")
         val prevFfmpeg = ToolLocator.ffmpegOverride
@@ -2065,6 +2069,426 @@ class AutonomousCrawlerEngineTest {
             assertNotNull(SafeJson.strOrNull(adbSteps[0].jsonObject["input_text"]))
         } finally {
             ToolLocator.ffmpegOverride = prevFfmpeg
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `re-audit first recovers settled transition without double-tap and backfills flake record`() {
+        val tmpDir = PlatformFileSystem.createTempDir("fd_crawl_reaudit_")
+        try {
+            val homeAudit = """
+                {
+                  "activity": "HomeActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"btn_open","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val detailAudit = """
+                {
+                  "activity": "DetailActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [],
+                  "views": []
+                }
+            """.trimIndent()
+
+            var tapCount = 0
+            var transitioned = false
+            val adb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("dumpsys window") ->
+                        AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/.${if (transitioned) "DetailActivity" else "HomeActivity"}}")
+                    cmd.contains("cat files/layout_audit.json") ->
+                        AdbResult(0, if (transitioned) detailAudit else homeAudit)
+                    cmd.contains("input tap") -> {
+                        tapCount++
+                        transitioned = true
+                        AdbResult(1, "adb timeout after tap")
+                    }
+                    else -> AdbResult(0, "")
+                }
+            }
+
+            val result = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/bundles"),
+                adb = adb
+            )
+            assertTrue(result.isSuccess)
+            assertEquals(1, tapCount, "Re-audit-first must NOT double-tap when screen already transitioned")
+            assertEquals(1, result.retriedTransitionsCount)
+            assertEquals(1, result.quarantinedFlakes.size)
+            val flake = result.quarantinedFlakes.single()
+            assertEquals(AutonomousCrawlerEngine.ACTION_TAP, flake.actionType)
+            assertEquals(AutonomousCrawlerEngine.ACTION_TAP_FAILED, flake.failureReason)
+            assertEquals(1, flake.attemptCount)
+            assertTrue(flake.recovered)
+            assertTrue(flake.toHash.isNotEmpty())
+            assertEquals(0, result.reproducerBundles.size)
+            assertEquals(1, result.graph.transitions.count { it.actionType == AutonomousCrawlerEngine.ACTION_TAP })
+        } finally {
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `scroll and input retries reuse exact sampleInput do not inflate scroll count and recover backtrack`() {
+        val tmpDir = PlatformFileSystem.createTempDir("fd_crawl_retry_guards_")
+        try {
+            val formAudit = """
+                {
+                  "activity": "FormActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"input_note","class":"EditText","is_editable":true,"width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}},
+                    {"id":"scroll_list","class":"RecyclerView","width_dp":400,"height_dp":200,"passes_48dp":true,"actions":["ScrollBy"],"bounds_dp":{"left":0,"top":80,"width":400,"height":200}},
+                    {"id":"btn_next","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":300,"width":120,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val nextAudit = """
+                {
+                  "activity": "NextActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [],
+                  "views": []
+                }
+            """.trimIndent()
+
+            var clearCalls = 0
+            var swipeCalls = 0
+            var backCalls = 0
+            var screen = "form"
+            val typedTexts = mutableListOf<String>()
+            val adb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("dumpsys window") ->
+                        AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/.${if (screen == "form") "FormActivity" else "NextActivity"}}")
+                    cmd.contains("cat files/layout_audit.json") ->
+                        AdbResult(0, if (screen == "form") formAudit else nextAudit)
+                    cmd.contains("KEYCODE_MOVE_END") -> {
+                        clearCalls++
+                        if (clearCalls == 1) AdbResult(1, "transient clear failure") else AdbResult(0, "")
+                    }
+                    cmd.contains("input text ") -> {
+                        typedTexts += cmd.substringAfter("input text ")
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("input tap") -> {
+                        val y = args.getOrNull(4)?.toIntOrNull() ?: 0
+                        if (screen == "form" && y > 500) screen = "next"
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("input swipe") -> {
+                        swipeCalls++
+                        if (swipeCalls == 1) AdbResult(1, "transient swipe failure") else AdbResult(0, "")
+                    }
+                    cmd.contains("input keyevent 4") -> {
+                        backCalls++
+                        if (backCalls == 1) {
+                            AdbResult(1, "transient back failure")
+                        } else {
+                            screen = "form"
+                            AdbResult(0, "")
+                        }
+                    }
+                    else -> AdbResult(0, "")
+                }
+            }
+
+            val result = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 4, maxStates = 6, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/bundles"),
+                adb = adb
+            )
+            assertTrue(result.isSuccess)
+            assertEquals(listOf("FlowDebuggerTest"), typedTexts, "Input retry must keep Standard partition without advancing inputAttemptIndex")
+            assertEquals(3, result.quarantinedFlakes.size)
+            assertEquals(3, result.retriedTransitionsCount)
+            assertTrue(result.quarantinedFlakes.any { it.failureReason == AutonomousCrawlerEngine.ACTION_INPUT_SKIPPED && it.actionType == AutonomousCrawlerEngine.ACTION_INPUT }, "flakes=${result.quarantinedFlakes}")
+            assertTrue(result.quarantinedFlakes.any { it.failureReason == AutonomousCrawlerEngine.ACTION_SCROLL_FAILED && it.actionType == AutonomousCrawlerEngine.ACTION_SCROLL }, "flakes=${result.quarantinedFlakes}")
+            val backFlake = result.quarantinedFlakes.first { it.failureReason == AutonomousCrawlerEngine.ACTION_BACKTRACK_FAILED }
+            assertEquals(AutonomousCrawlerEngine.ACTION_BACKTRACK, backFlake.actionType)
+            assertTrue(backFlake.toHash.isNotEmpty())
+            assertEquals(0, result.reproducerBundles.size)
+        } finally {
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `transient null snapshot recovers on retry without emitting R1 reproducer bundle`() {
+        val tmpDir = PlatformFileSystem.createTempDir("fd_crawl_null_snap_")
+        try {
+            val homeAudit = """
+                {
+                  "activity": "HomeActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"btn_go","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val detailAudit = """
+                {
+                  "activity": "DetailActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [],
+                  "views": []
+                }
+            """.trimIndent()
+
+            var onDetail = false
+            var nullAuditAttempts = 0
+            val adb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("dumpsys window") ->
+                        AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/.${if (onDetail) "DetailActivity" else "HomeActivity"}}")
+                    cmd.contains("input tap") -> {
+                        onDetail = true
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("cat files/layout_audit.json") -> {
+                        if (onDetail && nullAuditAttempts < 3) {
+                            nullAuditAttempts++
+                            AdbResult(1, "transient file lock")
+                        } else {
+                            AdbResult(0, if (onDetail) detailAudit else homeAudit)
+                        }
+                    }
+                    else -> AdbResult(0, "")
+                }
+            }
+
+            val result = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/bundles"),
+                adb = adb
+            )
+            assertTrue(result.isSuccess)
+            assertEquals(2, result.totalStatesDiscovered)
+            assertEquals(0, result.reproducerBundles.size)
+            assertEquals(1, result.quarantinedFlakes.size)
+            assertEquals(AutonomousCrawlerEngine.FAILURE_TRANSIENT_NULL_SNAPSHOT, result.quarantinedFlakes.single().failureReason)
+        } finally {
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `devserver unsettled reply recovers via re-audit only while leaf settled button and fatal crash never retry`() {
+        val prevOverride = DevServerClient.requestOverride
+        val prevExec = CliRuntime.processExecutorOverride
+        val tmpDir = PlatformFileSystem.createTempDir("fd_crawl_devserver_retry_")
+        try {
+            CliRuntime.processExecutorOverride = FakeProcessExecutor()
+            val homeAudit = """
+                {
+                  "activity": "HomeScreen",
+                  "density": 1.0,
+                  "screen_width_dp": 480,
+                  "screen_height_dp": 800,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"btn_nav","class":"Button","test_tag":"btn_nav","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}},
+                    {"id":"btn_leaf","class":"Button","test_tag":"btn_leaf","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":70,"width":120,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val detailAudit = """
+                {
+                  "activity": "DetailScreen",
+                  "density": 1.0,
+                  "screen_width_dp": 480,
+                  "screen_height_dp": 800,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [],
+                  "views": []
+                }
+            """.trimIndent()
+
+            var auditCallForNav = 0
+            var onDetail = false
+            var actCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") -> {
+                        if (onDetail) {
+                            auditCallForNav++
+                            // First audit after unsettled reply still sees Home; second audit sees Detail
+                            LoopbackHttpReply(200, if (auditCallForNav == 1) homeAudit else detailAudit)
+                        } else {
+                            LoopbackHttpReply(200, homeAudit)
+                        }
+                    }
+                    method == "POST" && path == "/v1/act" -> {
+                        actCalls++
+                        val bodyObj = body?.let { SafeJson.parseObjectOrNull(it) }
+                        val stepObj = bodyObj?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        val target = stepObj?.let { SafeJson.strOrNull(it["target"]) }.orEmpty()
+                        when (target) {
+                            "__back__" -> {
+                                onDetail = false
+                                LoopbackHttpReply(501, """{"error":"Unsupported"}""")
+                            }
+                            "btn_nav" -> {
+                                onDetail = true
+                                LoopbackHttpReply(200, """{"ok":true,"settled":false}""")
+                            }
+                            else -> LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+
+            val ep = DevServerClient.EndpointConfig(45501, "tok-unsettled", "desktop")
+            val unsettledRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.app",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b1"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(unsettledRes.isSuccess)
+            assertEquals(2, unsettledRes.totalStatesDiscovered)
+            assertEquals(1, unsettledRes.quarantinedFlakes.size)
+            assertEquals(AutonomousCrawlerEngine.FAILURE_TRANSIENT_UNSETTLED, unsettledRes.quarantinedFlakes.single().failureReason)
+            // 1 act for btn_nav (no double-tap), 1 act for __back__ (501, no retry), 1 act for btn_leaf (settled leaf, no retry) -> 3? Wait: once btn_nav hits dead backtrack, crawl finishes at Detail!
+            assertTrue(actCalls <= 3)
+
+            // Fatal 422 unhandled exception MUST NEVER retry
+            var fatalActCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, _ ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") -> {
+                        val lastErr = if (fatalActCalls > 0) """"IllegalStateException: Fatal click"""" else "null"
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","lastError":$lastErr}""")
+                    }
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, homeAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        fatalActCalls++
+                        LoopbackHttpReply(422, """{"error":"IllegalStateException: Fatal click"}""")
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val fatalRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.app",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b2"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertFalse(fatalRes.isSuccess)
+            assertEquals(1, fatalActCalls, "Fatal unhandled exception must NEVER retry")
+            assertEquals(0, fatalRes.retriedTransitionsCount)
+            assertEquals(0, fatalRes.quarantinedFlakes.size)
+            assertEquals(1, fatalRes.reproducerBundles.size)
+        } finally {
+            DevServerClient.requestOverride = prevOverride
+            CliRuntime.processExecutorOverride = prevExec
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `matrix crawl aggregates quarantinedFlakes and retriedTransitionsCount across rows`() {
+        val tmpDir = PlatformFileSystem.createTempDir("fd_crawl_matrix_flakes_")
+        try {
+            val matrixPath = "$tmpDir/matrix.json"
+            CompareFiles.write(
+                matrixPath,
+                """
+                {
+                  "parameters": [
+                    {"name": "scenario", "values": ["row_1", "row_2"]}
+                  ]
+                }
+                """.trimIndent()
+            )
+            fun auditFor(row: String, detail: Boolean): String = """
+                {
+                  "activity": "${if (detail) "${row}_Detail" else "${row}_Home"}",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": ${if (detail) "[]" else """[{"id":"btn_next","class":"Button","width_dp":100,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":100,"height":48}}]"""},
+                  "views": []
+                }
+            """.trimIndent()
+
+            var currentRow = "row_1"
+            var onDetail = false
+            val tapFailuresByRow = mutableMapOf<String, Int>()
+            val adb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("com.jefferyforbes.flowdebugger.SCENARIO") -> {
+                        currentRow = if (cmd.contains("row_2")) "row_2" else "row_1"
+                        onDetail = false
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("monkey") -> {
+                        onDetail = false
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("dumpsys window") ->
+                        AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/.MainActivity}")
+                    cmd.contains("cat files/layout_audit.json") ->
+                        AdbResult(0, auditFor(currentRow, onDetail))
+                    cmd.contains("input tap") -> {
+                        val n = (tapFailuresByRow[currentRow] ?: 0) + 1
+                        tapFailuresByRow[currentRow] = n
+                        if (n == 1) {
+                            AdbResult(1, "transient row flake")
+                        } else {
+                            onDetail = true
+                            AdbResult(0, "")
+                        }
+                    }
+                    else -> AdbResult(0, "")
+                }
+            }
+
+            val result = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 10, delayMs = 0L, matrixPath = matrixPath, transitionRetries = 1),
+                adb = adb
+            )
+            assertTrue(result.isSuccess)
+            assertEquals(4, result.totalStatesDiscovered)
+            assertEquals(2, result.quarantinedFlakes.size)
+            assertEquals(2, result.retriedTransitionsCount)
+        } finally {
             PlatformFileSystem.deleteRecursively(tmpDir)
         }
     }

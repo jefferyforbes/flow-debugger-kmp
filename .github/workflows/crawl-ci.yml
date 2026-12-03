@@ -1,0 +1,478 @@
+name: Autonomous Crawl CI
+
+concurrency:
+  group: crawl-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'plans/**'
+      - '.gitignore'
+      - 'LICENSE'
+  pull_request:
+    branches: [ main ]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'plans/**'
+      - '.gitignore'
+      - 'LICENSE'
+  workflow_dispatch:
+    inputs:
+      run_desktop:
+        description: 'Run headless Desktop crawl job'
+        required: false
+        type: boolean
+        default: true
+      run_android:
+        description: 'Run Android emulator crawl job (requires APK or build command)'
+        required: false
+        type: boolean
+        default: true
+      desktop_app_command:
+        description: 'Optional command to launch a Desktop Compose app with FlowDebuggerDevServer'
+        required: false
+        type: string
+        default: ''
+      android_apk_path:
+        description: 'Path to Android APK for emulator crawl'
+        required: false
+        type: string
+        default: ''
+      android_build_command:
+        description: 'Optional Gradle/build command to produce Android APK'
+        required: false
+        type: string
+        default: ''
+      android_package:
+        description: 'Android application package name'
+        required: false
+        type: string
+        default: ''
+      android_activity:
+        description: 'Android launch activity (e.g. .MainActivity)'
+        required: false
+        type: string
+        default: '.MainActivity'
+      transition_retries:
+        description: 'Transient transition retry budget (0 disables)'
+        required: false
+        type: string
+        default: '1'
+      assert_touch:
+        description: 'Fail on touch target violations'
+        required: false
+        type: boolean
+        default: true
+      assert_regressions:
+        description: 'Fail on baseline state-graph regressions when baseline exists'
+        required: false
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      run_desktop:
+        description: 'Run headless Desktop crawl job'
+        required: false
+        type: boolean
+        default: true
+      run_android:
+        description: 'Run Android emulator crawl job (requires APK or build command)'
+        required: false
+        type: boolean
+        default: true
+      desktop_app_command:
+        description: 'Optional command to launch a Desktop Compose app with FlowDebuggerDevServer'
+        required: false
+        type: string
+        default: ''
+      desktop_runs_on:
+        description: 'Runner label for headless Desktop job'
+        required: false
+        type: string
+        default: 'ubuntu-latest'
+      android_runs_on:
+        description: 'Runner label for Android emulator job'
+        required: false
+        type: string
+        default: 'ubuntu-latest'
+      android_apk_path:
+        description: 'Path to Android APK for emulator crawl'
+        required: false
+        type: string
+        default: ''
+      android_build_command:
+        description: 'Optional Gradle/build command to produce Android APK'
+        required: false
+        type: string
+        default: ''
+      android_package:
+        description: 'Android application package name'
+        required: false
+        type: string
+        default: ''
+      android_activity:
+        description: 'Android launch activity (e.g. .MainActivity)'
+        required: false
+        type: string
+        default: '.MainActivity'
+      android_api_level:
+        description: 'Android emulator API level'
+        required: false
+        type: string
+        default: '34'
+      min_touch_target:
+        description: 'Minimum touch target dp threshold'
+        required: false
+        type: string
+        default: ''
+      max_states:
+        description: 'Maximum unique states to explore'
+        required: false
+        type: string
+        default: '20'
+      max_depth:
+        description: 'Maximum navigation depth'
+        required: false
+        type: string
+        default: '8'
+      transition_retries:
+        description: 'Transient transition retry budget (0 disables)'
+        required: false
+        type: string
+        default: '1'
+      assert_touch:
+        description: 'Fail on touch target violations'
+        required: false
+        type: boolean
+        default: true
+      assert_regressions:
+        description: 'Fail on baseline state-graph regressions when baseline exists'
+        required: false
+        type: boolean
+        default: true
+      upload_sarif:
+        description: 'Upload SARIF report to GitHub Code Scanning'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+
+jobs:
+  crawl-desktop-headless:
+    name: Headless Desktop Crawl & Flake Quarantine
+    if: github.event.pull_request.draft != true && inputs.run_desktop != false
+    runs-on: ${{ inputs.desktop_runs_on || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Zulu)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '21'
+
+      - name: Set up Android SDK for KMP configuration
+        if: runner.os == 'Linux'
+        uses: android-actions/setup-android@v3
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Build native flow_debugger CLI
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./gradlew :cli:assemble --no-daemon
+
+      - name: Restore main Desktop baseline crawl report
+        id: restore-desktop-baseline
+        uses: actions/cache/restore@v4
+        with:
+          path: .artifacts/flow-debugger/baseline/desktop/crawl-report.json
+          key: crawl-baseline-desktop-${{ github.base_ref || github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            crawl-baseline-desktop-main-
+
+      - name: Start headless Desktop target & wait for DevServer
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DESKTOP_APP_COMMAND: ${{ inputs.desktop_app_command }}
+          MIN_TOUCH: ${{ inputs.min_touch_target || '24' }}
+        run: |
+          mkdir -p .artifacts/flow-debugger/reports/desktop .artifacts/flow-debugger/reproducers/desktop
+          PORT_FILE=".artifacts/flow-debugger/desktop-devserver.json"
+          rm -f "$PORT_FILE"
+          if [ -n "$DESKTOP_APP_COMMAND" ]; then
+            bash -c "$DESKTOP_APP_COMMAND" > .artifacts/flow-debugger/desktop-harness.log 2>&1 &
+          else
+            ./gradlew :flow-debugger:runDesktopSmokeHarness --no-daemon \
+              --args="--port-file ${PORT_FILE} --min-touch ${MIN_TOUCH}" \
+              > .artifacts/flow-debugger/desktop-harness.log 2>&1 &
+          fi
+          HARNESS_PID=$!
+          echo "HARNESS_PID=$HARNESS_PID" >> "$GITHUB_ENV"
+
+          READY=0
+          for _ in $(seq 1 90); do
+            if ! kill -0 "$HARNESS_PID" 2>/dev/null; then
+              echo "Desktop target exited prematurely:" >&2
+              cat .artifacts/flow-debugger/desktop-harness.log >&2 || true
+              exit 1
+            fi
+            if [ -f "$PORT_FILE" ]; then
+              PORT="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["port"])' "$PORT_FILE")"
+              TOKEN="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["token"])' "$PORT_FILE")"
+              if curl -fsS -H "X-FlowDebugger-Token: ${TOKEN}" "http://127.0.0.1:${PORT}/v1/health" >/dev/null 2>&1; then
+                echo "FLOW_DEBUGGER_DEVSERVER_PORT=${PORT}" >> "$GITHUB_ENV"
+                echo "FLOW_DEBUGGER_DEVSERVER_TOKEN=${TOKEN}" >> "$GITHUB_ENV"
+                READY=1
+                break
+              fi
+            elif [ -n "$DESKTOP_APP_COMMAND" ]; then
+              INSTANCE_FILE="$(python3 -c 'import glob,os; files=glob.glob(os.path.expanduser("~/.flow-debugger/instances/*.json")); print(max(files, key=os.path.getmtime) if files else "")')"
+              if [ -n "$INSTANCE_FILE" ]; then
+                PORT="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["port"])' "$INSTANCE_FILE")"
+                TOKEN="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["token"])' "$INSTANCE_FILE")"
+                if curl -fsS -H "X-FlowDebugger-Token: ${TOKEN}" "http://127.0.0.1:${PORT}/v1/health" >/dev/null 2>&1; then
+                  echo "FLOW_DEBUGGER_DEVSERVER_PORT=${PORT}" >> "$GITHUB_ENV"
+                  echo "FLOW_DEBUGGER_DEVSERVER_TOKEN=${TOKEN}" >> "$GITHUB_ENV"
+                  READY=1
+                  break
+                fi
+              fi
+            fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "Timed out waiting for Desktop DevServer readiness" >&2
+            cat .artifacts/flow-debugger/desktop-harness.log >&2 || true
+            exit 1
+          fi
+
+      - name: Run autonomous headless Desktop crawl
+        env:
+          MIN_TOUCH: ${{ inputs.min_touch_target || '24' }}
+          MAX_STATES: ${{ inputs.max_states || '20' }}
+          MAX_DEPTH: ${{ inputs.max_depth || '8' }}
+          TRANSITION_RETRIES: ${{ inputs.transition_retries || '1' }}
+          ASSERT_TOUCH: ${{ inputs.assert_touch != false }}
+          ASSERT_REGRESSIONS: ${{ inputs.assert_regressions != false }}
+        run: |
+          ARGS=(
+            --driver devserver
+            crawl
+            -P desktop
+            --min-touch-target "$MIN_TOUCH"
+            --max-states "$MAX_STATES"
+            --max-depth "$MAX_DEPTH"
+            --transition-retries "$TRANSITION_RETRIES"
+            --bundle-dir .artifacts/flow-debugger/reproducers/desktop
+            --format text
+            -o .artifacts/flow-debugger/reports/desktop/crawl-report.json
+            --summary-out .artifacts/flow-debugger/reports/desktop/crawl-summary.md
+            --sarif-out .artifacts/flow-debugger/reports/desktop/crawl-report.sarif
+          )
+          if [ "$ASSERT_TOUCH" = "true" ]; then
+            ARGS+=(--assert-touch)
+          fi
+          BASELINE_FILE=".artifacts/flow-debugger/baseline/desktop/crawl-report.json"
+          if [ -f "$BASELINE_FILE" ]; then
+            ARGS+=(--baseline "$BASELINE_FILE")
+            if [ "$ASSERT_REGRESSIONS" = "true" ]; then
+              ARGS+=(--assert-regressions)
+            fi
+          fi
+          ./tools/flow_debugger "${ARGS[@]}"
+
+      - name: Stop headless Desktop target
+        if: always()
+        run: |
+          if [ -n "${HARNESS_PID:-}" ] && kill -0 "$HARNESS_PID" 2>/dev/null; then
+            kill "$HARNESS_PID" || true
+            wait "$HARNESS_PID" || true
+          fi
+
+      - name: Publish Desktop crawl summary to GitHub Step Summary
+        if: always()
+        run: |
+          if [ -f .artifacts/flow-debugger/reports/desktop/crawl-summary.md ]; then
+            cat .artifacts/flow-debugger/reports/desktop/crawl-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Desktop crawl reports & reproducer bundles
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flow-debugger-crawl-desktop
+          path: |
+            .artifacts/flow-debugger/reports/desktop/
+            .artifacts/flow-debugger/reproducers/desktop/
+          if-no-files-found: warn
+
+      - name: Upload Desktop SARIF to Code Scanning
+        if: always() && inputs.upload_sarif == true && hashFiles('.artifacts/flow-debugger/reports/desktop/crawl-report.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: .artifacts/flow-debugger/reports/desktop/crawl-report.sarif
+          category: flow-debugger-crawl-desktop
+
+      - name: Save main Desktop baseline crawl report
+        if: success() && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          mkdir -p .artifacts/flow-debugger/baseline/desktop
+          cp .artifacts/flow-debugger/reports/desktop/crawl-report.json .artifacts/flow-debugger/baseline/desktop/crawl-report.json
+
+      - name: Cache main Desktop baseline crawl report
+        if: success() && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: .artifacts/flow-debugger/baseline/desktop/crawl-report.json
+          key: crawl-baseline-desktop-main-${{ github.sha }}
+
+  crawl-android-emulator:
+    name: Android Emulator Crawl & Flake Quarantine
+    if: github.event.pull_request.draft != true && inputs.run_android != false && (inputs.android_apk_path != '' || inputs.android_build_command != '')
+    runs-on: ${{ inputs.android_runs_on || 'ubuntu-latest' }}
+    timeout-minutes: 35
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Zulu)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '21'
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Build Android target APK (if configured)
+        if: inputs.android_build_command != ''
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANDROID_BUILD_COMMAND: ${{ inputs.android_build_command }}
+        run: bash -c "$ANDROID_BUILD_COMMAND"
+
+      - name: Build native flow_debugger CLI
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./gradlew :cli:assemble --no-daemon
+
+      - name: Restore main Android baseline crawl report
+        uses: actions/cache/restore@v4
+        with:
+          path: .artifacts/flow-debugger/baseline/android/crawl-report.json
+          key: crawl-baseline-android-${{ github.base_ref || github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            crawl-baseline-android-main-
+
+      - name: Run autonomous Android emulator crawl
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ inputs.android_api_level || '34' }}
+          arch: x86_64
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-snapshot-save
+          disable-animations: true
+          script: |
+            mkdir -p .artifacts/flow-debugger/reports/android .artifacts/flow-debugger/reproducers/android
+            APK_PATH="${{ inputs.android_apk_path }}"
+            PKG="${{ inputs.android_package }}"
+            ACTIVITY="${{ inputs.android_activity || '.MainActivity' }}"
+            MIN_TOUCH="${{ inputs.min_touch_target || '48' }}"
+            MAX_STATES="${{ inputs.max_states || '20' }}"
+            MAX_DEPTH="${{ inputs.max_depth || '8' }}"
+            TRANSITION_RETRIES="${{ inputs.transition_retries || '1' }}"
+            ASSERT_TOUCH="${{ inputs.assert_touch != false }}"
+            ASSERT_REGRESSIONS="${{ inputs.assert_regressions != false }}"
+
+            adb install -r "$APK_PATH"
+            if [ -n "$PKG" ]; then
+              adb shell am start -W -n "${PKG}/${ACTIVITY}" || true
+            fi
+
+            ARGS=(
+              crawl
+              -P android
+              --min-touch-target "$MIN_TOUCH"
+              --max-states "$MAX_STATES"
+              --max-depth "$MAX_DEPTH"
+              --transition-retries "$TRANSITION_RETRIES"
+              --bundle-dir .artifacts/flow-debugger/reproducers/android
+              --format text
+              -o .artifacts/flow-debugger/reports/android/crawl-report.json
+              --summary-out .artifacts/flow-debugger/reports/android/crawl-summary.md
+              --sarif-out .artifacts/flow-debugger/reports/android/crawl-report.sarif
+            )
+            if [ "$ASSERT_TOUCH" = "true" ]; then
+              ARGS+=(--assert-touch)
+            fi
+            BASELINE_FILE=".artifacts/flow-debugger/baseline/android/crawl-report.json"
+            if [ -f "$BASELINE_FILE" ]; then
+              ARGS+=(--baseline "$BASELINE_FILE")
+              if [ "$ASSERT_REGRESSIONS" = "true" ]; then
+                ARGS+=(--assert-regressions)
+              fi
+            fi
+            if [ -n "$PKG" ]; then
+              ./tools/flow_debugger -p "$PKG" "${ARGS[@]}"
+            else
+              ./tools/flow_debugger "${ARGS[@]}"
+            fi
+
+      - name: Capture fallback logcat on Android failure
+        if: failure()
+        run: |
+          mkdir -p .artifacts/flow-debugger/reports/android
+          adb logcat -d -t 500 > .artifacts/flow-debugger/reports/android/logcat-failure.txt || true
+
+      - name: Publish Android crawl summary to GitHub Step Summary
+        if: always()
+        run: |
+          if [ -f .artifacts/flow-debugger/reports/android/crawl-summary.md ]; then
+            cat .artifacts/flow-debugger/reports/android/crawl-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Android crawl reports & reproducer bundles
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flow-debugger-crawl-android
+          path: |
+            .artifacts/flow-debugger/reports/android/
+            .artifacts/flow-debugger/reproducers/android/
+          if-no-files-found: warn
+
+      - name: Upload Android SARIF to Code Scanning
+        if: always() && inputs.upload_sarif == true && hashFiles('.artifacts/flow-debugger/reports/android/crawl-report.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: .artifacts/flow-debugger/reports/android/crawl-report.sarif
+          category: flow-debugger-crawl-android
+
+      - name: Save main Android baseline crawl report
+        if: success() && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          mkdir -p .artifacts/flow-debugger/baseline/android
+          cp .artifacts/flow-debugger/reports/android/crawl-report.json .artifacts/flow-debugger/baseline/android/crawl-report.json
+
+      - name: Cache main Android baseline crawl report
+        if: success() && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: .artifacts/flow-debugger/baseline/android/crawl-report.json
+          key: crawl-baseline-android-main-${{ github.sha }}

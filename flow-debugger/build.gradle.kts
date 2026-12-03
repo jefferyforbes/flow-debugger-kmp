@@ -439,6 +439,21 @@ tasks.register("pitest") {
     dependsOn("pitestAndroid", "pitestDesktop")
 }
 
+tasks.register<JavaExec>("runDesktopSmokeHarness") {
+    group = "verification"
+    description = "Runs the headless Desktop Compose + DevServer smoke harness for autonomous crawl CI."
+    dependsOn("compileKotlinDesktop", "compileTestKotlinDesktop")
+
+    val desktopTestTask = tasks.named<Test>("desktopTest")
+    val desktopMainClassesDir = layout.buildDirectory.dir("classes/kotlin/desktop/main").get().asFile
+    val desktopTestClassesDir = layout.buildDirectory.dir("classes/kotlin/desktop/test").get().asFile
+
+    classpath = files(desktopMainClassesDir, desktopTestClassesDir) + files({ desktopTestTask.get().classpath })
+    workingDir = rootProject.projectDir
+    mainClass.set("com.jefferyforbes.flowdebugger.smoke.HeadlessDesktopSmokeHarness")
+    jvmArgs("-Djava.awt.headless=true")
+}
+
 publishing {
     repositories {
         maven {

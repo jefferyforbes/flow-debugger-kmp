@@ -68,25 +68,29 @@ object CrawlCommand {
         result: CrawlResult,
         config: CrawlCommandConfig,
         baselineDiff: CrawlBaselineDiffResult?
+    ): Boolean = emitPrimaryOutput(result, config, baselineDiff) &&
+        emitSidecarReport(config.summaryOutPath) { CrawlReportFormatter.formatMarkdown(result, baselineDiff) } &&
+        emitSidecarReport(config.sarifOutPath) { CrawlReportFormatter.formatSarif(result, baselineDiff) }
+
+    private fun emitPrimaryOutput(
+        result: CrawlResult,
+        config: CrawlCommandConfig,
+        baselineDiff: CrawlBaselineDiffResult?
     ): Boolean {
         val effectiveFormat = config.format.lowercase()
+        val outPath = config.outputPath
         if (effectiveFormat != "text") {
             val formatted = CrawlReportFormatter.format(result, effectiveFormat, baselineDiff)
             CliRuntime.writeStdoutLine(formatted)
-            val outPath = config.outputPath
-            if (!outPath.isNullOrBlank()) {
-                return writeOutputFile(outPath, formatted, announce = false)
-            }
-            return true
+            return outPath.isNullOrBlank() || writeOutputFile(outPath, formatted, announce = false)
         }
         printCrawlSummary(result, baselineDiff)
-        val outPath = config.outputPath
-        if (!outPath.isNullOrBlank()) {
-            val jsonPayload = CrawlReportFormatter.formatJson(result, baselineDiff)
-            return writeOutputFile(outPath, jsonPayload, announce = true)
-        }
-        return true
+        if (outPath.isNullOrBlank()) return true
+        return writeOutputFile(outPath, CrawlReportFormatter.formatJson(result, baselineDiff), announce = true)
     }
+
+    private fun emitSidecarReport(path: String?, render: () -> String): Boolean =
+        path.isNullOrBlank() || writeOutputFile(path, render(), announce = false)
 
     private fun evaluateExitCode(
         result: CrawlResult,
@@ -122,7 +126,7 @@ object CrawlCommand {
         CliRuntime.writeStdoutLine("================================================================================")
         CliRuntime.writeStdoutLine(" AUTONOMOUS UI SEMANTICS CRAWLER: $pkg")
         CliRuntime.writeStdoutLine("================================================================================")
-        CliRuntime.writeStdoutLine("Max States: ${config.maxStates} | Strength: ${config.strength}-way | Delay: ${config.delayMs}ms")
+        CliRuntime.writeStdoutLine("Max States: ${config.maxStates} | Strength: ${config.strength}-way | Delay: ${config.delayMs}ms | Retries: ${config.transitionRetries}")
         if (config.matrixPath != null) {
             CliRuntime.writeStdoutLine("Variation Matrix: ${config.matrixPath}")
         }
@@ -143,6 +147,10 @@ object CrawlCommand {
         CliRuntime.writeStdoutLine("Total Actions Executed:  ${result.totalStepsExecuted}")
         val violationColor = if (result.totalViolationsCount == 0) "\u001B[92m" else "\u001B[91m"
         CliRuntime.writeStdoutLine("Touch Target Violations: $violationColor${result.totalViolationsCount}\u001B[0m")
+        if (result.retriedTransitionsCount > 0 || result.quarantinedFlakes.isNotEmpty()) {
+            CliRuntime.writeStdoutLine("Retried Transitions:     ${result.retriedTransitionsCount}")
+            CliRuntime.writeStdoutLine("Quarantined Flakes:      ${result.quarantinedFlakes.size}")
+        }
         if (result.reproducerBundles.isNotEmpty()) {
             CliRuntime.writeStdoutLine("Reproducer Bundles:      ${result.reproducerBundles.size}")
             for (bundle in result.reproducerBundles) {
@@ -228,9 +236,12 @@ object CrawlCommand {
         "-P", "--platform" -> parsePlatformOption(args, idx, arg, state)
         "-o", "--output" -> parseNonBlankStringOption(args, idx, arg, "Output path") { state.outputPath = it }
         "--matrix" -> parseNonBlankStringOption(args, idx, arg, "Matrix path") { state.matrixPath = it }
-        "--bundle-dir" -> parseBundleDirOption(args, idx, arg, state)
+        "--bundle-dir" -> parseSafePathOption(args, idx, arg, "Bundle directory") { state.bundleDir = it }
         "--baseline" -> parseNonBlankStringOption(args, idx, arg, "Baseline path") { state.baselinePath = it }
         "--format" -> parseFormatOption(args, idx, arg, state)
+        "--transition-retries" -> parseIntOption(args, idx, 0..Int.MAX_VALUE, "an integer >= 0") { state.transitionRetries = it }
+        "--summary-out" -> parseSafePathOption(args, idx, arg, "Summary output path") { state.summaryOutPath = it }
+        "--sarif-out" -> parseSafePathOption(args, idx, arg, "SARIF output path") { state.sarifOutPath = it }
         else -> {
             val kind = if (arg.startsWith("-")) "Unknown option" else "Unexpected argument"
             idx to "$kind '$arg' for crawl."
@@ -301,18 +312,19 @@ object CrawlCommand {
         return (idx + 2) to null
     }
 
-    private fun parseBundleDirOption(
+    private fun parseSafePathOption(
         args: List<String>,
         idx: Int,
         flag: String,
-        state: CrawlArgParseState
+        label: String,
+        assign: (String) -> Unit
     ): Pair<Int, String?> {
         val value = readFlagValue(args, idx) ?: return idx to "Missing value after '$flag'."
         val trimmedNonSlash = value.trim().trimEnd('/', '\\')
         if (trimmedNonSlash.isEmpty()) {
-            return idx to "Bundle directory after '$flag' must not be blank or root-only."
+            return idx to "$label after '$flag' must not be blank or root-only."
         }
-        state.bundleDir = value
+        assign(value)
         return (idx + 2) to null
     }
 
@@ -356,6 +368,9 @@ object CrawlCommand {
         var baselinePath: String? = null
         var explicitFormat: String? = null
         var asJson: Boolean = false
+        var transitionRetries: Int = CrawlCommandConfig.DEFAULT_TRANSITION_RETRIES
+        var summaryOutPath: String? = null
+        var sarifOutPath: String? = null
 
         fun toConfig(): CrawlCommandConfig = CrawlCommandConfig(
             maxDepth = maxDepth,
@@ -369,7 +384,10 @@ object CrawlCommand {
             bundleDir = bundleDir,
             baselinePath = baselinePath,
             format = explicitFormat ?: if (asJson) "json" else "text",
-            assertRegressions = assertRegressions
+            assertRegressions = assertRegressions,
+            transitionRetries = transitionRetries,
+            summaryOutPath = summaryOutPath,
+            sarifOutPath = sarifOutPath
         )
     }
 
