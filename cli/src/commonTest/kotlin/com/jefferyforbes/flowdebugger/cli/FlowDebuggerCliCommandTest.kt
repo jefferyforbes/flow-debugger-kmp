@@ -23,6 +23,11 @@ import kotlin.test.assertTrue
 class FlowDebuggerCliCommandTest {
 
     @BeforeTest
+    fun setUp() {
+        resetOverridesAndCaches()
+        CliRuntime.processExecutorOverride = FakeProcessExecutor(onCapture = { _, _ -> 1 to "" })
+    }
+
     @AfterTest
     fun resetOverridesAndCaches() {
         FlowDebuggerCli.auditClientOverride = null

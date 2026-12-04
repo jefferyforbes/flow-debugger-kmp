@@ -610,5 +610,186 @@ class CrawlFailureDetectorTest {
                 )?.reason
             )
         }
+
+        // L118 statusCode <= 0 boundary (0 -> disconnected, 1 -> unreachable during probe)
+        val zeroReply = LoopbackHttpReply(0, "", error = null)
+        val zeroFailure = CrawlFailureDetector.detectDevServerFailure(
+            runner = StubRunner(zeroReply, null),
+            initialLastError = null,
+            pkg = "devserver.app",
+            stateHash = "h0",
+            duringAction = true
+        )
+        assertNotNull(zeroFailure)
+        assertTrue(zeroFailure.errorMessage.contains("DevServer disconnected/crashed (connection closed)"))
+
+        val statusOneProbe = CrawlFailureDetector.detectDevServerFailure(
+            runner = StubRunner(LoopbackHttpReply(1, "{}", error = "timeout"), null),
+            initialLastError = null,
+            pkg = "devserver.app",
+            stateHash = "h0",
+            duringAction = false
+        )
+        assertNotNull(statusOneProbe)
+        assertTrue(statusOneProbe.errorMessage.contains("DevServer unreachable (timeout)"))
+
+        // extractReplyError blank JSON error falls back to reply.error, blank reply.error falls back to HTTP status
+        val blankJsonReply = LoopbackHttpReply(500, """{"error":"   "}""", error = "socket err")
+        val fallbackErr = CrawlFailureDetector.detectDevServerFailure(
+            runner = StubRunner(blankJsonReply, healthyStatus),
+            initialLastError = null,
+            pkg = "devserver.app",
+            stateHash = "h0",
+            duringAction = true,
+            allowTransientHttp500 = false
+        )
+        assertEquals("DevServer error: socket err", fallbackErr?.errorMessage)
+
+        val bothBlankReply = LoopbackHttpReply(500, """{"error":"  "}""", error = "  ")
+        val httpCodeFallback = CrawlFailureDetector.detectDevServerFailure(
+            runner = StubRunner(bothBlankReply, healthyStatus),
+            initialLastError = null,
+            pkg = "devserver.app",
+            stateHash = "h0",
+            duringAction = false,
+            allowTransientHttp500 = false
+        )
+        assertEquals("DevServer error: DevServer error (HTTP 500)", httpCodeFallback?.errorMessage)
+
+        // stack_trace in reply body + error=none in buildDevServerLogsExcerpt
+        val stackReply = LoopbackHttpReply(500, """{"stack_trace":"at Foo.bar(Foo.kt:1)"}""", error = null)
+        val stackFailure = CrawlFailureDetector.detectDevServerFailure(
+            runner = StubRunner(stackReply, healthyStatus),
+            initialLastError = null,
+            pkg = "devserver.app",
+            stateHash = "h0",
+            duringAction = false,
+            allowTransientHttp500 = false
+        )
+        assertNotNull(stackFailure)
+        assertTrue(stackFailure.logsExcerpt.contains("error=none"))
+        assertTrue(stackFailure.logsExcerpt.contains("--- Reply Stack Trace ---"))
+        assertTrue(stackFailure.logsExcerpt.contains("at Foo.bar(Foo.kt:1)"))
+
+        // Force finishing activity crash excerpt & ANR Input dispatching timed out & AndroidRuntime touch excerpt
+        val forceFinishAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("logcat -d") -> AdbResult(
+                    0,
+                    "01-01 00:00:01.000 I/ActivityTaskManager: Force finishing activity com.example.app/.MainActivity\n" +
+                        "01-01 00:00:01.010 I/ActivityTaskManager: Killing process com.example.app\n"
+                )
+                cmd.contains("pidof") -> AdbResult(1, "")
+                else -> AdbResult(0, "")
+            }
+        }
+        val forceFinishCrash = CrawlFailureDetector.detectAndroidFailure(forceFinishAdb, "com.example.app", "01-01 00:00:00.000", "h1", false)
+        assertNotNull(forceFinishCrash)
+        assertEquals(ReproducerReason.Crash, forceFinishCrash.reason)
+        assertTrue(forceFinishCrash.logsExcerpt.contains("Force finishing activity com.example.app/.MainActivity"))
+
+        val inputTimeoutAdb = FakeAdbRunner { args ->
+            val cmd = args.joinToString(" ")
+            when {
+                cmd.contains("logcat -d") -> AdbResult(
+                    0,
+                    "01-01 00:00:01.050 E/ActivityManager: Input dispatching timed out (5000ms)\n" +
+                        "01-01 00:00:01.051 E/ActivityManager: Reason: com.example.app/.MainActivity is not responding\n"
+                )
+                else -> AdbResult(0, "")
+            }
+        }
+        val inputTimeoutAnr = CrawlFailureDetector.detectAndroidFailure(inputTimeoutAdb, "com.example.app", "01-01 00:00:00.000", "h2", false)
+        assertNotNull(inputTimeoutAnr)
+        assertEquals(ReproducerReason.Anr, inputTimeoutAnr.reason)
+        assertTrue(inputTimeoutAnr.logsExcerpt.contains("Input dispatching timed out"))
+
+        // Touch violation AndroidRuntime inclusion vs unrelated noise exclusion
+        val touchAdb = FakeAdbRunner { args ->
+            if (args.joinToString(" ").contains("logcat -d")) {
+                AdbResult(0, "unrelated line\nE/AndroidRuntime: touch warning\nI/App: com.example.app ready")
+            } else {
+                AdbResult(0, "")
+            }
+        }
+        val touchLogs = CrawlFailureDetector.buildTouchViolationLogsExcerpt(
+            adb = touchAdb,
+            startLogcatCursor = null,
+            pkg = "com.example.app",
+            activity = "MainActivity",
+            stateHash = "h3",
+            violationsCount = 2
+        )
+        assertTrue(touchLogs.contains("E/AndroidRuntime: touch warning"))
+        assertTrue(touchLogs.contains("com.example.app ready"))
+        assertFalse(touchLogs.contains("unrelated line"))
+
+        // truncateLogs boundary: exact 150 lines vs 151 lines, and exact 16384 bytes vs 16385 bytes
+        val emptyProbe = CrawlFailureDetector.detectDevServerFailure(
+            runner = StubRunner(LoopbackHttpReply(500, "{}"), """{"activeScreen":"S","lastError":""}"""),
+            initialLastError = null,
+            pkg = "devserver.app",
+            stateHash = "h0",
+            duringAction = false,
+            allowTransientHttp500 = false
+        )!!
+        val baseLineCount = emptyProbe.logsExcerpt.lines().size
+        val neededFor150 = 150 - baseLineCount
+        val exact150Reply = LoopbackHttpReply(500, """{"stack_trace":"${(1 until neededFor150).joinToString("\\n") { "l$it" }}"}""")
+        val exact150Logs = CrawlFailureDetector.detectDevServerFailure(
+            runner = StubRunner(exact150Reply, """{"activeScreen":"S"}"""),
+            initialLastError = null,
+            pkg = "devserver.app",
+            stateHash = "h0",
+            duringAction = false,
+            allowTransientHttp500 = false
+        )!!.logsExcerpt
+        // Verify exact truncation threshold across line counts 149..152
+        fun logsWithExtraLines(extra: Int): String {
+            val trace = (1..extra).joinToString("\\n") { "L$it" }
+            return CrawlFailureDetector.detectDevServerFailure(
+                runner = StubRunner(LoopbackHttpReply(500, """{"stack_trace":"$trace"}"""), null),
+                initialLastError = null,
+                pkg = "devserver.app",
+                stateHash = "h0",
+                duringAction = false,
+                allowTransientHttp500 = false
+            )!!.logsExcerpt
+        }
+        val base1 = logsWithExtraLines(1).lines().size
+        val at150 = logsWithExtraLines(1 + (150 - base1))
+        val at151 = logsWithExtraLines(1 + (151 - base1))
+        assertFalse(at150.contains("... [truncated]"), "expected 150 lines not truncated:\n${at150.lines().size}")
+        assertTrue(at151.contains("... [truncated]"), "expected 151 lines truncated")
+        assertNotNull(exact150Logs)
+
+        val oneCharBase = CrawlFailureDetector.detectDevServerFailure(
+            runner = StubRunner(LoopbackHttpReply(500, """{"stack_trace":"x"}"""), null),
+            initialLastError = null,
+            pkg = "devserver.app",
+            stateHash = "h0",
+            duringAction = false,
+            allowTransientHttp500 = false
+        )!!.logsExcerpt.length
+        val at16384 = CrawlFailureDetector.detectDevServerFailure(
+            runner = StubRunner(LoopbackHttpReply(500, """{"stack_trace":"${"x".repeat(1 + (16384 - oneCharBase))}"}"""), null),
+            initialLastError = null,
+            pkg = "devserver.app",
+            stateHash = "h0",
+            duringAction = false,
+            allowTransientHttp500 = false
+        )!!.logsExcerpt
+        val at16385 = CrawlFailureDetector.detectDevServerFailure(
+            runner = StubRunner(LoopbackHttpReply(500, """{"stack_trace":"${"x".repeat(1 + (16385 - oneCharBase))}"}"""), null),
+            initialLastError = null,
+            pkg = "devserver.app",
+            stateHash = "h0",
+            duringAction = false,
+            allowTransientHttp500 = false
+        )!!.logsExcerpt
+        assertEquals(16384, at16384.length)
+        assertFalse(at16384.contains("... [truncated]"))
+        assertTrue(at16385.endsWith("... [truncated]"))
     }
 }

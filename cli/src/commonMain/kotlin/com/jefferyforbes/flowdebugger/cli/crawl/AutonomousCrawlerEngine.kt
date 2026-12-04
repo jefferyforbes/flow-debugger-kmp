@@ -858,31 +858,43 @@ internal object AutonomousCrawlerEngine {
         if (currentHash != pending.fromHash) {
             return captured to false
         }
-        session.pendingTransitionRetriesUsed++
-        session.retriedTransitionsCount++
-        sleepForRetry(ctx)
-        val settledCapture = captureAuditWithRaw(ctx)
-        if (settledCapture == null) {
-            val aborted = detectAndHandleFatalFailure(ctx, session, isExternal = false, snapshotNull = true)
-            return captured to aborted
-        }
-        val settledHash = computeSnapshotHash(settledCapture.snapshot, ctx.environment)
-        if (settledHash != pending.fromHash) {
-            session.quarantinedFlakes.add(
-                CrawlFlakeRecord(
-                    fromHash = pending.fromHash,
-                    toHash = settledHash,
-                    activity = settledCapture.snapshot.activity,
-                    actionType = pending.actionType,
-                    targetElementId = pending.elementId,
-                    targetElementKey = pending.elementKey,
-                    failureReason = FAILURE_TRANSIENT_UNSETTLED,
-                    attemptCount = 1,
-                    recovered = true,
-                    detail = "Recovered unsettled DevServer transition on re-audit"
+        while (session.pendingTransitionRetriesUsed < ctx.config.transitionRetries) {
+            session.pendingTransitionRetriesUsed++
+            session.retriedTransitionsCount++
+            sleepForRetry(ctx)
+            val settledCapture = captureAuditWithRaw(ctx)
+            if (settledCapture == null) {
+                val hasMoreRetries = ctx.adb is SemanticCrawlActionRunner &&
+                    session.pendingTransitionRetriesUsed < ctx.config.transitionRetries
+                val aborted = detectAndHandleFatalFailure(
+                    ctx,
+                    session,
+                    isExternal = false,
+                    snapshotNull = true,
+                    allowTransientHttp500 = hasMoreRetries
                 )
-            )
-            return settledCapture to false
+                if (aborted) return captured to true
+                continue
+            }
+            val settledHash = computeSnapshotHash(settledCapture.snapshot, ctx.environment)
+            if (settledHash != pending.fromHash) {
+                session.quarantinedFlakes.add(
+                    CrawlFlakeRecord(
+                        fromHash = pending.fromHash,
+                        toHash = settledHash,
+                        activity = settledCapture.snapshot.activity,
+                        actionType = pending.actionType,
+                        targetElementId = pending.elementId,
+                        targetElementKey = pending.elementKey,
+                        failureReason = FAILURE_TRANSIENT_UNSETTLED,
+                        attemptCount = session.pendingTransitionRetriesUsed,
+                        recovered = true,
+                        detail = "Recovered unsettled DevServer transition on re-audit"
+                    )
+                )
+                return settledCapture to false
+            }
+            return captured to false
         }
         return captured to false
     }
@@ -950,7 +962,12 @@ internal object AutonomousCrawlerEngine {
             val retryIdx = session.pendingTransitionRetriesUsed + 1
             val (reaudit, aborted) = captureReauditSnapshot(ctx, session, attempt.pending)
             if (aborted) return null
-            if (reaudit == null) break
+            if (reaudit == null) {
+                if (ctx.adb is SemanticCrawlActionRunner && session.pendingTransitionRetriesUsed < ctx.config.transitionRetries) {
+                    continue
+                }
+                break
+            }
 
             val reauditHash = computeSnapshotHash(reaudit.snapshot, ctx.environment)
             val refreshed = findMatchingElement(reaudit.snapshot.elements, element)
@@ -1006,7 +1023,19 @@ internal object AutonomousCrawlerEngine {
         val reaudit = if (!isExternal) captureAuditWithRaw(ctx) else null
         if (!isExternal && reaudit != null) return reaudit to false
         session.pendingTransition = pending
-        val aborted = detectAndHandleFatalFailure(ctx, session, isExternal = isExternal, snapshotNull = !isExternal)
+        if (ctx.adb is SemanticCrawlActionRunner && !isExternal) {
+            session.pendingTransitionRetriesUsed++
+            session.retriedTransitionsCount++
+        }
+        val allowTransient = ctx.adb is SemanticCrawlActionRunner &&
+            session.pendingTransitionRetriesUsed < ctx.config.transitionRetries
+        val aborted = detectAndHandleFatalFailure(
+            ctx,
+            session,
+            isExternal = isExternal,
+            snapshotNull = !isExternal,
+            allowTransientHttp500 = allowTransient
+        )
         return null to aborted
     }
 
@@ -1092,7 +1121,12 @@ internal object AutonomousCrawlerEngine {
             val retryIdx = session.pendingTransitionRetriesUsed + 1
             val (reaudit, aborted) = captureReauditSnapshot(ctx, session, attempt.pending)
             if (aborted) return null
-            if (reaudit == null) break
+            if (reaudit == null) {
+                if (ctx.adb is SemanticCrawlActionRunner && session.pendingTransitionRetriesUsed < ctx.config.transitionRetries) {
+                    continue
+                }
+                break
+            }
 
             val reauditHash = computeSnapshotHash(reaudit.snapshot, ctx.environment)
             if (reauditHash != session.currentStateHash) {
