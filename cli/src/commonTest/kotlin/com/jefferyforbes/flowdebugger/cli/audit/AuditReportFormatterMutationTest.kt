@@ -157,4 +157,68 @@ class AuditReportFormatterMutationTest {
         assertFalse(mdEmpty.contains("### Touch Target Violations"))
         assertFalse(mdEmpty.contains("### Layout & Accessibility Defects"))
     }
+
+    @Test
+    fun `AuditBaselineDiff and AuditReportFormatter handle missing optional fields fallback deficits and fixed counts`() {
+        val base = SafeJson.parseObjectOrNull(
+            """
+            {
+              "activity": "SparseAct",
+              "target_threshold_dp": 48,
+              "interactive_elements": [
+                { "id": "fallback_w", "class": "Btn", "passes_48dp": false, "width_dp": 40, "height_dp": 48 },
+                { "id": "fixed_btn", "class": "Btn", "passes_48dp": false, "width_dp": 20, "height_dp": 20 }
+              ],
+              "defects": [
+                { "type": "overlap", "element_id": "lbl_a", "severity": "info", "message": "info msg" },
+                { "type": "clipping", "element_id": "lbl_fixed", "severity": "warning", "message": "fixed msg" }
+              ]
+            }
+            """.trimIndent()
+        )!!
+        val curr = SafeJson.parseObjectOrNull(
+            """
+            {
+              "interactive_elements": [
+                { "id": "fallback_w", "class": "Btn", "passes_48dp": false, "width_dp": 30, "height_dp": 48 },
+                { "passes_48dp": false }
+              ],
+              "defects": [
+                { "type": "overlap", "element_id": "lbl_a", "severity": "warning", "message": "warn msg" },
+                {}
+              ]
+            }
+            """.trimIndent()
+        )!!
+
+        val diff = AuditBaselineDiff.compare(base, curr)
+        assertEquals(1, diff.newTouchViolations.size)
+        assertEquals(1, diff.worsenedTouchViolations.size)
+        assertEquals(1, diff.fixedTouchViolationCount)
+        assertEquals(1, diff.newDefects.size)
+        assertEquals(1, diff.worsenedDefects.size)
+        assertEquals(1, diff.fixedDefectCount)
+
+        // Markdown shows fixed sum (1 + 1 = 2) and defaults for sparse elements
+        val md = AuditReportFormatter.format(curr, "markdown", diff)
+        assertTrue(md.contains("## Flow Debugger Audit: `UnknownScreen` (`flow-debugger`)"))
+        assertTrue(md.contains("| Fixed Since Baseline | - | 2 |"))
+        assertTrue(md.contains("**`unknown`**: `0x0dp`"))
+        assertTrue(md.contains("**[WARNING / defect]** `unknown`: "))
+
+        // SARIF and JUnit handle sparse elements & unknown defaults cleanly
+        val sarif = AuditReportFormatter.format(curr, "sarif", null)
+        assertTrue(sarif.contains("Touch target 'unknown' is 0x0dp (< 48dp)."))
+        assertTrue(sarif.contains("FD-DEFECT-UNKNOWN"))
+
+        val junit = AuditReportFormatter.format(curr, "junit", null)
+        assertTrue(junit.contains("Touch target unknown is 0x0dp"))
+        assertTrue(junit.contains("""classname="flow_debugger.defect.defect""""))
+        assertTrue(junit.contains("""name="UnknownScreen::unknown""""))
+
+        // Non-null diff with 0 regressions leaves SARIF results empty
+        val cleanDiff = AuditBaselineDiff.compare(curr, curr)
+        val cleanSarif = SafeJson.parseObjectOrNull(AuditReportFormatter.format(curr, "sarif", cleanDiff))!!
+        assertEquals(0, cleanSarif["runs"]!!.jsonArray[0].jsonObject["results"]!!.jsonArray.size)
+    }
 }

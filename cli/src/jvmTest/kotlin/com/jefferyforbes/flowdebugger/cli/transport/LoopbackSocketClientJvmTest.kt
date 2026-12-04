@@ -138,4 +138,116 @@ class LoopbackSocketClientJvmTest {
         assertEquals(-1, reply.statusCode)
         assertFalse(reply.error.isNullOrBlank())
     }
+
+    @Test
+    fun `pooled keep-alive reuse header and body limits EOF body and non-idempotent failure behave accurately`() {
+        val server = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+        val worker = thread(isDaemon = true) {
+            server.use { srv ->
+                // Conn 1: keep-alive GET #1, then immediately close before #2 (GET should retry on Conn 2)
+                srv.accept().use { sock ->
+                    val inp = sock.getInputStream()
+                    val reader = inp.bufferedReader(StandardCharsets.UTF_8)
+                    while (true) {
+                        val l = reader.readLine() ?: break
+                        if (l.isEmpty()) break
+                    }
+                    val b1 = """{"first":1}"""
+                    val resp1 = "HTTP/1.1 200 OK\r\nContent-Length: ${b1.length}\r\nConnection: keep-alive\r\n\r\n$b1"
+                    sock.getOutputStream().write(resp1.toByteArray(StandardCharsets.UTF_8))
+                    sock.getOutputStream().flush()
+                }
+                // Conn 2: retry for GET #2 -> keep-alive, then accept POST #3 and close before responding
+                srv.accept().use { sock ->
+                    val reader = sock.getInputStream().bufferedReader(StandardCharsets.UTF_8)
+                    while (true) {
+                        val l = reader.readLine() ?: break
+                        if (l.isEmpty()) break
+                    }
+                    val b2 = """{"retried":true}"""
+                    val resp2 = "HTTP/1.1 200 OK\r\nContent-Length: ${b2.length}\r\n\r\n$b2"
+                    sock.getOutputStream().write(resp2.toByteArray(StandardCharsets.UTF_8))
+                    sock.getOutputStream().flush()
+                    // Close immediately so pooled POST #3 hits closed socket and must NOT retry
+                }
+                // Conn 3: response without Content-Length (EOF body)
+                srv.accept().use { sock ->
+                    val reader = sock.getInputStream().bufferedReader(StandardCharsets.UTF_8)
+                    while (true) {
+                        val l = reader.readLine() ?: break
+                        if (l.isEmpty()) break
+                    }
+                    val resp3 = "HTTP/1.1 201 Created\r\n\r\nno-content-length-body"
+                    sock.getOutputStream().write(resp3.toByteArray(StandardCharsets.UTF_8))
+                    sock.getOutputStream().flush()
+                }
+                // Conn 4: oversized Content-Length (> 16MB)
+                srv.accept().use { sock ->
+                    val reader = sock.getInputStream().bufferedReader(StandardCharsets.UTF_8)
+                    while (true) {
+                        val l = reader.readLine() ?: break
+                        if (l.isEmpty()) break
+                    }
+                    val resp4 = "HTTP/1.1 200 OK\r\nContent-Length: ${16 * 1024 * 1024 + 1}\r\nConnection: close\r\n\r\n"
+                    sock.getOutputStream().write(resp4.toByteArray(StandardCharsets.UTF_8))
+                    sock.getOutputStream().flush()
+                }
+                // Conn 5: oversized headers (> 16KB)
+                srv.accept().use { sock ->
+                    val reader = sock.getInputStream().bufferedReader(StandardCharsets.UTF_8)
+                    while (true) {
+                        val l = reader.readLine() ?: break
+                        if (l.isEmpty()) break
+                    }
+                    val bigHeader = "X-Big: " + "a".repeat(17 * 1024)
+                    val resp5 = "HTTP/1.1 200 OK\r\n$bigHeader\r\n\r\n"
+                    sock.getOutputStream().write(resp5.toByteArray(StandardCharsets.UTF_8))
+                    sock.getOutputStream().flush()
+                }
+                // Conn 6: truncated body
+                srv.accept().use { sock ->
+                    val reader = sock.getInputStream().bufferedReader(StandardCharsets.UTF_8)
+                    while (true) {
+                        val l = reader.readLine() ?: break
+                        if (l.isEmpty()) break
+                    }
+                    val resp6 = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nabc"
+                    sock.getOutputStream().write(resp6.toByteArray(StandardCharsets.UTF_8))
+                    sock.getOutputStream().flush()
+                }
+            }
+        }
+
+        val r1 = LoopbackSocketClient.request(server.localPort, "GET", "/1", socketTimeoutMs = 100)
+        assertEquals(200, r1.statusCode)
+        assertEquals("""{"first":1}""", r1.body)
+
+        // GET retries transparently when pooled socket was closed by server
+        val r2 = LoopbackSocketClient.request(server.localPort, "GET", "/2")
+        assertEquals(200, r2.statusCode)
+        assertEquals("""{"retried":true}""", r2.body)
+
+        // POST on stale pooled socket fails without blind retry
+        val rPost = LoopbackSocketClient.request(server.localPort, "POST", "/act", body = "{}")
+        assertEquals(-1, rPost.statusCode)
+        assertTrue(rPost.error?.contains("POST") == true || rPost.error?.contains("EOF") == true)
+
+        val rEofBody = LoopbackSocketClient.request(server.localPort, "GET", "/3")
+        assertEquals(201, rEofBody.statusCode)
+        assertEquals("no-content-length-body", rEofBody.body)
+
+        val rTooBigBody = LoopbackSocketClient.request(server.localPort, "GET", "/4")
+        assertEquals(-1, rTooBigBody.statusCode)
+        assertTrue(rTooBigBody.error?.contains("exceeds limit") == true)
+
+        val rTooBigHeaders = LoopbackSocketClient.request(server.localPort, "GET", "/5")
+        assertEquals(-1, rTooBigHeaders.statusCode)
+        assertTrue(rTooBigHeaders.error?.contains("headers exceed limit") == true)
+
+        val rTruncated = LoopbackSocketClient.request(server.localPort, "GET", "/6")
+        assertEquals(-1, rTruncated.statusCode)
+        assertTrue(rTruncated.error?.contains("Truncated") == true)
+
+        worker.join(5000)
+    }
 }

@@ -332,4 +332,69 @@ class FlowPathGeneratorTest {
         assertEquals("tap", SafeJson.strOrNull(tapStep["type"]))
         assertNull(tapStep["input_text"])
     }
+
+    @Test
+    fun `matchesSingleSelector and resolvePrimarySelector handle blank ids unknown ids and class name fallback`() {
+        val unknownIdElem = element(id = "unknown", className = "android.widget.FrameLayout", testTag = "")
+        val noIdElem = element(id = "no-id", className = "android.widget.LinearLayout", testTag = "")
+        val textFirst = element(id = "btn_txt_1", className = "TextView", text = "Continue")
+        val textSecond = element(id = "btn_txt_2", className = "TextView", text = "Continue")
+        val descFirst = element(id = "btn_d1", className = "ImageView", contentDesc = "Close")
+        val descSecond = element(id = "btn_d2", className = "ImageView", contentDesc = "Close")
+        val resFirst = element(id = "res_id", className = "android.widget.Button")
+        val resSecond = element(id = "res_id", className = "android.widget.Button", leftDp = 80)
+
+        val graph = CrawlStateGraph(
+            nodes = linkedMapOf(
+                "h0" to node("state_0", "h0", listOf(unknownIdElem, noIdElem, textFirst, textSecond, descFirst, descSecond, resFirst, resSecond)),
+                "h1" to node("state_1", "h1", emptyList())
+            ),
+            transitions = listOf(
+                CrawlTransition("h0", "h1", "tap", "btn_txt_2", targetElementKey = textSecond.uniqueKey())
+            )
+        )
+
+        val pText = FlowPathGenerator.generateManifestJson(graph, "com.example.app", "h1")
+        val sText = SafeJson.parseObjectOrNull(pText.manifestJson)!!["flows"]!!.jsonArray[0].jsonObject["steps"]!!.jsonArray[0].jsonObject["selector"]!!.jsonObject
+        assertEquals("Continue", SafeJson.strOrNull(sText["text"]))
+        assertEquals(1, SafeJson.intOrNull(sText["index"]))
+
+        val pClass = FlowPathGenerator.generateManifestJson(
+            graph = graph,
+            targetPackage = "com.example.app",
+            targetStateHash = "h0",
+            terminalStep = CrawlTransition("h0", "h0", "tap", "unknown", targetElementKey = unknownIdElem.uniqueKey())
+        )
+        val sClass = SafeJson.parseObjectOrNull(pClass.manifestJson)!!["flows"]!!.jsonArray[0].jsonObject["steps"]!!.jsonArray[0].jsonObject["selector"]!!.jsonObject
+        assertEquals("android.widget.FrameLayout", SafeJson.strOrNull(sClass["class_name"]))
+
+        val pNoId = FlowPathGenerator.generateManifestJson(
+            graph = graph,
+            targetPackage = "com.example.app",
+            targetStateHash = "h0",
+            terminalStep = CrawlTransition("h0", "h0", "tap", "no-id", targetElementKey = noIdElem.uniqueKey())
+        )
+        val sNoId = SafeJson.parseObjectOrNull(pNoId.manifestJson)!!["flows"]!!.jsonArray[0].jsonObject["steps"]!!.jsonArray[0].jsonObject["selector"]!!.jsonObject
+        assertEquals("android.widget.LinearLayout", SafeJson.strOrNull(sNoId["class_name"]))
+
+        val pDesc = FlowPathGenerator.generateManifestJson(
+            graph = graph,
+            targetPackage = "com.example.app",
+            targetStateHash = "h0",
+            terminalStep = CrawlTransition("h0", "h0", "tap", "btn_d2", targetElementKey = descSecond.uniqueKey())
+        )
+        val sDesc = SafeJson.parseObjectOrNull(pDesc.manifestJson)!!["flows"]!!.jsonArray[0].jsonObject["steps"]!!.jsonArray[0].jsonObject["selector"]!!.jsonObject
+        assertEquals("Close", SafeJson.strOrNull(sDesc["content_desc"]))
+        assertEquals(1, SafeJson.intOrNull(sDesc["index"]))
+
+        val pRes = FlowPathGenerator.generateManifestJson(
+            graph = graph,
+            targetPackage = "com.example.app",
+            targetStateHash = "h0",
+            terminalStep = CrawlTransition("h0", "h0", "tap", "res_id", targetElementKey = resSecond.uniqueKey())
+        )
+        val sRes = SafeJson.parseObjectOrNull(pRes.manifestJson)!!["flows"]!!.jsonArray[0].jsonObject["steps"]!!.jsonArray[0].jsonObject["selector"]!!.jsonObject
+        assertEquals("res_id", SafeJson.strOrNull(sRes["resource_id"]))
+        assertEquals(1, SafeJson.intOrNull(sRes["index"]))
+    }
 }

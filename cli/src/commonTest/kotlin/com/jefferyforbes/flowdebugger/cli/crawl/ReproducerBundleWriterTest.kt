@@ -481,6 +481,125 @@ class ReproducerBundleWriterTest {
                 )
             )
             assertTrue(CliRuntime.readFileBytes(crashLiveInfo.capturePath!!)!!.contentEquals(livePng))
+
+            // Case 8: Control-char bundleId boundaries (0x1F & 0x7F rejected, 0x20 & 0x7E accepted) and blank bundleRootDir
+            assertFailsWith<IllegalArgumentException> {
+                ReproducerBundleWriter.emit(
+                    ReproducerBundleWriter.EmitRequest("  ", "ok_id", ReproducerReason.Crash, "com.example.app", graph, "h0")
+                )
+            }
+            for (badCtrl in listOf("bad\u001Fid", "bad\u007Fid")) {
+                assertFailsWith<IllegalArgumentException> {
+                    ReproducerBundleWriter.emit(
+                        ReproducerBundleWriter.EmitRequest(tmpDir, badCtrl, ReproducerReason.Crash, "com.example.app", graph, "h0")
+                    )
+                }
+            }
+            val spaceBundle = ReproducerBundleWriter.emit(
+                ReproducerBundleWriter.EmitRequest(tmpDir, "ok 0x20~", ReproducerReason.Crash, "com.example.app", graph, "h0")
+            )
+            assertEquals("ok 0x20~", spaceBundle.id)
+            assertEquals("''", ReproducerBundleWriter.shellQuoteIfNeeded(""))
+            assertEquals("safe_arg-1.json", ReproducerBundleWriter.shellQuoteIfNeeded("safe_arg-1.json"))
+
+            // Case 9: ADB screencap failure returns null capturePath without calling pull
+            val adbCapFail = FakeAdbRunner { args ->
+                if (args.contains("screencap")) AdbResult(1, "screencap error") else AdbResult(0, "")
+            }
+            val noCapFailInfo = ReproducerBundleWriter.emit(
+                ReproducerBundleWriter.EmitRequest(
+                    bundleRootDir = tmpDir,
+                    bundleId = "adb_cap_fail",
+                    reason = ReproducerReason.Anr,
+                    targetPackage = "com.example.app",
+                    graph = graph,
+                    failingStateHash = "h0",
+                    adb = adbCapFail
+                )
+            )
+            assertNull(noCapFailInfo.capturePath)
+
+            // Case 10: CaptureAnnotationRenderer draw args capture highlights (>12 touch violations capped, key disambiguation, density fallback)
+            val manyViolations = (1..15).map { idx ->
+                CrawlElement("tiny_$idx", "Button", leftDp = idx * 10, topDp = 10, widthDp = 20, heightDp = 20, passes48dp = false)
+            }
+            val dup1 = CrawlElement("dup_btn", "Button", leftDp = 10, topDp = 100, widthDp = 60, heightDp = 60, passes48dp = true)
+            val dup2 = CrawlElement("dup_btn", "Button", leftDp = 90, topDp = 100, widthDp = 60, heightDp = 60, passes48dp = true)
+            val zeroSize = CrawlElement("zero_btn", "Button", leftDp = 10, topDp = 10, widthDp = 0, heightDp = 20, passes48dp = false)
+            val denseGraph = CrawlStateGraph(
+                nodes = linkedMapOf(
+                    "h_dense" to CrawlStateNode(
+                        id = "state_0",
+                        hash = "h_dense",
+                        activityName = "",
+                        screenWidthDp = 400,
+                        screenHeightDp = 800,
+                        density = 2.0f,
+                        interactiveElements = manyViolations + listOf(dup1, dup2, zeroSize),
+                        touchTargetViolationsCount = 15
+                    ),
+                    "h_zero_density" to CrawlStateNode(
+                        id = "state_1",
+                        hash = "h_zero_density",
+                        activityName = "ZeroDensity",
+                        screenWidthDp = 400,
+                        screenHeightDp = 800,
+                        density = 0f,
+                        interactiveElements = listOf(dup1, dup2),
+                        touchTargetViolationsCount = 0
+                    )
+                )
+            )
+            val capturedFfmpegCmds = mutableListOf<List<String>>()
+            ToolLocator.ffmpegOverride = "/usr/bin/ffmpeg"
+            ToolLocator.ffprobeOverride = "/usr/bin/ffprobe"
+            ToolLocator.drawtextOverride = true
+            ArgvProcess.executorOverride = FakeProcessExecutor(
+                onCapture = { argv, _ ->
+                    if (argv.firstOrNull()?.contains("ffprobe") == true) {
+                        0 to "800x1600"
+                    } else {
+                        capturedFfmpegCmds += argv
+                        val outArg = argv.firstOrNull { it.endsWith(".annotated.png") }
+                        if (outArg != null) {
+                            CliRuntime.writeFileBytes(outArg, minimalPng)
+                        }
+                        0 to ""
+                    }
+                }
+            )
+            val touchManyInfo = ReproducerBundleWriter.emit(
+                ReproducerBundleWriter.EmitRequest(
+                    bundleRootDir = tmpDir,
+                    bundleId = "touch_many_highlights",
+                    reason = ReproducerReason.TouchViolation,
+                    targetPackage = "com.example.app",
+                    graph = denseGraph,
+                    failingStateHash = "h_dense",
+                    fallbackScreenshotPng = minimalPng,
+                    errorSummary = null
+                )
+            )
+            assertNotNull(touchManyInfo.capturePath)
+            val touchCmd = capturedFfmpegCmds.last().joinToString(" ")
+            assertTrue(touchCmd.contains("x=20:y=20:w=40:h=40")) // density=2.0 scaled tiny_1
+            assertFalse(touchCmd.contains("x=260:y=20:w=40:h=40")) // tiny_13 capped at 12
+
+            val dupKeyInfo = ReproducerBundleWriter.emit(
+                ReproducerBundleWriter.EmitRequest(
+                    bundleRootDir = tmpDir,
+                    bundleId = "dup_key_highlight",
+                    reason = ReproducerReason.Crash,
+                    targetPackage = "com.example.app",
+                    graph = denseGraph,
+                    failingStateHash = "h_zero_density",
+                    triggeringTransition = CrawlTransition("h_zero_density", "h_zero_density", "tap", "dup_btn", targetElementKey = dup2.uniqueKey()),
+                    fallbackScreenshotPng = minimalPng
+                )
+            )
+            assertNotNull(dupKeyInfo.capturePath)
+            val dupCmd = capturedFfmpegCmds.last().joinToString(" ")
+            assertTrue(dupCmd.contains("x=90:y=100:w=60:h=60")) // dup2 with fallback density 1.0
         } finally {
             ToolLocator.ffmpegOverride = prevFfmpeg
             ToolLocator.ffprobeOverride = prevFfprobe
