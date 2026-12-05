@@ -94,7 +94,7 @@ on:
         description: 'Runner label for headless Desktop job'
         required: false
         type: string
-        default: 'ubuntu-latest'
+        default: 'self-hosted'
       android_runs_on:
         description: 'Runner label for Android emulator job'
         required: false
@@ -170,7 +170,7 @@ jobs:
   crawl-desktop-headless:
     name: Headless Desktop Crawl & Flake Quarantine
     if: github.event.pull_request.draft != true && (inputs.run_desktop == null || inputs.run_desktop == true)
-    runs-on: ${{ inputs.desktop_runs_on || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.desktop_runs_on || 'self-hosted' }}
     timeout-minutes: 20
     steps:
       - name: Checkout code
@@ -185,6 +185,8 @@ jobs:
       - name: Set up Android SDK for KMP configuration
         if: runner.os == 'Linux'
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-35
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
