@@ -260,7 +260,9 @@ The repository builds a compiled Kotlin/Native CLI binary (`tools/flow_debugger`
 
 | Command | Syntax | Description |
 |---|---|---|
-| **Audit Layout** | `audit [--json] [-o, --output <path>] [--assert-touch] [--min-touch-target <dp>\|--target-dp <dp>] [-P, --platform <name>]` | Run full layout & touch target audit on the active screen (`android` 48dp, `ios` 44dp, `desktop`/`web` 24dp) |
+| **Audit Layout** | `audit [--json] [--format <text\|json\|sarif\|junit\|markdown>] [--baseline <path>] [-o, --output <path>] [--assert-touch] [--assert-defects] [--min-touch-target <dp>\|--target-dp <dp>] [-P, --platform <name>]` | Run full layout, defect, & touch target audit on the active screen (`android` 48dp, `ios` 44dp, `desktop`/`web` 24dp) |
+| **Semantic Screen** | `screen [--min-touch-target <dp>\|--target-dp <dp>] [-P, --platform <name>]` | Fetch compact semantic screen tree with actionable selectors |
+| **Act & Settle** | `act <step-json> [-t, --timeout-ms <ms>] [-q, --min-quiet-frames <n>] [--min-touch-target <dp>\|--target-dp <dp>] [-P, --platform <name>]` | Dispatch step, await frame settlement, and return screen diff |
 | **Set Overlays** | `overlay <on\|off> [-t, --type <bounds\|touch\|all>] [--min-touch-target <dp>\|--target-dp <dp>] [-P, --platform <name>]` | Programmatically toggle visual bounding box and touch target overlays |
 | **Capture Screen** | `capture [-o, --output <path>] [--keep-overlays] [--no-bounds] [--no-touch] [--no-overlays\|--clean] [--min-touch-target <dp>\|--target-dp <dp>] [-P, --platform <name>] [-b, --banner <spec>] [--highlight <spec>] [--callout <spec>] [-a, --annotations <file>]` | Auto-enable overlays, capture annotated PNG screenshot with optional banners/highlights/callouts, and revert overlays |
 | **Flow Status** | `status [--json]` | Query flow debugger status and active journey state |
@@ -278,7 +280,7 @@ The repository builds a compiled Kotlin/Native CLI binary (`tools/flow_debugger`
 | **Dispatch Step** | `dispatch-step <json>` *(or `--step <json>`, `--type`, `--target`, `--name`)* | Dispatch a single step action directly to the runtime |
 | **Clear Toggles** | `clear-toggles` | Clear active scenario and all state toggles |
 | **Visual Comparison** | `compare <stage> -c, --config <spec.json> [--skip-record] [-s, --serial <serial>] [--assert-touch] [--min-touch-target <dp>\|--target-dp <dp>] [-P, --platform <name>]` | Side-by-side UI video comparison pipeline (`record`, `render`, `compose`, `all`) |
-| **UI Crawler** | `crawl\|explore [--max-depth <n>] [--max-states <n>] [--t-way\|--strength <1\|2\|3>] [--delay\|--delay-ms <ms>] [--matrix <path>] [--assert-touch] [--min-touch-target <dp>\|--target-dp <dp>] [-P, --platform <name>] [-o, --output <path>]` | Autonomous UI semantics crawler and combinatorial explorer |
+| **UI Crawler** | `crawl\|explore [--max-depth <n>] [--max-states <n>] [--t-way\|--strength <1\|2\|3>] [--delay\|--delay-ms <ms>] [--matrix <path>] [--baseline <path>] [--format <text\|json\|sarif\|junit\|markdown>] [--assert-touch] [--assert-regressions] [--transition-retries <n>] [--min-touch-target <dp>\|--target-dp <dp>] [-P, --platform <name>] [-o, --output <path>] [--summary-out <path>] [--sarif-out <path>] [--bundle-dir <path>]` | Autonomous UI semantics crawler, baseline state-graph differ, flake retry/quarantine runner, and reproducer bundle generator |
 | **MCP Server** | `mcp` | Run native MCP (Model Context Protocol) JSON-RPC 2.0 stdio server |
 
 ### CLI Usage Examples
@@ -507,7 +509,7 @@ atlas audit --project flow-debugger-kmp
 ### Standard Release Flow
 
 1. Update `VERSION_NAME` in `gradle.properties` (single source of truth for `:flow-debugger`, `:cli`, and `flow_debugger --version`) and update the dependency snippet above, then merge to `main`.
-2. Tag `main` with `v<VERSION_NAME>` (for example `git tag -a v1.1.0 -m "Release 1.1.0" && git push origin v1.1.0`).
+2. Tag `main` with `v<VERSION_NAME>` (for example `git tag -a v1.2.0 -m "Release 1.2.0" && git push origin v1.2.0`).
 3. [Release Workflow](.github/workflows/release.yml) verifies tag parity, runs `./gradlew check test :cli:assemble koverVerify pitestVerify --no-daemon`, publishes all KMP publications to GitHub Packages, and creates the GitHub Release with the macOS ARM64 `flow_debugger` tarball + SHA-256 checksum.
 
 ---
