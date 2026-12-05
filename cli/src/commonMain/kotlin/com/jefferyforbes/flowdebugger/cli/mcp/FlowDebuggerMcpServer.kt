@@ -169,7 +169,7 @@ internal object FlowDebuggerMcpServer {
                 add(toolDef("fd_dispatch_step", "Execute a FlowStep JSON action (tap, input, scroll, assert)", listOf("driver", "device", "package", "step_json")))
                 add(toolDef("fd_playback", "Control journey playback (play, pause, stop, next, prev, toggle, preset, delay)", listOf("driver", "device", "package", "action", "preset_id", "delay_seconds")))
                 add(toolDef("fd_scenario", "Set or clear active scenario and state toggles", listOf("driver", "device", "package", "scenario", "key", "value", "reset")))
-                add(toolDef("fd_crawl", "Run autonomous UI semantics crawler and return state graph & violations (supports baseline diff & format)", listOf("driver", "device", "package", "max_states", "max_depth", "strength", "min_touch_target", "assert_touch", "bundle_dir", "baseline", "format", "assert_regressions")))
+                add(toolDef("fd_crawl", "Run autonomous UI semantics crawler and return state graph & violations (supports baseline diff, transition retries, & format)", listOf("driver", "device", "package", "max_states", "max_depth", "strength", "min_touch_target", "assert_touch", "bundle_dir", "baseline", "format", "assert_regressions", "transition_retries", "summary_out", "sarif_out")))
             }
         )
     }
@@ -448,6 +448,11 @@ internal object FlowDebuggerMcpServer {
         SafeJson.strOrNull(args["bundle_dir"])?.let { cmdArgs.addAll(listOf("--bundle-dir", it)) }
         SafeJson.strOrNull(args["baseline"])?.let { cmdArgs.addAll(listOf("--baseline", it)) }
         SafeJson.strOrNull(args["format"])?.let { cmdArgs.addAll(listOf("--format", it)) }
+        val transitionRetriesArg = SafeJson.strOrNull(args["transition_retries"])
+            ?: SafeJson.intOrNull(args["transition_retries"])?.toString()
+        transitionRetriesArg?.let { cmdArgs.addAll(listOf("--transition-retries", it)) }
+        SafeJson.strOrNull(args["summary_out"])?.let { cmdArgs.addAll(listOf("--summary-out", it)) }
+        SafeJson.strOrNull(args["sarif_out"])?.let { cmdArgs.addAll(listOf("--sarif-out", it)) }
         if (isTruthyArg(args["assert_touch"])) cmdArgs.add("--assert-touch")
         if (isTruthyArg(args["assert_regressions"])) cmdArgs.add("--assert-regressions")
         val (ok, msg) = executeCliTool("crawl", driver, device, pkg, cmdArgs)

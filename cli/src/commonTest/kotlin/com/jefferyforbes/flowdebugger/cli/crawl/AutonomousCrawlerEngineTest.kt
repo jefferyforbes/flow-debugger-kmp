@@ -3,10 +3,13 @@ package com.jefferyforbes.flowdebugger.cli.crawl
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeAdbRunner
+import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
 import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
 import com.jefferyforbes.flowdebugger.cli.adb.AdbRunner
+import com.jefferyforbes.flowdebugger.cli.transport.DevServerAdbRunner
+import com.jefferyforbes.flowdebugger.cli.transport.DevServerClient
 import com.jefferyforbes.flowdebugger.cli.transport.LoopbackHttpReply
 import com.orion.nativeio.fs.PlatformFileSystem
 import kotlinx.serialization.json.Json
@@ -1470,10 +1473,10 @@ class AutonomousCrawlerEngineTest {
             assertTrue(fakeAdb.calls.any { it.contains("monkey") && it.contains("com.example.testapp") })
             assertTrue(fakeAdb.calls.any { it.contains("clear_toggles") })
 
-            // Non-zero depth crawl records ACTION_INPUT_SKIPPED, ACTION_SCROLL_FAILED, ACTION_TAP_FAILED
+            // Non-zero depth crawl with retries disabled records ACTION_INPUT_SKIPPED, ACTION_SCROLL_FAILED, ACTION_TAP_FAILED
             val stepResult = AutonomousCrawlerEngine.crawl(
                 pkg = "com.example.testapp",
-                config = CrawlCommandConfig(maxDepth = 3, maxStates = 4, delayMs = 0L),
+                config = CrawlCommandConfig(maxDepth = 3, maxStates = 4, delayMs = 0L, transitionRetries = 0),
                 adb = fakeAdb
             )
             val actionTypes = stepResult.graph.transitions.map { it.actionType }
@@ -2065,6 +2068,1863 @@ class AutonomousCrawlerEngineTest {
             assertNotNull(SafeJson.strOrNull(adbSteps[0].jsonObject["input_text"]))
         } finally {
             ToolLocator.ffmpegOverride = prevFfmpeg
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `re-audit first recovers settled transition without double-tap and backfills flake record`() {
+        val tmpDir = PlatformFileSystem.createTempDir("fd_crawl_reaudit_")
+        try {
+            val homeAudit = """
+                {
+                  "activity": "HomeActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"btn_open","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val detailAudit = """
+                {
+                  "activity": "DetailActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [],
+                  "views": []
+                }
+            """.trimIndent()
+
+            var tapCount = 0
+            var transitioned = false
+            val adb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("dumpsys window") ->
+                        AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/.${if (transitioned) "DetailActivity" else "HomeActivity"}}")
+                    cmd.contains("cat files/layout_audit.json") ->
+                        AdbResult(0, if (transitioned) detailAudit else homeAudit)
+                    cmd.contains("input tap") -> {
+                        tapCount++
+                        transitioned = true
+                        AdbResult(1, "adb timeout after tap")
+                    }
+                    else -> AdbResult(0, "")
+                }
+            }
+
+            val result = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/bundles"),
+                adb = adb
+            )
+            assertTrue(result.isSuccess)
+            assertEquals(1, tapCount, "Re-audit-first must NOT double-tap when screen already transitioned")
+            assertEquals(1, result.retriedTransitionsCount)
+            assertEquals(1, result.quarantinedFlakes.size)
+            val flake = result.quarantinedFlakes.single()
+            assertEquals(AutonomousCrawlerEngine.ACTION_TAP, flake.actionType)
+            assertEquals(AutonomousCrawlerEngine.ACTION_TAP_FAILED, flake.failureReason)
+            assertEquals(1, flake.attemptCount)
+            assertTrue(flake.recovered)
+            assertTrue(flake.toHash.isNotEmpty())
+            assertEquals(0, result.reproducerBundles.size)
+            assertEquals(1, result.graph.transitions.count { it.actionType == AutonomousCrawlerEngine.ACTION_TAP })
+        } finally {
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `scroll and input retries reuse exact sampleInput do not inflate scroll count and recover backtrack`() {
+        val tmpDir = PlatformFileSystem.createTempDir("fd_crawl_retry_guards_")
+        try {
+            val formAudit = """
+                {
+                  "activity": "FormActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"input_note","class":"EditText","is_editable":true,"width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}},
+                    {"id":"scroll_list","class":"RecyclerView","width_dp":400,"height_dp":200,"passes_48dp":true,"actions":["ScrollBy"],"bounds_dp":{"left":0,"top":80,"width":400,"height":200}},
+                    {"id":"btn_next","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":300,"width":120,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val nextAudit = """
+                {
+                  "activity": "NextActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [],
+                  "views": []
+                }
+            """.trimIndent()
+
+            var clearCalls = 0
+            var swipeCalls = 0
+            var backCalls = 0
+            var screen = "form"
+            val typedTexts = mutableListOf<String>()
+            val adb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("dumpsys window") ->
+                        AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/.${if (screen == "form") "FormActivity" else "NextActivity"}}")
+                    cmd.contains("cat files/layout_audit.json") ->
+                        AdbResult(0, if (screen == "form") formAudit else nextAudit)
+                    cmd.contains("KEYCODE_MOVE_END") -> {
+                        clearCalls++
+                        if (clearCalls == 1) AdbResult(1, "transient clear failure") else AdbResult(0, "")
+                    }
+                    cmd.contains("input text ") -> {
+                        typedTexts += cmd.substringAfter("input text ")
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("input tap") -> {
+                        val y = args.getOrNull(4)?.toIntOrNull() ?: 0
+                        if (screen == "form" && y > 500) screen = "next"
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("input swipe") -> {
+                        swipeCalls++
+                        if (swipeCalls == 1) AdbResult(1, "transient swipe failure") else AdbResult(0, "")
+                    }
+                    cmd.contains("input keyevent 4") -> {
+                        backCalls++
+                        if (backCalls == 1) {
+                            AdbResult(1, "transient back failure")
+                        } else {
+                            screen = "form"
+                            AdbResult(0, "")
+                        }
+                    }
+                    else -> AdbResult(0, "")
+                }
+            }
+
+            val result = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 4, maxStates = 6, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/bundles"),
+                adb = adb
+            )
+            assertTrue(result.isSuccess)
+            assertEquals(listOf("FlowDebuggerTest"), typedTexts, "Input retry must keep Standard partition without advancing inputAttemptIndex")
+            assertEquals(3, result.quarantinedFlakes.size)
+            assertEquals(3, result.retriedTransitionsCount)
+            assertTrue(result.quarantinedFlakes.any { it.failureReason == AutonomousCrawlerEngine.ACTION_INPUT_SKIPPED && it.actionType == AutonomousCrawlerEngine.ACTION_INPUT }, "flakes=${result.quarantinedFlakes}")
+            assertTrue(result.quarantinedFlakes.any { it.failureReason == AutonomousCrawlerEngine.ACTION_SCROLL_FAILED && it.actionType == AutonomousCrawlerEngine.ACTION_SCROLL }, "flakes=${result.quarantinedFlakes}")
+            val backFlake = result.quarantinedFlakes.first { it.failureReason == AutonomousCrawlerEngine.ACTION_BACKTRACK_FAILED }
+            assertEquals(AutonomousCrawlerEngine.ACTION_BACKTRACK, backFlake.actionType)
+            assertTrue(backFlake.toHash.isNotEmpty())
+            assertEquals(0, result.reproducerBundles.size)
+        } finally {
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `transient null snapshot recovers on retry without emitting R1 reproducer bundle`() {
+        val tmpDir = PlatformFileSystem.createTempDir("fd_crawl_null_snap_")
+        try {
+            val homeAudit = """
+                {
+                  "activity": "HomeActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"btn_go","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val detailAudit = """
+                {
+                  "activity": "DetailActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [],
+                  "views": []
+                }
+            """.trimIndent()
+
+            var onDetail = false
+            var nullAuditAttempts = 0
+            val adb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("dumpsys window") ->
+                        AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/.${if (onDetail) "DetailActivity" else "HomeActivity"}}")
+                    cmd.contains("input tap") -> {
+                        onDetail = true
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("cat files/layout_audit.json") -> {
+                        if (onDetail && nullAuditAttempts < 3) {
+                            nullAuditAttempts++
+                            AdbResult(1, "transient file lock")
+                        } else {
+                            AdbResult(0, if (onDetail) detailAudit else homeAudit)
+                        }
+                    }
+                    else -> AdbResult(0, "")
+                }
+            }
+
+            val result = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/bundles"),
+                adb = adb
+            )
+            assertTrue(result.isSuccess)
+            assertEquals(2, result.totalStatesDiscovered)
+            assertEquals(0, result.reproducerBundles.size)
+            assertEquals(1, result.quarantinedFlakes.size)
+            assertEquals(AutonomousCrawlerEngine.FAILURE_TRANSIENT_NULL_SNAPSHOT, result.quarantinedFlakes.single().failureReason)
+        } finally {
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `devserver unsettled reply recovers via re-audit only while leaf settled button and fatal crash never retry`() {
+        val prevOverride = DevServerClient.requestOverride
+        val prevExec = CliRuntime.processExecutorOverride
+        val tmpDir = PlatformFileSystem.createTempDir("fd_crawl_devserver_retry_")
+        try {
+            CliRuntime.processExecutorOverride = FakeProcessExecutor()
+            val homeAudit = """
+                {
+                  "activity": "HomeScreen",
+                  "density": 1.0,
+                  "screen_width_dp": 480,
+                  "screen_height_dp": 800,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"btn_nav","class":"Button","test_tag":"btn_nav","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}},
+                    {"id":"btn_leaf","class":"Button","test_tag":"btn_leaf","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":70,"width":120,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val detailAudit = """
+                {
+                  "activity": "DetailScreen",
+                  "density": 1.0,
+                  "screen_width_dp": 480,
+                  "screen_height_dp": 800,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [],
+                  "views": []
+                }
+            """.trimIndent()
+
+            var auditCallForNav = 0
+            var onDetail = false
+            var actCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") -> {
+                        if (onDetail) {
+                            auditCallForNav++
+                            // First audit after unsettled reply still sees Home; second audit sees Detail
+                            LoopbackHttpReply(200, if (auditCallForNav == 1) homeAudit else detailAudit)
+                        } else {
+                            LoopbackHttpReply(200, homeAudit)
+                        }
+                    }
+                    method == "POST" && path == "/v1/act" -> {
+                        actCalls++
+                        val bodyObj = body?.let { SafeJson.parseObjectOrNull(it) }
+                        val stepObj = bodyObj?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        val target = stepObj?.let { SafeJson.strOrNull(it["target"]) }.orEmpty()
+                        when (target) {
+                            "__back__" -> {
+                                onDetail = false
+                                LoopbackHttpReply(501, """{"error":"Unsupported"}""")
+                            }
+                            "btn_nav" -> {
+                                onDetail = true
+                                LoopbackHttpReply(200, """{"ok":true,"settled":false}""")
+                            }
+                            else -> LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+
+            val ep = DevServerClient.EndpointConfig(45501, "tok-unsettled", "desktop")
+            val unsettledRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.app",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b1"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(unsettledRes.isSuccess)
+            assertEquals(2, unsettledRes.totalStatesDiscovered)
+            assertEquals(1, unsettledRes.quarantinedFlakes.size)
+            assertEquals(AutonomousCrawlerEngine.FAILURE_TRANSIENT_UNSETTLED, unsettledRes.quarantinedFlakes.single().failureReason)
+            // 1 act for btn_nav (no double-tap), 1 act for __back__ (501, no retry), 1 act for btn_leaf (settled leaf, no retry) -> 3? Wait: once btn_nav hits dead backtrack, crawl finishes at Detail!
+            assertTrue(actCalls <= 3)
+
+            // Fatal 422 unhandled exception MUST NEVER retry
+            var fatalActCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, _ ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") -> {
+                        val lastErr = if (fatalActCalls > 0) """"IllegalStateException: Fatal click"""" else "null"
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","lastError":$lastErr}""")
+                    }
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, homeAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        fatalActCalls++
+                        LoopbackHttpReply(422, """{"error":"IllegalStateException: Fatal click"}""")
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val fatalRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.app",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b2"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertFalse(fatalRes.isSuccess)
+            assertEquals(1, fatalActCalls, "Fatal unhandled exception must NEVER retry")
+            assertEquals(0, fatalRes.retriedTransitionsCount)
+            assertEquals(0, fatalRes.quarantinedFlakes.size)
+            assertEquals(1, fatalRes.reproducerBundles.size)
+        } finally {
+            DevServerClient.requestOverride = prevOverride
+            CliRuntime.processExecutorOverride = prevExec
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `matrix crawl aggregates quarantinedFlakes and retriedTransitionsCount across rows`() {
+        val tmpDir = PlatformFileSystem.createTempDir("fd_crawl_matrix_flakes_")
+        try {
+            val matrixPath = "$tmpDir/matrix.json"
+            CompareFiles.write(
+                matrixPath,
+                """
+                {
+                  "parameters": [
+                    {"name": "scenario", "values": ["row_1", "row_2"]}
+                  ]
+                }
+                """.trimIndent()
+            )
+            fun auditFor(row: String, detail: Boolean): String = """
+                {
+                  "activity": "${if (detail) "${row}_Detail" else "${row}_Home"}",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": ${if (detail) "[]" else """[{"id":"btn_next","class":"Button","width_dp":100,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":100,"height":48}}]"""},
+                  "views": []
+                }
+            """.trimIndent()
+
+            var currentRow = "row_1"
+            var onDetail = false
+            val tapFailuresByRow = mutableMapOf<String, Int>()
+            val adb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("com.jefferyforbes.flowdebugger.SCENARIO") -> {
+                        currentRow = if (cmd.contains("row_2")) "row_2" else "row_1"
+                        onDetail = false
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("monkey") -> {
+                        onDetail = false
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("dumpsys window") ->
+                        AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/.MainActivity}")
+                    cmd.contains("cat files/layout_audit.json") ->
+                        AdbResult(0, auditFor(currentRow, onDetail))
+                    cmd.contains("input tap") -> {
+                        val n = (tapFailuresByRow[currentRow] ?: 0) + 1
+                        tapFailuresByRow[currentRow] = n
+                        if (n == 1) {
+                            AdbResult(1, "transient row flake")
+                        } else {
+                            onDetail = true
+                            AdbResult(0, "")
+                        }
+                    }
+                    else -> AdbResult(0, "")
+                }
+            }
+
+            val result = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 10, delayMs = 0L, matrixPath = matrixPath, transitionRetries = 1),
+                adb = adb
+            )
+            assertTrue(result.isSuccess)
+            assertEquals(4, result.totalStatesDiscovered)
+            assertEquals(2, result.quarantinedFlakes.size)
+            assertEquals(2, result.retriedTransitionsCount)
+        } finally {
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `android ANR dialog in dumpsys window halts immediately without retrying even when audit layout still responds`() {
+        val tmpDir = PlatformFileSystem.createTempDir("fd_crawl_anr_no_retry_")
+        val prevFfmpeg = ToolLocator.ffmpegOverride
+        ToolLocator.ffmpegOverride = ""
+        try {
+            val homeAudit = auditJsonWithElements(
+                activity = "HomeActivity",
+                elements = listOf(
+                    """{"id":"btn_anr","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"text":"Freeze","bounds_dp":{"left":10,"top":10,"width":120,"height":48}}"""
+                )
+            )
+            var tapCalls = 0
+            var anrDialogActive = false
+            val adb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("dumpsys window") -> {
+                        if (anrDialogActive) AdbResult(0, "mCurrentFocus=Window{1234 Application Not Responding: com.example.testapp}")
+                        else AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/.HomeActivity}")
+                    }
+                    cmd.contains("cat files/layout_audit.json") -> AdbResult(0, homeAudit)
+                    cmd.contains("input tap") -> {
+                        tapCalls++
+                        anrDialogActive = true
+                        AdbResult(1, "input tap failed on ANR")
+                    }
+                    else -> AdbResult(0, "")
+                }
+            }
+
+            val result = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b1"),
+                adb = adb
+            )
+            assertFalse(result.isSuccess)
+            assertEquals(1, tapCalls, "ANR dialog in dumpsys window must halt with zero tap retries")
+            assertEquals(0, result.retriedTransitionsCount)
+            assertEquals(0, result.quarantinedFlakes.size)
+            assertEquals(1, result.reproducerBundles.size)
+            assertEquals(ReproducerReason.Anr, result.reproducerBundles.single().reason)
+            assertEquals(1, result.reproducerBundles.single().stepCount)
+
+            // Delayed ANR dialog appearing during retry settle sleep also aborts before re-dispatch
+            var delayedTapCalls = 0
+            var delayedWindowQueries = 0
+            val delayedAdb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("dumpsys window") -> {
+                        delayedWindowQueries++
+                        if (delayedTapCalls > 0 && delayedWindowQueries >= 3) {
+                            AdbResult(0, "mCurrentFocus=Window{5678 Application Not Responding: com.example.testapp}")
+                        } else {
+                            AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/.HomeActivity}")
+                        }
+                    }
+                    cmd.contains("cat files/layout_audit.json") -> AdbResult(0, homeAudit)
+                    cmd.contains("input tap") -> {
+                        delayedTapCalls++
+                        AdbResult(1, "tap failed before ANR surfaced")
+                    }
+                    else -> AdbResult(0, "")
+                }
+            }
+            val delayedResult = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b2"),
+                adb = delayedAdb
+            )
+            assertFalse(delayedResult.isSuccess)
+            assertEquals(1, delayedTapCalls)
+            assertEquals(0, delayedResult.retriedTransitionsCount)
+            assertEquals(1, delayedResult.reproducerBundles.size)
+            assertEquals(ReproducerReason.Anr, delayedResult.reproducerBundles.single().reason)
+        } finally {
+            ToolLocator.ffmpegOverride = prevFfmpeg
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `devserver editable input 422 preserves input identity and avoids double input when state hash is unchanged`() {
+        val prevOverride = DevServerClient.requestOverride
+        val prevExec = CliRuntime.processExecutorOverride
+        val tmpDir = PlatformFileSystem.createTempDir("fd_crawl_devserver_input_422_")
+        try {
+            CliRuntime.processExecutorOverride = FakeProcessExecutor()
+            fun inputAudit(text: String): String = """
+                {
+                  "activity": "InputScreen",
+                  "density": 1.0,
+                  "screen_width_dp": 480,
+                  "screen_height_dp": 800,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"txt_name","class":"EditText","is_editable":true,"text":"$text","width_dp":200,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":200,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+
+            // Case 2D: text changes "initial" -> "FlowDebuggerTest" while POST /v1/act returns 422
+            var currentText = "initial"
+            val actInputs2D = mutableListOf<String?>()
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"InputScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, inputAudit(currentText))
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        val inputText = stepObj?.let { SafeJson.strOrNull(it["input_text"]) }
+                        actInputs2D += inputText
+                        if (inputText != null) currentText = inputText
+                        LoopbackHttpReply(422, """{"error":"transient settlement 422"}""")
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val ep = DevServerClient.EndpointConfig(45502, "tok-input-422", "desktop")
+            val res2D = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.input",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 2, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b1"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(res2D.isSuccess)
+            assertEquals(listOf<String?>("FlowDebuggerTest"), actInputs2D, "Re-audit recovery must send only 1 POST /v1/act")
+            val trans2D = res2D.graph.transitions.single()
+            assertEquals(AutonomousCrawlerEngine.ACTION_INPUT, trans2D.actionType)
+            assertEquals("FlowDebuggerTest", trans2D.inputValue)
+            assertEquals(1, res2D.quarantinedFlakes.size)
+            assertEquals(AutonomousCrawlerEngine.ACTION_INPUT, res2D.quarantinedFlakes.single().actionType)
+
+            // Case 2D-bis: starting text already matches "FlowDebuggerTest" and POST /v1/act returns 422 -> must retry instead of false recovery
+            val actInputs2DBis = mutableListOf<String?>()
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"InputScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, inputAudit("FlowDebuggerTest"))
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        actInputs2DBis += stepObj?.let { SafeJson.strOrNull(it["input_text"]) }
+                        LoopbackHttpReply(422, """{"error":"transient settlement 422"}""")
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val res2DBis = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.input",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 1, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b2"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(res2DBis.isSuccess)
+            assertEquals(listOf<String?>("FlowDebuggerTest", "FlowDebuggerTest"), actInputs2DBis, "Unchanged pre-existing text with 422 must retry rather than false-recover")
+            val trans2DBis = res2DBis.graph.transitions.single()
+            assertEquals(AutonomousCrawlerEngine.ACTION_TAP_FAILED, trans2DBis.actionType)
+            assertEquals("FlowDebuggerTest", trans2DBis.inputValue)
+            assertEquals(0, res2DBis.quarantinedFlakes.size)
+        } finally {
+            DevServerClient.requestOverride = prevOverride
+            CliRuntime.processExecutorOverride = prevExec
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `combined 422 and unsettled 200 respects single transition retry budget and final unsettled audit recovers`() {
+        val prevOverride = DevServerClient.requestOverride
+        val prevExec = CliRuntime.processExecutorOverride
+        val tmpDir = PlatformFileSystem.createTempDir("fd_crawl_budget_and_final_")
+        try {
+            CliRuntime.processExecutorOverride = FakeProcessExecutor()
+            val homeAudit = """
+                {
+                  "activity": "HomeScreen",
+                  "density": 1.0,
+                  "screen_width_dp": 480,
+                  "screen_height_dp": 800,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"btn_go","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val detailAudit = """
+                {
+                  "activity": "DetailScreen",
+                  "density": 1.0,
+                  "screen_width_dp": 480,
+                  "screen_height_dp": 800,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [],
+                  "views": []
+                }
+            """.trimIndent()
+
+            var actCalls = 0
+            var onDetail = false
+            var detailAudits = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") -> {
+                        if (!onDetail) {
+                            LoopbackHttpReply(200, homeAudit)
+                        } else {
+                            detailAudits++
+                            LoopbackHttpReply(200, if (detailAudits == 1) homeAudit else detailAudit)
+                        }
+                    }
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        val target = stepObj?.let { SafeJson.strOrNull(it["target"]) }.orEmpty()
+                        if (target == "__back__") {
+                            LoopbackHttpReply(501, """{"error":"Unsupported"}""")
+                        } else {
+                            actCalls++
+                            if (actCalls == 1) {
+                                LoopbackHttpReply(422, """{"error":"transient 422"}""")
+                            } else {
+                                onDetail = true
+                                LoopbackHttpReply(200, """{"ok":true,"settled":false}""")
+                            }
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val ep = DevServerClient.EndpointConfig(45503, "tok-budget", "desktop")
+            val budgetRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.budget",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b1"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(budgetRes.isSuccess)
+            assertEquals(2, actCalls)
+            assertEquals(1, budgetRes.retriedTransitionsCount, "Phase A + Phase B must share --transition-retries 1 budget")
+            assertEquals(1, budgetRes.quarantinedFlakes.size, "At most 1 flake record per logical transition")
+            assertEquals(AutonomousCrawlerEngine.ACTION_TAP_FAILED, budgetRes.quarantinedFlakes.single().failureReason)
+
+            // Unsettled reply on the final step hitting explorationLimit (maxStates=2 -> limit=8) still re-audits
+            val eightButtons = (1..8).joinToString(",") { idx ->
+                """{"id":"b$idx","class":"Button","width_dp":100,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":${idx * 55},"width":100,"height":48}}"""
+            }
+            val limitHomeAudit = """
+                {
+                  "activity": "LimitHome",
+                  "density": 1.0,
+                  "screen_width_dp": 480,
+                  "screen_height_dp": 800,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [$eightButtons],
+                  "views": []
+                }
+            """.trimIndent()
+            var finalTriggered = false
+            var finalAuditCount = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"LimitHome","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") -> {
+                        if (!finalTriggered) {
+                            LoopbackHttpReply(200, limitHomeAudit)
+                        } else {
+                            finalAuditCount++
+                            LoopbackHttpReply(200, if (finalAuditCount == 1) limitHomeAudit else detailAudit)
+                        }
+                    }
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        val target = stepObj?.let { SafeJson.strOrNull(it["target"]) }.orEmpty()
+                        if (target == "b8") {
+                            finalTriggered = true
+                            LoopbackHttpReply(200, """{"ok":true,"settled":false}""")
+                        } else {
+                            LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val limitRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.limit",
+                config = CrawlCommandConfig(maxDepth = 1, maxStates = 2, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b2"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(limitRes.isSuccess)
+            assertEquals(2, limitRes.totalStatesDiscovered)
+            assertEquals(1, limitRes.quarantinedFlakes.size)
+            assertEquals(AutonomousCrawlerEngine.FAILURE_TRANSIENT_UNSETTLED, limitRes.quarantinedFlakes.single().failureReason)
+        } finally {
+            DevServerClient.requestOverride = prevOverride
+            CliRuntime.processExecutorOverride = prevExec
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `devserver transient five hundred on audit and action retries once while persistent failures and new status errors emit crash bundle`() {
+        val prevOverride = DevServerClient.requestOverride
+        val prevExec = CliRuntime.processExecutorOverride
+        val tmpDir = PlatformFileSystem.createTempDir("fd_crawl_devserver_500_retry_")
+        try {
+            CliRuntime.processExecutorOverride = FakeProcessExecutor()
+            val homeAudit = """
+                {
+                  "activity": "HomeScreen",
+                  "density": 1.0,
+                  "screen_width_dp": 480,
+                  "screen_height_dp": 800,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"btn_nav","class":"Button","test_tag":"btn_nav","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val detailAudit = """
+                {
+                  "activity": "DetailScreen",
+                  "density": 1.0,
+                  "screen_width_dp": 480,
+                  "screen_height_dp": 800,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [],
+                  "views": []
+                }
+            """.trimIndent()
+            val ep = DevServerClient.EndpointConfig(45504, "tok-500", "desktop")
+
+            // 1. Transient /v1/audit 1x HTTP 500 on non-root transition -> recovers on 1x retry
+            var onDetail = false
+            var detailAuditCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") -> {
+                        if (!onDetail) {
+                            LoopbackHttpReply(200, homeAudit)
+                        } else {
+                            detailAuditCalls++
+                            if (detailAuditCalls == 1) {
+                                LoopbackHttpReply(500, """{"error":"transient audit 500"}""")
+                            } else {
+                                LoopbackHttpReply(200, detailAudit)
+                            }
+                        }
+                    }
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        val target = stepObj?.let { SafeJson.strOrNull(it["target"]) }.orEmpty()
+                        if (target == "__back__") {
+                            onDetail = false
+                            LoopbackHttpReply(501, """{"error":"Unsupported"}""")
+                        } else {
+                            onDetail = true
+                            LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val transientAuditRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.audit500.transient",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b1"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(transientAuditRes.isSuccess)
+            assertEquals(1, transientAuditRes.retriedTransitionsCount)
+            assertEquals(1, transientAuditRes.quarantinedFlakes.size)
+            assertEquals(AutonomousCrawlerEngine.FAILURE_TRANSIENT_NULL_SNAPSHOT, transientAuditRes.quarantinedFlakes.single().failureReason)
+
+            // 2. Persistent /v1/audit 2x HTTP 500 -> exhausts 1x retry and emits crash bundle
+            onDetail = false
+            detailAuditCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") -> {
+                        if (!onDetail) {
+                            LoopbackHttpReply(200, homeAudit)
+                        } else {
+                            detailAuditCalls++
+                            LoopbackHttpReply(500, """{"error":"persistent audit 500"}""")
+                        }
+                    }
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        val target = stepObj?.let { SafeJson.strOrNull(it["target"]) }.orEmpty()
+                        if (target == "__back__") {
+                            LoopbackHttpReply(501, """{"error":"Unsupported"}""")
+                        } else {
+                            onDetail = true
+                            LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val persistentAuditRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.audit500.persistent",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b2"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertFalse(persistentAuditRes.isSuccess)
+            assertEquals(2, detailAuditCalls)
+            assertEquals(1, persistentAuditRes.retriedTransitionsCount)
+            assertEquals(0, persistentAuditRes.quarantinedFlakes.size)
+            assertEquals(1, persistentAuditRes.reproducerBundles.size)
+
+            // 3. Transient /v1/act 1x HTTP 500 (no lastError) -> recovers on 1x retry
+            onDetail = false
+            var actCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, if (onDetail) detailAudit else homeAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        val target = stepObj?.let { SafeJson.strOrNull(it["target"]) }.orEmpty()
+                        if (target == "__back__") {
+                            LoopbackHttpReply(501, """{"error":"Unsupported"}""")
+                        } else {
+                            actCalls++
+                            if (actCalls == 1) {
+                                LoopbackHttpReply(500, """{"error":"transient act 500"}""")
+                            } else {
+                                onDetail = true
+                                LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                            }
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val transientActRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.act500.transient",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b3"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(transientActRes.isSuccess)
+            assertEquals(2, actCalls)
+            assertEquals(1, transientActRes.retriedTransitionsCount)
+            assertEquals(1, transientActRes.quarantinedFlakes.size)
+            assertEquals(AutonomousCrawlerEngine.ACTION_TAP_FAILED, transientActRes.quarantinedFlakes.single().failureReason)
+
+            // 4. Persistent /v1/act 2x HTTP 500 (no lastError) -> 2 attempts, 1 retry, emits crash bundle
+            actCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, homeAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        val target = stepObj?.let { SafeJson.strOrNull(it["target"]) }.orEmpty()
+                        if (target == "__back__") {
+                            LoopbackHttpReply(501, """{"error":"Unsupported"}""")
+                        } else {
+                            actCalls++
+                            LoopbackHttpReply(500, """{"error":"persistent act 500"}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val persistentActRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.act500.persistent",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b4"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertFalse(persistentActRes.isSuccess)
+            assertEquals(2, actCalls)
+            assertEquals(1, persistentActRes.retriedTransitionsCount)
+            assertEquals(0, persistentActRes.quarantinedFlakes.size)
+            assertEquals(1, persistentActRes.reproducerBundles.size)
+
+            // 5. /v1/act HTTP 500 + lastError = "FATAL EXCEPTION: main - NullPointerException" -> immediate abort
+            actCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, _ ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") -> {
+                        val lastErr = if (actCalls > 0) """"FATAL EXCEPTION: main - NullPointerException"""" else "null"
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","lastError":$lastErr}""")
+                    }
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, homeAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        actCalls++
+                        LoopbackHttpReply(500, """{"error":"FATAL EXCEPTION: main - NullPointerException"}""")
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val fatalActRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.act500.fatal",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b5"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertFalse(fatalActRes.isSuccess)
+            assertEquals(1, actCalls)
+            assertEquals(0, fatalActRes.retriedTransitionsCount)
+            assertEquals(0, fatalActRes.quarantinedFlakes.size)
+            assertEquals(1, fatalActRes.reproducerBundles.size)
+        } finally {
+            DevServerClient.requestOverride = prevOverride
+            CliRuntime.processExecutorOverride = prevExec
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `failed empty or unchanged text input is retried instead of falsely recovering on reaudit`() {
+        val tmpDir = PlatformFileSystem.createTempDir("crawl_empty_input_retry_")
+        val prevOverride = DevServerClient.requestOverride
+        val prevExec = CliRuntime.processExecutorOverride
+        try {
+            CliRuntime.processExecutorOverride = FakeProcessExecutor(onCapture = { _, _ -> 0 to "" })
+            val ep = DevServerClient.EndpointConfig(45510, "tok-input", "desktop")
+
+            // Case 1: InputPartition.Empty ("") on second empty TextField (tf_2) returns 422 -> must retry
+            val twoFieldAudit = """
+                {
+                  "activity": "FormScreen",
+                  "density": 1.0,
+                  "screen_width_dp": 480,
+                  "screen_height_dp": 800,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"tf_1","class":"TextField","test_tag":"tf_1","is_editable":true,"text":"","width_dp":200,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":200,"height":48}},
+                    {"id":"tf_2","class":"TextField","test_tag":"tf_2","is_editable":true,"text":"","width_dp":200,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":80,"width":200,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val actCalls = mutableListOf<Pair<String, String?>>()
+            var tf2Attempts = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"FormScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, twoFieldAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        val target = stepObj?.let { SafeJson.strOrNull(it["target"]) }.orEmpty()
+                        val inputText = stepObj?.let { SafeJson.strOrNull(it["text"]) }
+                        actCalls += target to inputText
+                        if (target == "tf_2") {
+                            tf2Attempts++
+                            if (tf2Attempts == 1) {
+                                LoopbackHttpReply(422, """{"ok":false,"error":"Element temporarily disabled"}""")
+                            } else {
+                                LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                            }
+                        } else {
+                            LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val emptyRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.empty.input",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b1"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(emptyRes.isSuccess)
+            assertEquals(2, tf2Attempts, "Expected tf_2 empty input to be retried after 422, calls=$actCalls")
+            assertEquals(1, emptyRes.retriedTransitionsCount)
+            assertEquals(1, emptyRes.quarantinedFlakes.size)
+            assertEquals(2, emptyRes.quarantinedFlakes.single().attemptCount)
+
+            // Case 2: Non-empty sampleInput ("FlowDebuggerTest") when field already equals "FlowDebuggerTest" -> must retry on 422
+            val prefilledAudit = """
+                {
+                  "activity": "PrefilledScreen",
+                  "density": 1.0,
+                  "screen_width_dp": 480,
+                  "screen_height_dp": 800,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"tf_pre","class":"TextField","test_tag":"tf_pre","is_editable":true,"text":"FlowDebuggerTest","width_dp":200,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":200,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            var preAttempts = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"PrefilledScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, prefilledAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        val target = stepObj?.let { SafeJson.strOrNull(it["target"]) }.orEmpty()
+                        if (target == "tf_pre") {
+                            preAttempts++
+                            if (preAttempts == 1) LoopbackHttpReply(422, """{"ok":false,"error":"busy"}""")
+                            else LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                        } else {
+                            LoopbackHttpReply(200, """{"ok":true}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val preRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.prefilled.input",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b2"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(preRes.isSuccess)
+            assertEquals(2, preAttempts)
+            assertEquals(1, preRes.retriedTransitionsCount)
+            assertEquals(2, preRes.quarantinedFlakes.single().attemptCount)
+        } finally {
+            DevServerClient.requestOverride = prevOverride
+            CliRuntime.processExecutorOverride = prevExec
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `transitionRetries 2 recovers after two consecutive transient HTTP 500 act failures and two null audit snapshots`() {
+        val tmpDir = PlatformFileSystem.createTempDir("crawl_multi_retry_")
+        val prevOverride = DevServerClient.requestOverride
+        val prevExec = CliRuntime.processExecutorOverride
+        try {
+            CliRuntime.processExecutorOverride = FakeProcessExecutor(onCapture = { _, _ -> 0 to "" })
+            val ep = DevServerClient.EndpointConfig(45511, "tok-multi", "desktop")
+            val homeAudit = """
+                {
+                  "activity": "HomeScreen",
+                  "density": 1.0,
+                  "screen_width_dp": 480,
+                  "screen_height_dp": 800,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"btn_go","class":"Button","test_tag":"btn_go","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val detailAudit = """
+                {
+                  "activity": "DetailScreen",
+                  "density": 1.0,
+                  "screen_width_dp": 480,
+                  "screen_height_dp": 800,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [],
+                  "views": []
+                }
+            """.trimIndent()
+
+            // 1. Two consecutive HTTP 500 on POST /v1/act, succeeding on 3rd attempt
+            var actAttempts = 0
+            var onDetail = false
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, if (onDetail) detailAudit else homeAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        if (stepObj?.let { SafeJson.strOrNull(it["target"]) } == "__back__") {
+                            LoopbackHttpReply(501, """{"error":"Unsupported"}""")
+                        } else {
+                            actAttempts++
+                            if (actAttempts <= 2) {
+                                LoopbackHttpReply(500, """{"error":"Transient glitch #$actAttempts"}""")
+                            } else {
+                                onDetail = true
+                                LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                            }
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val actMultiRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.multi.act500",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 2, bundleDir = "$tmpDir/b1"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(actMultiRes.isSuccess)
+            assertEquals(3, actAttempts)
+            assertEquals(2, actMultiRes.retriedTransitionsCount)
+            assertEquals(1, actMultiRes.quarantinedFlakes.size)
+            assertEquals(3, actMultiRes.quarantinedFlakes.single().attemptCount)
+
+            // 2. Two consecutive HTTP 500 on GET /v1/audit after tap, succeeding on 3rd audit poll
+            onDetail = false
+            var detailAuditAttempts = 0
+            var detailAudit500s = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") -> {
+                        if (!onDetail) {
+                            LoopbackHttpReply(200, homeAudit)
+                        } else {
+                            detailAuditAttempts++
+                            if (detailAuditAttempts <= 2) {
+                                detailAudit500s++
+                                LoopbackHttpReply(500, """{"error":"transient audit #$detailAuditAttempts"}""")
+                            } else {
+                                LoopbackHttpReply(200, detailAudit)
+                            }
+                        }
+                    }
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        if (stepObj?.let { SafeJson.strOrNull(it["target"]) } == "__back__") {
+                            LoopbackHttpReply(501, """{"error":"Unsupported"}""")
+                        } else {
+                            onDetail = true
+                            LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val auditMultiRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.multi.audit500",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 2, bundleDir = "$tmpDir/b2"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(auditMultiRes.isSuccess)
+            assertEquals(2, detailAudit500s)
+            assertTrue(detailAuditAttempts >= 3)
+            assertEquals(2, auditMultiRes.retriedTransitionsCount)
+            assertEquals(1, auditMultiRes.quarantinedFlakes.size)
+            assertEquals(2, auditMultiRes.quarantinedFlakes.single().attemptCount)
+            assertEquals(AutonomousCrawlerEngine.FAILURE_TRANSIENT_NULL_SNAPSHOT, auditMultiRes.quarantinedFlakes.single().failureReason)
+        } finally {
+            DevServerClient.requestOverride = prevOverride
+            CliRuntime.processExecutorOverride = prevExec
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `executeSemanticScroll handles success scroll_failed and 1x retry recovery on DevServer`() {
+        val tmpDir = PlatformFileSystem.createTempDir("crawl_semantic_scroll_")
+        val prevOverride = DevServerClient.requestOverride
+        val prevExec = CliRuntime.processExecutorOverride
+        try {
+            CliRuntime.processExecutorOverride = FakeProcessExecutor(onCapture = { _, _ -> 0 to "" })
+            val ep = DevServerClient.EndpointConfig(45512, "tok-scroll", "desktop")
+            val listAudit = """
+                {
+                  "activity": "FeedScreen",
+                  "density": 1.0,
+                  "screen_width_dp": 480,
+                  "screen_height_dp": 800,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"feed_list","class":"LazyColumn","test_tag":"feed_list","actions":["ScrollBy"],"width_dp":460,"height_dp":600,"passes_48dp":true,"bounds_dp":{"left":10,"top":100,"width":460,"height":600}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val scrolledAudit = """
+                {
+                  "activity": "FeedScreenScrolled",
+                  "density": 1.0,
+                  "screen_width_dp": 480,
+                  "screen_height_dp": 800,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [],
+                  "views": []
+                }
+            """.trimIndent()
+
+            // 1. Direct semantic scroll success
+            var scrolled = false
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"FeedScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, if (scrolled) scrolledAudit else listAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        if (stepObj?.let { SafeJson.strOrNull(it["target"]) } == "__back__") {
+                            LoopbackHttpReply(501, """{"error":"Unsupported"}""")
+                        } else {
+                            scrolled = true
+                            LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val okScrollRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.scroll.ok",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 0, bundleDir = "$tmpDir/b1"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(okScrollRes.isSuccess)
+            assertTrue(okScrollRes.graph.transitions.any { it.actionType == "scroll" && it.targetElementId == "feed_list" })
+
+            // 2. Semantic scroll failure with transitionRetries = 0 -> scroll_failed
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"FeedScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, listAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        if (stepObj?.let { SafeJson.strOrNull(it["target"]) } == "__back__") {
+                            LoopbackHttpReply(501, """{"error":"Unsupported"}""")
+                        } else {
+                            LoopbackHttpReply(422, """{"ok":false,"error":"cannot scroll"}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val failScrollRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.scroll.fail",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 0, bundleDir = "$tmpDir/b2"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(failScrollRes.isSuccess)
+            assertTrue(failScrollRes.graph.transitions.any { it.actionType == "scroll_failed" && it.targetElementId == "feed_list" })
+
+            // 3. Semantic scroll 1x HTTP 500 retry recovery
+            scrolled = false
+            var scrollActCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"FeedScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, if (scrolled) scrolledAudit else listAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        if (stepObj?.let { SafeJson.strOrNull(it["target"]) } == "__back__") {
+                            LoopbackHttpReply(501, """{"error":"Unsupported"}""")
+                        } else {
+                            scrollActCalls++
+                            if (scrollActCalls == 1) {
+                                LoopbackHttpReply(500, """{"error":"transient scroll 500"}""")
+                            } else {
+                                scrolled = true
+                                LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                            }
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val retryScrollRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.scroll.retry",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 4, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b3"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(retryScrollRes.isSuccess)
+            assertEquals(2, scrollActCalls)
+            assertEquals(1, retryScrollRes.retriedTransitionsCount)
+            assertEquals(1, retryScrollRes.quarantinedFlakes.size)
+            assertEquals(AutonomousCrawlerEngine.ACTION_SCROLL_FAILED, retryScrollRes.quarantinedFlakes.single().failureReason)
+            assertTrue(retryScrollRes.graph.transitions.any { it.actionType == "scroll" && it.targetElementId == "feed_list" })
+        } finally {
+            DevServerClient.requestOverride = prevOverride
+            CliRuntime.processExecutorOverride = prevExec
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `captureFinalAuditWithRetry retries transient HTTP 500 twice after hitting explorationLimit and recovers`() {
+        val tmpDir = PlatformFileSystem.createTempDir("crawl_final_audit_retry_")
+        val prevOverride = DevServerClient.requestOverride
+        val prevExec = CliRuntime.processExecutorOverride
+        try {
+            CliRuntime.processExecutorOverride = FakeProcessExecutor(onCapture = { _, _ -> 0 to "" })
+            val ep = DevServerClient.EndpointConfig(45513, "tok-final", "desktop")
+            val buttonsJson = (0 until 8).map { i ->
+                """{"id":"btn_$i","test_tag":"btn_$i","class":"ComposeSemanticsNode(Button)","width_dp":120,"height_dp":48,"passes_48dp":true,"text":"Btn $i","bounds_dp":{"left":16,"top":${20 + i * 60},"width":120,"height":48}}"""
+            }
+            val homeAudit = auditJsonWithElements("HomeScreen", buttonsJson)
+            val detailAudit = auditJsonWithElements("DetailScreen", emptyList())
+
+            var actCount = 0
+            var finalAuditFails = 0
+            DevServerClient.requestOverride = { _, method, path, _, _ ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") -> {
+                        if (actCount >= 8 && finalAuditFails < 2) {
+                            finalAuditFails++
+                            LoopbackHttpReply(500, """{"error":"Transient audit glitch"}""")
+                        } else if (actCount >= 8) {
+                            LoopbackHttpReply(200, detailAudit)
+                        } else {
+                            LoopbackHttpReply(200, homeAudit)
+                        }
+                    }
+                    method == "POST" && path == "/v1/act" -> {
+                        actCount++
+                        LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+
+            val result = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.final.retry",
+                config = CrawlCommandConfig(maxDepth = 4, maxStates = 2, delayMs = 0L, transitionRetries = 2, bundleDir = "$tmpDir/b1"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(result.isSuccess)
+            assertEquals(8, actCount)
+            assertEquals(2, finalAuditFails)
+            assertEquals(2, result.retriedTransitionsCount)
+            assertEquals(2, result.totalStatesDiscovered)
+            assertTrue(result.reproducerBundles.isEmpty())
+            assertEquals(1, result.quarantinedFlakes.size)
+            assertEquals(2, result.quarantinedFlakes.single().attemptCount)
+            assertEquals(AutonomousCrawlerEngine.FAILURE_TRANSIENT_NULL_SNAPSHOT, result.quarantinedFlakes.single().failureReason)
+        } finally {
+            DevServerClient.requestOverride = prevOverride
+            CliRuntime.processExecutorOverride = prevExec
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `executeBacktrackWithRetry covers reaudit recovery multi-retry HTTP 500 501 bypass zero budget and fatal failure`() {
+        val tmpDir = PlatformFileSystem.createTempDir("crawl_backtrack_retry_")
+        val prevOverride = DevServerClient.requestOverride
+        val prevExec = CliRuntime.processExecutorOverride
+        val prevFfmpeg = ToolLocator.ffmpegOverride
+        ToolLocator.ffmpegOverride = ""
+        try {
+            CliRuntime.processExecutorOverride = FakeProcessExecutor(onCapture = { _, _ -> 0 to "" })
+            val ep = DevServerClient.EndpointConfig(45514, "tok-backtrack", "desktop")
+            val homeAudit = auditJsonWithElements(
+                "HomeScreen",
+                listOf("""{"id":"btn_open_detail","test_tag":"btn_open_detail","class":"ComposeSemanticsNode(Button)","width_dp":120,"height_dp":48,"passes_48dp":true,"text":"Open","bounds_dp":{"left":16,"top":20,"width":120,"height":48}}""")
+            )
+            val detailAudit = auditJsonWithElements("DetailScreen", emptyList())
+
+            // 1. Backtrack re-audit recovery: first backtrack fails, re-audit sees HomeScreen settled -> recovers without 2nd backtrack
+            var onDetail = false
+            var backtrackCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"Screen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, if (onDetail) detailAudit else homeAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        if (stepObj?.let { SafeJson.strOrNull(it["target"]) } == "__back__") {
+                            backtrackCalls++
+                            onDetail = false
+                            LoopbackHttpReply(500, """{"error":"transient back lag"}""")
+                        } else {
+                            onDetail = true
+                            LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val reauditRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.backtrack.reaudit",
+                config = CrawlCommandConfig(maxDepth = 3, maxStates = 5, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b1"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(reauditRes.isSuccess)
+            assertEquals(1, backtrackCalls)
+            assertEquals(1, reauditRes.retriedTransitionsCount)
+            assertEquals(1, reauditRes.quarantinedFlakes.size)
+            val reauditFlake = reauditRes.quarantinedFlakes.single()
+            assertEquals(AutonomousCrawlerEngine.ACTION_BACKTRACK, reauditFlake.actionType)
+            assertEquals(AutonomousCrawlerEngine.ACTION_BACKTRACK_FAILED, reauditFlake.failureReason)
+            assertEquals(1, reauditFlake.attemptCount)
+            assertTrue(reauditFlake.recovered)
+            assertTrue(reauditRes.graph.transitions.any { it.actionType == AutonomousCrawlerEngine.ACTION_BACKTRACK })
+
+            // 2. Backtrack retry-dispatch recovery with --transition-retries 2 and 2 transient HTTP 500s
+            onDetail = false
+            backtrackCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"Screen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, if (onDetail) detailAudit else homeAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        if (stepObj?.let { SafeJson.strOrNull(it["target"]) } == "__back__") {
+                            backtrackCalls++
+                            if (backtrackCalls <= 2) {
+                                LoopbackHttpReply(500, """{"error":"transient back 500"}""")
+                            } else {
+                                onDetail = false
+                                LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                            }
+                        } else {
+                            onDetail = true
+                            LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val multiBackRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.backtrack.multi",
+                config = CrawlCommandConfig(maxDepth = 3, maxStates = 5, delayMs = 0L, transitionRetries = 2, bundleDir = "$tmpDir/b2"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(multiBackRes.isSuccess)
+            assertEquals(3, backtrackCalls)
+            assertEquals(4, multiBackRes.totalStepsExecuted)
+            assertEquals(2, multiBackRes.retriedTransitionsCount)
+            assertEquals(1, multiBackRes.quarantinedFlakes.size)
+            assertEquals(3, multiBackRes.quarantinedFlakes.single().attemptCount)
+            assertEquals(AutonomousCrawlerEngine.ACTION_BACKTRACK_FAILED, multiBackRes.quarantinedFlakes.single().failureReason)
+
+            // 3. HTTP 501 bypasses retries; transitionRetries = 0 on non-fatal 422 returns backtrack attempt without retry
+            for ((status, retries, expectedAction) in listOf(
+                Triple(501, 2, AutonomousCrawlerEngine.ACTION_BACKTRACK),
+                Triple(422, 0, AutonomousCrawlerEngine.ACTION_BACKTRACK)
+            )) {
+                onDetail = false
+                backtrackCalls = 0
+                DevServerClient.requestOverride = { _, method, path, _, body ->
+                    when {
+                        method == "GET" && path.startsWith("/v1/status") ->
+                            LoopbackHttpReply(200, """{"activeScreen":"Screen","playbackState":"stopped"}""")
+                        method == "GET" && path.startsWith("/v1/audit") ->
+                            LoopbackHttpReply(200, if (onDetail) detailAudit else homeAudit)
+                        method == "POST" && path == "/v1/act" -> {
+                            val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                            if (stepObj?.let { SafeJson.strOrNull(it["target"]) } == "__back__") {
+                                backtrackCalls++
+                                LoopbackHttpReply(status, """{"error":"back status $status"}""")
+                            } else {
+                                onDetail = true
+                                LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                            }
+                        }
+                        else -> LoopbackHttpReply(200, """{"ok":true}""")
+                    }
+                }
+                val noRetryRes = AutonomousCrawlerEngine.crawl(
+                    pkg = "devserver.backtrack.noretry",
+                    config = CrawlCommandConfig(maxDepth = 3, maxStates = 5, delayMs = 0L, transitionRetries = retries, bundleDir = "$tmpDir/b3_$status"),
+                    adb = DevServerAdbRunner(ep)
+                )
+                assertTrue(noRetryRes.isSuccess)
+                assertEquals(2, backtrackCalls)
+                assertEquals(0, noRetryRes.retriedTransitionsCount)
+                assertTrue(noRetryRes.graph.transitions.any { it.actionType == expectedAction })
+            }
+
+            // 4. Exhausted transient HTTP 500 during backtrack retry emits Crash bundle; null reaudit breaks loop cleanly
+            onDetail = false
+            backtrackCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"Screen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, if (onDetail) detailAudit else homeAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        if (stepObj?.let { SafeJson.strOrNull(it["target"]) } == "__back__") {
+                            backtrackCalls++
+                            LoopbackHttpReply(500, """{"error":"persistent back 500"}""")
+                        } else {
+                            onDetail = true
+                            LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val exhaustRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.backtrack.exhaust",
+                config = CrawlCommandConfig(maxDepth = 3, maxStates = 5, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b4"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertFalse(exhaustRes.isSuccess)
+            assertEquals(2, backtrackCalls)
+            assertEquals(1, exhaustRes.retriedTransitionsCount)
+            assertEquals(1, exhaustRes.reproducerBundles.size)
+            assertEquals(ReproducerReason.Crash, exhaustRes.reproducerBundles.single().reason)
+
+            // 5. Fatal crash on backtrack re-audit aborts immediately
+            onDetail = false
+            var crashedOnReaudit = false
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        if (crashedOnReaudit) LoopbackHttpReply(200, """{"last_error":"IllegalStateException: Backtrack reaudit crash"}""")
+                        else LoopbackHttpReply(200, """{"activeScreen":"Screen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        if (crashedOnReaudit) LoopbackHttpReply(500, """{"error":"dead"}""")
+                        else LoopbackHttpReply(200, if (onDetail) detailAudit else homeAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        if (stepObj?.let { SafeJson.strOrNull(it["target"]) } == "__back__") {
+                            crashedOnReaudit = true
+                            LoopbackHttpReply(500, """{"error":"transient before crash"}""")
+                        } else {
+                            onDetail = true
+                            LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val reauditCrashRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.backtrack.reauditcrash",
+                config = CrawlCommandConfig(maxDepth = 3, maxStates = 5, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b5"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertFalse(reauditCrashRes.isSuccess)
+            assertEquals(1, reauditCrashRes.reproducerBundles.size)
+            assertEquals(ReproducerReason.Crash, reauditCrashRes.reproducerBundles.single().reason)
+
+            // 6. Non-fatal 422 exhausting retry loop returns attempt cleanly at loop exit
+            onDetail = false
+            backtrackCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"Screen","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, if (onDetail) detailAudit else homeAudit)
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        if (stepObj?.let { SafeJson.strOrNull(it["target"]) } == "__back__") {
+                            backtrackCalls++
+                            LoopbackHttpReply(422, """{"error":"non-fatal back 422"}""")
+                        } else {
+                            onDetail = true
+                            LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val nonFatalExhaustRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.backtrack.nonfatal",
+                config = CrawlCommandConfig(maxDepth = 3, maxStates = 5, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b6"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(nonFatalExhaustRes.isSuccess)
+            assertEquals(4, backtrackCalls)
+            assertEquals(2, nonFatalExhaustRes.retriedTransitionsCount)
+            assertTrue(nonFatalExhaustRes.reproducerBundles.isEmpty())
+            assertTrue(nonFatalExhaustRes.graph.transitions.any { it.actionType == AutonomousCrawlerEngine.ACTION_BACKTRACK })
+        } finally {
+            ToolLocator.ffmpegOverride = prevFfmpeg
+            DevServerClient.requestOverride = prevOverride
+            CliRuntime.processExecutorOverride = prevExec
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `transient HTTP 500 during captureReauditSnapshot and maybeReauditUnsettledDevServer retries and handles exhaustion`() {
+        val tmpDir = PlatformFileSystem.createTempDir("crawl_reaudit_500_")
+        val prevFfmpeg = ToolLocator.ffmpegOverride
+        val prevOverride = DevServerClient.requestOverride
+        val prevExec = CliRuntime.processExecutorOverride
+        ToolLocator.ffmpegOverride = ""
+        try {
+            val ep = DevServerClient.EndpointConfig(45902, "tok-r500", "desktop")
+            val homeAudit = auditJsonWithElements(
+                activity = "HomeScreen",
+                elements = listOf(
+                    """{"id":"btn_next","test_tag":"btn_next","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":10,"width":120,"height":48}}"""
+                )
+            )
+            val detailAudit = auditJsonWithElements(
+                activity = "DetailScreen",
+                elements = emptyList()
+            )
+
+            // 1. Forward POST /v1/act #1 -> 500, reaudit GET /v1/audit #2 -> 500, reaudit #3 -> 200, act #2 -> 200
+            var onDetail = false
+            var actCalls = 0
+            var forwardActCalls = 0
+            var auditCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","last_error":null}""")
+                    method == "GET" && path.startsWith("/v1/audit") -> {
+                        auditCalls++
+                        if (auditCalls == 2) LoopbackHttpReply(500, """{"error":"Transient reaudit glitch"}""")
+                        else LoopbackHttpReply(200, if (onDetail) detailAudit else homeAudit)
+                    }
+                    method == "POST" && path == "/v1/act" -> {
+                        actCalls++
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        val target = stepObj?.let { SafeJson.strOrNull(it["target"]) }
+                        if (target == "__back__") {
+                            onDetail = false
+                            LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                        } else {
+                            forwardActCalls++
+                            if (forwardActCalls == 1) {
+                                LoopbackHttpReply(500, """{"error":"Transient act glitch"}""")
+                            } else {
+                                onDetail = true
+                                LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                            }
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val fwdRecover = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.reaudit500.fwd",
+                config = CrawlCommandConfig(maxDepth = 3, maxStates = 5, delayMs = 0L, transitionRetries = 2, bundleDir = "$tmpDir/b1"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(fwdRecover.isSuccess)
+            assertEquals(2, forwardActCalls)
+            assertEquals(3, actCalls)
+            assertEquals(2, fwdRecover.retriedTransitionsCount)
+            assertEquals(2, fwdRecover.totalStatesDiscovered)
+            assertTrue(fwdRecover.reproducerBundles.isEmpty())
+            assertEquals(1, fwdRecover.quarantinedFlakes.size)
+            assertTrue(fwdRecover.quarantinedFlakes.single().recovered)
+
+            // 2. Forward POST /v1/act #1 -> 500, reaudit #2 -> 500, reaudit #3 -> 500 (budget=2 exhausted -> Crash)
+            onDetail = false
+            actCalls = 0
+            auditCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, _ ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","last_error":null}""")
+                    method == "GET" && path.startsWith("/v1/audit") -> {
+                        auditCalls++
+                        if (auditCalls >= 2) LoopbackHttpReply(500, """{"error":"Persistent reaudit 500"}""")
+                        else LoopbackHttpReply(200, homeAudit)
+                    }
+                    method == "POST" && path == "/v1/act" -> {
+                        actCalls++
+                        LoopbackHttpReply(500, """{"error":"Persistent act 500"}""")
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val fwdExhaust = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.reaudit500.fwd_exhaust",
+                config = CrawlCommandConfig(maxDepth = 3, maxStates = 5, delayMs = 0L, transitionRetries = 2, bundleDir = "$tmpDir/b2"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertFalse(fwdExhaust.isSuccess)
+            assertEquals(2, fwdExhaust.retriedTransitionsCount)
+            assertEquals(1, fwdExhaust.reproducerBundles.size)
+            assertEquals(ReproducerReason.Crash, fwdExhaust.reproducerBundles.single().reason)
+
+            // 3. Backtrack POST /v1/act (__back__) -> 500, reaudit GET /v1/audit -> 500, then retry #2 -> 200
+            onDetail = false
+            var backtrackCalls = 0
+            var backtrackReaudit500Left = 1
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"Screen","last_error":null}""")
+                    method == "GET" && path.startsWith("/v1/audit") -> {
+                        if (backtrackCalls == 1 && backtrackReaudit500Left > 0) {
+                            backtrackReaudit500Left--
+                            LoopbackHttpReply(500, """{"error":"Backtrack reaudit 500"}""")
+                        } else {
+                            LoopbackHttpReply(200, if (onDetail) detailAudit else homeAudit)
+                        }
+                    }
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        if (stepObj?.let { SafeJson.strOrNull(it["target"]) } == "__back__") {
+                            backtrackCalls++
+                            if (backtrackCalls == 1) {
+                                LoopbackHttpReply(500, """{"error":"Transient back 500"}""")
+                            } else {
+                                onDetail = false
+                                LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                            }
+                        } else {
+                            onDetail = true
+                            LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val backRecover = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.reaudit500.back",
+                config = CrawlCommandConfig(maxDepth = 3, maxStates = 5, delayMs = 0L, transitionRetries = 2, bundleDir = "$tmpDir/b3"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(backRecover.isSuccess)
+            assertEquals(2, backtrackCalls)
+            assertEquals(2, backRecover.retriedTransitionsCount)
+            assertTrue(backRecover.reproducerBundles.isEmpty())
+            assertTrue(backRecover.quarantinedFlakes.any { it.actionType == AutonomousCrawlerEngine.ACTION_BACKTRACK && it.recovered })
+
+            // 4. Backtrack 500 + reaudit 500 with budget=1 exhausts cleanly with retriedTransitionsCount=1
+            onDetail = false
+            backtrackCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"Screen","last_error":null}""")
+                    method == "GET" && path.startsWith("/v1/audit") -> {
+                        if (backtrackCalls >= 1) LoopbackHttpReply(500, """{"error":"Backtrack reaudit 500"}""")
+                        else LoopbackHttpReply(200, if (onDetail) detailAudit else homeAudit)
+                    }
+                    method == "POST" && path == "/v1/act" -> {
+                        val stepObj = body?.let { SafeJson.parseObjectOrNull(it) }?.let { SafeJson.objOrNull(it["step"]) ?: it }
+                        if (stepObj?.let { SafeJson.strOrNull(it["target"]) } == "__back__") {
+                            backtrackCalls++
+                            LoopbackHttpReply(500, """{"error":"Back 500"}""")
+                        } else {
+                            onDetail = true
+                            LoopbackHttpReply(200, """{"ok":true,"settled":true}""")
+                        }
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val backExhaust = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.reaudit500.back_exhaust",
+                config = CrawlCommandConfig(maxDepth = 3, maxStates = 5, delayMs = 0L, transitionRetries = 1, bundleDir = "$tmpDir/b4"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertFalse(backExhaust.isSuccess)
+            assertEquals(1, backExhaust.retriedTransitionsCount)
+            assertEquals(1, backExhaust.reproducerBundles.size)
+            assertEquals(ReproducerReason.Crash, backExhaust.reproducerBundles.single().reason)
+
+            // 5. Unsettled DevServer transition (settled=false) with 500 on first reaudit recovers on second reaudit (budget=2)
+            var unsetStepDone = false
+            auditCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, _ ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","last_error":null}""")
+                    method == "GET" && path.startsWith("/v1/audit") -> {
+                        auditCalls++
+                        when {
+                            !unsetStepDone -> LoopbackHttpReply(200, homeAudit)
+                            auditCalls == 2 -> LoopbackHttpReply(200, homeAudit) // still unsettled
+                            auditCalls == 3 -> LoopbackHttpReply(500, """{"error":"Transient unsettled reaudit 500"}""")
+                            else -> LoopbackHttpReply(200, detailAudit)
+                        }
+                    }
+                    method == "POST" && path == "/v1/act" -> {
+                        unsetStepDone = true
+                        LoopbackHttpReply(200, """{"ok":true,"settled":false}""")
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val unsettledRecover = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.unsettled500.recover",
+                config = CrawlCommandConfig(maxDepth = 3, maxStates = 5, delayMs = 0L, transitionRetries = 2, bundleDir = "$tmpDir/b5"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertTrue(unsettledRecover.isSuccess)
+            assertEquals(2, unsettledRecover.retriedTransitionsCount)
+            assertEquals(2, unsettledRecover.totalStatesDiscovered)
+            assertTrue(unsettledRecover.reproducerBundles.isEmpty())
+            assertTrue(unsettledRecover.quarantinedFlakes.any { it.failureReason == AutonomousCrawlerEngine.FAILURE_TRANSIENT_UNSETTLED })
+
+            // 6. Unsettled DevServer transition exhausting budget=2 on consecutive 500s aborts with Crash
+            unsetStepDone = false
+            auditCalls = 0
+            DevServerClient.requestOverride = { _, method, path, _, _ ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"HomeScreen","last_error":null}""")
+                    method == "GET" && path.startsWith("/v1/audit") -> {
+                        auditCalls++
+                        when {
+                            !unsetStepDone -> LoopbackHttpReply(200, homeAudit)
+                            auditCalls == 2 -> LoopbackHttpReply(200, homeAudit)
+                            else -> LoopbackHttpReply(500, """{"error":"Persistent unsettled 500"}""")
+                        }
+                    }
+                    method == "POST" && path == "/v1/act" -> {
+                        unsetStepDone = true
+                        LoopbackHttpReply(200, """{"ok":true,"settled":false}""")
+                    }
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val unsettledExhaust = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.unsettled500.exhaust",
+                config = CrawlCommandConfig(maxDepth = 3, maxStates = 5, delayMs = 0L, transitionRetries = 2, bundleDir = "$tmpDir/b6"),
+                adb = DevServerAdbRunner(ep)
+            )
+            assertFalse(unsettledExhaust.isSuccess)
+            assertEquals(2, unsettledExhaust.retriedTransitionsCount)
+            assertEquals(1, unsettledExhaust.reproducerBundles.size)
+            assertEquals(ReproducerReason.Crash, unsettledExhaust.reproducerBundles.single().reason)
+        } finally {
+            ToolLocator.ffmpegOverride = prevFfmpeg
+            DevServerClient.requestOverride = prevOverride
+            CliRuntime.processExecutorOverride = prevExec
             PlatformFileSystem.deleteRecursively(tmpDir)
         }
     }

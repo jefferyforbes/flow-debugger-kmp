@@ -35,6 +35,9 @@ internal class AdbAuditClient(
     internal var lastAuditSource: String? = null
         private set
 
+    internal var lastInputSkippedByCapability: Boolean = false
+        private set
+
     private val sdkMissCountByPkg = LinkedHashMap<String, Int>()
     private var reqCounter = 0L
 
@@ -384,6 +387,7 @@ internal class AdbAuditClient(
         autoSwitchIme: Boolean = false,
         allowAsciiFallback: Boolean = false
     ): Boolean {
+        lastInputSkippedByCapability = false
         if (text.any { it > '\u007F' } || text.startsWith("-") || text.contains('%')) {
             return sendUnicodeText(text, clearFirst, autoSwitchIme, allowAsciiFallback)
         }
@@ -515,7 +519,10 @@ internal class AdbAuditClient(
     ): Boolean {
         val result = tryInjectViaAdbKeyboard(text, clearFirst, autoSwitchIme)
         if (result == true) return true
-        if (result == false && allowAsciiFallback) return sendAsciiTransliterated(text, clearFirst)
+        if (result == false && allowAsciiFallback) {
+            lastInputSkippedByCapability = false
+            return sendAsciiTransliterated(text, clearFirst)
+        }
         return false
     }
 
@@ -524,11 +531,15 @@ internal class AdbAuditClient(
         clearFirst: Boolean,
         autoSwitchIme: Boolean
     ): Boolean? {
-        val adbImeId = findAdbKeyboardImeId() ?: return false
+        val adbImeId = findAdbKeyboardImeId() ?: run {
+            lastInputSkippedByCapability = true
+            return false
+        }
         val activeIme = queryActiveIme() ?: return null
         val isAdbImeActive = activeIme.isEmpty() || activeIme.contains(ADB_KEYBOARD_IME, ignoreCase = true)
         if (!isAdbImeActive && !autoSwitchIme) {
             warningLogger("ADBKeyboard is enabled but inactive (active IME: $activeIme); skipping non-ASCII input.")
+            lastInputSkippedByCapability = true
             return false
         }
         return injectBase64WithOptionalImeSwitch(text, clearFirst, adbImeId, activeIme, switchNeeded = !isAdbImeActive)

@@ -15,9 +15,13 @@ data class CrawlCommandConfig(
     val bundleDir: String? = null,
     val baselinePath: String? = null,
     val format: String = "text",
-    val assertRegressions: Boolean = false
+    val assertRegressions: Boolean = false,
+    val transitionRetries: Int = DEFAULT_TRANSITION_RETRIES,
+    val summaryOutPath: String? = null,
+    val sarifOutPath: String? = null
 ) {
     companion object {
         const val DEFAULT_BUNDLE_DIR = ".artifacts/flow-debugger/reproducers"
+        const val DEFAULT_TRANSITION_RETRIES = 1
     }
 }

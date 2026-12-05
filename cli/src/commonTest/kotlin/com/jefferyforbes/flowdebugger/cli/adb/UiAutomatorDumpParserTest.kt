@@ -322,4 +322,50 @@ class UiAutomatorDumpParserTest {
         assertTrue(res.json.contains("sibling_crowding"))
         assertTrue(res.json.contains("vertical interactive siblings"))
     }
+
+    @Test
+    fun `xml entity length bounds surrogate boundaries negative bounds and crowding thresholds`() {
+        // Test entity boundary lengths (len=0 `&;`, len=11 `&#x10FFFF;`, len=12 too long), surrogate codepoints, invalid codepoints, single-quoted attrs, negative bounds, vertical crowding yGap=7 vs yGap=8
+        val boundaryXml = """
+            <hierarchy rotation='0'>
+              <node index='0' text='&; &#0; &#xD800; &#xDFFF; &#xFFFF; &#x10000; &#x10FFFF; &#x110000; &#x123456789; &unclosed' resource-id='id/ent' class='android.widget.TextView' clickable='true' enabled='true' bounds='[-10,0][190,100]' />
+              <node index='1' text='vA' resource-id='id/v_a' class='android.widget.Button' clickable='true' enabled='true' bounds='[200,10][300,60]' />
+              <node index='2' text='vB' resource-id='id/v_b' class='android.widget.Button' clickable='true' enabled='true' bounds='[200,67][300,120]' />
+              <node index='3' text='vC' resource-id='id/v_c' class='android.widget.Button' clickable='true' enabled='true' bounds='[200,128][300,180]' />
+              <node index='4' text='no_crowd_x' resource-id='id/v_d' class='android.widget.Button' clickable='true' enabled='true' bounds='[300,182][400,230]' />
+              <node index='5' text='bad_bounds' resource-id='id/bad_b' class='android.widget.View' bounds='[0,0][10]' />
+            </hierarchy>
+        """.trimIndent()
+        val parsed = UiAutomatorDumpParser.parseToAuditJson(boundaryXml, "BoundaryAct", 1.0f, 400, 800, 48)
+        assertIs<UiAutomatorDumpParser.ParseResult.Success>(parsed)
+        val obj = SafeJson.parseObjectOrNull(parsed.json)!!
+        val views = SafeJson.arrayOrNull(obj["views"])!!.mapNotNull { SafeJson.objOrNull(it) }
+        val entView = views.first { SafeJson.strOrNull(it["id"]) == "ent" }
+        val decodedText = SafeJson.strOrNull(entView["text"])!!
+        assertTrue(decodedText.contains("&;"))
+        assertTrue(decodedText.contains("&#0;"))
+        assertTrue(decodedText.contains("&#xD800;"))
+        assertTrue(decodedText.contains("&#xDFFF;"))
+        assertTrue(decodedText.contains("\uFFFF"))
+        assertTrue(decodedText.contains("\uD800\uDC00"))
+        assertTrue(decodedText.contains("\uDBFF\uDFFF"))
+        assertTrue(decodedText.contains("&#x110000;"))
+        assertTrue(decodedText.contains("&#x123456789;"))
+        assertTrue(decodedText.contains("&unclosed"))
+        assertEquals("-10", entView["bounds_dp"]!!.let { SafeJson.objOrNull(it)!!["left"]?.toString() })
+
+        val defects = SafeJson.arrayOrNull(obj["defects"])!!.mapNotNull { SafeJson.objOrNull(it) }
+        val crowdingDefects = defects.filter { SafeJson.strOrNull(it["type"]) == "sibling_crowding" }
+        assertTrue(crowdingDefects.any { SafeJson.strOrNull(it["element_id"]) == "v_a" && SafeJson.strOrNull(it["related_element_id"]) == "v_b" })
+        assertFalse(crowdingDefects.any { SafeJson.strOrNull(it["element_id"]) == "v_b" && SafeJson.strOrNull(it["related_element_id"]) == "v_c" })
+        assertFalse(crowdingDefects.any { SafeJson.strOrNull(it["element_id"]) == "v_c" && SafeJson.strOrNull(it["related_element_id"]) == "v_d" })
+
+        // Oversized (> 4MB), DOCTYPE, ENTITY, and unbalanced hierarchy failures
+        val doctypeFail = UiAutomatorDumpParser.parseToAuditJson("<!DOCTYPE foo><hierarchy/>", "A", 1f, 400, 800)
+        assertIs<UiAutomatorDumpParser.ParseResult.Failure>(doctypeFail)
+        val entityFail = UiAutomatorDumpParser.parseToAuditJson("<!ENTITY bar><hierarchy/>", "A", 1f, 400, 800)
+        assertIs<UiAutomatorDumpParser.ParseResult.Failure>(entityFail)
+        val unclosedAttr = UiAutomatorDumpParser.parseToAuditJson("<hierarchy><node text=\"abc /></hierarchy>", "A", 1f, 400, 800)
+        assertIs<UiAutomatorDumpParser.ParseResult.Failure>(unclosedAttr)
+    }
 }
