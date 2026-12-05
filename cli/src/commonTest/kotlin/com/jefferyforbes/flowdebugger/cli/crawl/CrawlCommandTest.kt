@@ -1,6 +1,8 @@
 package com.jefferyforbes.flowdebugger.cli.crawl
 
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
+import com.jefferyforbes.flowdebugger.cli.FlowDebuggerCli
+import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeAdbRunner
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
@@ -311,6 +313,242 @@ class CrawlCommandTest {
             CliRuntime.processExecutorOverride = null
         } finally {
             CliRuntime.processExecutorOverride = null
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `parseCrawlArgs resolves baseline format json and assert-regressions and rejects invalid combinations`() {
+        val (jsonCfg, jsonErr) = CrawlCommand.parseCrawlArgs(listOf("--baseline", "prev.json", "--json"))
+        assertNull(jsonErr)
+        assertEquals("prev.json", jsonCfg?.baselinePath)
+        assertEquals("json", jsonCfg?.format)
+        assertFalse(jsonCfg?.assertRegressions ?: true)
+
+        val (sarifCfg, sarifErr) = CrawlCommand.parseCrawlArgs(
+            listOf("--baseline", "prev.json", "--json", "--format", "SARIF", "--assert-regressions")
+        )
+        assertNull(sarifErr)
+        assertEquals("sarif", sarifCfg?.format)
+        assertTrue(sarifCfg?.assertRegressions == true)
+
+        val (noBaseCfg, noBaseErr) = CrawlCommand.parseCrawlArgs(listOf("--assert-regressions"))
+        assertNull(noBaseCfg)
+        assertNotNull(noBaseErr)
+        assertTrue(noBaseErr.contains("--baseline"))
+
+        val invalidCases = listOf(
+            listOf("--baseline") to "Missing value",
+            listOf("--baseline", "--assert-touch") to "Missing value",
+            listOf("--baseline", "   ") to "must not be blank",
+            listOf("--format") to "Missing value",
+            listOf("--format", "--json") to "Missing value",
+            listOf("--format", "") to "Invalid --format",
+            listOf("--format", "xml") to "Invalid --format"
+        )
+        for ((badArgs, frag) in invalidCases) {
+            val (cfg, err) = CrawlCommand.parseCrawlArgs(badArgs)
+            assertNull(cfg)
+            assertNotNull(err)
+            assertTrue(err.contains(frag), "Expected '$frag' in '$err'")
+        }
+    }
+
+    @Test
+    fun `runWithRunner and dispatchCrawlCommand validate baseline upfront emit clean formats and enforce regression exit codes`() {
+        val tmpDir = PlatformFileSystem.createTempDir("crawl_cmd_baseline_")
+        val prevExec = CliRuntime.processExecutorOverride
+        val prevStdout = CliRuntime.stdoutWriterOverride
+        try {
+            var execCalls = 0
+            CliRuntime.processExecutorOverride = FakeProcessExecutor(
+                onCapture = { _, _ ->
+                    execCalls++
+                    0 to ""
+                }
+            )
+            // FlowDebuggerCli.dispatchCommand fails fast on missing baseline without invoking ADB/package resolution
+            assertEquals(1, FlowDebuggerCli.dispatchCommand("crawl", null, null, listOf("--baseline", "$tmpDir/missing.json")))
+            assertEquals(0, execCalls)
+            CliRuntime.processExecutorOverride = prevExec
+
+            val fakeAdb = FakeAdbRunner(
+                responses = mapOf("files/layout_audit.json" to AdbResult(0, sampleAuditJson(violations = 1)))
+            )
+            assertEquals(1, CrawlCommand.runWithRunner(listOf("--baseline", "$tmpDir/missing.json"), null, "com.example.app", fakeAdb))
+            val auditOnlyPath = "$tmpDir/audit_only.json"
+            assertTrue(CompareFiles.write(auditOnlyPath, sampleAuditJson(violations = 1)))
+            assertEquals(1, CrawlCommand.runWithRunner(listOf("--baseline", auditOnlyPath), null, "com.example.app", fakeAdb))
+            assertEquals(0, fakeAdb.callCount)
+
+            // Generate baseline with 1 legacy violation
+            val basePath = "$tmpDir/baseline.json"
+            assertEquals(
+                0,
+                CrawlCommand.runWithRunner(
+                    listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "-o", basePath),
+                    null,
+                    "com.example.app",
+                    fakeAdb
+                )
+            )
+            assertTrue(CliRuntime.fileExists(basePath))
+
+            // Same screen with --baseline + --assert-touch + --assert-regressions -> exit 0 (legacy violation is NOT new!)
+            // Also verify --format json emits pure JSON envelope on stdout without banner/mermaid/saved-to noise
+            val stdoutJsonChunks = mutableListOf<String>()
+            CliRuntime.stdoutWriterOverride = { stdoutJsonChunks += it }
+            val envOutPath = "$tmpDir/envelope.json"
+            val rcCleanJson = CrawlCommand.runWithRunner(
+                listOf(
+                    "--max-depth", "0", "--max-states", "1", "--delay", "0",
+                    "--baseline", basePath, "--format", "json", "--assert-touch", "--assert-regressions",
+                    "-o", envOutPath
+                ),
+                null,
+                "com.example.app",
+                fakeAdb
+            )
+            CliRuntime.stdoutWriterOverride = prevStdout
+            assertEquals(0, rcCleanJson)
+            val jsonStdout = stdoutJsonChunks.joinToString("\n")
+            assertFalse(jsonStdout.contains("AUTONOMOUS UI SEMANTICS CRAWLER"))
+            assertFalse(jsonStdout.contains("Crawl state graph saved to:"))
+            val parsedEnv = SafeJson.parseObjectOrNull(jsonStdout)
+            assertNotNull(parsedEnv)
+            assertTrue("crawl" in parsedEnv)
+            assertTrue("baseline_diff" in parsedEnv)
+            assertEquals(jsonStdout.trim(), CompareFiles.read(envOutPath)?.trim())
+
+            // Chained envelope baseline works with --format text + -o (writes envelope JSON and prints delta lines)
+            val textStdout = mutableListOf<String>()
+            CliRuntime.stdoutWriterOverride = { textStdout += it }
+            val textEnvPath = "$tmpDir/text_env.json"
+            val rcText = CrawlCommand.runWithRunner(
+                listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "--baseline", envOutPath, "-o", textEnvPath),
+                null,
+                "com.example.app",
+                fakeAdb
+            )
+            CliRuntime.stdoutWriterOverride = prevStdout
+            assertEquals(0, rcText)
+            val joinedText = textStdout.joinToString("\n")
+            assertTrue(joinedText.contains("BASELINE STATE-GRAPH DIFF:"))
+            assertTrue(joinedText.contains("Crawl state graph saved to: $textEnvPath"))
+            assertTrue(CompareFiles.read(textEnvPath)?.contains("\"baseline_diff\"") == true)
+
+            // Introduce a new violation (2nd small button) -> fails both --assert-touch and --assert-regressions
+            val twoViolJson = """
+                {
+                  "activity": "MainActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 2,
+                  "total_interactive_elements": 2,
+                  "total_views_inspected": 2,
+                  "interactive_elements": [
+                    {"id": "btn_primary", "class": "Button", "width_dp": 120, "height_dp": 32, "passes_48dp": false},
+                    {"id": "btn_extra", "class": "Button", "width_dp": 20, "height_dp": 20, "passes_48dp": false}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val regAdb = FakeAdbRunner(responses = mapOf("files/layout_audit.json" to AdbResult(0, twoViolJson)))
+
+            val sarifChunks = mutableListOf<String>()
+            CliRuntime.stdoutWriterOverride = { sarifChunks += it }
+            val rcTouchFail = CrawlCommand.runWithRunner(
+                listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "--baseline", basePath, "--format", "sarif", "--assert-touch"),
+                null,
+                "com.example.app",
+                regAdb
+            )
+            CliRuntime.stdoutWriterOverride = prevStdout
+            assertEquals(1, rcTouchFail)
+            assertTrue(sarifChunks.joinToString("\n").contains("FD-TOUCH-TARGET"))
+
+            assertEquals(
+                1,
+                CrawlCommand.runWithRunner(
+                    listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "--baseline", basePath, "--format", "markdown", "--assert-regressions"),
+                    null,
+                    "com.example.app",
+                    regAdb
+                )
+            )
+        } finally {
+            CliRuntime.stdoutWriterOverride = prevStdout
+            CliRuntime.processExecutorOverride = prevExec
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `crawl baseline detects isolated layout_issues_count increase without touch violations in sarif and json`() {
+        val prevStdout = CliRuntime.stdoutWriterOverride
+        val prevExec = CliRuntime.processExecutorOverride
+        val tmpDir = PlatformFileSystem.createTempDir("crawl_cmd_layout_only_")
+        try {
+            CliRuntime.processExecutorOverride = FakeProcessExecutor()
+            fun auditWithLayout(layoutIssues: Int): String = """
+                {
+                  "activity": "MainActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "layout_issues_count": $layoutIssues,
+                  "total_interactive_elements": 1,
+                  "total_views_inspected": 1,
+                  "interactive_elements": [
+                    {"id": "btn_primary", "class": "Button", "width_dp": 120, "height_dp": 48, "passes_48dp": true}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+
+            val baseAdb = FakeAdbRunner(responses = mapOf("files/layout_audit.json" to AdbResult(0, auditWithLayout(0))))
+            val basePath = "$tmpDir/baseline_layout0.json"
+            assertEquals(
+                0,
+                CrawlCommand.runWithRunner(
+                    listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "--format", "json", "-o", basePath),
+                    null,
+                    "com.example.app",
+                    baseAdb
+                )
+            )
+
+            val regAdb = FakeAdbRunner(responses = mapOf("files/layout_audit.json" to AdbResult(0, auditWithLayout(2))))
+            val sarifChunks = mutableListOf<String>()
+            CliRuntime.stdoutWriterOverride = { sarifChunks += it }
+            val rcSarif = CrawlCommand.runWithRunner(
+                listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "--baseline", basePath, "--format", "sarif", "--assert-regressions"),
+                null,
+                "com.example.app",
+                regAdb
+            )
+            assertEquals(1, rcSarif)
+            val sarifOut = sarifChunks.joinToString("\n")
+            assertTrue(sarifOut.contains("FD-CRAWL-LAYOUT-DEFECT"))
+            assertFalse(sarifOut.contains("FD-TOUCH-TARGET"))
+
+            val jsonChunks = mutableListOf<String>()
+            CliRuntime.stdoutWriterOverride = { jsonChunks += it }
+            val rcJson = CrawlCommand.runWithRunner(
+                listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "--baseline", basePath, "--format", "json", "--assert-regressions"),
+                null,
+                "com.example.app",
+                regAdb
+            )
+            assertEquals(1, rcJson)
+            val jsonOut = jsonChunks.joinToString("\n")
+            assertTrue(jsonOut.contains("layout_defect_count_increase"))
+            assertFalse(jsonOut.contains("\"kind\": \"touch_target\""))
+        } finally {
+            CliRuntime.stdoutWriterOverride = prevStdout
+            CliRuntime.processExecutorOverride = prevExec
             PlatformFileSystem.deleteRecursively(tmpDir)
         }
     }

@@ -10,18 +10,33 @@ import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
 import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
 import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
 import com.jefferyforbes.flowdebugger.cli.crawl.CrawlCommand
+import com.jefferyforbes.flowdebugger.cli.crawl.CrawlElement
+import com.jefferyforbes.flowdebugger.cli.crawl.CrawlReportFormatter
+import com.jefferyforbes.flowdebugger.cli.crawl.CrawlResult
+import com.jefferyforbes.flowdebugger.cli.crawl.CrawlStateGraph
+import com.jefferyforbes.flowdebugger.cli.crawl.CrawlStateNode
+import com.jefferyforbes.flowdebugger.cli.ffmpeg.DrawGraph
+import com.jefferyforbes.flowdebugger.cli.ffmpeg.FfmpegImage
+import com.jefferyforbes.flowdebugger.cli.mcp.FlowDebuggerMcpServer
+import com.jefferyforbes.flowdebugger.cli.transport.DevServerClient
+import com.jefferyforbes.flowdebugger.cli.transport.LoopbackHttpReply
 import com.orion.nativeio.fs.PlatformFileSystem
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.PrintStream
+import java.io.StringReader
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.Base64
+import javax.xml.parsers.DocumentBuilderFactory
+import org.xml.sax.InputSource
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -39,6 +54,13 @@ class CliOutputJvmTest {
         ToolLocator.ffmpegOverride = null
         ToolLocator.ffprobeOverride = null
         ToolLocator.drawtextOverride = null
+        DevServerClient.requestOverride = null
+        DevServerClient.androidForwardCacheDirOverride = null
+        CliRuntime.stdinReaderOverride = null
+        CliRuntime.stdinBytesReaderOverride = null
+        CliRuntime.stdoutWriterOverride = null
+        FlowDebuggerCli.driverModeOverride = AdbAuditClient.DRIVER_AUTO
+        DrawGraph.resetWarningForTest()
     }
 
     private fun captureStdio(block: () -> Unit): Pair<String, String> {
@@ -559,5 +581,170 @@ class CliOutputJvmTest {
         } finally {
             PlatformFileSystem.deleteRecursively(tmpDir)
         }
+    }
+
+    @Test
+    fun `DrawGraph and FfmpegImage route no-drawtext and error diagnostics to stderr without corrupting json or mcp stdout`() {
+        val tmpDir = PlatformFileSystem.createTempDir("cli_jvm_drawtext_stderr_")
+        try {
+            val tinyPng = byteArrayOf(
+                0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+                0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52
+            )
+            ToolLocator.ffmpegOverride = "/fake/ffmpeg"
+            ToolLocator.ffprobeOverride = ""
+            ToolLocator.drawtextOverride = false
+            ArgvProcess.executorOverride = FakeProcessExecutor(
+                onCapture = { argv, _ ->
+                    val outPath = argv.lastOrNull()
+                    if (argv.contains("-frames:v") && outPath != null) {
+                        File(outPath).writeBytes(tinyPng)
+                    }
+                    0 to ""
+                }
+            )
+
+            // 1. CrawlCommand --assert-touch --format json emits reproducer bundle without polluting stdout
+            DrawGraph.resetWarningForTest()
+            val violAudit = """
+                {
+                  "activity": "WarnAct",
+                  "density": 1.0,
+                  "screen_width_dp": 400,
+                  "screen_height_dp": 800,
+                  "touch_target_violations_count": 1,
+                  "interactive_elements": [
+                    {"id": "btn_small", "class": "Button", "left_dp": 10, "top_dp": 10, "width_dp": 24, "height_dp": 24, "passes_48dp": false}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val fakeAdb = FakeAdbRunner { args ->
+                when {
+                    args.joinToString(" ").contains("files/layout_audit.json") -> AdbResult(0, violAudit)
+                    args.firstOrNull() == "pull" -> {
+                        File(args.last()).writeBytes(tinyPng)
+                        AdbResult(0, "")
+                    }
+                    else -> AdbResult(0, "")
+                }
+            }
+            val bundleDir1 = "$tmpDir/bundles_cli"
+            val (crawlOut, crawlErr) = captureStdio {
+                assertEquals(
+                    1,
+                    CrawlCommand.runWithRunner(
+                        listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "--assert-touch", "--format", "json", "--bundle-dir", bundleDir1),
+                        null,
+                        "com.example.app",
+                        fakeAdb
+                    )
+                )
+            }
+            assertFalse(crawlOut.contains("drawtext filter enabled"))
+            val parsedCrawl = SafeJson.parseObjectOrNull(crawlOut)
+            assertNotNull(parsedCrawl)
+            assertTrue("graph" in parsedCrawl)
+            assertTrue(crawlErr.contains("[!] Note: ffmpeg build does not have drawtext filter enabled"))
+
+            // 2. FlowDebuggerMcpServer fd_crawl keeps Content-Length framing clean on System.out
+            DrawGraph.resetWarningForTest()
+            val fwdDir = "$tmpDir/fwd"
+            PlatformFileSystem.mkdirs("$fwdDir/Documents")
+            PlatformFileSystem.writeText(
+                "$fwdDir/Documents/flow_debugger_devserver.json",
+                """{"port":51903,"token":"tok-mcp-stdio","platform":"desktop"}"""
+            )
+            DevServerClient.androidForwardCacheDirOverride = fwdDir
+            CliRuntime.processExecutorOverride = FakeProcessExecutor(
+                onCapture = { argv, _ -> if (argv.contains("get_app_container")) 0 to fwdDir else 0 to "" }
+            )
+            val pngBase64 = Base64.getEncoder().encodeToString(tinyPng)
+            DevServerClient.requestOverride = { _, method, path, _, _ ->
+                when {
+                    method == "GET" && path.startsWith("/v1/status") ->
+                        LoopbackHttpReply(200, """{"activeScreen":"WarnAct","playbackState":"stopped"}""")
+                    method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, violAudit)
+                    method == "GET" && path.startsWith("/v1/capture") ->
+                        LoopbackHttpReply(200, """{"data":"$pngBase64"}""")
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+            val bundleDir2 = "$tmpDir/bundles_mcp"
+            val rpcBody = """{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"fd_crawl","arguments":{"driver":"devserver","package":"devserver.app","max_states":"1","max_depth":"0","assert_touch":true,"format":"json","bundle_dir":"$bundleDir2"}}}"""
+            val rpcBytes = rpcBody.toByteArray(Charsets.UTF_8)
+            val stdinLines = ArrayDeque(listOf("Content-Length: ${rpcBytes.size}", ""))
+            var bodyRead = false
+            CliRuntime.stdinReaderOverride = { if (stdinLines.isEmpty()) null else stdinLines.removeFirst() }
+            CliRuntime.stdinBytesReaderOverride = { n ->
+                if (!bodyRead && n == rpcBytes.size) {
+                    bodyRead = true
+                    rpcBytes
+                } else {
+                    null
+                }
+            }
+
+            val (mcpOut, mcpErr) = captureStdio {
+                assertEquals(0, FlowDebuggerMcpServer.serve())
+            }
+            assertTrue(mcpOut.startsWith("Content-Length: "), "Expected Content-Length framing first, got: ${mcpOut.take(120)}")
+            assertFalse(mcpOut.substringBefore("Content-Length:").contains("drawtext"))
+            assertTrue(mcpErr.contains("[!] Note: ffmpeg build does not have drawtext filter enabled"))
+
+            // 3. FfmpegImage.render failure logs to stderr, not stdout
+            ArgvProcess.executorOverride = FakeProcessExecutor(onCapture = { _, _ -> 1 to "encoder failed" })
+            val graph = DrawGraph("$tmpDir/draw_text", "img")
+            val (imgOut, imgErr) = captureStdio {
+                assertFalse(FfmpegImage.render(graph, "0x0F172A@1.0", "$tmpDir/out.png"))
+            }
+            assertEquals("", imgOut)
+            assertTrue(imgErr.contains("[-] ffmpeg failed for $tmpDir/out.png: encoder failed"))
+        } finally {
+            PlatformFileSystem.delete(".artifacts/flow-debugger/mcp_crawl_1.json")
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `formatJunitXml produces valid XML 1_0 parseable by DocumentBuilderFactory with control characters and special chars`() {
+        val badElem = CrawlElement(
+            id = "btn\u001B[31m_bad\u0000&<>'\"",
+            className = "Button",
+            leftDp = 0,
+            topDp = 0,
+            widthDp = 24,
+            heightDp = 24,
+            passes48dp = false
+        )
+        val node = CrawlStateNode(
+            id = "state_0",
+            hash = "h_xml_1",
+            activityName = "Main\u001B[0mActivity",
+            screenWidthDp = 412,
+            screenHeightDp = 892,
+            density = 2.0f,
+            interactiveElements = listOf(badElem),
+            touchTargetViolationsCount = 1
+        )
+        val res = CrawlResult(
+            graph = CrawlStateGraph(nodes = linkedMapOf(node.hash to node)),
+            totalStepsExecuted = 1,
+            totalStatesDiscovered = 1,
+            totalViolationsCount = 1,
+            isSuccess = false,
+            errorMessage = "Crash\u0000\u001B[31m\nDetail & <>'\""
+        )
+        val xml = CrawlReportFormatter.formatJunitXml(res)
+        val doc = DocumentBuilderFactory.newInstance()
+            .newDocumentBuilder()
+            .parse(InputSource(StringReader(xml)))
+        assertEquals("testsuite", doc.documentElement.tagName)
+        assertEquals("2", doc.documentElement.getAttribute("failures"))
+        val failures = doc.getElementsByTagName("failure")
+        assertEquals(2, failures.length)
+        assertTrue(failures.item(0).attributes.getNamedItem("message").nodeValue.contains("Detail & <>'\""))
+        assertTrue(failures.item(1).attributes.getNamedItem("message").nodeValue.contains("btn[31m_bad&<>'\""))
     }
 }

@@ -65,6 +65,10 @@ class DrawGraph(private val textDir: String, private val prefix: String) {
         @Volatile
         private var hasWarned = false
 
+        internal fun resetWarningForTest() {
+            hasWarned = false
+        }
+
         @Volatile
         internal var fontResolverOverride: ((Boolean) -> String?)? = null
 
@@ -83,7 +87,7 @@ class DrawGraph(private val textDir: String, private val prefix: String) {
         private fun warnNoDrawtextOnce() {
             if (!hasWarned) {
                 hasWarned = true
-                println("[!] Note: ffmpeg build does not have drawtext filter enabled; rendering layout frames without typography overlay.")
+                CliRuntime.printStderr("[!] Note: ffmpeg build does not have drawtext filter enabled; rendering layout frames without typography overlay.")
             }
         }
 
