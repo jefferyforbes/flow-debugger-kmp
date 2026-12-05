@@ -4,6 +4,7 @@ import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeAdbRunner
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
+import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.orion.nativeio.fs.PlatformFileSystem
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -47,7 +48,8 @@ class CrawlCommandTest {
                 "--assert-touch",
                 "-P", "iOS",
                 "-o", "out/crawl.json",
-                "--matrix", "matrix.json"
+                "--matrix", "matrix.json",
+                "--bundle-dir", "out/bundles"
             )
         )
         assertNull(aliasedErr)
@@ -60,7 +62,8 @@ class CrawlCommandTest {
                 assertTouch = true,
                 minTouchTargetDp = 44,
                 outputPath = "out/crawl.json",
-                matrixPath = "matrix.json"
+                matrixPath = "matrix.json",
+                bundleDir = "out/bundles"
             ),
             aliased
         )
@@ -85,7 +88,7 @@ class CrawlCommandTest {
         val missingValueFlags = listOf(
             "--max-depth", "--max-states", "--t-way", "--strength",
             "--delay", "--delay-ms", "--min-touch-target", "--target-dp",
-            "-P", "--platform", "-o", "--output", "--matrix"
+            "-P", "--platform", "-o", "--output", "--matrix", "--bundle-dir"
         )
         for (flag in missingValueFlags) {
             val (eofCfg, eofErr) = CrawlCommand.parseCrawlArgs(listOf(flag))
@@ -119,6 +122,11 @@ class CrawlCommandTest {
             listOf("-o", "   ") to "must not be blank",
             listOf("--matrix", "") to "must not be blank",
             listOf("--matrix", "  ") to "must not be blank",
+            listOf("--bundle-dir", "") to "must not be blank",
+            listOf("--bundle-dir", "  ") to "must not be blank",
+            listOf("--bundle-dir", "/") to "must not be blank",
+            listOf("--bundle-dir", "///") to "must not be blank",
+            listOf("--bundle-dir", " \\ ") to "must not be blank",
             listOf("--bogus") to "Unknown option",
             listOf("-x") to "Unknown option",
             listOf("unexpected_positional") to "Unexpected argument",
@@ -142,6 +150,7 @@ class CrawlCommandTest {
         )
 
         assertEquals(1, CrawlCommand.runWithRunner(listOf("--t-way", "9"), null, "com.example.app", fakeAdb))
+        assertEquals(1, CrawlCommand.runWithRunner(listOf("--bundle-dir", "/"), null, "com.example.app", fakeAdb))
         assertEquals(1, CrawlCommand.runWithRunner(emptyList(), null, null, fakeAdb))
         assertEquals(1, CrawlCommand.runWithRunner(emptyList(), null, "   ", fakeAdb))
         assertEquals(0, fakeAdb.callCount)
@@ -187,15 +196,55 @@ class CrawlCommandTest {
         val violatingAdb = FakeAdbRunner(
             responses = mapOf("files/layout_audit.json" to AdbResult(0, sampleAuditJson(violations = 1)))
         )
-        assertEquals(
-            1,
-            CrawlCommand.runWithRunner(
-                listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "--assert-touch"),
-                device = null,
-                targetPackage = "com.example.app",
-                adb = violatingAdb
+        val tmpBundleDir = PlatformFileSystem.createTempDir("crawl_cmd_bundle_")
+        try {
+            assertEquals(
+                1,
+                CrawlCommand.runWithRunner(
+                    listOf("--max-depth", "0", "--max-states", "1", "--delay", "0", "--assert-touch", "--bundle-dir", tmpBundleDir),
+                    device = null,
+                    targetPackage = "com.example.app",
+                    adb = violatingAdb
+                )
             )
-        )
+            assertTrue(CliRuntime.fileExists("$tmpBundleDir/touch_violation_${CrawlStateNode.computeStateHash("MainActivity", 412, 892, listOf(CrawlElement("btn_primary", "Button", 0, 0, 120, 32, false))).take(8)}_1/bundle.json"))
+
+            // Crash during crawl returns exit code 1 even without --assert-touch and saves -o JSON + prints summary
+            val stdoutLines = mutableListOf<String>()
+            val prevStdout = CliRuntime.stdoutWriterOverride
+            CliRuntime.stdoutWriterOverride = { stdoutLines += it }
+            val crashOut = "$tmpBundleDir/crash_report.json"
+            val crashAdb = FakeAdbRunner { args ->
+                if (args.joinToString(" ").contains("dumpsys window")) {
+                    AdbResult(0, "Window{1 u0 Application Error: com.example.app}")
+                } else {
+                    AdbResult(0, "")
+                }
+            }
+            try {
+                assertEquals(
+                    1,
+                    CrawlCommand.runWithRunner(
+                        listOf("--max-depth", "1", "--max-states", "2", "--delay", "0", "--bundle-dir", "$tmpBundleDir/crash_bundles", "-o", crashOut),
+                        device = null,
+                        targetPackage = "com.example.app",
+                        adb = crashAdb
+                    )
+                )
+            } finally {
+                CliRuntime.stdoutWriterOverride = prevStdout
+            }
+            assertTrue(CliRuntime.fileExists(crashOut))
+            val savedCrash = CompareFiles.read(crashOut).orEmpty()
+            assertTrue(savedCrash.contains("\"is_success\": false"))
+            assertTrue(savedCrash.contains("\"reproducer_bundles\""))
+            assertTrue(stdoutLines.any { it.contains("Bundle Dir: $tmpBundleDir/crash_bundles") })
+            assertTrue(stdoutLines.any { it.contains("Exploration halted due to failure") })
+            assertTrue(stdoutLines.any { it.contains("Reproducer Bundles:") })
+            assertTrue(stdoutLines.any { it.contains("Crawl state graph saved to: $crashOut") })
+        } finally {
+            PlatformFileSystem.deleteRecursively(tmpBundleDir)
+        }
     }
 
     @Test

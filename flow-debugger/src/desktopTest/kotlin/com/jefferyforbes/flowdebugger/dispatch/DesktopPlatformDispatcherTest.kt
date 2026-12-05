@@ -11,6 +11,7 @@ import java.net.URI
 import java.nio.file.Files
 import javax.swing.JButton
 import javax.swing.JPanel
+import javax.swing.SwingUtilities
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlin.test.AfterTest
@@ -242,5 +243,118 @@ class DesktopPlatformDispatcherTest {
         // Blank deeplink target returns Failed
         val blankDl = PlatformDispatcher.dispatchStepOutcome(FlowStep("BlankDl", StepType.DEEPLINK, "   "))
         assertTrue(blankDl is PlatformDispatchOutcome.Failed)
+
+        // Nested withControllerAuditScope suppresses bridge update inside scope and restores outside
+        val panel = JPanel().apply { setSize(100, 100) }
+        DesktopFlowDebugger.init(rootComponent = panel, minTouchTargetDp = 24)
+        FlowDebuggerController.clearError()
+        PlatformDispatcher.withControllerAuditScope {
+            val inner = PlatformDispatcher.withControllerAuditScope {
+                PlatformDispatcher.auditLayoutOutcome(24)
+            }
+            assertTrue(inner is PlatformAuditOutcome.Supported)
+        }
+        assertNull(FlowDebuggerController.lastAuditReport.value)
+        val outer = PlatformDispatcher.auditLayoutOutcome(24)
+        assertTrue(outer is PlatformAuditOutcome.Supported)
+        assertNotNull(FlowDebuggerController.lastAuditReport.value)
+    }
+
+    @Test
+    fun `broadcast scenario fallback bridge errors EDT audit and reset behavior work deterministically`() {
+        val root = JPanel(null).apply {
+            name = "EdtPanel"
+            setBounds(0, 0, 200, 200)
+        }
+        DesktopFlowDebugger.init(rootComponent = root, minTouchTargetDp = 24)
+        FlowDebuggerController.updateScenarioState(
+            scenarioId = "bridge_scn",
+            toggles = mapOf("dark_mode" to true),
+            extras = mapOf("env" to "ci")
+        )
+        FlowDebuggerController.clearError()
+
+        // Blank step.scenarioId falls back to bridge activeScenario; explicit scenarioId overrides it
+        var observedScenario: String? = null
+        PlatformDispatcher.setBroadcastHandler { _, _, _, scenario ->
+            observedScenario = scenario
+        }
+        assertEquals(
+            PlatformDispatchOutcome.Dispatched,
+            PlatformDispatcher.dispatchStepOutcome(FlowStep("BlankScn", StepType.BROADCAST, "ACT", scenarioId = "   "))
+        )
+        assertEquals("bridge_scn", observedScenario)
+
+        assertEquals(
+            PlatformDispatchOutcome.Dispatched,
+            PlatformDispatcher.dispatchStepOutcome(FlowStep("ExplicitScn", StepType.BROADCAST, "ACT", scenarioId = "step_scn"))
+        )
+        assertEquals("step_scn", observedScenario)
+
+        // With bridge active and no handlers, unsupported broadcast/route report error to controllerBridge
+        PlatformDispatcher.setBroadcastHandler(null)
+        PlatformDispatcher.setStepHandler(null)
+        FlowDebuggerController.clearError()
+        val unsupportedBroadcast = PlatformDispatcher.dispatchStepOutcome(
+            FlowStep("MissingHandler", StepType.BROADCAST, "com.example.MISSING")
+        )
+        assertTrue(unsupportedBroadcast is PlatformDispatchOutcome.Unsupported)
+        assertTrue(FlowDebuggerController.lastError.value?.contains("No desktop broadcast handler") == true)
+
+        // Blank broadcast target succeeds even without listener
+        assertEquals(
+            PlatformDispatchOutcome.Dispatched,
+            PlatformDispatcher.dispatchStepOutcome(FlowStep("BlankTarget", StepType.BROADCAST, "   "))
+        )
+
+        // With stepDispatched listener active, BROADCAST and ROUTE return Dispatched (non-null)
+        FlowDebuggerController.setOnStepDispatchedListener { }
+        assertEquals(
+            PlatformDispatchOutcome.Dispatched,
+            PlatformDispatcher.dispatchStepOutcome(FlowStep("ListenerBroadcast", StepType.BROADCAST, "com.example.OK"))
+        )
+        assertEquals(
+            PlatformDispatchOutcome.Dispatched,
+            PlatformDispatcher.dispatchStepOutcome(FlowStep("ListenerRoute", StepType.ROUTE, "/checkout"))
+        )
+
+        // stepHandler exception with null message produces default message and reports error
+        FlowDebuggerController.clearError()
+        PlatformDispatcher.setStepHandler { throw IllegalStateException() }
+        val failedStep = PlatformDispatcher.dispatchStepOutcome(FlowStep("ThrowNull", StepType.TAP, "btn"))
+        assertTrue(failedStep is PlatformDispatchOutcome.Failed)
+        assertTrue((failedStep as PlatformDispatchOutcome.Failed).reason.contains("unknown error"))
+        assertTrue(FlowDebuggerController.lastError.value?.contains("unknown error") == true)
+        PlatformDispatcher.setStepHandler(null)
+
+        // auditLayoutOutcome invoked directly on Swing EDT works without invoking invokeAndWait
+        var edtOutcome: PlatformAuditOutcome? = null
+        SwingUtilities.invokeAndWait {
+            edtOutcome = PlatformDispatcher.auditLayoutOutcome(24)
+        }
+        assertTrue(edtOutcome is PlatformAuditOutcome.Supported)
+        val rawJson = (edtOutcome as PlatformAuditOutcome.Supported).rawJson
+        assertTrue(rawJson.contains("\"touch_target_violations_count\":0"))
+        assertTrue(rawJson.contains("\"interactive_elements\":[]"))
+        assertTrue(rawJson.contains("\"defects\":[]"))
+
+        // Single-level withControllerAuditScope suppresses bridge update and clears depth on exit
+        DesktopFlowDebugger.resetForTesting()
+        DesktopFlowDebugger.init(rootComponent = root, minTouchTargetDp = 24)
+        assertNull(FlowDebuggerController.lastAuditReport.value)
+        PlatformDispatcher.withControllerAuditScope {
+            val inner = PlatformDispatcher.auditLayoutOutcome(24)
+            assertTrue(inner is PlatformAuditOutcome.Supported)
+        }
+        assertNull(FlowDebuggerController.lastAuditReport.value)
+        PlatformDispatcher.auditLayoutOutcome(24)
+        assertNotNull(FlowDebuggerController.lastAuditReport.value)
+
+        // resetForTesting clears rootComponent, keepScreenOn, and thread-local depth
+        PlatformDispatcher.setKeepScreenOn(true)
+        PlatformDispatcher.resetForTesting()
+        assertFalse(PlatformDispatcher.isKeepScreenOn)
+        val afterReset = PlatformDispatcher.auditLayoutOutcome(24)
+        assertTrue(afterReset is PlatformAuditOutcome.Error)
     }
 }

@@ -47,12 +47,17 @@ object CrawlCommand {
         }
         printCrawlSummary(result)
 
-        if (!config.outputPath.isNullOrBlank()) {
-            if (!saveCrawlOutput(result, config.outputPath)) {
-                return 1
-            }
+        if (!config.outputPath.isNullOrBlank() && !saveCrawlOutput(result, config.outputPath)) {
+            return 1
         }
+        return evaluateExitCode(result, config)
+    }
 
+    private fun evaluateExitCode(result: CrawlResult, config: CrawlCommandConfig): Int {
+        if (!result.isSuccess) {
+            printError("[-] Crawl Failed: ${result.errorMessage ?: "Application crash or ANR detected."}")
+            return 1
+        }
         if (config.assertTouch && result.totalViolationsCount > 0) {
             printError("[-] Assertion Failed: Found ${result.totalViolationsCount} touch target violations across crawled states.")
             return 1
@@ -68,16 +73,26 @@ object CrawlCommand {
         if (config.matrixPath != null) {
             CliRuntime.writeStdoutLine("Variation Matrix: ${config.matrixPath}")
         }
+        if (config.bundleDir != null) {
+            CliRuntime.writeStdoutLine("Bundle Dir: ${config.bundleDir}")
+        }
         CliRuntime.writeStdoutLine("--------------------------------------------------------------------------------")
         CliRuntime.writeStdoutLine("[*] Beginning autonomous exploration...")
     }
 
     private fun printCrawlSummary(result: CrawlResult) {
-        CliRuntime.writeStdoutLine("[+] Exploration completed.")
+        val statusLabel = if (result.isSuccess) "[+] Exploration completed." else "[-] Exploration halted due to failure."
+        CliRuntime.writeStdoutLine(statusLabel)
         CliRuntime.writeStdoutLine("States Discovered:       ${result.totalStatesDiscovered}")
         CliRuntime.writeStdoutLine("Total Actions Executed:  ${result.totalStepsExecuted}")
         val violationColor = if (result.totalViolationsCount == 0) "\u001B[92m" else "\u001B[91m"
         CliRuntime.writeStdoutLine("Touch Target Violations: $violationColor${result.totalViolationsCount}\u001B[0m")
+        if (result.reproducerBundles.isNotEmpty()) {
+            CliRuntime.writeStdoutLine("Reproducer Bundles:      ${result.reproducerBundles.size}")
+            for (bundle in result.reproducerBundles) {
+                CliRuntime.writeStdoutLine("  - [${bundle.reason.wireName()}] ${bundle.bundleDir} (steps=${bundle.stepCount}, manifest=${bundle.manifestPath})")
+            }
+        }
         CliRuntime.writeStdoutLine("--------------------------------------------------------------------------------")
         CliRuntime.writeStdoutLine("DISCOVERED STATE DIAGRAM:")
         CliRuntime.writeStdoutLine(result.graph.toMermaidDiagram())
@@ -132,6 +147,7 @@ object CrawlCommand {
             "-P", "--platform" -> parsePlatformOption(args, idx, arg, state)
             "-o", "--output" -> parseNonBlankStringOption(args, idx, arg, "Output path") { state.outputPath = it }
             "--matrix" -> parseNonBlankStringOption(args, idx, arg, "Matrix path") { state.matrixPath = it }
+            "--bundle-dir" -> parseBundleDirOption(args, idx, arg, state)
             else -> {
                 val kind = if (arg.startsWith("-")) "Unknown option" else "Unexpected argument"
                 idx to "$kind '$arg' for crawl."
@@ -203,6 +219,21 @@ object CrawlCommand {
         return (idx + 2) to null
     }
 
+    private fun parseBundleDirOption(
+        args: List<String>,
+        idx: Int,
+        flag: String,
+        state: CrawlArgParseState
+    ): Pair<Int, String?> {
+        val value = readFlagValue(args, idx) ?: return idx to "Missing value after '$flag'."
+        val trimmedNonSlash = value.trim().trimEnd('/', '\\')
+        if (trimmedNonSlash.isEmpty()) {
+            return idx to "Bundle directory after '$flag' must not be blank or root-only."
+        }
+        state.bundleDir = value
+        return (idx + 2) to null
+    }
+
     private fun readFlagValue(args: List<String>, idx: Int): String? {
         val nextIdx = idx + 1
         if (nextIdx >= args.size) return null
@@ -223,6 +254,7 @@ object CrawlCommand {
         var platformDefault: Int? = null
         var outputPath: String? = null
         var matrixPath: String? = null
+        var bundleDir: String? = null
 
         fun toConfig(): CrawlCommandConfig = CrawlCommandConfig(
             maxDepth = maxDepth,
@@ -232,7 +264,8 @@ object CrawlCommand {
             assertTouch = assertTouch,
             minTouchTargetDp = explicitMinTouchTarget ?: platformDefault ?: 48,
             outputPath = outputPath,
-            matrixPath = matrixPath
+            matrixPath = matrixPath,
+            bundleDir = bundleDir
         )
     }
 

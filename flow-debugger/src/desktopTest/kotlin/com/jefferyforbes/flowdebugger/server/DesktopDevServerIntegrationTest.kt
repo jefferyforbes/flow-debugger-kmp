@@ -163,6 +163,51 @@ class DesktopDevServerIntegrationTest {
         }
     }
 
+    @Test
+    fun `DesktopDevServer captures unhandled Compose onClick and route exceptions into HTTP error and status lastError`() = runComposeUiTest {
+        setContent {
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("btn_explode")
+                    .clickable { throw IllegalStateException("Boom on desktop click") }
+            )
+        }
+        val owner = onRoot().fetchSemanticsNode().root?.semanticsOwner
+            ?: error("Expected SemanticsOwner")
+        DesktopFlowDebugger.registerSemanticsOwner("explode_root", owner)
+
+        val panel = JPanel().apply { size = Dimension(120, 80) }
+        DesktopFlowDebugger.init(rootComponent = panel, minTouchTargetDp = 24)
+
+        val handle = DesktopFlowDebugger.startDevServer(port = 0, discoveryId = "desktop_explode")
+        try {
+            val actBody = """{"step":{"name":"Explode","type":"tap","selector":{"test_tag":"btn_explode"}},"timeout_ms":300,"min_quiet_frames":1}"""
+            val (actCode, actResp) = awaitHttpCall(handle.port, "POST", "/v1/act", handle.token, actBody)
+            assertEquals(422, actCode)
+            assertTrue(actResp.contains("IllegalStateException"))
+            assertTrue(actResp.contains("Boom on desktop click"))
+
+            val (statusCode, statusResp) = awaitHttpCall(handle.port, "GET", "/v1/status", handle.token, null)
+            assertEquals(200, statusCode)
+            assertTrue(statusResp.contains("Boom on desktop click"))
+
+            PlatformScreenCapture.captureOverride = {
+                throw IllegalStateException("Capture exploded")
+            }
+            val (capCode, capResp) = awaitHttpCall(handle.port, "GET", "/v1/capture", handle.token, null)
+            assertEquals(500, capCode)
+            assertTrue(capResp.contains("Capture exploded"))
+            assertTrue(capResp.contains("stack_trace"))
+
+            val (_, statusAfterCap) = awaitHttpCall(handle.port, "GET", "/v1/status", handle.token, null)
+            assertTrue(statusAfterCap.contains("Capture exploded"))
+        } finally {
+            PlatformScreenCapture.captureOverride = null
+            handle.stop()
+        }
+    }
+
     private fun ComposeUiTest.awaitHttpCall(
         port: Int,
         method: String,

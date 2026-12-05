@@ -120,24 +120,21 @@ internal actual object LoopbackSocketClient {
         }
         val headerSection = headerBuf.toString(StandardCharsets.UTF_8)
         val lines = headerSection.split("\r\n")
-        val statusCode = lines.firstOrNull()
-            ?.split(' ')
-            ?.filter { it.isNotEmpty() }
-            ?.getOrNull(1)
+        val statusLine = lines.firstOrNull().orEmpty()
+        val headerLines = lines.drop(1)
+        val statusCode = statusLine
+            .split(' ')
+            .filter { it.isNotEmpty() }
+            .getOrNull(1)
             ?.toIntOrNull()
             ?: -1
-        val connectionClose = lines.drop(1)
-            .firstOrNull { it.startsWith("Connection:", ignoreCase = true) }
-            ?.substringAfter(':')
-            ?.trim()
-            ?.equals("close", ignoreCase = true) == true
-        val contentLength = lines.drop(1)
+        val contentLength = headerLines
             .firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
             ?.substringAfter(':')
             ?.trim()
             ?.toIntOrNull()
         val bodyBytes = if (contentLength != null) {
-            if (contentLength > MAX_RESPONSE_BYTES) {
+            if (contentLength < 0 || contentLength > MAX_RESPONSE_BYTES) {
                 return SocketOutcome(LoopbackHttpReply(-1, "", "Response body exceeds limit"), keepAlive = false)
             }
             val buf = ByteArray(contentLength)
@@ -151,7 +148,7 @@ internal actual object LoopbackSocketClient {
         } else {
             input.readAllBytes()
         }
-        val keepAlive = contentLength != null && !connectionClose
+        val keepAlive = isHttpKeepAliveResponse(statusLine, headerLines, hasContentLength = contentLength != null)
         return SocketOutcome(
             reply = LoopbackHttpReply(statusCode = statusCode, body = String(bodyBytes, StandardCharsets.UTF_8)),
             keepAlive = keepAlive

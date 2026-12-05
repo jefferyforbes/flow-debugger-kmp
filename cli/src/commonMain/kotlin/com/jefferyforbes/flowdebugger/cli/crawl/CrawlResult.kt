@@ -13,5 +13,6 @@ data class CrawlResult(
     @SerialName("total_states_discovered") val totalStatesDiscovered: Int,
     @SerialName("total_violations_count") val totalViolationsCount: Int,
     @SerialName("is_success") val isSuccess: Boolean,
-    @SerialName("error_message") val errorMessage: String? = null
+    @SerialName("error_message") val errorMessage: String? = null,
+    @SerialName("reproducer_bundles") val reproducerBundles: List<ReproducerBundleInfo> = emptyList()
 )

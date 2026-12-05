@@ -1,9 +1,17 @@
 package com.jefferyforbes.flowdebugger.cli.crawl
 
+import com.jefferyforbes.flowdebugger.cli.CliRuntime
+import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeAdbRunner
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
 import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
+import com.jefferyforbes.flowdebugger.cli.adb.AdbRunner
+import com.jefferyforbes.flowdebugger.cli.transport.LoopbackHttpReply
 import com.orion.nativeio.fs.PlatformFileSystem
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -1657,5 +1665,407 @@ class AutonomousCrawlerEngineTest {
         val swipe = adb.calls.first { it.contains("swipe") }
         assertEquals("800", swipe[4])
         assertEquals("200", swipe[6])
+    }
+
+    @Test
+    fun `crawl detects Android crash ANR and process death emits reproducer bundle and halts immediately`() {
+        val tmpDir = PlatformFileSystem.createTempDir("crawl_crash_anr_")
+        val prevFfmpeg = ToolLocator.ffmpegOverride
+        ToolLocator.ffmpegOverride = ""
+        try {
+            val homeJson = auditJsonWithElements(
+                activity = "HomeActivity",
+                elements = listOf("""{"id":"btn_boom","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"text":"Boom","bounds_dp":{"left":10,"top":10,"width":120,"height":48}}""")
+            )
+
+            // 1. FATAL EXCEPTION after tap -> Crash bundle with flow.json containing tap step + logs.txt
+            var tapped = false
+            val crashAdb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("dumpsys window") -> AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/com.example.testapp.HomeActivity}")
+                    cmd.contains("input tap") -> {
+                        tapped = true
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("cat files/layout_audit.json") ->
+                        if (!tapped) AdbResult(0, homeJson) else AdbResult(1, "dead")
+                    cmd.contains("logcat") && tapped ->
+                        AdbResult(0, "FATAL EXCEPTION: main\nProcess: com.example.testapp, PID: 42\njava.lang.RuntimeException: boom")
+                    else -> AdbResult(0, "")
+                }
+            }
+            val crashRes = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 4, maxStates = 5, delayMs = 0L, bundleDir = "$tmpDir/crash"),
+                adb = crashAdb
+            )
+            assertFalse(crashRes.isSuccess)
+            assertNotNull(crashRes.errorMessage)
+            assertEquals(1, crashRes.reproducerBundles.size)
+            val crashBundle = crashRes.reproducerBundles.single()
+            assertEquals(ReproducerReason.Crash, crashBundle.reason)
+            assertEquals(1, crashBundle.stepCount)
+            assertTrue(CompareFiles.read(crashBundle.logsPath!!)!!.contains("RuntimeException: boom"))
+            val crashFlow = SafeJson.parseObjectOrNull(CompareFiles.read(crashBundle.flowPath)!!)!!
+            val crashSteps = crashFlow["flows"]!!.jsonArray[0].jsonObject["steps"]!!.jsonArray
+            assertEquals(1, crashSteps.size)
+            assertEquals("tap", SafeJson.strOrNull(crashSteps[0].jsonObject["type"]))
+            assertEquals("Boom", SafeJson.strOrNull(crashSteps[0].jsonObject["selector"]!!.jsonObject["text"]))
+            assertEquals(0, crashAdb.count("keyevent 4"))
+
+            // 2. ANR dialog in dumpsys window -> Anr bundle
+            var anrTapped = false
+            val anrAdb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("dumpsys window") -> {
+                        if (!anrTapped) AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/com.example.testapp.HomeActivity}")
+                        else AdbResult(0, "Window{2 u0 Application Not Responding: com.example.testapp}")
+                    }
+                    cmd.contains("input tap") -> {
+                        anrTapped = true
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("cat files/layout_audit.json") ->
+                        if (!anrTapped) AdbResult(0, homeJson) else AdbResult(1, "frozen")
+                    else -> AdbResult(0, "")
+                }
+            }
+            val anrRes = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 4, maxStates = 5, delayMs = 0L, bundleDir = "$tmpDir/anr"),
+                adb = anrAdb
+            )
+            assertFalse(anrRes.isSuccess)
+            assertEquals(ReproducerReason.Anr, anrRes.reproducerBundles.single().reason)
+
+            // 3. Process death via pidof exit=1 during final pending transition (maxStates=1)
+            var pidTapped = false
+            val pidAdb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("dumpsys window") -> AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/com.example.testapp.HomeActivity}")
+                    cmd.contains("input tap") -> {
+                        pidTapped = true
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("cat files/layout_audit.json") ->
+                        if (!pidTapped) AdbResult(0, homeJson) else AdbResult(1, "no process")
+                    cmd.contains("pidof") && pidTapped -> AdbResult(1, "")
+                    else -> AdbResult(0, "")
+                }
+            }
+            val pidRes = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 2, maxStates = 1, delayMs = 0L, bundleDir = "$tmpDir/pidof"),
+                adb = pidAdb
+            )
+            assertFalse(pidRes.isSuccess)
+            assertEquals(ReproducerReason.Crash, pidRes.reproducerBundles.single().reason)
+            assertEquals(1, pidRes.reproducerBundles.single().stepCount)
+        } finally {
+            ToolLocator.ffmpegOverride = prevFfmpeg
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `assert-touch emits one bundle per violating state continues crawl and matrix crawl propagates failures`() {
+        val tmpDir = PlatformFileSystem.createTempDir("crawl_touch_matrix_")
+        val prevFfmpeg = ToolLocator.ffmpegOverride
+        ToolLocator.ffmpegOverride = ""
+        try {
+            val state0Json = """
+                {
+                  "activity": "RootAct",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 1,
+                  "interactive_elements": [
+                    {"id":"small_root","class":"Button","width_dp":20,"height_dp":20,"passes_48dp":false,"bounds_dp":{"left":10,"top":10,"width":20,"height":20}},
+                    {"id":"go_next","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"bounds_dp":{"left":10,"top":80,"width":120,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val state1Json = """
+                {
+                  "activity": "DetailAct",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 1,
+                  "interactive_elements": [
+                    {"id":"small_detail","class":"Button","width_dp":16,"height_dp":16,"passes_48dp":false,"bounds_dp":{"left":30,"top":30,"width":16,"height":16}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+
+            var onDetail = false
+            val touchAdb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("dumpsys window") -> AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/com.example.testapp.RootAct}")
+                    cmd.contains("input tap") -> {
+                        if (args.getOrNull(4) == "208") onDetail = true
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("input keyevent 4") -> {
+                        onDetail = false
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("cat files/layout_audit.json") -> AdbResult(0, if (onDetail) state1Json else state0Json)
+                    else -> AdbResult(0, "")
+                }
+            }
+
+            val touchRes = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 3, maxStates = 5, delayMs = 0L, assertTouch = true, bundleDir = "$tmpDir/touch"),
+                adb = touchAdb
+            )
+            assertTrue(touchRes.isSuccess)
+            assertEquals(2, touchRes.totalStatesDiscovered)
+            assertEquals(2, touchRes.totalViolationsCount)
+            assertEquals(2, touchRes.reproducerBundles.size)
+            assertEquals(0, touchRes.reproducerBundles[0].stepCount)
+            assertEquals(1, touchRes.reproducerBundles[1].stepCount)
+
+            // Matrix crawl failure propagation + backward-compatible CrawlResult deserialization
+            val matrixPath = "$tmpDir/matrix.json"
+            CompareFiles.write(matrixPath, """{"parameters":[{"name":"night_mode","values":["no","yes"]}]}""")
+            val matrixCrashAdb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("dumpsys window") -> AdbResult(0, "Window{1 u0 Application Error: com.example.testapp}")
+                    else -> AdbResult(0, "")
+                }
+            }
+            val matrixRes = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 0, maxStates = 2, delayMs = 0L, matrixPath = matrixPath, bundleDir = "$tmpDir/matrix"),
+                adb = matrixCrashAdb
+            )
+            assertFalse(matrixRes.isSuccess)
+            assertNotNull(matrixRes.errorMessage)
+            assertEquals(1, matrixRes.reproducerBundles.size)
+
+            val legacyCrawlJson = """
+                {
+                  "graph": {
+                    "nodes": {},
+                    "transitions": [
+                      {"from_hash":"a","to_hash":"b","action_type":"tap","target_element_id":"btn"}
+                    ]
+                  },
+                  "total_steps_executed": 1,
+                  "total_states_discovered": 0,
+                  "total_violations_count": 0,
+                  "is_success": true
+                }
+            """.trimIndent()
+            val decodedLegacy = Json { ignoreUnknownKeys = true }.decodeFromString<CrawlResult>(legacyCrawlJson)
+            assertTrue(decodedLegacy.reproducerBundles.isEmpty())
+            assertNull(decodedLegacy.graph.transitions.single().targetElementKey)
+        } finally {
+            ToolLocator.ffmpegOverride = prevFfmpeg
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `matrix crawl failure in second row preserves full shortest path from row root in flow json`() {
+        val tmpDir = PlatformFileSystem.createTempDir("crawl_matrix_row2_path_")
+        val prevFfmpeg = ToolLocator.ffmpegOverride
+        ToolLocator.ffmpegOverride = ""
+        try {
+            val matrixPath = "$tmpDir/matrix.json"
+            CompareFiles.write(matrixPath, """{"parameters":[{"name":"night_mode","values":["light","dark"]}]}""")
+
+            val homeJson = """
+                {
+                  "activity": "HomeActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"btn_open_detail","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"text":"Open Detail","bounds_dp":{"left":10,"top":10,"width":120,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+            val detailJson = """
+                {
+                  "activity": "DetailActivity",
+                  "density": 2.0,
+                  "screen_width_dp": 412,
+                  "screen_height_dp": 892,
+                  "touch_target_violations_count": 0,
+                  "interactive_elements": [
+                    {"id":"btn_crash_dark","class":"Button","width_dp":120,"height_dp":48,"passes_48dp":true,"text":"Crash Dark","bounds_dp":{"left":10,"top":100,"width":120,"height":48}}
+                  ],
+                  "views": []
+                }
+            """.trimIndent()
+
+            var isDarkRow = false
+            var screen = "home"
+            var crashed = false
+            val adb = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("cmd uimode night yes") -> {
+                        isDarkRow = true
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("cmd uimode night no") -> {
+                        isDarkRow = false
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("monkey -p com.example.testapp") -> {
+                        screen = "home"
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("dumpsys window") ->
+                        AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/com.example.testapp.${if (screen == "home") "HomeActivity" else "DetailActivity"}}")
+                    cmd.contains("input tap") -> {
+                        val y = args.getOrNull(4)?.toIntOrNull() ?: 0
+                        if (screen == "home" && y < 150) {
+                            screen = "detail"
+                        } else if (screen == "detail" && isDarkRow) {
+                            crashed = true
+                        }
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("input keyevent 4") -> {
+                        screen = "home"
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("cat files/layout_audit.json") -> {
+                        if (crashed) AdbResult(1, "process dead")
+                        else AdbResult(0, if (screen == "home") homeJson else detailJson)
+                    }
+                    cmd.contains("logcat") && crashed ->
+                        AdbResult(0, "FATAL EXCEPTION: main\nProcess: com.example.testapp, PID: 77\njava.lang.IllegalStateException: Dark crash")
+                    else -> AdbResult(0, "")
+                }
+            }
+
+            val result = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(
+                    maxDepth = 4,
+                    maxStates = 10,
+                    delayMs = 0L,
+                    matrixPath = matrixPath,
+                    bundleDir = "$tmpDir/bundles"
+                ),
+                adb = adb
+            )
+            assertFalse(result.isSuccess)
+            assertEquals(1, result.reproducerBundles.size)
+            val bundle = result.reproducerBundles.single()
+            assertEquals(ReproducerReason.Crash, bundle.reason)
+            assertEquals(2, bundle.stepCount)
+            val flowObj = SafeJson.parseObjectOrNull(CompareFiles.read(bundle.flowPath)!!)!!
+            val steps = flowObj["flows"]!!.jsonArray[0].jsonObject["steps"]!!.jsonArray
+            assertEquals(2, steps.size)
+            assertEquals("Open Detail", SafeJson.strOrNull(steps[0].jsonObject["selector"]!!.jsonObject["text"]))
+            assertEquals("Crash Dark", SafeJson.strOrNull(steps[1].jsonObject["selector"]!!.jsonObject["text"]))
+        } finally {
+            ToolLocator.ffmpegOverride = prevFfmpeg
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `input triggered devserver crash and adb input skipped crash preserve input step in reproducer flow json`() {
+        val tmpDir = PlatformFileSystem.createTempDir("crawl_input_crash_")
+        val prevFfmpeg = ToolLocator.ffmpegOverride
+        ToolLocator.ffmpegOverride = ""
+        try {
+            val formJson = auditJsonWithElements(
+                activity = "SearchScreen",
+                elements = listOf(
+                    """{"id":"txt_query","test_tag":"txt_query","class":"ComposeSemanticsNode(TextField)","is_editable":true,"width_dp":240,"height_dp":56,"passes_48dp":true,"bounds_dp":{"left":16,"top":100,"width":240,"height":56}}"""
+                )
+            )
+
+            // 1. SemanticCrawlActionRunner (DevServer) input crash returning HTTP 422
+            var capturedInput: String? = null
+            var crashedDev = false
+            val devRunner = object : SemanticCrawlActionRunner, AdbRunner {
+                override fun run(args: List<String>): AdbResult = AdbResult(0, "")
+                override fun fetchAuditJson(minTouchTargetDp: Int): String? = if (crashedDev) null else formJson
+                override fun executeCrawlAction(element: CrawlElement, inputValue: String?): AdbResult {
+                    capturedInput = inputValue
+                    crashedDev = true
+                    return AdbResult(1, "HTTP 422: IllegalArgumentException: Crash on input!")
+                }
+                override fun executeCrawlBacktrack(): AdbResult = AdbResult(0, "")
+                override fun lastHttpReply(): LoopbackHttpReply? =
+                    if (crashedDev) LoopbackHttpReply(422, """{"error":"IllegalArgumentException: Crash on input!"}""")
+                    else LoopbackHttpReply(200, formJson)
+                override fun fetchStatusJson(): String? =
+                    if (crashedDev) """{"last_error":"java.lang.IllegalArgumentException: Crash on input!"}"""
+                    else """{"last_error":null}"""
+            }
+
+            val devRes = AutonomousCrawlerEngine.crawl(
+                pkg = "devserver.app",
+                config = CrawlCommandConfig(maxDepth = 3, maxStates = 5, delayMs = 0L, bundleDir = "$tmpDir/dev"),
+                adb = devRunner
+            )
+            assertFalse(devRes.isSuccess)
+            assertNotNull(capturedInput)
+            val devBundle = devRes.reproducerBundles.single()
+            assertEquals(ReproducerReason.Crash, devBundle.reason)
+            val devFlow = SafeJson.parseObjectOrNull(CompareFiles.read(devBundle.flowPath)!!)!!
+            val devSteps = devFlow["flows"]!!.jsonArray[0].jsonObject["steps"]!!.jsonArray
+            assertEquals(1, devSteps.size)
+            assertEquals("input", SafeJson.strOrNull(devSteps[0].jsonObject["type"]))
+            assertEquals(capturedInput, SafeJson.strOrNull(devSteps[0].jsonObject["input_text"]))
+
+            // 2. ADB sendInputText fails (ACTION_INPUT_SKIPPED) followed by fatal crash on next audit
+            var adbTapped = false
+            val adbCrashRunner = FakeAdbRunner { args ->
+                val cmd = args.joinToString(" ")
+                when {
+                    cmd.contains("dumpsys window") ->
+                        AdbResult(0, "mCurrentFocus=Window{1 u0 com.example.testapp/com.example.testapp.SearchActivity}")
+                    cmd.contains("input tap") -> {
+                        adbTapped = true
+                        AdbResult(0, "")
+                    }
+                    cmd.contains("input keyevent") || cmd.contains("input text") ->
+                        AdbResult(1, "input failed")
+                    cmd.contains("cat files/layout_audit.json") ->
+                        if (!adbTapped) AdbResult(0, formJson) else AdbResult(1, "process dead")
+                    cmd.contains("logcat") && adbTapped ->
+                        AdbResult(0, "FATAL EXCEPTION: main\nProcess: com.example.testapp, PID: 88\njava.lang.IllegalStateException: input crash")
+                    else -> AdbResult(0, "")
+                }
+            }
+            val adbRes = AutonomousCrawlerEngine.crawl(
+                pkg = "com.example.testapp",
+                config = CrawlCommandConfig(maxDepth = 3, maxStates = 5, delayMs = 0L, bundleDir = "$tmpDir/adb"),
+                adb = adbCrashRunner
+            )
+            assertFalse(adbRes.isSuccess)
+            val adbBundle = adbRes.reproducerBundles.single()
+            assertEquals(ReproducerReason.Crash, adbBundle.reason)
+            val adbFlow = SafeJson.parseObjectOrNull(CompareFiles.read(adbBundle.flowPath)!!)!!
+            val adbSteps = adbFlow["flows"]!!.jsonArray[0].jsonObject["steps"]!!.jsonArray
+            assertEquals(1, adbSteps.size)
+            assertEquals("input", SafeJson.strOrNull(adbSteps[0].jsonObject["type"]))
+            assertNotNull(SafeJson.strOrNull(adbSteps[0].jsonObject["input_text"]))
+        } finally {
+            ToolLocator.ffmpegOverride = prevFfmpeg
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
     }
 }

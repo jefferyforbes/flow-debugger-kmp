@@ -772,6 +772,7 @@ internal object FlowDebuggerCli {
               --min-touch-target <dp> Minimum touch target threshold in dp (default: 48)
               -P, --platform <name>   Platform preset for touch threshold (android, ios, desktop)
               -o, --output <path>     Save discovered state graph JSON and Mermaid diagram
+              --bundle-dir <path>     Directory for crash/ANR/touch reproducer bundles (default: .artifacts/flow-debugger/reproducers)
         """.trimIndent())
     }
 

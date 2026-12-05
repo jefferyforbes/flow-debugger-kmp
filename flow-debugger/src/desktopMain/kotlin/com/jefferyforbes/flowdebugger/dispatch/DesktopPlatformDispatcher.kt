@@ -113,13 +113,21 @@ actual object PlatformDispatcher {
             }
         }
         val activeRoot = rootComponent ?: DesktopLayoutAuditor.findActiveWindow()
-        val outcome = runOnEdtSync {
-            val owners = DesktopLayoutAuditor.collectComposeSemanticsOwners(activeRoot)
-            if (owners.isNotEmpty()) {
-                ComposeUiActionExecutor.execute(owners, step, DESKTOP_CAPABILITIES)
-            } else {
-                null
+        val outcome = try {
+            runOnEdtSync {
+                val owners = DesktopLayoutAuditor.collectComposeSemanticsOwners(activeRoot)
+                if (owners.isNotEmpty()) {
+                    ComposeUiActionExecutor.execute(owners, step, DESKTOP_CAPABILITIES)
+                } else {
+                    null
+                }
             }
+        } catch (t: CancellationException) {
+            throw t
+        } catch (t: Throwable) {
+            val formatted = formatActionThrowable(t)
+            controllerBridge?.reportError(formatted)
+            return PlatformDispatchOutcome.Failed(step.type, formatted)
         }
         if (outcome != null) {
             if (outcome is PlatformDispatchOutcome.Failed) {
@@ -130,6 +138,13 @@ actual object PlatformDispatcher {
         val reason = "Action step '${step.type}' failed: no active Compose semantics tree or registered step handler on desktop"
         controllerBridge?.reportError(reason)
         return PlatformDispatchOutcome.Failed(step.type, reason)
+    }
+
+    private fun formatActionThrowable(t: Throwable): String {
+        val typeName = t::class.simpleName ?: "Throwable"
+        val message = t.message ?: "UI action exception"
+        val topFrames = t.stackTraceToString().lineSequence().take(25).joinToString("\n")
+        return "$typeName: $message\n$topFrames"
     }
 
     private fun dispatchDeeplink(step: FlowStep): PlatformDispatchOutcome {
