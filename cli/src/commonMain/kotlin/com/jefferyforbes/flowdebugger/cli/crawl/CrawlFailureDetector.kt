@@ -336,36 +336,43 @@ internal object CrawlFailureDetector {
         val stackRegex = stackFramePackageRegex(pkg)
         val lines = logcat.lines()
         for (i in lines.indices) {
-            val line = lines[i]
-            if (line.contains("Force finishing activity ") && pkgRegex.containsMatchIn(line)) {
-                val start = (i - 5).coerceAtLeast(0)
-                val end = (i + 25).coerceAtMost(lines.size)
-                return lines.subList(start, end).joinToString("\n")
-            }
-            if (line.contains("FATAL EXCEPTION") || line.contains("Fatal signal")) {
-                val block = collectBoundedCrashBlock(lines, i)
-                if (crashBlockMatchesPackage(block, pkgRegex, stackRegex)) {
-                    return block.joinToString("\n")
-                }
-            }
+            matchLogcatCrashAt(lines, i, pkgRegex, stackRegex)?.let { return it }
         }
         return null
     }
 
+    private fun matchLogcatCrashAt(
+        lines: List<String>,
+        index: Int,
+        pkgRegex: Regex,
+        stackRegex: Regex
+    ): String? {
+        val line = lines[index]
+        if (line.contains("Force finishing activity ") && pkgRegex.containsMatchIn(line)) {
+            val start = (index - 5).coerceAtLeast(0)
+            val end = (index + 25).coerceAtMost(lines.size)
+            return lines.subList(start, end).joinToString("\n")
+        }
+        if (!isFatalMarkerLine(line)) return null
+        val block = collectBoundedCrashBlock(lines, index)
+        return block.joinToString("\n").takeIf { crashBlockMatchesPackage(block, pkgRegex, stackRegex) }
+    }
+
+    private fun isFatalMarkerLine(line: String): Boolean =
+        line.contains("FATAL EXCEPTION") || line.contains("Fatal signal")
+
+    private fun isProcessMarkerLine(line: String): Boolean =
+        line.contains("Process: ") || line.contains(">>> ")
+
     private fun collectBoundedCrashBlock(lines: List<String>, startIdx: Int): List<String> {
         val maxEnd = (startIdx + 40).coerceAtMost(lines.size)
-        var sawProcessHeader = lines[startIdx].contains("Process: ") || lines[startIdx].contains(">>> ")
+        var sawProcessHeader = isProcessMarkerLine(lines[startIdx])
         var end = startIdx + 1
         while (end < maxEnd) {
             val candidate = lines[end]
-            if (candidate.contains("FATAL EXCEPTION") || candidate.contains("Fatal signal")) {
-                break
-            }
-            val isProcessHeader = candidate.contains("Process: ") || candidate.contains(">>> ")
-            if (isProcessHeader) {
-                if (sawProcessHeader) break
-                sawProcessHeader = true
-            }
+            val isProcessHeader = isProcessMarkerLine(candidate)
+            if (isFatalMarkerLine(candidate) || (isProcessHeader && sawProcessHeader)) break
+            if (isProcessHeader) sawProcessHeader = true
             end++
         }
         return lines.subList(startIdx, end)
@@ -449,31 +456,35 @@ internal object CrawlFailureDetector {
         sb.appendLine("Package: $pkg")
         sb.appendLine("State Hash: $stateHash")
         sb.appendLine("Summary: $summary")
-        if (lastReply != null) {
-            sb.appendLine("Last HTTP Reply: status=${lastReply.statusCode} error=${lastReply.error ?: "none"}")
-            val replyObj = SafeJson.parseObjectOrNull(lastReply.body)
-            val stackTrace = SafeJson.strOrNull(replyObj?.get("stack_trace"))
-            if (!stackTrace.isNullOrBlank()) {
-                sb.appendLine("\n--- Reply Stack Trace ---")
-                sb.appendLine(stackTrace)
-            } else if (lastReply.body.isNotBlank()) {
-                sb.appendLine("Reply Body: ${lastReply.body.take(1024)}")
-            }
-        }
-        if (!statusJson.isNullOrBlank()) {
-            val statusObj = SafeJson.parseObjectOrNull(statusJson)
-            val activeScreen = SafeJson.strOrNull(statusObj?.get("activeScreen"))
-            val playbackState = SafeJson.strOrNull(statusObj?.get("playbackState"))
-            val lastErr = extractStatusLastError(statusJson)
-            sb.appendLine("\n--- DevServer /v1/status ---")
-            if (activeScreen != null) sb.appendLine("activeScreen: $activeScreen")
-            if (playbackState != null) sb.appendLine("playbackState: $playbackState")
-            if (lastErr != null) {
-                sb.appendLine("lastError:")
-                sb.appendLine(lastErr)
-            }
-        }
+        if (lastReply != null) appendDevServerReplyExcerpt(sb, lastReply)
+        if (!statusJson.isNullOrBlank()) appendDevServerStatusExcerpt(sb, statusJson)
         return truncateLogs(sb.toString())
+    }
+
+    private fun appendDevServerReplyExcerpt(sb: StringBuilder, lastReply: LoopbackHttpReply) {
+        sb.appendLine("Last HTTP Reply: status=${lastReply.statusCode} error=${lastReply.error ?: "none"}")
+        val replyObj = SafeJson.parseObjectOrNull(lastReply.body)
+        val stackTrace = SafeJson.strOrNull(replyObj?.get("stack_trace"))
+        if (!stackTrace.isNullOrBlank()) {
+            sb.appendLine("\n--- Reply Stack Trace ---")
+            sb.appendLine(stackTrace)
+        } else if (lastReply.body.isNotBlank()) {
+            sb.appendLine("Reply Body: ${lastReply.body.take(1024)}")
+        }
+    }
+
+    private fun appendDevServerStatusExcerpt(sb: StringBuilder, statusJson: String) {
+        val statusObj = SafeJson.parseObjectOrNull(statusJson)
+        val activeScreen = SafeJson.strOrNull(statusObj?.get("activeScreen"))
+        val playbackState = SafeJson.strOrNull(statusObj?.get("playbackState"))
+        val lastErr = extractStatusLastError(statusJson)
+        sb.appendLine("\n--- DevServer /v1/status ---")
+        if (activeScreen != null) sb.appendLine("activeScreen: $activeScreen")
+        if (playbackState != null) sb.appendLine("playbackState: $playbackState")
+        if (lastErr != null) {
+            sb.appendLine("lastError:")
+            sb.appendLine(lastErr)
+        }
     }
 
     private fun buildAndroidLogsExcerpt(ctx: AndroidLogContext): String {

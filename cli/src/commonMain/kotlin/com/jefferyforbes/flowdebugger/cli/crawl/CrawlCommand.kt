@@ -101,22 +101,27 @@ object CrawlCommand {
             printError("[-] Crawl Failed: ${result.errorMessage ?: "Application crash or ANR detected."}")
             return 1
         }
-        if (baselineDiff != null) {
-            if (config.assertRegressions && baselineDiff.hasRegressions) {
-                printError(
-                    "[-] Regression Assertion Failed: unreachable=${baselineDiff.unreachableScreens.size}, " +
-                        "dead_end=${baselineDiff.deadEndTransitions.size}, new_violations=${baselineDiff.newViolations.size}."
-                )
-                return 1
-            }
-            if (config.assertTouch && baselineDiff.newViolations.isNotEmpty()) {
-                printError("[-] Assertion Failed: Found ${baselineDiff.newViolations.size} new violations compared to baseline.")
-                return 1
-            }
-            return 0
-        }
+        if (baselineDiff != null) return evaluateBaselineExitCode(config, baselineDiff)
         if (config.assertTouch && result.totalViolationsCount > 0) {
             printError("[-] Assertion Failed: Found ${result.totalViolationsCount} touch target violations across crawled states.")
+            return 1
+        }
+        return 0
+    }
+
+    private fun evaluateBaselineExitCode(
+        config: CrawlCommandConfig,
+        baselineDiff: CrawlBaselineDiffResult
+    ): Int {
+        if (config.assertRegressions && baselineDiff.hasRegressions) {
+            printError(
+                "[-] Regression Assertion Failed: unreachable=${baselineDiff.unreachableScreens.size}, " +
+                    "dead_end=${baselineDiff.deadEndTransitions.size}, new_violations=${baselineDiff.newViolations.size}."
+            )
+            return 1
+        }
+        if (config.assertTouch && baselineDiff.newViolations.isNotEmpty()) {
+            printError("[-] Assertion Failed: Found ${baselineDiff.newViolations.size} new violations compared to baseline.")
             return 1
         }
         return 0
@@ -227,25 +232,44 @@ object CrawlCommand {
         idx: Int,
         arg: String,
         state: CrawlArgParseState
-    ): Pair<Int, String?> = when (arg) {
+    ): Pair<Int, String?> =
+        consumeLimitCrawlArg(args, idx, arg, state)
+            ?: consumeOutputCrawlArg(args, idx, arg, state)
+            ?: run {
+                val kind = if (arg.startsWith("-")) "Unknown option" else "Unexpected argument"
+                idx to "$kind '$arg' for crawl."
+            }
+
+    private fun consumeLimitCrawlArg(
+        args: List<String>,
+        idx: Int,
+        arg: String,
+        state: CrawlArgParseState
+    ): Pair<Int, String?>? = when (arg) {
         "--max-depth" -> parseIntOption(args, idx, 0..Int.MAX_VALUE, "an integer >= 0") { state.maxDepth = it }
         "--max-states" -> parseIntOption(args, idx, 1..Int.MAX_VALUE, "an integer >= 1") { state.maxStates = it }
         "--t-way", "--strength" -> parseIntOption(args, idx, 1..3, "1, 2, or 3") { state.strength = it }
         "--min-touch-target", "--target-dp" -> parseIntOption(args, idx, 1..Int.MAX_VALUE, "a positive integer") { state.explicitMinTouchTarget = it }
         "--delay", "--delay-ms" -> parseNonNegativeLongOption(args, idx, arg) { state.delayMs = it }
+        "--transition-retries" -> parseIntOption(args, idx, 0..Int.MAX_VALUE, "an integer >= 0") { state.transitionRetries = it }
         "-P", "--platform" -> parsePlatformOption(args, idx, arg, state)
+        else -> null
+    }
+
+    private fun consumeOutputCrawlArg(
+        args: List<String>,
+        idx: Int,
+        arg: String,
+        state: CrawlArgParseState
+    ): Pair<Int, String?>? = when (arg) {
         "-o", "--output" -> parseNonBlankStringOption(args, idx, arg, "Output path") { state.outputPath = it }
         "--matrix" -> parseNonBlankStringOption(args, idx, arg, "Matrix path") { state.matrixPath = it }
         "--bundle-dir" -> parseSafePathOption(args, idx, arg, "Bundle directory") { state.bundleDir = it }
         "--baseline" -> parseNonBlankStringOption(args, idx, arg, "Baseline path") { state.baselinePath = it }
         "--format" -> parseFormatOption(args, idx, arg, state)
-        "--transition-retries" -> parseIntOption(args, idx, 0..Int.MAX_VALUE, "an integer >= 0") { state.transitionRetries = it }
         "--summary-out" -> parseSafePathOption(args, idx, arg, "Summary output path") { state.summaryOutPath = it }
         "--sarif-out" -> parseSafePathOption(args, idx, arg, "SARIF output path") { state.sarifOutPath = it }
-        else -> {
-            val kind = if (arg.startsWith("-")) "Unknown option" else "Unexpected argument"
-            idx to "$kind '$arg' for crawl."
-        }
+        else -> null
     }
 
     private fun parseIntOption(

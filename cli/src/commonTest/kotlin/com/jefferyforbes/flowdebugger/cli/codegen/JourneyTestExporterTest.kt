@@ -33,4 +33,28 @@ class JourneyTestExporterTest {
         assertTrue(code.contains("class EmptyTest"))
         assertFalse(code.contains("performClick()"))
     }
+
+    @Test
+    fun `exports scroll assert and manifest JSON into compilable ComposeUiTest`() {
+        val manifest = """
+            {
+              "version": 1,
+              "app_id": "com.example.shop",
+              "flows": [{
+                "id": "repro_1",
+                "name": "Repro",
+                "steps": [
+                  {"name":"s1","type":"scroll","target":"list_root","selector":{"test_tag":"list_root"},"direction":"down"},
+                  {"name":"s2","type":"tap","target":"btn_buy","selector":{"test_tag":"btn_buy"}},
+                  {"name":"s3","type":"assert","target":"Done","selector":{"text":"Order \"Confirmed\""}}
+                ]
+              }]
+            }
+        """.trimIndent()
+        val code = JourneyTestExporter.exportFromFlowManifest("repro_1", manifest)
+        assertTrue(code.contains("class repro_1Test"))
+        assertTrue(code.contains("""onNodeWithTag("list_root").performScrollTo()"""))
+        assertTrue(code.contains("""onNodeWithTag("btn_buy").performClick()"""))
+        assertTrue(code.contains("""onNodeWithText("Order \"Confirmed\"").assertIsDisplayed()"""))
+    }
 }

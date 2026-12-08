@@ -388,18 +388,22 @@ class CliTransportR3MutationTest {
             val hugeBody = "x".repeat(4200)
             var devCaptureStatus = 200
             var devStatusCode = 200
+            var auditJsonPayload = """{"activity":"Home","touch_target_violations_count":0,"layout_issues_count":0,"interactive_elements":[],"defects":[]}"""
             val requests = mutableListOf<String>()
             DevServerClient.requestOverride = { _, _, path, _, body ->
                 requests += "$path::$body"
                 when {
                     path.startsWith("/v1/screen") -> LoopbackHttpReply(200, """{"huge":"$hugeBody"}""")
-                    path.startsWith("/v1/wait-for-idle") -> LoopbackHttpReply(200, """{"settled":true}""")
+                    path.startsWith("/v1/waitForIdle") -> LoopbackHttpReply(200, """{"idle":true}""")
+                    path == "/v1/wait" -> LoopbackHttpReply(200, """{"matched":true,"elapsed_ms":12,"screenshot_base64":"$b64","screenshot_mime_type":"image/png"}""")
                     path == "/v1/act/batch" -> LoopbackHttpReply(200, """{"ok":true}""")
                     path == "/v1/act" -> LoopbackHttpReply(200, """{"settled":true}""")
-                    path.startsWith("/v1/audit") -> LoopbackHttpReply(200, """{"huge":"$hugeBody"}""")
+                    path.startsWith("/v1/playback/") || path == "/v1/preset" || path == "/v1/delay" || path == "/v1/faults" ->
+                        LoopbackHttpReply(200, """{"ok":true,"offline_mode":true}""")
+                    path.startsWith("/v1/audit") -> LoopbackHttpReply(200, auditJsonPayload)
                     path == "/v1/status" -> LoopbackHttpReply(devStatusCode, """{"activeScreen":"Cart"}""", if (devStatusCode >= 500) "down" else null)
                     path.startsWith("/v1/capture") -> LoopbackHttpReply(devCaptureStatus, """{"data":"$b64","mime_type":"image/png","format":"png"}""", if (devCaptureStatus >= 500) "cap-down" else null)
-                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                    else -> LoopbackHttpReply(404, """{"error":"unexpected path $path"}""")
                 }
             }
             CliRuntime.processExecutorOverride = FakeProcessExecutor(onCapture = { argv, _ ->
@@ -438,20 +442,33 @@ class CliTransportR3MutationTest {
 
             val idle = callTool("fd_wait_for_idle", """{"driver":"devserver","package":"com.mcp","timeout_ms":"500","min_quiet_frames":"3"}""", 203)
             assertEquals(false, idle["isError"]?.jsonPrimitive?.booleanOrNull)
+            assertTrue(requests.any { it.startsWith("/v1/waitForIdle?timeoutMs=500&minQuietFrames=3") })
+
+            val waitCond = callTool("fd_wait_for_idle", """{"driver":"devserver","package":"com.mcp","text":"Checkout","include_screenshot":true}""", 2031)
+            assertEquals(false, waitCond["isError"]?.jsonPrimitive?.booleanOrNull)
+            assertTrue(requests.any { it.startsWith("/v1/wait::") })
+            assertEquals(2, waitCond["content"]!!.jsonArray.size)
+            assertEquals("image", waitCond["content"]!!.jsonArray[1].jsonObject["type"]!!.jsonPrimitive.content)
 
             val jrnMissing = callTool("run_journey", """{"driver":"devserver","package":"com.mcp"}""", 204)
             assertEquals(true, jrnMissing["isError"]?.jsonPrimitive?.booleanOrNull)
             val jrnOk = callTool("run_journey", """{"driver":"devserver","package":"com.mcp","steps":[{"type":"tap"}],"stop_on_failure":"false"}""", 205)
             assertEquals(false, jrnOk["isError"]?.jsonPrimitive?.booleanOrNull)
+            val jrnStringSteps = callTool("run_journey", """{"driver":"devserver","package":"com.mcp","steps":"[{\"ref\":\"e1\"}]"}""", 2051)
+            assertEquals(false, jrnStringSteps["isError"]?.jsonPrimitive?.booleanOrNull)
 
-            val inv = callTool("assert_invariants", """{"driver":"devserver","package":"com.mcp"}""", 206)
-            assertEquals(false, inv["isError"]?.jsonPrimitive?.booleanOrNull)
-            val invText = inv["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
-            assertTrue(invText.contains("Truncated 4083 chars"))
-            assertTrue(PlatformFileSystem.readText(".artifacts/flow-debugger/assert_invariants_206.txt")?.contains("truncated to 4KB") == true)
+            val invPass = callTool("assert_invariants", """{"driver":"devserver","package":"com.mcp"}""", 206)
+            assertEquals(false, invPass["isError"]?.jsonPrimitive?.booleanOrNull)
+            assertTrue(invPass["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content.contains("\"passed\":true"))
 
-            // fd_act single + batch + missing
+            auditJsonPayload = """{"activity":"Home","touch_target_violations_count":1,"layout_issues_count":0,"interactive_elements":[{"id":"btn_sm","passes_48dp":false}],"defects":[]}"""
+            val invFail = callTool("assert_invariants", """{"driver":"devserver","package":"com.mcp"}""", 2061)
+            assertEquals(true, invFail["isError"]?.jsonPrimitive?.booleanOrNull)
+            assertTrue(invFail["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content.contains("\"passed\":false"))
+
+            // fd_act single + ref + batch + missing
             assertEquals(true, callTool("fd_act", """{"driver":"devserver","package":"com.mcp"}""", 207)["isError"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(false, callTool("fd_act", """{"driver":"devserver","package":"com.mcp","ref":"e1","action":"tap"}""", 2071)["isError"]?.jsonPrimitive?.booleanOrNull)
             assertEquals(false, callTool("fd_act", """{"driver":"devserver","package":"com.mcp","step_json":"{\"type\":\"tap\"}","diff_only":"true"}""", 208)["isError"]?.jsonPrimitive?.booleanOrNull)
             assertEquals(false, callTool("fd_act", """{"driver":"devserver","package":"com.mcp","steps_json":"[{\"type\":\"tap\"}]","stop_on_failure":"false","settle_between_steps":"false"}""", 209)["isError"]?.jsonPrimitive?.booleanOrNull)
 
@@ -464,9 +481,12 @@ class CliTransportR3MutationTest {
             assertEquals(false, callTool("fd_playback", """{"driver":"devserver","package":"com.mcp","action":"delay","delay_seconds":"2"}""", 215)["isError"]?.jsonPrimitive?.booleanOrNull)
             assertEquals(true, callTool("fd_playback", """{"driver":"devserver","package":"com.mcp","action":"bogus"}""", 216)["isError"]?.jsonPrimitive?.booleanOrNull)
 
-            // fd_scenario missing key value / empty
+            // fd_scenario missing key value / empty + fault injection via fd_scenario
             assertEquals(true, callTool("fd_scenario", """{"driver":"devserver","package":"com.mcp","key":"k"}""", 217)["isError"]?.jsonPrimitive?.booleanOrNull)
             assertEquals(true, callTool("fd_scenario", """{"driver":"devserver","package":"com.mcp"}""", 218)["isError"]?.jsonPrimitive?.booleanOrNull)
+            val faultScenario = callTool("fd_scenario", """{"driver":"devserver","package":"com.mcp","offline":true,"clock_offset_ms":5000}""", 2181)
+            assertEquals(false, faultScenario["isError"]?.jsonPrimitive?.booleanOrNull)
+            assertTrue(requests.any { it.startsWith("/v1/faults::") && it.contains("\"offline_mode\":true") })
 
             // fd_status HTTP 500 -> isError=true
             devStatusCode = 500

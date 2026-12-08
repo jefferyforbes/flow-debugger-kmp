@@ -10,4 +10,6 @@ expect object PlatformSettlementMonitor {
         timeoutMs: Long = 1_500L,
         minQuietFrames: Int = 2
     ): Boolean
+
+    fun captureLayoutSignature(): Long?
 }

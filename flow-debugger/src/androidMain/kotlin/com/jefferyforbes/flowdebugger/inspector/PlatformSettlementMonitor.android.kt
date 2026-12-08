@@ -21,4 +21,21 @@ actual object PlatformSettlementMonitor {
             signatureProvider = { CommonSettlementPoller.computeComposeOwnersSignature(ComposeSemanticsRegistry.snapshotOwners()) }
         )
     }
+
+    actual fun captureLayoutSignature(): Long? {
+        val viewSig = PlatformDispatcher.currentActivityOrNull()?.let {
+            FrameSettlementMonitor.captureLayoutSignature(it)
+        }
+        val owners = ComposeSemanticsRegistry.snapshotOwners()
+        val composeSig = if (owners.isNotEmpty()) {
+            CommonSettlementPoller.computeComposeOwnersSignature(owners)
+        } else {
+            null
+        }
+        return when {
+            viewSig != null && composeSig != null -> viewSig xor (composeSig * 1099511628211L)
+            viewSig != null -> viewSig
+            else -> composeSig
+        }
+    }
 }

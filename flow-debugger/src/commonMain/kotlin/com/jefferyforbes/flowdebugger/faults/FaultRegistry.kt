@@ -1,5 +1,6 @@
 package com.jefferyforbes.flowdebugger.faults
 
+import com.jefferyforbes.flowdebugger.controller.PlatformLock
 import kotlin.concurrent.Volatile
 
 /**
@@ -13,6 +14,8 @@ object FaultRegistry {
         val delayMs: Long = 0L,
         val body: String? = null
     )
+
+    private val lock = PlatformLock()
 
     @Volatile
     var clockOffsetMs: Long = 0L
@@ -29,18 +32,24 @@ object FaultRegistry {
         offlineMode: Boolean = this.offlineMode,
         overrides: Map<String, HttpFaultOverride> = emptyMap()
     ) {
-        this.clockOffsetMs = clockOffsetMs
-        this.offlineMode = offlineMode
-        if (overrides.isNotEmpty()) {
-            httpOverrides.putAll(overrides)
+        lock.withLock {
+            this.clockOffsetMs = clockOffsetMs
+            this.offlineMode = offlineMode
+            if (overrides.isNotEmpty()) {
+                httpOverrides.putAll(overrides)
+            }
         }
     }
 
-    fun overrideFor(path: String): HttpFaultOverride? = httpOverrides[path]
+    fun overrideFor(path: String): HttpFaultOverride? = lock.withLock { httpOverrides[path] }
+
+    fun snapshotHttpOverrides(): Map<String, HttpFaultOverride> = lock.withLock { httpOverrides.toMap() }
 
     fun clear() {
-        clockOffsetMs = 0L
-        offlineMode = false
-        httpOverrides.clear()
+        lock.withLock {
+            clockOffsetMs = 0L
+            offlineMode = false
+            httpOverrides.clear()
+        }
     }
 }

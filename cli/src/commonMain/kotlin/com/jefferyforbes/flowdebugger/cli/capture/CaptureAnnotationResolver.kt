@@ -30,7 +30,9 @@ object CaptureAnnotationResolver {
         val targetQuery = hl.target?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val root = auditJson ?: return null
         val density = SafeJson.doubleOrNull(root["density"])?.takeIf { it > 0.0 } ?: 1.0
-        val views = SafeJson.arrayOrNull(root["views"]) ?: return null
+        val views = SafeJson.arrayOrNull(root["views"])
+            ?: SafeJson.arrayOrNull(root["elements"])
+            ?: return null
 
         val matchedView = findMatchingView(views, targetQuery) ?: return null
         val pixelBox = extractPixelBounds(matchedView, density) ?: return null

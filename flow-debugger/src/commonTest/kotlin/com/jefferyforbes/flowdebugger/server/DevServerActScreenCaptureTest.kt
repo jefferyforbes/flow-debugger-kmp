@@ -4,9 +4,13 @@ import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.inspector.CommonSettlementPoller
 import com.jefferyforbes.flowdebugger.inspector.SemanticScreenSnapshotBuilder
 import com.jefferyforbes.flowdebugger.model.ComponentBounds
+import com.jefferyforbes.flowdebugger.model.FlowDefinition
+import com.jefferyforbes.flowdebugger.model.FlowManifest
+import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.LayoutDefect
 import com.jefferyforbes.flowdebugger.model.LayoutDefectType
+import com.jefferyforbes.flowdebugger.model.StepType
 import com.jefferyforbes.flowdebugger.model.TouchTargetViolation
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -14,6 +18,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
 
@@ -154,5 +160,67 @@ class DevServerActScreenCaptureTest {
                 token
             ).statusCode
         )
+    }
+
+    @Test
+    fun `snapshot cache keys on layout signature and invalidates across controller state mutations`() {
+        val sampleReport = LayoutAuditReport(
+            activityName = "ScreenA",
+            density = 2f,
+            screenWidthDp = 390,
+            screenHeightDp = 844,
+            targetThresholdDp = 48,
+            touchTargetViolationsCount = 0,
+            totalInteractiveElements = 0,
+            totalViewsInspected = 1
+        )
+        val snapshot = SemanticScreenSnapshotBuilder.fromReport(sampleReport)
+
+        fun seedCache(sig: Long? = 101L) {
+            FlowDebuggerController.cacheScreenSnapshot(48, "ScreenA", snapshot, layoutSignature = sig)
+            assertNotNull(FlowDebuggerController.getCachedScreenSnapshot(48, "ScreenA", layoutSignature = sig))
+        }
+
+        // Layout signature / threshold / screen name mismatches miss cache
+        seedCache(101L)
+        assertNull(FlowDebuggerController.getCachedScreenSnapshot(48, "ScreenA", layoutSignature = 202L))
+        assertNull(FlowDebuggerController.getCachedScreenSnapshot(44, "ScreenA", layoutSignature = 101L))
+        assertNull(FlowDebuggerController.getCachedScreenSnapshot(48, "ScreenB", layoutSignature = 101L))
+
+        // Controller state & overlay mutations invalidate cached snapshot
+        val mutations: List<() -> Unit> = listOf(
+            { FlowDebuggerController.updateScenarioState(scenarioId = "logged_in") },
+            { FlowDebuggerController.clearScenarioState() },
+            { FlowDebuggerController.setLayoutBoundsEnabled(true) },
+            { FlowDebuggerController.toggleLayoutBounds() },
+            { FlowDebuggerController.setTouchTargetOverlayEnabled(true) },
+            { FlowDebuggerController.toggleTouchTargetOverlay() },
+            { FlowDebuggerController.setMinTouchTargetDp(44) },
+            { FlowDebuggerController.updateActiveScreen("ScreenB") },
+            { FlowDebuggerController.updateLastAuditReport(sampleReport) },
+            {
+                FlowDebuggerController.loadPreset(
+                    FlowDefinition(id = "p1", name = "P1", steps = listOf(FlowStep("s1", StepType.ROUTE, "home"))),
+                    autoExecuteFirstStep = false
+                )
+            },
+            {
+                FlowDebuggerController.loadManifestJson(
+                    """{"app_id":"com.test","flows":[{"id":"f1","name":"F1","steps":[]}]}""",
+                    validateAppId = false
+                )
+            },
+            { FlowDebuggerController.resetForTesting() }
+        )
+
+        for (mutate in mutations) {
+            FlowDebuggerController.updateActiveScreen("ScreenA")
+            FlowDebuggerController.setMinTouchTargetDp(48)
+            seedCache(101L)
+            mutate()
+            assertNull(
+                FlowDebuggerController.getCachedScreenSnapshot(48, "ScreenA", layoutSignature = 101L)
+            )
+        }
     }
 }

@@ -2,6 +2,7 @@ package com.jefferyforbes.flowdebugger.server
 
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
+import com.jefferyforbes.flowdebugger.faults.FaultRegistry
 import com.jefferyforbes.flowdebugger.inspector.CaptureFormat
 import com.jefferyforbes.flowdebugger.inspector.PlatformScreenCapture
 import com.jefferyforbes.flowdebugger.inspector.PlatformSettlementMonitor
@@ -32,6 +33,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
 /**
@@ -111,8 +113,9 @@ object DevServerRouter {
         if (request.method == "GET" && request.path == "/v1/health") return handleHealth()
         return try {
             when ("${request.method} ${request.path}") {
-                "GET /v1/screen" -> handleScreen(request.query)
+                "GET /v1/screen" -> handleScreen(request.query, awaitOverlayRedraw = true)
                 "GET /v1/waitForIdle" -> handleWaitForIdle(request.query)
+                "POST /v1/wait" -> handleWait(request, allowPolling = true)
                 "POST /v1/act" -> handleAct(request, awaitSettlement = true)
                 "POST /v1/act/batch" -> handleActBatch(request, awaitSettlement = true)
                 "GET /v1/capture" -> handleCapture(request.query, awaitOverlayRedraw = true)
@@ -178,7 +181,7 @@ object DevServerRouter {
         return when (key) {
             "GET /v1/status" -> okJson(buildStatusJson())
             "GET /v1/audit" -> handleAudit(request.query)
-            "GET /v1/screen" -> handleScreen(request.query)
+            "GET /v1/screen" -> handleScreenSync(request.query)
             "POST /v1/manifest" -> handleManifest(request.body)
             "POST /v1/step" -> handleStep(request.body)
             "POST /v1/clear-toggles" -> okCommand("clear_toggles") { FlowDebuggerController.clearScenarioState() }
@@ -202,8 +205,11 @@ object DevServerRouter {
             "POST /v1/overlay" -> handleOverlay(request)
             "POST /v1/scenario" -> handleScenario(request)
             "POST /v1/state-toggle" -> handleStateToggle(request)
+            "GET /v1/faults" -> buildFaultsResponse()
+            "POST /v1/faults" -> handleFaults(request)
             "POST /v1/act" -> handleActSync(request)
             "POST /v1/act/batch" -> handleActBatchSync(request)
+            "POST /v1/wait" -> handleWaitSync(request)
             "GET /v1/capture" -> handleCaptureSync(request.query)
             else -> errorResponse(404, "Not Found", "Unknown endpoint '$key'")
         }
@@ -236,18 +242,47 @@ object DevServerRouter {
         }
     }
 
-    private fun handleScreen(query: Map<String, String>): HttpFrameCodec.HttpResponse {
+    private fun handleScreenSync(query: Map<String, String>): HttpFrameCodec.HttpResponse =
+        buildScreenResponse(query, screenshot = captureInlineScreenshotIfRequested(query, bodyObj = null))
+
+    private suspend fun handleScreen(
+        query: Map<String, String>,
+        awaitOverlayRedraw: Boolean
+    ): HttpFrameCodec.HttpResponse {
+        val includeScreenshot = query["include_screenshot"]?.toBooleanStrictOrNull() == true
+        val screenshot = if (includeScreenshot) {
+            captureInlineScreenshot(parseCaptureOptions(query), awaitOverlayRedraw)
+        } else {
+            null
+        }
+        return buildScreenResponse(query, screenshot)
+    }
+
+    private fun buildScreenResponse(
+        query: Map<String, String>,
+        screenshot: Pair<String, String>?
+    ): HttpFrameCodec.HttpResponse {
         val minTouch = resolveMinTouch(query)
         val interactiveOnly = query["interactive_only"]?.toBooleanStrictOrNull() ?: false
         return when (val outcome = PlatformDispatcher.auditLayoutOutcome(minTouch)) {
             is PlatformAuditOutcome.Supported -> {
                 FlowDebuggerController.updateLastAuditReport(outcome.report)
                 val fullSnapshot = SemanticScreenSnapshotBuilder.fromReport(outcome.report, interactiveOnly = false)
-                FlowDebuggerController.cacheScreenSnapshot(minTouch, FlowDebuggerController.activeScreenName.value, fullSnapshot)
-                val responseSnapshot = if (interactiveOnly) {
+                FlowDebuggerController.cacheScreenSnapshot(
+                    minTouch,
+                    FlowDebuggerController.activeScreenName.value,
+                    fullSnapshot,
+                    PlatformSettlementMonitor.captureLayoutSignature()
+                )
+                val baseSnapshot = if (interactiveOnly) {
                     SemanticScreenSnapshotBuilder.fromReport(outcome.report, interactiveOnly = true)
                 } else {
                     fullSnapshot
+                }
+                val responseSnapshot = if (screenshot != null) {
+                    baseSnapshot.copy(screenshotBase64 = screenshot.first, screenshotMimeType = screenshot.second)
+                } else {
+                    baseSnapshot
                 }
                 okJson(json.encodeToString(SemanticScreenSnapshot.serializer(), responseSnapshot))
             }
@@ -263,42 +298,58 @@ object DevServerRouter {
         val timeoutMs: Long,
         val minQuietFrames: Int,
         val minTouch: Int,
-        val diffOnly: Boolean
+        val diffOnly: Boolean,
+        val includeScreenshot: Boolean,
+        val captureOptions: ScreenCaptureOptions
     )
 
-    private fun parseActPayload(request: HttpFrameCodec.HttpRequest): ParsedActPayload? {
-        val bodyObj = parseBodyObject(request.body) ?: return null
-        val stepElement = bodyObj["step"]
-        val step = if (stepElement is JsonObject) {
-            runCatching { json.decodeFromJsonElement(FlowStep.serializer(), stepElement) }.getOrNull()
-        } else {
-            runCatching { json.decodeFromString(FlowStep.serializer(), request.body) }.getOrNull()
-        } ?: return null
-        val timeoutMs = (bodyInt(bodyObj, "timeout_ms")?.toLong()
-            ?: request.query["timeout_ms"]?.toLongOrNull()
-            ?: 1_500L).coerceIn(50L, 3_500L)
-        val minQuiet = (bodyInt(bodyObj, "min_quiet_frames")
-            ?: request.query["min_quiet_frames"]?.toIntOrNull()
-            ?: 2).coerceIn(1, 5)
-        val minTouch = (bodyInt(bodyObj, "min_touch")
-            ?: request.query["min_touch"]?.toIntOrNull()
-            ?: FlowDebuggerController.minTouchTargetDp.value).coerceAtLeast(1)
-        val diffOnly = (bodyObj["diff_only"] as? JsonPrimitive)?.booleanOrNull
-            ?: request.query["diff_only"]?.toBooleanStrictOrNull()
-            ?: false
-        return ParsedActPayload(step, timeoutMs, minQuiet, minTouch, diffOnly)
+    private sealed interface ActParseOutcome {
+        data class Valid(val payload: ParsedActPayload) : ActParseOutcome
+        data class MissingElement(val reason: String) : ActParseOutcome
+        data object Invalid : ActParseOutcome
     }
 
-    private fun handleActSync(request: HttpFrameCodec.HttpRequest): HttpFrameCodec.HttpResponse {
-        val parsed = parseActPayload(request)
-            ?: return errorResponse(400, "Bad Request", "Invalid FlowStep or act payload")
-        return executeAct(parsed, settled = true)
+    private fun parseActPayload(request: HttpFrameCodec.HttpRequest): ActParseOutcome {
+        val bodyObj = parseBodyObject(request.body) ?: return ActParseOutcome.Invalid
+        val minTouch = resolveIntOption(bodyObj, request.query, "min_touch", FlowDebuggerController.minTouchTargetDp.value)
+            .coerceAtLeast(1)
+        val step = when (val resolution = DevServerWaitAndSelectorHelper.resolveStepFromObject(bodyObj, minTouch, json)) {
+            is DevServerWaitAndSelectorHelper.StepResolution.Resolved -> resolution.step
+            is DevServerWaitAndSelectorHelper.StepResolution.MissingElement ->
+                return ActParseOutcome.MissingElement(resolution.reason)
+            DevServerWaitAndSelectorHelper.StepResolution.InvalidPayload -> return ActParseOutcome.Invalid
+        }
+        return ActParseOutcome.Valid(buildParsedActPayload(step, bodyObj, request.query, minTouch))
     }
+
+    private fun buildParsedActPayload(
+        step: FlowStep,
+        bodyObj: JsonObject,
+        query: Map<String, String>,
+        minTouch: Int,
+    ): ParsedActPayload {
+        val timeoutMs = resolveLongOption(bodyObj, query, "timeout_ms", 1_500L).coerceIn(50L, 3_500L)
+        val minQuiet = resolveIntOption(bodyObj, query, "min_quiet_frames", 2).coerceIn(1, 5)
+        val diffOnly = resolveBoolOption(bodyObj, query, "diff_only", false)
+        val includeScreenshot = resolveBoolOption(bodyObj, query, "include_screenshot", false)
+        val captureOptions = DevServerWaitAndSelectorHelper.parseCaptureOptionsFromObj(bodyObj, query)
+        return ParsedActPayload(step, timeoutMs, minQuiet, minTouch, diffOnly, includeScreenshot, captureOptions)
+    }
+
+    private fun resolveLongOption(bodyObj: JsonObject, query: Map<String, String>, key: String, default: Long): Long =
+        bodyInt(bodyObj, key)?.toLong() ?: query[key]?.toLongOrNull() ?: default
+
+    private fun handleActSync(request: HttpFrameCodec.HttpRequest): HttpFrameCodec.HttpResponse =
+        when (val outcome = parseActPayload(request)) {
+            is ActParseOutcome.Valid -> executeAct(outcome.payload, settled = true)
+            is ActParseOutcome.MissingElement -> errorResponse(422, "Unprocessable Entity", outcome.reason)
+            ActParseOutcome.Invalid -> errorResponse(400, "Bad Request", "Invalid FlowStep or act payload")
+        }
 
     private suspend fun handleWaitForIdle(query: Map<String, String>): HttpFrameCodec.HttpResponse {
         val timeoutMs = query["timeoutMs"]?.toLongOrNull()?.coerceIn(50L, 30_000L) ?: 5_000L
         val minQuietFrames = query["minQuietFrames"]?.toIntOrNull()?.coerceIn(1, 10) ?: 2
-        val mark = kotlin.time.TimeSource.Monotonic.markNow()
+        val mark = TimeSource.Monotonic.markNow()
         val idle = PlatformSettlementMonitor.awaitSettled(timeoutMs, minQuietFrames)
         val elapsedMs = mark.elapsedNow().inWholeMilliseconds
         return okJson(
@@ -310,12 +361,153 @@ object DevServerRouter {
         )
     }
 
+    private fun handleWaitSync(request: HttpFrameCodec.HttpRequest): HttpFrameCodec.HttpResponse {
+        val bodyObj = parseBodyObject(request.body)
+            ?: return errorResponse(400, "Bad Request", "Invalid wait payload")
+        val spec = DevServerWaitAndSelectorHelper.parseWaitConditionSpec(
+            bodyObj,
+            FlowDebuggerController.minTouchTargetDp.value
+        )
+        if (!DevServerWaitAndSelectorHelper.hasPredicate(spec)) {
+            return errorResponse(400, "Bad Request", "Wait request requires at least one condition")
+        }
+        return evaluateWaitProbeOnce(spec, baselineFingerprint = null, elapsedMs = 0L, awaitRedraw = false)
+    }
+
+    private sealed interface WaitPollResult {
+        data class Matched(val snapshot: SemanticScreenSnapshot) : WaitPollResult
+        data class Pending(val snapshot: SemanticScreenSnapshot, val fingerprint: String) : WaitPollResult
+        data class Failed(val response: HttpFrameCodec.HttpResponse) : WaitPollResult
+    }
+
+    private suspend fun handleWait(
+        request: HttpFrameCodec.HttpRequest,
+        allowPolling: Boolean
+    ): HttpFrameCodec.HttpResponse {
+        val bodyObj = parseBodyObject(request.body)
+            ?: return errorResponse(400, "Bad Request", "Invalid wait payload")
+        val spec = DevServerWaitAndSelectorHelper.parseWaitConditionSpec(
+            bodyObj,
+            FlowDebuggerController.minTouchTargetDp.value
+        )
+        if (!DevServerWaitAndSelectorHelper.hasPredicate(spec)) {
+            return errorResponse(400, "Bad Request", "Wait request requires at least one condition")
+        }
+        if (!allowPolling) {
+            return evaluateWaitProbeOnce(spec, baselineFingerprint = null, elapsedMs = 0L, awaitRedraw = false)
+        }
+        return pollWaitUntilMatched(spec)
+    }
+
+    private suspend fun pollWaitUntilMatched(
+        spec: DevServerWaitAndSelectorHelper.WaitConditionSpec
+    ): HttpFrameCodec.HttpResponse {
+        val mark = TimeSource.Monotonic.markNow()
+        var baselineFp = spec.sinceFingerprint
+        var lastSnapshot: SemanticScreenSnapshot? = null
+        while (true) {
+            when (val probe = probeWaitCondition(spec, baselineFp, mark)) {
+                is WaitPollResult.Failed -> return probe.response
+                is WaitPollResult.Matched ->
+                    return buildWaitResponse(true, mark.elapsedNow().inWholeMilliseconds, probe.snapshot, spec, awaitRedraw = true)
+                is WaitPollResult.Pending -> {
+                    if (baselineFp == null) baselineFp = probe.fingerprint
+                    lastSnapshot = probe.snapshot
+                }
+            }
+            val elapsed = mark.elapsedNow().inWholeMilliseconds
+            if (elapsed >= spec.timeoutMs) {
+                return buildWaitResponse(false, elapsed, lastSnapshot, spec, awaitRedraw = false)
+            }
+            delay(minOf(spec.pollIntervalMs, (spec.timeoutMs - elapsed).coerceAtLeast(1L)))
+        }
+    }
+
+    private suspend fun probeWaitCondition(
+        spec: DevServerWaitAndSelectorHelper.WaitConditionSpec,
+        baselineFp: String?,
+        mark: TimeSource.Monotonic.ValueTimeMark
+    ): WaitPollResult = when (val outcome = PlatformDispatcher.auditLayoutOutcome(spec.minTouch)) {
+        is PlatformAuditOutcome.Unsupported -> WaitPollResult.Failed(errorResponse(501, "Not Implemented", outcome.reason))
+        is PlatformAuditOutcome.Error -> WaitPollResult.Failed(errorResponse(500, "Internal Server Error", outcome.reason))
+        is PlatformAuditOutcome.Supported -> {
+            val snap = SemanticScreenSnapshotBuilder.fromReport(outcome.report, spec.interactiveOnly)
+            val effectiveBaseline = baselineFp ?: snap.screenFingerprint
+            if (!DevServerWaitAndSelectorHelper.matchesCondition(snap, spec, effectiveBaseline)) {
+                WaitPollResult.Pending(snap, effectiveBaseline)
+            } else {
+                val remaining = (spec.timeoutMs - mark.elapsedNow().inWholeMilliseconds).coerceAtLeast(50L)
+                val settledOk = !spec.settled || PlatformSettlementMonitor.awaitSettled(remaining.coerceAtMost(1_500L), 2)
+                if (settledOk) WaitPollResult.Matched(snap) else WaitPollResult.Pending(snap, effectiveBaseline)
+            }
+        }
+    }
+
+    private fun evaluateWaitProbeOnce(
+        spec: DevServerWaitAndSelectorHelper.WaitConditionSpec,
+        baselineFingerprint: String?,
+        elapsedMs: Long,
+        awaitRedraw: Boolean
+    ): HttpFrameCodec.HttpResponse = when (val outcome = PlatformDispatcher.auditLayoutOutcome(spec.minTouch)) {
+        is PlatformAuditOutcome.Supported -> {
+            val snap = SemanticScreenSnapshotBuilder.fromReport(outcome.report, spec.interactiveOnly)
+            val matched = DevServerWaitAndSelectorHelper.matchesCondition(snap, spec, baselineFingerprint)
+            val screenshot = if (matched && spec.includeScreenshot && !awaitRedraw) {
+                captureInlineScreenshotSync(spec.captureOptions)
+            } else {
+                null
+            }
+            formatWaitResponse(matched, elapsedMs, snap, screenshot)
+        }
+        is PlatformAuditOutcome.Unsupported -> errorResponse(501, "Not Implemented", outcome.reason)
+        is PlatformAuditOutcome.Error -> errorResponse(500, "Internal Server Error", outcome.reason)
+    }
+
+    private suspend fun buildWaitResponse(
+        matched: Boolean,
+        elapsedMs: Long,
+        snapshot: SemanticScreenSnapshot?,
+        spec: DevServerWaitAndSelectorHelper.WaitConditionSpec,
+        awaitRedraw: Boolean
+    ): HttpFrameCodec.HttpResponse {
+        val screenshot = if (matched && spec.includeScreenshot) {
+            captureInlineScreenshot(spec.captureOptions, awaitRedraw)
+        } else {
+            null
+        }
+        return formatWaitResponse(matched, elapsedMs, snapshot, screenshot)
+    }
+
+    private fun formatWaitResponse(
+        matched: Boolean,
+        elapsedMs: Long,
+        snapshot: SemanticScreenSnapshot?,
+        screenshot: Pair<String, String>?
+    ): HttpFrameCodec.HttpResponse {
+        val body = buildJsonObject {
+            put("matched", matched)
+            put("elapsed_ms", elapsedMs)
+            if (!matched) put("error", "Timed out waiting for condition after ${elapsedMs}ms")
+            if (snapshot != null) {
+                put("screen", json.encodeToJsonElement(SemanticScreenSnapshot.serializer(), snapshot))
+            }
+            if (screenshot != null) {
+                put("screenshot_base64", screenshot.first)
+                put("screenshot_mime_type", screenshot.second)
+            }
+        }.toString()
+        return if (matched) okJson(body) else HttpFrameCodec.HttpResponse(408, "Request Timeout", body)
+    }
+
     private suspend fun handleAct(
         request: HttpFrameCodec.HttpRequest,
         awaitSettlement: Boolean
     ): HttpFrameCodec.HttpResponse {
-        val parsed = parseActPayload(request)
-            ?: return errorResponse(400, "Bad Request", "Invalid FlowStep or act payload")
+        val parsed = when (val outcome = parseActPayload(request)) {
+            is ActParseOutcome.Valid -> outcome.payload
+            is ActParseOutcome.MissingElement -> return errorResponse(422, "Unprocessable Entity", outcome.reason)
+            ActParseOutcome.Invalid -> return errorResponse(400, "Bad Request", "Invalid FlowStep or act payload")
+        }
         val preSnapshot = captureSnapshotOrEmpty(parsed.minTouch)
         return when (val outcome = PlatformDispatcher.dispatchStepOutcome(parsed.step)) {
             PlatformDispatchOutcome.Dispatched -> {
@@ -326,7 +518,12 @@ object DevServerRouter {
                     true
                 }
                 val postOutcome = PlatformDispatcher.auditLayoutOutcome(parsed.minTouch)
-                buildActResponse(parsed.step.name, settled, preSnapshot, postOutcome, parsed.diffOnly)
+                val screenshot = if (parsed.includeScreenshot) {
+                    captureInlineScreenshot(parsed.captureOptions, awaitOverlayRedraw = true)
+                } else {
+                    null
+                }
+                buildActResponse(parsed.step.name, settled, preSnapshot, postOutcome, parsed.diffOnly, screenshot)
             }
             is PlatformDispatchOutcome.Unsupported -> errorResponse(501, "Not Implemented", outcome.reason)
             is PlatformDispatchOutcome.Failed -> errorResponse(422, "Unprocessable Entity", outcome.reason)
@@ -339,7 +536,8 @@ object DevServerRouter {
             PlatformDispatchOutcome.Dispatched -> {
                 FlowDebuggerController.invalidateScreenSnapshotCache()
                 val postOutcome = PlatformDispatcher.auditLayoutOutcome(parsed.minTouch)
-                buildActResponse(parsed.step.name, settled, preSnapshot, postOutcome, parsed.diffOnly)
+                val screenshot = if (parsed.includeScreenshot) captureInlineScreenshotSync(parsed.captureOptions) else null
+                buildActResponse(parsed.step.name, settled, preSnapshot, postOutcome, parsed.diffOnly, screenshot)
             }
             is PlatformDispatchOutcome.Unsupported -> errorResponse(501, "Not Implemented", outcome.reason)
             is PlatformDispatchOutcome.Failed -> errorResponse(422, "Unprocessable Entity", outcome.reason)
@@ -347,36 +545,48 @@ object DevServerRouter {
     }
 
     private data class ParsedBatchPayload(
-        val steps: List<FlowStep>,
+        val stepObjects: List<JsonObject>,
         val stopOnFailure: Boolean,
         val settleBetweenSteps: Boolean,
         val timeoutMs: Long,
         val minQuietFrames: Int,
-        val minTouch: Int
+        val minTouch: Int,
+        val diffOnly: Boolean,
+        val includeScreenshot: Boolean,
+        val captureOptions: ScreenCaptureOptions
     )
 
     private fun parseBatchPayload(request: HttpFrameCodec.HttpRequest): ParsedBatchPayload? {
         val bodyObj = parseBodyObject(request.body) ?: return null
         val stepsElement = bodyObj["steps"] as? JsonArray ?: return null
         if (stepsElement.isEmpty() || stepsElement.size > 20) return null
-        val steps = stepsElement.mapNotNull { el ->
-            if (el is JsonObject) runCatching { json.decodeFromJsonElement(FlowStep.serializer(), el) }.getOrNull()
-            else null
-        }
-        if (steps.size != stepsElement.size) return null
-        val stopOnFailure = (bodyObj["stop_on_failure"] as? JsonPrimitive)?.booleanOrNull ?: true
-        val settleBetween = (bodyObj["settle_between_steps"] as? JsonPrimitive)?.booleanOrNull ?: true
-        val timeoutMs = (bodyInt(bodyObj, "timeout_ms")?.toLong()
-            ?: request.query["timeout_ms"]?.toLongOrNull()
-            ?: 1_500L).coerceIn(50L, 3_500L)
-        val minQuiet = (bodyInt(bodyObj, "min_quiet_frames")
-            ?: request.query["min_quiet_frames"]?.toIntOrNull()
-            ?: 2).coerceIn(1, 5)
-        val minTouch = (bodyInt(bodyObj, "min_touch")
-            ?: request.query["min_touch"]?.toIntOrNull()
-            ?: FlowDebuggerController.minTouchTargetDp.value).coerceAtLeast(1)
-        return ParsedBatchPayload(steps, stopOnFailure, settleBetween, timeoutMs, minQuiet, minTouch)
+        val stepObjects = stepsElement.mapNotNull { it as? JsonObject }
+        if (stepObjects.size != stepsElement.size) return null
+        return ParsedBatchPayload(
+            stepObjects = stepObjects,
+            stopOnFailure = bodyBool(bodyObj, "stop_on_failure") ?: true,
+            settleBetweenSteps = bodyBool(bodyObj, "settle_between_steps") ?: true,
+            timeoutMs = resolveIntOption(bodyObj, request.query, "timeout_ms", 1_500).toLong().coerceIn(50L, 3_500L),
+            minQuietFrames = resolveIntOption(bodyObj, request.query, "min_quiet_frames", 2).coerceIn(1, 5),
+            minTouch = resolveIntOption(bodyObj, request.query, "min_touch", FlowDebuggerController.minTouchTargetDp.value).coerceAtLeast(1),
+            diffOnly = resolveBoolOption(bodyObj, request.query, "diff_only", false),
+            includeScreenshot = resolveBoolOption(bodyObj, request.query, "include_screenshot", false),
+            captureOptions = DevServerWaitAndSelectorHelper.parseCaptureOptionsFromObj(bodyObj, request.query)
+        )
     }
+
+    private fun resolveIntOption(obj: JsonObject, query: Map<String, String>, key: String, default: Int): Int =
+        bodyInt(obj, key) ?: query[key]?.toIntOrNull() ?: default
+
+    private fun resolveBoolOption(obj: JsonObject, query: Map<String, String>, key: String, default: Boolean): Boolean =
+        bodyBool(obj, key) ?: query[key]?.toBooleanStrictOrNull() ?: default
+
+    private data class BatchStepOutcome(
+        val stepName: String,
+        val dispatched: Boolean,
+        val settled: Boolean,
+        val entry: JsonObject
+    )
 
     private fun handleActBatchSync(request: HttpFrameCodec.HttpRequest): HttpFrameCodec.HttpResponse {
         val parsed = parseBatchPayload(request)
@@ -384,39 +594,19 @@ object DevServerRouter {
         val preSnapshot = captureSnapshotOrEmpty(parsed.minTouch)
         val stepResults = mutableListOf<JsonObject>()
         var allDispatched = true
-        for ((index, step) in parsed.steps.withIndex()) {
-            when (val outcome = PlatformDispatcher.dispatchStepOutcome(step)) {
-                PlatformDispatchOutcome.Dispatched -> {
-                    stepResults += buildJsonObject {
-                        put("index", index)
-                        put("name", step.name)
-                        put("dispatched", true)
-                        put("settled", true)
-                    }
-                }
-                is PlatformDispatchOutcome.Unsupported -> {
-                    allDispatched = false
-                    stepResults += buildJsonObject {
-                        put("index", index)
-                        put("name", step.name)
-                        put("dispatched", false)
-                        put("error", outcome.reason)
-                    }
-                    if (parsed.stopOnFailure) break
-                }
-                is PlatformDispatchOutcome.Failed -> {
-                    allDispatched = false
-                    stepResults += buildJsonObject {
-                        put("index", index)
-                        put("name", step.name)
-                        put("dispatched", false)
-                        put("error", outcome.reason)
-                    }
-                    if (parsed.stopOnFailure) break
-                }
+        var lastStepName = "batch"
+        for ((index, stepObj) in parsed.stepObjects.withIndex()) {
+            val stepOutcome = executeSingleBatchStepSync(index, stepObj, parsed.minTouch)
+                ?: return errorResponse(400, "Bad Request", "Invalid step object at index $index")
+            lastStepName = stepOutcome.stepName
+            stepResults += stepOutcome.entry
+            if (!stepOutcome.dispatched) {
+                allDispatched = false
+                if (parsed.stopOnFailure) break
             }
         }
-        return buildBatchActResponse(parsed.steps.last().name, allDispatched, true, preSnapshot, stepResults, parsed.minTouch)
+        val screenshot = if (parsed.includeScreenshot) captureInlineScreenshotSync(parsed.captureOptions) else null
+        return buildBatchActResponse(lastStepName, allDispatched, true, preSnapshot, stepResults, parsed.minTouch, parsed.diffOnly, screenshot)
     }
 
     private suspend fun handleActBatch(
@@ -429,48 +619,87 @@ object DevServerRouter {
         val stepResults = mutableListOf<JsonObject>()
         var allDispatched = true
         var lastSettled = true
-        for ((index, step) in parsed.steps.withIndex()) {
-            when (val outcome = PlatformDispatcher.dispatchStepOutcome(step)) {
-                PlatformDispatchOutcome.Dispatched -> {
-                    val shouldSettle = awaitSettlement && (parsed.settleBetweenSteps || index == parsed.steps.lastIndex)
-                    val settled = if (shouldSettle) {
-                        PlatformSettlementMonitor.awaitSettled(parsed.timeoutMs, parsed.minQuietFrames)
-                    } else {
-                        true
-                    }
-                    lastSettled = settled
-                    stepResults += buildJsonObject {
-                        put("index", index)
-                        put("name", step.name)
-                        put("dispatched", true)
-                        put("settled", settled)
-                    }
-                }
-                is PlatformDispatchOutcome.Unsupported -> {
-                    allDispatched = false
-                    lastSettled = false
-                    stepResults += buildJsonObject {
-                        put("index", index)
-                        put("name", step.name)
-                        put("dispatched", false)
-                        put("error", outcome.reason)
-                    }
-                    if (parsed.stopOnFailure) break
-                }
-                is PlatformDispatchOutcome.Failed -> {
-                    allDispatched = false
-                    lastSettled = false
-                    stepResults += buildJsonObject {
-                        put("index", index)
-                        put("name", step.name)
-                        put("dispatched", false)
-                        put("error", outcome.reason)
-                    }
-                    if (parsed.stopOnFailure) break
-                }
+        var lastStepName = "batch"
+        for ((index, stepObj) in parsed.stepObjects.withIndex()) {
+            val stepOutcome = executeSingleBatchStepSuspend(index, stepObj, parsed, awaitSettlement)
+                ?: return errorResponse(400, "Bad Request", "Invalid step object at index $index")
+            lastStepName = stepOutcome.stepName
+            lastSettled = stepOutcome.settled
+            stepResults += stepOutcome.entry
+            if (!stepOutcome.dispatched) {
+                allDispatched = false
+                if (parsed.stopOnFailure) break
             }
         }
-        return buildBatchActResponse(parsed.steps.last().name, allDispatched, lastSettled, preSnapshot, stepResults, parsed.minTouch)
+        val screenshot = if (parsed.includeScreenshot) {
+            captureInlineScreenshot(parsed.captureOptions, awaitOverlayRedraw = true)
+        } else {
+            null
+        }
+        return buildBatchActResponse(lastStepName, allDispatched, lastSettled, preSnapshot, stepResults, parsed.minTouch, parsed.diffOnly, screenshot)
+    }
+
+    private fun executeSingleBatchStepSync(
+        index: Int,
+        stepObj: JsonObject,
+        minTouch: Int
+    ): BatchStepOutcome? {
+        val step = when (val res = DevServerWaitAndSelectorHelper.resolveStepFromObject(stepObj, minTouch, json)) {
+            is DevServerWaitAndSelectorHelper.StepResolution.Resolved -> res.step
+            is DevServerWaitAndSelectorHelper.StepResolution.MissingElement ->
+                return BatchStepOutcome("step_$index", false, true, batchErrorEntry(index, "step_$index", res.reason))
+            DevServerWaitAndSelectorHelper.StepResolution.InvalidPayload -> return null
+        }
+        return when (val outcome = PlatformDispatcher.dispatchStepOutcome(step)) {
+            PlatformDispatchOutcome.Dispatched -> {
+                FlowDebuggerController.invalidateScreenSnapshotCache()
+                BatchStepOutcome(step.name, true, true, batchSuccessEntry(index, step.name, settled = true))
+            }
+            is PlatformDispatchOutcome.Unsupported ->
+                BatchStepOutcome(step.name, false, false, batchErrorEntry(index, step.name, outcome.reason))
+            is PlatformDispatchOutcome.Failed ->
+                BatchStepOutcome(step.name, false, false, batchErrorEntry(index, step.name, outcome.reason))
+        }
+    }
+
+    private suspend fun executeSingleBatchStepSuspend(
+        index: Int,
+        stepObj: JsonObject,
+        parsed: ParsedBatchPayload,
+        awaitSettlement: Boolean
+    ): BatchStepOutcome? {
+        val step = when (val res = DevServerWaitAndSelectorHelper.resolveStepFromObject(stepObj, parsed.minTouch, json)) {
+            is DevServerWaitAndSelectorHelper.StepResolution.Resolved -> res.step
+            is DevServerWaitAndSelectorHelper.StepResolution.MissingElement ->
+                return BatchStepOutcome("step_$index", false, false, batchErrorEntry(index, "step_$index", res.reason))
+            DevServerWaitAndSelectorHelper.StepResolution.InvalidPayload -> return null
+        }
+        return when (val outcome = PlatformDispatcher.dispatchStepOutcome(step)) {
+            PlatformDispatchOutcome.Dispatched -> {
+                FlowDebuggerController.invalidateScreenSnapshotCache()
+                val shouldSettle = awaitSettlement && (parsed.settleBetweenSteps || index == parsed.stepObjects.lastIndex)
+                val settled = if (shouldSettle) PlatformSettlementMonitor.awaitSettled(parsed.timeoutMs, parsed.minQuietFrames) else true
+                BatchStepOutcome(step.name, true, settled, batchSuccessEntry(index, step.name, settled))
+            }
+            is PlatformDispatchOutcome.Unsupported ->
+                BatchStepOutcome(step.name, false, false, batchErrorEntry(index, step.name, outcome.reason))
+            is PlatformDispatchOutcome.Failed ->
+                BatchStepOutcome(step.name, false, false, batchErrorEntry(index, step.name, outcome.reason))
+        }
+    }
+
+    private fun batchSuccessEntry(index: Int, name: String, settled: Boolean): JsonObject = buildJsonObject {
+        put("index", index)
+        put("name", name)
+        put("dispatched", true)
+        put("settled", settled)
+    }
+
+    private fun batchErrorEntry(index: Int, name: String, error: String): JsonObject = buildJsonObject {
+        put("index", index)
+        put("name", name)
+        put("dispatched", false)
+        put("error", error)
     }
 
     private fun buildBatchActResponse(
@@ -479,17 +708,28 @@ object DevServerRouter {
         lastSettled: Boolean,
         preSnapshot: SemanticScreenSnapshot,
         stepResults: List<JsonObject>,
-        minTouch: Int
+        minTouch: Int,
+        diffOnly: Boolean = false,
+        screenshot: Pair<String, String>? = null
     ): HttpFrameCodec.HttpResponse = when (val postOutcome = PlatformDispatcher.auditLayoutOutcome(minTouch)) {
         is PlatformAuditOutcome.Supported -> {
             FlowDebuggerController.updateLastAuditReport(postOutcome.report)
             val afterSnapshot = SemanticScreenSnapshotBuilder.fromReport(postOutcome.report)
+            FlowDebuggerController.cacheScreenSnapshot(
+                afterSnapshot.targetThresholdDp,
+                FlowDebuggerController.activeScreenName.value,
+                afterSnapshot,
+                PlatformSettlementMonitor.captureLayoutSignature()
+            )
             val actResult = SemanticScreenSnapshotBuilder.buildActResult(
                 stepName = lastStepName,
                 dispatched = allDispatched,
                 settled = lastSettled,
                 before = preSnapshot,
-                after = afterSnapshot
+                after = afterSnapshot,
+                diffOnly = diffOnly,
+                screenshotBase64 = screenshot?.first,
+                screenshotMimeType = screenshot?.second
             )
             val actObj = json.encodeToJsonElement(ActAndSettleResult.serializer(), actResult)
             okJson(
@@ -511,7 +751,8 @@ object DevServerRouter {
         settled: Boolean,
         preSnapshot: SemanticScreenSnapshot,
         postOutcome: PlatformAuditOutcome,
-        diffOnly: Boolean = false
+        diffOnly: Boolean = false,
+        screenshot: Pair<String, String>? = null
     ): HttpFrameCodec.HttpResponse = when (postOutcome) {
         is PlatformAuditOutcome.Supported -> {
             FlowDebuggerController.updateLastAuditReport(postOutcome.report)
@@ -519,7 +760,8 @@ object DevServerRouter {
             FlowDebuggerController.cacheScreenSnapshot(
                 afterSnapshot.targetThresholdDp,
                 FlowDebuggerController.activeScreenName.value,
-                afterSnapshot
+                afterSnapshot,
+                PlatformSettlementMonitor.captureLayoutSignature()
             )
             val result = SemanticScreenSnapshotBuilder.buildActResult(
                 stepName = stepName,
@@ -527,7 +769,9 @@ object DevServerRouter {
                 settled = settled,
                 before = preSnapshot,
                 after = afterSnapshot,
-                diffOnly = diffOnly
+                diffOnly = diffOnly,
+                screenshotBase64 = screenshot?.first,
+                screenshotMimeType = screenshot?.second
             )
             okJson(json.encodeToString(ActAndSettleResult.serializer(), result))
         }
@@ -536,12 +780,14 @@ object DevServerRouter {
     }
 
     private fun captureSnapshotOrEmpty(minTouch: Int): SemanticScreenSnapshot {
-        FlowDebuggerController.getCachedScreenSnapshot(minTouch, FlowDebuggerController.activeScreenName.value)?.let {
+        val signature = PlatformSettlementMonitor.captureLayoutSignature()
+        val screenName = FlowDebuggerController.activeScreenName.value
+        FlowDebuggerController.getCachedScreenSnapshot(minTouch, screenName, signature)?.let {
             return it
         }
         return when (val outcome = PlatformDispatcher.auditLayoutOutcome(minTouch)) {
             is PlatformAuditOutcome.Supported -> SemanticScreenSnapshotBuilder.fromReport(outcome.report).also {
-                FlowDebuggerController.cacheScreenSnapshot(minTouch, FlowDebuggerController.activeScreenName.value, it)
+                FlowDebuggerController.cacheScreenSnapshot(minTouch, screenName, it, signature)
             }
             else -> SemanticScreenSnapshot(
                 screenFingerprint = "0000000000000000",
@@ -563,6 +809,52 @@ object DevServerRouter {
         val minTouchDp: Int,
         val suppressedPullTabToken: String?
     )
+
+    @OptIn(ExperimentalEncodingApi::class)
+    private fun captureInlineScreenshotIfRequested(
+        query: Map<String, String>,
+        bodyObj: JsonObject?
+    ): Pair<String, String>? {
+        val include = bodyBool(bodyObj, "include_screenshot")
+            ?: query["include_screenshot"]?.toBooleanStrictOrNull()
+            ?: false
+        if (!include) return null
+        return captureInlineScreenshotSync(DevServerWaitAndSelectorHelper.parseCaptureOptionsFromObj(bodyObj, query))
+    }
+
+    @OptIn(ExperimentalEncodingApi::class)
+    private fun captureInlineScreenshotSync(options: ScreenCaptureOptions): Pair<String, String>? {
+        val cleanQuery = mapOf("bounds" to "false", "touch" to "false", "keep_overlays" to "false")
+        val (prior, _) = applyCaptureQueryOverlays(cleanQuery)
+        return try {
+            when (val outcome = PlatformScreenCapture.capturePng(options)) {
+                is ScreenCaptureOutcome.Captured -> Base64.encode(outcome.pngBytes) to outcome.format.mimeType
+                else -> null
+            }
+        } finally {
+            restoreOverlayState(prior, restoreOverlays = true)
+        }
+    }
+
+    @OptIn(ExperimentalEncodingApi::class)
+    private suspend fun captureInlineScreenshot(
+        options: ScreenCaptureOptions,
+        awaitOverlayRedraw: Boolean
+    ): Pair<String, String>? {
+        val cleanQuery = mapOf("bounds" to "false", "touch" to "false", "keep_overlays" to "false")
+        val (prior, mutated) = applyCaptureQueryOverlays(cleanQuery)
+        return try {
+            if (mutated && awaitOverlayRedraw) {
+                PlatformSettlementMonitor.awaitSettled(timeoutMs = 120L, minQuietFrames = 1)
+            }
+            when (val outcome = PlatformScreenCapture.capturePng(options)) {
+                is ScreenCaptureOutcome.Captured -> Base64.encode(outcome.pngBytes) to outcome.format.mimeType
+                else -> null
+            }
+        } finally {
+            restoreOverlayState(prior, restoreOverlays = true)
+        }
+    }
 
     private fun handleCaptureSync(query: Map<String, String>): HttpFrameCodec.HttpResponse =
         executeCaptureWithSavedOverlays(query) { PlatformScreenCapture.capturePng(parseCaptureOptions(query)) }
@@ -782,6 +1074,65 @@ object DevServerRouter {
         return okJson(buildJsonObject { put("key", key); put("value", rawValue) }.toString())
     }
 
+    private fun handleFaults(request: HttpFrameCodec.HttpRequest): HttpFrameCodec.HttpResponse {
+        val bodyObj = parseBodyObject(request.body)
+        val reset = bodyBool(bodyObj, "reset") ?: request.query["reset"]?.toBooleanStrictOrNull() ?: false
+        if (reset) {
+            FaultRegistry.clear()
+            return buildFaultsResponse()
+        }
+        val clockOffset = (bodyObj?.get("clock_offset_ms") as? JsonPrimitive)?.longOrNull
+            ?: request.query["clock_offset_ms"]?.toLongOrNull()
+            ?: FaultRegistry.clockOffsetMs
+        val offline = bodyBool(bodyObj, "offline_mode")
+            ?: bodyBool(bodyObj, "offline")
+            ?: request.query["offline"]?.toBooleanStrictOrNull()
+            ?: FaultRegistry.offlineMode
+        val overridesObj = bodyObj?.get("http_overrides") as? JsonObject
+        val parsedOverrides = parseHttpFaultOverrides(overridesObj)
+        FaultRegistry.configure(
+            clockOffsetMs = clockOffset,
+            offlineMode = offline,
+            overrides = parsedOverrides
+        )
+        return buildFaultsResponse()
+    }
+
+    private fun parseHttpFaultOverrides(overridesObj: JsonObject?): Map<String, FaultRegistry.HttpFaultOverride> {
+        if (overridesObj == null || overridesObj.isEmpty()) return emptyMap()
+        val result = LinkedHashMap<String, FaultRegistry.HttpFaultOverride>(overridesObj.size)
+        for ((path, valueEl) in overridesObj) {
+            val spec = valueEl as? JsonObject ?: continue
+            val status = bodyInt(spec, "status_code") ?: bodyInt(spec, "status") ?: continue
+            val delayMs = ((spec["delay_ms"] as? JsonPrimitive)?.longOrNull ?: 0L).coerceAtLeast(0L)
+            val respBody = bodyStr(spec, "body")
+            result[path] = FaultRegistry.HttpFaultOverride(statusCode = status, delayMs = delayMs, body = respBody)
+        }
+        return result
+    }
+
+    private fun buildFaultsResponse(): HttpFrameCodec.HttpResponse = okJson(
+        buildJsonObject {
+            put("clock_offset_ms", FaultRegistry.clockOffsetMs)
+            put("offline_mode", FaultRegistry.offlineMode)
+            put(
+                "http_overrides",
+                buildJsonObject {
+                    for ((path, ov) in FaultRegistry.snapshotHttpOverrides()) {
+                        put(
+                            path,
+                            buildJsonObject {
+                                put("status_code", ov.statusCode)
+                                put("delay_ms", ov.delayMs)
+                                ov.body?.let { put("body", it) }
+                            }
+                        )
+                    }
+                }
+            )
+        }.toString()
+    )
+
     internal fun buildStatusJson(): String {
         val preset = FlowDebuggerController.activePreset.value
         val violations = FlowDebuggerController.lastAuditReport.value?.touchTargetViolationsCount ?: -1
@@ -843,6 +1194,7 @@ object DevServerRouter {
         400 -> "Bad Request"
         401 -> "Unauthorized"
         404 -> "Not Found"
+        408 -> "Request Timeout"
         413 -> "Payload Too Large"
         422 -> "Unprocessable Entity"
         431 -> "Request Header Fields Too Large"

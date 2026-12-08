@@ -74,7 +74,9 @@ internal object SemanticScreenSnapshotBuilder {
         settled: Boolean,
         before: SemanticScreenSnapshot,
         after: SemanticScreenSnapshot,
-        diffOnly: Boolean = false
+        diffOnly: Boolean = false,
+        screenshotBase64: String? = null,
+        screenshotMimeType: String? = null
     ): ActAndSettleResult {
         val beforeIds = before.elements.map { it.id }.toSet()
         val afterIds = after.elements.map { it.id }.toSet()
@@ -102,7 +104,9 @@ internal object SemanticScreenSnapshotBuilder {
             removedElementIds = removed,
             newTouchViolationsCount = newTouchViolations,
             newLayoutIssuesCount = newLayoutIssues,
-            screen = projectedScreen
+            screen = projectedScreen,
+            screenshotBase64 = screenshotBase64,
+            screenshotMimeType = screenshotMimeType
         )
     }
 

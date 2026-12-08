@@ -70,41 +70,55 @@ object FlowDebuggerController {
     private data class CachedScreenSnapshot(
         val minTouchTargetDp: Int,
         val activityName: String?,
+        val manifestEpochVersion: Long,
+        val layoutSignature: Long?,
         val version: Long,
         val snapshot: com.jefferyforbes.flowdebugger.model.SemanticScreenSnapshot
     )
 
-    @Volatile
     private var snapshotVersion: Long = 0L
 
-    @Volatile
     private var cachedScreenSnapshot: CachedScreenSnapshot? = null
 
-    internal fun invalidateScreenSnapshotCache() {
+    private fun invalidateScreenSnapshotCacheLocked() {
         snapshotVersion++
         cachedScreenSnapshot = null
+    }
+
+    internal fun invalidateScreenSnapshotCache() {
+        manifestLock.withLock {
+            invalidateScreenSnapshotCacheLocked()
+        }
     }
 
     internal fun cacheScreenSnapshot(
         minTouchTargetDp: Int,
         activityName: String?,
-        snapshot: com.jefferyforbes.flowdebugger.model.SemanticScreenSnapshot
+        snapshot: com.jefferyforbes.flowdebugger.model.SemanticScreenSnapshot,
+        layoutSignature: Long? = null
     ) {
-        cachedScreenSnapshot = CachedScreenSnapshot(
-            minTouchTargetDp = minTouchTargetDp,
-            activityName = activityName,
-            version = snapshotVersion,
-            snapshot = snapshot
-        )
+        manifestLock.withLock {
+            cachedScreenSnapshot = CachedScreenSnapshot(
+                minTouchTargetDp = minTouchTargetDp,
+                activityName = activityName,
+                manifestEpochVersion = manifestEpoch.version,
+                layoutSignature = layoutSignature,
+                version = snapshotVersion,
+                snapshot = snapshot
+            )
+        }
     }
 
     internal fun getCachedScreenSnapshot(
         minTouchTargetDp: Int,
-        activityName: String?
-    ): com.jefferyforbes.flowdebugger.model.SemanticScreenSnapshot? {
-        val cached = cachedScreenSnapshot ?: return null
-        return if (cached.minTouchTargetDp == minTouchTargetDp &&
+        activityName: String?,
+        layoutSignature: Long? = null
+    ): com.jefferyforbes.flowdebugger.model.SemanticScreenSnapshot? = manifestLock.withLock {
+        val cached = cachedScreenSnapshot ?: return@withLock null
+        if (cached.minTouchTargetDp == minTouchTargetDp &&
             cached.activityName == activityName &&
+            cached.manifestEpochVersion == manifestEpoch.version &&
+            cached.layoutSignature == layoutSignature &&
             cached.version == snapshotVersion
         ) {
             cached.snapshot
@@ -336,12 +350,18 @@ object FlowDebuggerController {
     }
 
     fun updateActiveScreen(name: String) {
-        _activeScreenName.value = name
+        manifestLock.withLock {
+            if (_activeScreenName.value != name) {
+                _activeScreenName.value = name
+                invalidateScreenSnapshotCacheLocked()
+            }
+        }
     }
 
     internal fun updateLastAuditReport(report: LayoutAuditReport?) {
         manifestLock.withLock {
             _lastAuditReport.value = report
+            invalidateScreenSnapshotCacheLocked()
         }
     }
 
@@ -384,6 +404,7 @@ object FlowDebuggerController {
             hasExplicitHotReload = false
             stepDispatchedOnLoad = false
             manifestEpoch = ManifestEpoch(manifestEpoch.version + 1L, hasExplicitOverride = false)
+            invalidateScreenSnapshotCacheLocked()
             jobsToCancel
         }
         detachedJob.forEach { it.cancel() }
@@ -479,6 +500,7 @@ object FlowDebuggerController {
         stateBroadcastDispatchLock.withLock {
             val stateStep = manifestLock.withLock {
                 mergeScenarioMetadataLocked(scenarioId, toggles, extras, resetExisting)
+                invalidateScreenSnapshotCacheLocked()
                 buildStateUpdateStepLocked()
             }
             dispatchStateUpdateBroadcast(stateStep)
@@ -493,6 +515,7 @@ object FlowDebuggerController {
         stateBroadcastDispatchLock.withLock {
             val stateStep = manifestLock.withLock {
                 clearScenarioStateInternal()
+                invalidateScreenSnapshotCacheLocked()
                 buildStateUpdateStepLocked()
             }
             dispatchStateUpdateBroadcast(stateStep)
@@ -523,7 +546,10 @@ object FlowDebuggerController {
 
     fun setMinTouchTargetDp(dp: Int) {
         if (dp > 0) {
-            manifestLock.withLock { _minTouchTargetDp.value = dp }
+            manifestLock.withLock {
+                _minTouchTargetDp.value = dp
+                invalidateScreenSnapshotCacheLocked()
+            }
         }
     }
 
@@ -533,24 +559,28 @@ object FlowDebuggerController {
                 _minTouchTargetDp.value = minTouchTargetDp
             }
             _isTouchTargetOverlayEnabled.value = enabled
+            invalidateScreenSnapshotCacheLocked()
         }
     }
 
     fun toggleTouchTargetOverlay() {
         manifestLock.withLock {
             _isTouchTargetOverlayEnabled.value = !_isTouchTargetOverlayEnabled.value
+            invalidateScreenSnapshotCacheLocked()
         }
     }
 
     fun setLayoutBoundsEnabled(enabled: Boolean) {
         manifestLock.withLock {
             _isLayoutBoundsEnabled.value = enabled
+            invalidateScreenSnapshotCacheLocked()
         }
     }
 
     fun toggleLayoutBounds() {
         manifestLock.withLock {
             _isLayoutBoundsEnabled.value = !_isLayoutBoundsEnabled.value
+            invalidateScreenSnapshotCacheLocked()
         }
     }
 
@@ -560,6 +590,7 @@ object FlowDebuggerController {
         val startEpochVersion = manifestLock.withLock {
             if (minTouchTargetDp > 0) {
                 _minTouchTargetDp.value = minTouchTargetDp
+                invalidateScreenSnapshotCacheLocked()
             }
             manifestEpoch.version
         }
@@ -573,6 +604,7 @@ object FlowDebuggerController {
             if (manifestEpoch.version != startEpochVersion) return@withLock
             if (parsed != null) {
                 _lastAuditReport.value = parsed
+                invalidateScreenSnapshotCacheLocked()
                 return@withLock
             }
             recordAuditErrorState(capabilities, rawObject, resultJson)
@@ -667,6 +699,7 @@ object FlowDebuggerController {
         _activePreset.value = if (manifest.flows.isEmpty()) defaultPreset else manifest.flows[0]
         _playbackState.value = PlaybackState.IDLE
         manifestEpoch = ManifestEpoch(manifestEpoch.version + 1L, manifestEpoch.hasExplicitOverride || markExplicitOverride)
+        invalidateScreenSnapshotCacheLocked()
         return ApplyManifestEffects(detachedJob, stateBroadcastStep, updateEngagedStateLocked())
     }
 
@@ -726,6 +759,7 @@ object FlowDebuggerController {
                 stepDispatchedOnLoad = autoExecuteFirstStep && preset.steps.isNotEmpty()
                 val firstStep = if (stepDispatchedOnLoad) preset.steps[0] else null
                 manifestEpoch = ManifestEpoch(manifestEpoch.version + 1L, hasExplicitOverride = true)
+                invalidateScreenSnapshotCacheLocked()
                 PlaybackStepEffects(jobToCancel, firstStep, updateEngagedStateLocked())
             }
         }
@@ -939,6 +973,7 @@ object FlowDebuggerController {
     }
 
     private fun executeStep(step: FlowStep) {
+        invalidateScreenSnapshotCache()
         try {
             updateActiveScreenForStep(step)
             onStepDispatchedListener?.invoke(step)

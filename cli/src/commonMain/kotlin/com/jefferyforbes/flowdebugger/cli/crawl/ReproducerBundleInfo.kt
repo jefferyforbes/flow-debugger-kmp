@@ -19,5 +19,6 @@ data class ReproducerBundleInfo(
     @SerialName("capture_path") val capturePath: String? = null,
     @SerialName("logs_path") val logsPath: String? = null,
     @SerialName("manifest_path") val manifestPath: String,
-    @SerialName("error_summary") val errorSummary: String? = null
+    @SerialName("error_summary") val errorSummary: String? = null,
+    @SerialName("test_path") val testPath: String? = null
 )

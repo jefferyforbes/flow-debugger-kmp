@@ -1098,7 +1098,13 @@ internal object FlowDebuggerCli {
         "dispatch-step" to "dispatch_step",
         "dispatch_step" to "dispatch_step",
         "clear-toggles" to "clear_toggles",
-        "clear_toggles" to "clear_toggles"
+        "clear_toggles" to "clear_toggles",
+        "faults" to "faults",
+        "parity" to "parity",
+        "scroll-to" to "scroll_to",
+        "scroll_to" to "scroll_to",
+        "export-test" to "export_test",
+        "export_test" to "export_test"
     )
 
     internal fun resolveCommandRoute(command: String): String? =
@@ -1363,7 +1369,11 @@ internal object FlowDebuggerCli {
         "state_toggle" to { d, p, args -> dispatchStateToggleCommand(d, p, args) },
         "scenario" to { d, p, args -> dispatchScenarioCommand(d, p, args) },
         "dispatch_step" to { d, p, args -> dispatchStepCommand(d, p, args) },
-        "clear_toggles" to { d, p, _ -> dispatchClearTogglesCommand(d, p) }
+        "clear_toggles" to { d, p, _ -> dispatchClearTogglesCommand(d, p) },
+        "faults" to { d, p, args -> AutonomousCliCommands.dispatchFaults(d, p, args) },
+        "parity" to { _, _, args -> AutonomousCliCommands.dispatchParity(args) },
+        "scroll_to" to { d, p, args -> AutonomousCliCommands.dispatchScrollTo(d, p, args) },
+        "export_test" to { _, _, args -> AutonomousCliCommands.dispatchExportTest(args) }
     )
 
     internal fun dispatchScreenCommand(device: String?, targetPackage: String?, commandArgs: List<String>): Int {
@@ -1429,19 +1439,31 @@ internal object FlowDebuggerCli {
             printError("[-] Error: ${parseError ?: "Invalid crawl options."}")
             return 1
         }
-        if (config.baselinePath != null) {
-            val (_, baselineErr) = CrawlBaselineDiff.loadBaseline(config.baselinePath)
-            if (baselineErr != null) {
-                printError("[-] Error: $baselineErr")
-                return 1
-            }
-        }
-        val devServerRunner = CliDevServerBridge.createCrawlRunnerIfRemoteDriver(driverModeOverride, device, targetPackage)
+        if (!validateCrawlBaseline(config.baselinePath)) return 1
+        val effectiveDevice = resolveTargetDevice(device)
+        val resolvedPkg = resolveCrawlPackage(targetPackage, effectiveDevice)
+        val devServerRunner = CliDevServerBridge.createCrawlRunnerIfRemoteDriver(driverModeOverride, effectiveDevice, resolvedPkg)
         if (devServerRunner != null) {
-            val resolvedPkg = targetPackage?.takeIf { it.isNotBlank() } ?: "devserver.app"
-            return CrawlCommand.runWithRunner(commandArgs, device, resolvedPkg, devServerRunner)
+            return CrawlCommand.runWithRunner(commandArgs, effectiveDevice, resolvedPkg ?: "devserver.app", devServerRunner)
         }
         if (driverModeOverride == "devserver") return 1
-        return CrawlCommand.run(commandArgs, resolveTargetDevice(device), resolveValidatedPackage(targetPackage, device))
+        return CrawlCommand.run(commandArgs, effectiveDevice, resolveValidatedPackage(targetPackage, effectiveDevice))
+    }
+
+    private fun validateCrawlBaseline(baselinePath: String?): Boolean {
+        if (baselinePath == null) return true
+        val (_, baselineErr) = CrawlBaselineDiff.loadBaseline(baselinePath)
+        if (baselineErr != null) {
+            printError("[-] Error: $baselineErr")
+            return false
+        }
+        return true
+    }
+
+    private fun resolveCrawlPackage(targetPackage: String?, effectiveDevice: String?): String? {
+        val explicit = targetPackage?.takeIf { it.isNotBlank() }
+        if (explicit != null) return explicit
+        if (driverModeOverride == "simctl" || effectiveDevice.isNullOrBlank()) return null
+        return getActivePackage(effectiveDevice)
     }
 }

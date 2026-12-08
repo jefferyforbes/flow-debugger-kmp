@@ -102,6 +102,25 @@ internal actual object LoopbackSocketClient {
     }
 
     private fun readHttpResponse(input: InputStream): SocketOutcome {
+        val headerSection = readHeaderSection(input)
+            ?: return SocketOutcome(LoopbackHttpReply(-1, "", "Response headers exceed limit"), keepAlive = false)
+        val lines = headerSection.split("\r\n")
+        val statusLine = lines.firstOrNull().orEmpty()
+        val headerLines = lines.drop(1)
+        val statusCode = parseStatusCode(statusLine)
+        val contentLength = parseContentLength(headerLines)
+        if (contentLength != null && (contentLength < 0 || contentLength > MAX_RESPONSE_BYTES)) {
+            return SocketOutcome(LoopbackHttpReply(-1, "", "Response body exceeds limit"), keepAlive = false)
+        }
+        val bodyBytes = if (contentLength != null) readExactBody(input, contentLength) else input.readAllBytes()
+        val keepAlive = isHttpKeepAliveResponse(statusLine, headerLines, hasContentLength = contentLength != null)
+        return SocketOutcome(
+            reply = LoopbackHttpReply(statusCode = statusCode, body = String(bodyBytes, StandardCharsets.UTF_8)),
+            keepAlive = keepAlive
+        )
+    }
+
+    private fun readHeaderSection(input: InputStream): String? {
         val headerBuf = ByteArrayOutputStream(512)
         var prev3 = 0
         var prev2 = 0
@@ -110,50 +129,34 @@ internal actual object LoopbackSocketClient {
             val b = input.read()
             if (b < 0) throw EOFException("Unexpected EOF reading HTTP headers")
             headerBuf.write(b)
-            if (headerBuf.size() > MAX_HEADER_BYTES) {
-                return SocketOutcome(LoopbackHttpReply(-1, "", "Response headers exceed limit"), keepAlive = false)
-            }
+            if (headerBuf.size() > MAX_HEADER_BYTES) return null
             if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) break
             prev3 = prev2
             prev2 = prev1
             prev1 = b
         }
-        val headerSection = headerBuf.toString(StandardCharsets.UTF_8)
-        val lines = headerSection.split("\r\n")
-        val statusLine = lines.firstOrNull().orEmpty()
-        val headerLines = lines.drop(1)
-        val statusCode = statusLine
-            .split(' ')
-            .filter { it.isNotEmpty() }
-            .getOrNull(1)
-            ?.toIntOrNull()
-            ?: -1
-        val contentLength = headerLines
-            .firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
-            ?.substringAfter(':')
-            ?.trim()
-            ?.toIntOrNull()
-        val bodyBytes = if (contentLength != null) {
-            if (contentLength < 0 || contentLength > MAX_RESPONSE_BYTES) {
-                return SocketOutcome(LoopbackHttpReply(-1, "", "Response body exceeds limit"), keepAlive = false)
-            }
-            val buf = ByteArray(contentLength)
-            var offset = 0
-            while (offset < contentLength) {
-                val n = input.read(buf, offset, contentLength - offset)
-                if (n < 0) throw EOFException("Truncated HTTP response body")
-                offset += n
-            }
-            buf
-        } else {
-            input.readAllBytes()
-        }
-        val keepAlive = isHttpKeepAliveResponse(statusLine, headerLines, hasContentLength = contentLength != null)
-        return SocketOutcome(
-            reply = LoopbackHttpReply(statusCode = statusCode, body = String(bodyBytes, StandardCharsets.UTF_8)),
-            keepAlive = keepAlive
-        )
+        return headerBuf.toString(StandardCharsets.UTF_8)
     }
+
+    private fun readExactBody(input: InputStream, contentLength: Int): ByteArray {
+        val buf = ByteArray(contentLength)
+        var offset = 0
+        while (offset < contentLength) {
+            val n = input.read(buf, offset, contentLength - offset)
+            if (n < 0) throw EOFException("Truncated HTTP response body")
+            offset += n
+        }
+        return buf
+    }
+
+    private fun parseStatusCode(statusLine: String): Int =
+        statusLine.split(' ').filter { it.isNotEmpty() }.getOrNull(1)?.toIntOrNull() ?: -1
+
+    private fun parseContentLength(headerLines: List<String>): Int? = headerLines
+        .firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
+        ?.substringAfter(':')
+        ?.trim()
+        ?.toIntOrNull()
 
     private fun closeQuietly(socket: Socket) {
         runCatching { socket.close() }

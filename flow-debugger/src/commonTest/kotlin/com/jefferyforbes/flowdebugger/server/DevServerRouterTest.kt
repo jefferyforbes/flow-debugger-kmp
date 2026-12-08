@@ -1,6 +1,7 @@
 package com.jefferyforbes.flowdebugger.server
 
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.faults.FaultRegistry
 import com.jefferyforbes.flowdebugger.model.PlaybackState
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -220,5 +221,40 @@ class DevServerRouterTest {
             expectedToken = "secret-token"
         )
         assertEquals(400, emptyBatch.statusCode)
+    }
+
+    @Test
+    fun `DevServerRouter exposes GET and POST v1 faults backed by FaultRegistry`() {
+        FaultRegistry.clear()
+        val headers = mapOf("x-flowdebugger-token" to "secret-token")
+        val setResp = DevServerRouter.handleRequest(
+            HttpFrameCodec.HttpRequest(
+                method = "POST",
+                path = "/v1/faults",
+                query = emptyMap(),
+                headers = headers,
+                body = """{"clock_offset_ms":60000,"offline_mode":true,"http_overrides":{"/api/pay":{"status_code":503,"delay_ms":120}}}"""
+            ),
+            expectedToken = "secret-token"
+        )
+        assertEquals(200, setResp.statusCode)
+        assertTrue(setResp.bodyJson.contains("\"clock_offset_ms\":60000"))
+        assertTrue(setResp.bodyJson.contains("\"offline_mode\":true"))
+        assertEquals(503, FaultRegistry.overrideFor("/api/pay")?.statusCode)
+
+        val getResp = DevServerRouter.handleRequest(
+            HttpFrameCodec.HttpRequest("GET", "/v1/faults", emptyMap(), headers, ""),
+            expectedToken = "secret-token"
+        )
+        assertEquals(200, getResp.statusCode)
+        assertTrue(getResp.bodyJson.contains("\"/api/pay\""))
+
+        val resetResp = DevServerRouter.handleRequest(
+            HttpFrameCodec.HttpRequest("POST", "/v1/faults", emptyMap(), headers, """{"reset":true}"""),
+            expectedToken = "secret-token"
+        )
+        assertEquals(200, resetResp.statusCode)
+        assertTrue(resetResp.bodyJson.contains("\"offline_mode\":false"))
+        assertEquals(0L, FaultRegistry.clockOffsetMs)
     }
 }

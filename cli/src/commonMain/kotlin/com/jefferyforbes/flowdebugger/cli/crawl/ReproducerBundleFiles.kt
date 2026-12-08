@@ -12,5 +12,6 @@ data class ReproducerBundleFiles(
     @SerialName("semantics") val semantics: String = "semantics.json",
     @SerialName("capture") val capture: String? = null,
     @SerialName("logs") val logs: String = "logs.txt",
-    @SerialName("manifest") val manifest: String = "bundle.json"
+    @SerialName("manifest") val manifest: String = "bundle.json",
+    @SerialName("test") val test: String? = null
 )

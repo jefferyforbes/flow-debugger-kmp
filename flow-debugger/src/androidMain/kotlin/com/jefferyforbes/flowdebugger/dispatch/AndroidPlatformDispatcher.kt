@@ -3,6 +3,8 @@ package com.jefferyforbes.flowdebugger.dispatch
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
 import com.jefferyforbes.flowdebugger.inspector.UiActionExecutor
@@ -13,6 +15,8 @@ import com.jefferyforbes.flowdebugger.model.PlatformCapabilities
 import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.model.StepType
 import java.lang.ref.WeakReference
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.Volatile
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.SerializationException
@@ -155,15 +159,15 @@ actual object PlatformDispatcher {
                 step = step,
                 action = step.target.ifBlank { APPLY_STATE_ACTION }
             )
-            StepType.ROUTE -> if (controllerBridge?.hasStepDispatchedListener() != true) {
-                dispatchPackageBroadcast(
+            StepType.ROUTE -> when {
+                controllerBridge?.hasStepDispatchedListener() == true -> PlatformDispatchOutcome.Dispatched
+                step.target == "__back__" -> dispatchBackNavigation(activity, step)
+                else -> dispatchPackageBroadcast(
                     activity = activity,
                     step = step,
                     action = NAVIGATE_ROUTE_ACTION,
                     routeTarget = step.target
                 )
-            } else {
-                PlatformDispatchOutcome.Dispatched
             }
             StepType.TAP, StepType.INPUT, StepType.SCROLL, StepType.WAIT_FOR, StepType.ASSERT -> {
                 val outcome = UiActionExecutor.execute(activity, step)
@@ -175,6 +179,61 @@ actual object PlatformDispatcher {
                 outcome
             }
         }
+    }
+
+    private fun dispatchBackNavigation(activity: Activity, step: FlowStep): PlatformDispatchOutcome {
+        return try {
+            val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+            if (mainLooper == null || Looper.myLooper() == mainLooper) {
+                invokeActivityBack(activity)
+                PlatformDispatchOutcome.Dispatched
+            } else {
+                runBackOnMainThread(mainLooper, activity, step)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            PlatformDispatchOutcome.Failed(StepType.ROUTE, logDispatchFailure(step, e))
+        }
+    }
+
+    private fun invokeActivityBack(activity: Activity) {
+        val dispatcher = runCatching {
+            activity.javaClass.getMethod("getOnBackPressedDispatcher").invoke(activity)
+        }.getOrNull()
+        if (dispatcher != null) {
+            dispatcher.javaClass.getMethod("onBackPressed").invoke(dispatcher)
+        } else {
+            @Suppress("DEPRECATION")
+            activity.onBackPressed()
+        }
+    }
+
+    private fun runBackOnMainThread(
+        mainLooper: Looper,
+        activity: Activity,
+        step: FlowStep,
+    ): PlatformDispatchOutcome {
+        val latch = CountDownLatch(1)
+        var failure: Exception? = null
+        val posted = runCatching {
+            Handler(mainLooper).post {
+                try {
+                    invokeActivityBack(activity)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    failure = e
+                } finally {
+                    latch.countDown()
+                }
+            }
+        }.getOrDefault(false)
+        if (!posted || !runCatching { latch.await(2, TimeUnit.SECONDS) }.getOrDefault(false)) {
+            return PlatformDispatchOutcome.Failed(StepType.ROUTE, "Timed out dispatching back navigation")
+        }
+        return failure?.let { PlatformDispatchOutcome.Failed(StepType.ROUTE, logDispatchFailure(step, it)) }
+            ?: PlatformDispatchOutcome.Dispatched
     }
 
     private fun dispatchActivityStep(activity: Activity, step: FlowStep): PlatformDispatchOutcome {

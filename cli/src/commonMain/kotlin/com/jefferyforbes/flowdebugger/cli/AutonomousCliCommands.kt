@@ -1,0 +1,161 @@
+package com.jefferyforbes.flowdebugger.cli
+
+import com.jefferyforbes.flowdebugger.cli.codegen.JourneyTestExporter
+import com.jefferyforbes.flowdebugger.cli.crawl.LazyScrollDriver
+import com.jefferyforbes.flowdebugger.cli.parity.ParityCommand
+import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.transport.CliDevServerBridge
+import com.jefferyforbes.flowdebugger.cli.transport.DevServerClient
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+/**
+ * CLI handlers for Wave 3 autonomous testing subcommands (`faults`, `parity`, `scroll-to`, `export-test`).
+ */
+internal object AutonomousCliCommands {
+
+    fun dispatchFaults(device: String?, targetPackage: String?, args: List<String>): Int {
+        val endpoint = CliDevServerBridge.requireEndpoint(device, targetPackage) ?: return 1
+        val reset = args.contains("--reset")
+        val offline = flagValue(args, "--offline")?.lowercase()?.toBooleanStrictOrNull()
+        val clockOffset = flagValue(args, "--clock-offset-ms")?.toLongOrNull()
+        val overrides = parseOverrideFlags(args)
+        val reply = if (!reset && offline == null && clockOffset == null && overrides == null) {
+            DevServerClient.fetchFaultsJson(endpoint)
+        } else {
+            DevServerClient.configureFaults(endpoint, clockOffset, offline, overrides, reset)
+        }
+        val rc = CliDevServerBridge.checkReply("faults", reply)
+        if (rc == 0) CliRuntime.writeStdoutLine(reply.body)
+        return rc
+    }
+
+    private fun parseOverrideFlags(args: List<String>): JsonObject? {
+        val entries = mutableListOf<Pair<String, Pair<Int, Long>>>()
+        var idx = 0
+        while (idx < args.size - 1) {
+            if (args[idx] == "--override") {
+                parseSingleOverride(args[idx + 1])?.let(entries::add)
+                idx += 2
+            } else {
+                idx++
+            }
+        }
+        if (entries.isEmpty()) return null
+        return buildJsonObject {
+            for ((path, spec) in entries) {
+                put(
+                    path,
+                    buildJsonObject {
+                        put("status_code", spec.first)
+                        put("delay_ms", spec.second)
+                    }
+                )
+            }
+        }
+    }
+
+    private fun parseSingleOverride(raw: String): Pair<String, Pair<Int, Long>>? {
+        val eqIdx = raw.indexOf('=')
+        if (eqIdx <= 0) return null
+        val path = raw.substring(0, eqIdx).trim()
+        val rhs = raw.substring(eqIdx + 1).trim()
+        val parts = rhs.split(':')
+        val status = parts.firstOrNull()?.toIntOrNull() ?: return null
+        val delayMs = parts.getOrNull(1)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        return path to (status to delayMs)
+    }
+
+    fun dispatchParity(args: List<String>): Int {
+        val portA = flagValue(args, "--port-a")?.toIntOrNull()
+        val portB = flagValue(args, "--port-b")?.toIntOrNull()
+        if (portA == null || portB == null || portA <= 0 || portB <= 0) {
+            FlowDebuggerCli.printError("[-] Error: parity requires --port-a <port> and --port-b <port>.")
+            return 1
+        }
+        val epA = DevServerClient.EndpointConfig(portA, flagValue(args, "--token-a").orEmpty(), "endpoint_a")
+        val epB = DevServerClient.EndpointConfig(portB, flagValue(args, "--token-b").orEmpty(), "endpoint_b")
+        val minTouch = flagValue(args, "--min-touch-target")?.toIntOrNull()?.takeIf { it > 0 } ?: 48
+        val diff = ParityCommand.compareEndpoints(epA, epB, minTouch)
+        CliRuntime.writeStdoutLine(diff.reportJson)
+        return if (args.contains("--assert") && !diff.inSync) 1 else 0
+    }
+
+    fun dispatchScrollTo(device: String?, targetPackage: String?, args: List<String>): Int {
+        val endpoint = CliDevServerBridge.requireEndpoint(device, targetPackage) ?: return 1
+        val targetTag = flagValue(args, "--tag")
+        val targetText = flagValue(args, "--text")
+        val targetId = flagValue(args, "--id")
+        if (targetTag.isNullOrBlank() && targetText.isNullOrBlank() && targetId.isNullOrBlank()) {
+            FlowDebuggerCli.printError("[-] Error: scroll-to requires --tag, --text, or --id.")
+            return 1
+        }
+        val direction = flagValue(args, "--direction") ?: "down"
+        val maxScrolls = flagValue(args, "--max-scrolls")?.toIntOrNull()?.coerceIn(1, 50) ?: 10
+        val minTouch = flagValue(args, "--min-touch-target")?.toIntOrNull()?.takeIf { it > 0 } ?: 48
+        val container = flagValue(args, "--container")
+        val result = LazyScrollDriver.scrollTo(
+            endpoint = endpoint,
+            minTouchTargetDp = minTouch,
+            maxScrolls = maxScrolls,
+            direction = direction,
+            containerTag = container
+        ) { node -> matchesTarget(node, targetTag, targetText, targetId) }
+        val summary = buildJsonObject {
+            put("found", result.found)
+            put("scrolls_performed", result.scrollsPerformed)
+            put("visited_count", result.visitedNodeKeys.size)
+        }.toString()
+        CliRuntime.writeStdoutLine(summary)
+        return if (result.found) 0 else 1
+    }
+
+    private fun matchesTarget(
+        node: JsonObject,
+        tag: String?,
+        text: String?,
+        id: String?
+    ): Boolean {
+        val nodeTag = SafeJson.strOrNull(node["test_tag"]) ?: SafeJson.strOrNull(node["testTag"])
+        val nodeText = SafeJson.strOrNull(node["text"]) ?: SafeJson.strOrNull(node["content_desc"])
+        val nodeId = SafeJson.strOrNull(node["id"])
+        if (tag != null && nodeTag == tag) return true
+        if (id != null && nodeId == id) return true
+        if (text != null && nodeText?.contains(text, ignoreCase = true) == true) return true
+        return false
+    }
+
+    fun dispatchExportTest(args: List<String>): Int {
+        val manifestPath = flagValue(args, "--flow") ?: args.firstOrNull { !it.startsWith("-") }
+        if (manifestPath.isNullOrBlank()) {
+            FlowDebuggerCli.printError("[-] Error: Missing flow manifest path. Usage: flow_debugger export-test <flow.json> [--name TestName] [-o out.kt]")
+            return 1
+        }
+        val raw = CompareFiles.read(manifestPath)
+        if (raw == null) {
+            FlowDebuggerCli.printError("[-] Error: Unable to read manifest at '$manifestPath'.")
+            return 1
+        }
+        val testName = flagValue(args, "--name") ?: "ExportedJourney"
+        val code = JourneyTestExporter.exportFromFlowManifest(testName, raw)
+        val outPath = flagValue(args, "-o") ?: flagValue(args, "--output")
+        if (!outPath.isNullOrBlank()) {
+            if (!CompareFiles.write(outPath, code)) {
+                FlowDebuggerCli.printError("[-] Error: Failed writing test to '$outPath'.")
+                return 1
+            }
+            CliRuntime.writeStdoutLine("[+] Exported ComposeUiTest to $outPath")
+        } else {
+            CliRuntime.writeStdoutLine(code)
+        }
+        return 0
+    }
+
+    private fun flagValue(args: List<String>, name: String): String? {
+        for (i in 0 until args.size - 1) {
+            if (args[i] == name) return args[i + 1]
+        }
+        return null
+    }
+}

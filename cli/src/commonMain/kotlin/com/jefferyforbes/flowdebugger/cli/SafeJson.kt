@@ -10,6 +10,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 
 /** Null-safe and type-safe JSON extraction helpers (`0` public top-level declarations for BOOST-003). */
 internal object SafeJson {
@@ -29,6 +30,12 @@ internal object SafeJson {
         val primitive = element as? JsonPrimitive ?: return null
         if (primitive.isString) return null
         return primitive.intOrNull
+    }
+
+    fun longOrNull(element: JsonElement?): Long? {
+        val primitive = element as? JsonPrimitive ?: return null
+        if (primitive.isString) return null
+        return primitive.longOrNull
     }
 
     fun doubleOrNull(element: JsonElement?): Double? {

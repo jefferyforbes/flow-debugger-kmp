@@ -19,5 +19,7 @@ data class ActAndSettleResult(
     @SerialName("removed_element_ids") val removedElementIds: List<String> = emptyList(),
     @SerialName("new_touch_violations_count") val newTouchViolationsCount: Int = 0,
     @SerialName("new_layout_issues_count") val newLayoutIssuesCount: Int = 0,
-    @SerialName("screen") val screen: SemanticScreenSnapshot
+    @SerialName("screen") val screen: SemanticScreenSnapshot,
+    @SerialName("screenshot_base64") val screenshotBase64: String? = null,
+    @SerialName("screenshot_mime_type") val screenshotMimeType: String? = null
 )

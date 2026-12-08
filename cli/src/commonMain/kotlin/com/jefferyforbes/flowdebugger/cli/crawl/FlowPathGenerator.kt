@@ -92,29 +92,45 @@ internal object FlowPathGenerator {
         targetStateHash: String,
         allowedActions: Set<String>
     ): List<CrawlTransition>? {
+        val adjacency = buildTransitionAdjacency(graph, allowedActions)
+        val queue = ArrayDeque<String>()
+        val visited = HashSet<String>().apply { add(rootHash) }
+        val parentEdge = HashMap<String, CrawlTransition>()
+        queue.addLast(rootHash)
+        while (queue.isNotEmpty()) {
+            val found = expandBfsFrontier(adjacency[queue.removeFirst()].orEmpty(), targetStateHash, visited, parentEdge, queue)
+            if (found) return reconstructPath(rootHash, targetStateHash, parentEdge)
+        }
+        return null
+    }
+
+    private fun buildTransitionAdjacency(
+        graph: CrawlStateGraph,
+        allowedActions: Set<String>
+    ): Map<String, List<CrawlTransition>> {
         val adjacency = LinkedHashMap<String, MutableList<CrawlTransition>>()
         for (edge in graph.transitions) {
             if (edge.actionType in allowedActions && edge.fromHash != edge.toHash) {
                 adjacency.getOrPut(edge.fromHash) { mutableListOf() }.add(edge)
             }
         }
-        val queue = ArrayDeque<String>()
-        val visited = HashSet<String>().apply { add(rootHash) }
-        val parentEdge = HashMap<String, CrawlTransition>()
-        queue.addLast(rootHash)
+        return adjacency
+    }
 
-        while (queue.isNotEmpty()) {
-            val current = queue.removeFirst()
-            for (edge in adjacency[current].orEmpty()) {
-                if (!visited.add(edge.toHash)) continue
-                parentEdge[edge.toHash] = edge
-                if (edge.toHash == targetStateHash) {
-                    return reconstructPath(rootHash, targetStateHash, parentEdge)
-                }
-                queue.addLast(edge.toHash)
-            }
+    private fun expandBfsFrontier(
+        edges: List<CrawlTransition>,
+        targetStateHash: String,
+        visited: MutableSet<String>,
+        parentEdge: MutableMap<String, CrawlTransition>,
+        queue: ArrayDeque<String>
+    ): Boolean {
+        for (edge in edges) {
+            if (!visited.add(edge.toHash)) continue
+            parentEdge[edge.toHash] = edge
+            if (edge.toHash == targetStateHash) return true
+            queue.addLast(edge.toHash)
         }
-        return null
+        return false
     }
 
     private fun reconstructPath(

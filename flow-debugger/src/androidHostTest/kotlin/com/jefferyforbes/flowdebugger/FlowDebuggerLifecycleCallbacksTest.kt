@@ -49,6 +49,7 @@ import com.jefferyforbes.flowdebugger.inspector.LayoutBoundsOverlayView
 import com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView
 import com.jefferyforbes.flowdebugger.model.FlowDefinition
 import com.jefferyforbes.flowdebugger.model.FlowStep
+import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.model.StepType
 import com.jefferyforbes.flowdebugger.receiver.FlowDebuggerBroadcastReceiver
 import com.jefferyforbes.flowdebugger.ui.lifecycle.FlowDebuggerLifecycleCallbacks
@@ -497,6 +498,20 @@ class FlowDebuggerLifecycleCallbacksTest {
         val step = FlowStep(name = "Test", type = StepType.ROUTE, target = "voice")
         PlatformDispatcher.dispatchStep(step)
         verify(exactly = 1) { activity.sendBroadcast(any()) }
+    }
+
+    @Test
+    fun `PlatformDispatcher dispatches back navigation for __back__ route when no listener is registered`() {
+        val activity = createMockActivity(isFinishing = false)
+        every { activity.onBackPressed() } just Runs
+        PlatformDispatcher.attachActivity(activity)
+        FlowDebuggerController.setOnStepDispatchedListener(null)
+
+        val step = FlowStep(name = "CrawlBacktrack", type = StepType.ROUTE, target = "__back__")
+        val outcome = PlatformDispatcher.dispatchStepOutcome(step)
+        assertThat(outcome).isEqualTo(PlatformDispatchOutcome.Dispatched)
+        verify(exactly = 1) { activity.onBackPressed() }
+        verify(exactly = 0) { activity.sendBroadcast(any()) }
     }
 
     @Test

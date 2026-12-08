@@ -210,7 +210,13 @@ internal object CliDevServerBridge {
         targetPackage: String?
     ): AdbRunner? {
         val endpoint = tryResolveForSimctlOrDevServer(driverMode, device, targetPackage) ?: return null
-        return DevServerAdbRunner(endpoint, simctlDevice = device, useSimctlScreenshots = driverMode == "simctl")
+        val hostFallback = if (endpoint.platform == "android" && driverMode != "simctl") Adb(device) else null
+        return DevServerAdbRunner(
+            endpoint = endpoint,
+            simctlDevice = device,
+            useSimctlScreenshots = driverMode == "simctl",
+            hostAdbFallback = hostFallback
+        )
     }
 
     private fun extractKeyAndValue(args: List<String>): Pair<String, String>? {

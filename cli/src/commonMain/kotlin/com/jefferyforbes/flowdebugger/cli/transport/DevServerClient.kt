@@ -5,6 +5,7 @@ import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.ios.IosSimctlClient
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -342,36 +343,36 @@ internal object DevServerClient {
         quality: Int? = null
     ): LoopbackHttpReply {
         val parsed = SafeJson.parseObjectOrNull(stepJson)
-        val payload = if (parsed != null && ("step" in parsed || "element_id" in parsed)) {
-            buildJsonObject {
+        val payload = when {
+            parsed == null -> stepJson
+            "step" in parsed || "element_id" in parsed || "ref" in parsed -> buildJsonObject {
                 for ((k, v) in parsed) put(k, v)
-                if ("timeout_ms" !in parsed) put("timeout_ms", timeoutMs.coerceIn(50L, 3_500L))
-                if ("min_quiet_frames" !in parsed) put("min_quiet_frames", minQuietFrames.coerceIn(1, 5))
-                if (minTouchTargetDp != null && minTouchTargetDp > 0 && "min_touch" !in parsed) {
-                    put("min_touch", minTouchTargetDp)
-                }
-                if (diffOnly && "diff_only" !in parsed) put("diff_only", true)
-                if (includeScreenshot && "include_screenshot" !in parsed) put("include_screenshot", true)
-                scale?.takeIf { it.isFinite() && it in 0.25f..1.0f }?.let { if ("scale" !in parsed) put("scale", it) }
-                format?.trim()?.lowercase()?.takeIf { it in setOf("png", "jpeg", "jpg", "webp") }?.let { if ("format" !in parsed) put("format", it) }
-                quality?.takeIf { it in 10..100 }?.let { if ("quality" !in parsed) put("quality", it) }
+                appendCommonActOptions(
+                    existingKeys = parsed.keys,
+                    timeoutMs = timeoutMs,
+                    minQuietFrames = minQuietFrames,
+                    minTouchTargetDp = minTouchTargetDp,
+                    diffOnly = diffOnly,
+                    includeScreenshot = includeScreenshot,
+                    scale = scale,
+                    format = format,
+                    quality = quality
+                )
             }.toString()
-        } else if (parsed != null) {
-            buildJsonObject {
+            else -> buildJsonObject {
                 put("step", parsed)
-                put("timeout_ms", timeoutMs.coerceIn(50L, 3_500L))
-                put("min_quiet_frames", minQuietFrames.coerceIn(1, 5))
-                if (minTouchTargetDp != null && minTouchTargetDp > 0) {
-                    put("min_touch", minTouchTargetDp)
-                }
-                if (diffOnly) put("diff_only", true)
-                if (includeScreenshot) put("include_screenshot", true)
-                scale?.takeIf { it.isFinite() && it in 0.25f..1.0f }?.let { put("scale", it) }
-                format?.trim()?.lowercase()?.takeIf { it in setOf("png", "jpeg", "jpg", "webp") }?.let { put("format", it) }
-                quality?.takeIf { it in 10..100 }?.let { put("quality", it) }
+                appendCommonActOptions(
+                    existingKeys = emptySet(),
+                    timeoutMs = timeoutMs,
+                    minQuietFrames = minQuietFrames,
+                    minTouchTargetDp = minTouchTargetDp,
+                    diffOnly = diffOnly,
+                    includeScreenshot = includeScreenshot,
+                    scale = scale,
+                    format = format,
+                    quality = quality
+                )
             }.toString()
-        } else {
-            stepJson
         }
         return execute(endpoint.port, "POST", "/v1/act", endpoint.token, payload)
     }
@@ -396,22 +397,65 @@ internal object DevServerClient {
                 put("steps", parsedArray)
                 put("stop_on_failure", stopOnFailure)
                 put("settle_between_steps", settleBetweenSteps)
-                put("timeout_ms", timeoutMs.coerceIn(50L, 3_500L))
-                put("min_quiet_frames", minQuietFrames.coerceIn(1, 5))
-                if (minTouchTargetDp != null && minTouchTargetDp > 0) {
-                    put("min_touch", minTouchTargetDp)
-                }
-                if (diffOnly) put("diff_only", true)
-                if (includeScreenshot) put("include_screenshot", true)
-                scale?.takeIf { it.isFinite() && it in 0.25f..1.0f }?.let { put("scale", it) }
-                format?.trim()?.lowercase()?.takeIf { it in setOf("png", "jpeg", "jpg", "webp") }?.let { put("format", it) }
-                quality?.takeIf { it in 10..100 }?.let { put("quality", it) }
+                appendCommonActOptions(
+                    existingKeys = emptySet(),
+                    timeoutMs = timeoutMs,
+                    minQuietFrames = minQuietFrames,
+                    minTouchTargetDp = minTouchTargetDp,
+                    diffOnly = diffOnly,
+                    includeScreenshot = includeScreenshot,
+                    scale = scale,
+                    format = format,
+                    quality = quality
+                )
             }.toString()
         } else {
             stepsJson
         }
         val socketTimeout = (parsedArray?.size?.times(timeoutMs) ?: 5_000L).coerceIn(5_000L, 35_000L).toInt()
         return execute(endpoint.port, "POST", "/v1/act/batch", endpoint.token, payload, socketTimeoutMs = socketTimeout)
+    }
+
+    private fun JsonObjectBuilder.appendCommonActOptions(
+        existingKeys: Set<String>,
+        timeoutMs: Long,
+        minQuietFrames: Int,
+        minTouchTargetDp: Int?,
+        diffOnly: Boolean,
+        includeScreenshot: Boolean,
+        scale: Float?,
+        format: String?,
+        quality: Int?
+    ) {
+        if ("timeout_ms" !in existingKeys) put("timeout_ms", timeoutMs.coerceIn(50L, 3_500L))
+        if ("min_quiet_frames" !in existingKeys) put("min_quiet_frames", minQuietFrames.coerceIn(1, 5))
+        minTouchTargetDp?.takeIf { it > 0 }?.let { putIfMissingInt(existingKeys, "min_touch", it) }
+        if (diffOnly) putIfMissingBool(existingKeys, "diff_only", true)
+        if (includeScreenshot) putIfMissingBool(existingKeys, "include_screenshot", true)
+        appendCaptureOptionsIfMissing(existingKeys, scale, format, quality)
+    }
+
+    private fun JsonObjectBuilder.appendCaptureOptionsIfMissing(
+        existingKeys: Set<String>,
+        scale: Float?,
+        format: String?,
+        quality: Int?
+    ) {
+        scale?.takeIf { it.isFinite() && it in 0.25f..1.0f }?.let {
+            if ("scale" !in existingKeys) put("scale", it)
+        }
+        format?.trim()?.lowercase()?.takeIf { it in setOf("png", "jpeg", "jpg", "webp") }?.let {
+            if ("format" !in existingKeys) put("format", it)
+        }
+        quality?.takeIf { it in 10..100 }?.let { putIfMissingInt(existingKeys, "quality", it) }
+    }
+
+    private fun JsonObjectBuilder.putIfMissingInt(existingKeys: Set<String>, key: String, value: Int) {
+        if (key !in existingKeys) put(key, value)
+    }
+
+    private fun JsonObjectBuilder.putIfMissingBool(existingKeys: Set<String>, key: String, value: Boolean) {
+        if (key !in existingKeys) put(key, value)
     }
 
     fun fetchStatusJson(endpoint: EndpointConfig): LoopbackHttpReply =
@@ -485,5 +529,24 @@ internal object DevServerClient {
             put("reset", reset)
         }.toString()
         return execute(endpoint.port, "POST", "/v1/state-toggle", endpoint.token, payload)
+    }
+
+    fun fetchFaultsJson(endpoint: EndpointConfig): LoopbackHttpReply =
+        execute(endpoint.port, "GET", "/v1/faults", endpoint.token, null)
+
+    fun configureFaults(
+        endpoint: EndpointConfig,
+        clockOffsetMs: Long? = null,
+        offlineMode: Boolean? = null,
+        httpOverrides: JsonObject? = null,
+        reset: Boolean = false
+    ): LoopbackHttpReply {
+        val payload = buildJsonObject {
+            if (reset) put("reset", true)
+            clockOffsetMs?.let { put("clock_offset_ms", it) }
+            offlineMode?.let { put("offline_mode", it) }
+            httpOverrides?.let { put("http_overrides", it) }
+        }.toString()
+        return execute(endpoint.port, "POST", "/v1/faults", endpoint.token, payload)
     }
 }

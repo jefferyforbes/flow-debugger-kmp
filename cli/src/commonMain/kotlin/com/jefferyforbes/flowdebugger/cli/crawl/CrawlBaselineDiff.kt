@@ -4,6 +4,7 @@ import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 
 /**
  * Loads, validates, and diffs a baseline [CrawlResult] state graph against a current crawl run
@@ -61,16 +62,22 @@ internal object CrawlBaselineDiff {
         fun runPass(predicate: (CrawlElement, CrawlElement) -> Boolean) {
             for (cIdx in currList.indices) {
                 if (matchedBaseForCurr[cIdx] >= 0) continue
-                val cElem = currList[cIdx]
-                for (bIdx in baseList.indices) {
-                    if (usedBase[bIdx]) continue
-                    if (predicate(baseList[bIdx], cElem)) {
-                        matchedBaseForCurr[cIdx] = bIdx
-                        usedBase[bIdx] = true
-                        break
-                    }
+                val bIdx = findFirstUnusedMatch(currList[cIdx], predicate)
+                if (bIdx >= 0) {
+                    matchedBaseForCurr[cIdx] = bIdx
+                    usedBase[bIdx] = true
                 }
             }
+        }
+
+        private fun findFirstUnusedMatch(
+            currElement: CrawlElement,
+            predicate: (CrawlElement, CrawlElement) -> Boolean
+        ): Int {
+            for (bIdx in baseList.indices) {
+                if (!usedBase[bIdx] && predicate(baseList[bIdx], currElement)) return bIdx
+            }
+            return -1
         }
 
         fun toPairs(): List<Pair<CrawlElement?, CrawlElement?>> {
@@ -139,28 +146,29 @@ internal object CrawlBaselineDiff {
     fun parseBaseline(rawJson: String): Pair<CrawlResult?, String?> {
         val rootObj = SafeJson.parseObjectOrNull(rawJson)
             ?: return null to "Expected a JSON object representing a CrawlResult or crawl envelope."
-        val targetObj = when {
-            "graph" in rootObj -> rootObj
-            "crawl" in rootObj -> {
-                val inner = SafeJson.objOrNull(rootObj["crawl"])
-                    ?: return null to "'crawl' field must be a JSON object."
-                if ("graph" !in inner) {
-                    return null to "'crawl' object is missing required 'graph' field."
-                }
-                inner
-            }
-            else -> return null to "Missing required 'graph' field in baseline JSON."
-        }
+        val (targetObj, targetErr) = resolveBaselineTargetObject(rootObj)
+        if (targetObj == null) return null to targetErr
         if (SafeJson.objOrNull(targetObj["graph"]) == null) {
             return null to "'graph' field must be a JSON object."
         }
-        return try {
-            lenientJson.decodeFromJsonElement(CrawlResult.serializer(), targetObj) to null
-        } catch (e: SerializationException) {
-            null to (e.message ?: "Malformed CrawlResult JSON.")
-        } catch (e: IllegalArgumentException) {
-            null to (e.message ?: "Invalid CrawlResult JSON.")
-        }
+        return decodeCrawlResult(targetObj)
+    }
+
+    private fun resolveBaselineTargetObject(rootObj: JsonObject): Pair<JsonObject?, String?> {
+        if ("graph" in rootObj) return rootObj to null
+        if ("crawl" !in rootObj) return null to "Missing required 'graph' field in baseline JSON."
+        val inner = SafeJson.objOrNull(rootObj["crawl"])
+            ?: return null to "'crawl' field must be a JSON object."
+        if ("graph" !in inner) return null to "'crawl' object is missing required 'graph' field."
+        return inner to null
+    }
+
+    private fun decodeCrawlResult(targetObj: JsonObject): Pair<CrawlResult?, String?> = try {
+        lenientJson.decodeFromJsonElement(CrawlResult.serializer(), targetObj) to null
+    } catch (e: SerializationException) {
+        null to (e.message ?: "Malformed CrawlResult JSON.")
+    } catch (e: IllegalArgumentException) {
+        null to (e.message ?: "Invalid CrawlResult JSON.")
     }
 
     fun compare(
@@ -248,32 +256,40 @@ internal object CrawlBaselineDiff {
         val currSigs = currList.associate { it.hash to elementMultiset(it) }
         val candidates = ArrayList<Phase3Candidate>()
         for (bNode in baseList) {
-            val bSize = bNode.interactiveElements.size
-            if (bSize == 0) continue
+            if (bNode.interactiveElements.isEmpty()) continue
             val bMap = baseSigs.getValue(bNode.hash)
             for (cNode in currList) {
-                val cSize = cNode.interactiveElements.size
-                if (cSize == 0) continue
-                val intersection = multisetIntersection(bMap, currSigs.getValue(cNode.hash))
-                val union = bSize + cSize - intersection
-                if (intersection > 0 && intersection * 2 >= union) {
-                    val sameVp = bNode.screenWidthDp == cNode.screenWidthDp &&
-                        bNode.screenHeightDp == cNode.screenHeightDp
-                    candidates.add(Phase3Candidate(bNode.hash, cNode.hash, intersection, union, sameVp))
-                }
+                scorePhase3Candidate(bNode, cNode, bMap, currSigs)?.let(candidates::add)
             }
         }
-        candidates.sortWith { a, b ->
-            val simCmp = (b.intersection.toLong() * a.union.toLong()).compareTo(
-                a.intersection.toLong() * b.union.toLong()
-            )
-            when {
-                simCmp != 0 -> simCmp
-                a.sameViewport != b.sameViewport -> if (a.sameViewport) -1 else 1
-                else -> a.bHash.compareTo(b.bHash).let { if (it != 0) it else a.cHash.compareTo(b.cHash) }
-            }
-        }
+        candidates.sortWith(::comparePhase3Candidates)
         return candidates
+    }
+
+    private fun scorePhase3Candidate(
+        bNode: CrawlStateNode,
+        cNode: CrawlStateNode,
+        bMap: Map<String, Int>,
+        currSigs: Map<String, Map<String, Int>>
+    ): Phase3Candidate? {
+        val cSize = cNode.interactiveElements.size
+        if (cSize == 0) return null
+        val intersection = multisetIntersection(bMap, currSigs.getValue(cNode.hash))
+        val union = bNode.interactiveElements.size + cSize - intersection
+        if (intersection <= 0 || intersection * 2 < union) return null
+        val sameVp = bNode.screenWidthDp == cNode.screenWidthDp &&
+            bNode.screenHeightDp == cNode.screenHeightDp
+        return Phase3Candidate(bNode.hash, cNode.hash, intersection, union, sameVp)
+    }
+
+    private fun comparePhase3Candidates(a: Phase3Candidate, b: Phase3Candidate): Int {
+        val simCmp = (b.intersection.toLong() * a.union.toLong()).compareTo(
+            a.intersection.toLong() * b.union.toLong()
+        )
+        if (simCmp != 0) return simCmp
+        if (a.sameViewport != b.sameViewport) return if (a.sameViewport) -1 else 1
+        val bCmp = a.bHash.compareTo(b.bHash)
+        return if (bCmp != 0) bCmp else a.cHash.compareTo(b.cHash)
     }
 
     private fun groupUnmatchedByActivityEnv(
@@ -333,30 +349,35 @@ internal object CrawlBaselineDiff {
     private fun computeReachable(graph: CrawlStateGraph): Set<String> {
         val roots = findRootHashes(graph)
         if (roots.isEmpty()) return emptySet()
+        val adj = buildNavigableAdjacency(graph)
+        val visited = LinkedHashSet<String>()
+        val queue = ArrayDeque<String>()
+        enqueueUnvisited(roots, visited, queue)
+        while (queue.isNotEmpty()) {
+            val curr = queue.removeFirst()
+            enqueueUnvisited(adj[curr].orEmpty(), visited, queue)
+        }
+        return visited
+    }
 
+    private fun buildNavigableAdjacency(graph: CrawlStateGraph): Map<String, List<String>> {
         val adj = HashMap<String, MutableList<String>>()
         for (t in graph.transitions) {
             if (isNavigableEdge(t, graph)) {
                 adj.getOrPut(t.fromHash) { mutableListOf() }.add(t.toHash)
             }
         }
+        return adj
+    }
 
-        val visited = LinkedHashSet<String>()
-        val queue = ArrayDeque<String>()
-        for (root in roots) {
-            if (visited.add(root)) {
-                queue.addLast(root)
-            }
+    private fun enqueueUnvisited(
+        hashes: Iterable<String>,
+        visited: MutableSet<String>,
+        queue: ArrayDeque<String>
+    ) {
+        for (hash in hashes) {
+            if (visited.add(hash)) queue.addLast(hash)
         }
-        while (queue.isNotEmpty()) {
-            val curr = queue.removeFirst()
-            for (next in adj[curr].orEmpty()) {
-                if (visited.add(next)) {
-                    queue.addLast(next)
-                }
-            }
-        }
-        return visited
     }
 
     private fun findRootHashes(graph: CrawlStateGraph): List<String> {
@@ -472,19 +493,26 @@ internal object CrawlBaselineDiff {
             ct.targetElementId == bt.targetElementId && isMatchingOrFailedAction(ct, bt.actionType, expectedFail)
         }
         val btKey = bt.targetElementKey?.takeIf { it.isNotBlank() } ?: return allCandidates
+        matchTransitionsByElementKey(btKey, allCandidates)?.let { return it }
+        val baseCount = ctx.baseForwardCounts["${bt.fromHash}|$actionLower|${bt.targetElementId}"] ?: 0
+        return if (baseCount <= 1 && allCandidates.size == 1) allCandidates else emptyList()
+    }
+
+    private fun matchTransitionsByElementKey(
+        btKey: String,
+        allCandidates: List<CrawlTransition>
+    ): List<CrawlTransition>? {
         val exact = allCandidates.filter { it.targetElementKey == btKey }
         if (exact.isNotEmpty()) return exact
         val btQuantized = quantizeElementKey(btKey)
         if (btQuantized != null) {
-            val quantized = allCandidates.filter {
-                !it.targetElementKey.isNullOrBlank() && quantizeElementKey(it.targetElementKey) == btQuantized
+            val quantized = allCandidates.filter { candidate ->
+                val key = candidate.targetElementKey
+                !key.isNullOrBlank() && quantizeElementKey(key) == btQuantized
             }
             if (quantized.isNotEmpty()) return quantized
         }
-        val unkeyed = allCandidates.filter { it.targetElementKey.isNullOrBlank() }
-        if (unkeyed.isNotEmpty()) return unkeyed
-        val baseCount = ctx.baseForwardCounts["${bt.fromHash}|$actionLower|${bt.targetElementId}"] ?: 0
-        return if (baseCount <= 1 && allCandidates.size == 1) allCandidates else emptyList()
+        return allCandidates.filter { it.targetElementKey.isNullOrBlank() }.takeIf { it.isNotEmpty() }
     }
 
     private fun expectedFailedAction(actionLower: String): String? = when (actionLower) {

@@ -1,13 +1,10 @@
 package com.jefferyforbes.flowdebugger.cli.parity
 
+import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.transport.DevServerClient
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
 /**
@@ -43,8 +40,8 @@ internal object ParityCommand {
 
         val report = buildJsonObject {
             put("in_sync", inSync)
-            put("missing_in_b", buildJsonArray { missingInB.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
-            put("missing_in_a", buildJsonArray { missingInA.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+            put("missing_in_b", buildJsonArray { missingInB.forEach { add(JsonPrimitive(it)) } })
+            put("missing_in_a", buildJsonArray { missingInA.forEach { add(JsonPrimitive(it)) } })
         }.toString()
 
         return ParityDiffResult(
@@ -55,15 +52,23 @@ internal object ParityCommand {
         )
     }
 
-    private fun extractNodeKeys(body: String): Set<String> = runCatching {
-        val root = Json.parseToJsonElement(body).jsonObject
-        val nodes = root["nodes"]?.jsonArray.orEmpty()
-        nodes.mapNotNull { elem ->
-            val obj = elem.jsonObject
-            val tag = obj["testTag"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
-            val label = obj["label"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
-            val role = obj["role"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+    private fun extractNodeKeys(body: String): Set<String> {
+        val root = SafeJson.parseObjectOrNull(body) ?: return emptySet()
+        val elements = SafeJson.arrayOrNull(root["elements"])
+            ?: SafeJson.arrayOrNull(root["nodes"])
+            ?: return emptySet()
+        return elements.mapNotNull { elem ->
+            val obj = SafeJson.objOrNull(elem) ?: return@mapNotNull null
+            val tag = (SafeJson.strOrNull(obj["test_tag"]) ?: SafeJson.strOrNull(obj["testTag"]))
+                ?.takeIf { it.isNotBlank() }
+            val label = (SafeJson.strOrNull(obj["text"])
+                ?: SafeJson.strOrNull(obj["content_desc"])
+                ?: SafeJson.strOrNull(obj["label"])
+                ?: SafeJson.strOrNull(obj["id"]))
+                ?.takeIf { it.isNotBlank() }
+            val role = (SafeJson.strOrNull(obj["class"]) ?: SafeJson.strOrNull(obj["role"]))
+                ?.takeIf { it.isNotBlank() }
             listOfNotNull(tag, label, role).joinToString("|").takeIf { it.isNotBlank() }
         }.toSet()
-    }.getOrDefault(emptySet())
+    }
 }

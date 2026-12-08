@@ -4,6 +4,8 @@ import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.FlowDebuggerCli
 import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
+import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
+import com.jefferyforbes.flowdebugger.cli.adb.AdbRunner
 import com.jefferyforbes.flowdebugger.cli.crawl.AutonomousCrawlerEngine
 import com.jefferyforbes.flowdebugger.cli.crawl.CrawlCommand
 import com.jefferyforbes.flowdebugger.cli.crawl.CrawlCommandConfig
@@ -35,6 +37,8 @@ class DevServerCliAndMcpTest {
         CliRuntime.stdinBytesReaderOverride = null
         CliRuntime.stdoutWriterOverride = null
         FlowDebuggerCli.driverModeOverride = AdbAuditClient.DRIVER_AUTO
+        FlowDebuggerCli.hasResolvedDeviceSerial = false
+        FlowDebuggerCli.resolvedDeviceSerialCache = null
     }
 
     @Test
@@ -1022,6 +1026,121 @@ class DevServerCliAndMcpTest {
             CliRuntime.stdoutWriterOverride = prevStdout
             CliRuntime.sleeperOverride = prevSleep
             PlatformFileSystem.deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun `DevServerAdbRunner delegates host adb commands and reuses settled post-act screen snapshots`() {
+        val delegated = mutableListOf<List<String>>()
+        val fallback = object : AdbRunner {
+            override fun run(args: List<String>): AdbResult {
+                delegated += args
+                return AdbResult(0, "ok:${args.joinToString(" ")}")
+            }
+        }
+        val endpoint = DevServerClient.EndpointConfig(port = 51905, token = "tok-w2", platform = "android")
+        var auditGets = 0
+        DevServerClient.requestOverride = { _, method, path, _, _ ->
+            when {
+                method == "GET" && path.startsWith("/v1/status") ->
+                    LoopbackHttpReply(200, """{"activeScreen":"Home"}""")
+                method == "GET" && path.startsWith("/v1/audit") -> {
+                    auditGets++
+                    LoopbackHttpReply(
+                        200,
+                        """{"activity":"Home","density":2.0,"screen_width_dp":412,"screen_height_dp":892,"touch_target_violations_count":0,"total_interactive_elements":1,"total_views_inspected":1,"interactive_elements":[{"id":"btn_go","class":"Button","left_dp":10,"top_dp":100,"width_dp":120,"height_dp":48,"passes_48dp":true}],"views":[]}"""
+                    )
+                }
+                method == "POST" && path == "/v1/act" -> {
+                    LoopbackHttpReply(
+                        200,
+                        """{"dispatched":true,"step":"Crawl_btn_go","settled":true,"screen_changed":true,"previous_fingerprint":"a","current_fingerprint":"b","screen":{"screen_fingerprint":"b","activity":"Detail","density":2.0,"screen_width_dp":412,"screen_height_dp":892,"target_threshold_dp":48,"touch_target_violations_count":0,"layout_issues_count":0,"total_interactive_elements":0,"elements":[],"defects":[]}}"""
+                    )
+                }
+                else -> LoopbackHttpReply(404, """{"error":"unexpected $path"}""")
+            }
+        }
+
+        val runner = DevServerAdbRunner(endpoint, hostAdbFallback = fallback)
+        assertEquals(0, runner.run(listOf("shell", "wm", "density", "420")).exitCode)
+        assertEquals(0, runner.run(listOf("shell", "monkey", "-p", "com.app", "1")).exitCode)
+        assertEquals(0, runner.run(listOf("shell", "input", "keyevent", "4")).exitCode)
+        assertEquals(0, runner.run(listOf("pull", "/sdcard/x.png", "/tmp/x.png")).exitCode)
+        assertEquals(4, delegated.size)
+
+        val result = AutonomousCrawlerEngine.crawl(
+            pkg = "com.app",
+            config = CrawlCommandConfig(maxDepth = 1, maxStates = 2, delayMs = 0L),
+            adb = runner
+        )
+        assertTrue(result.isSuccess)
+        assertEquals(2, result.totalStatesDiscovered)
+        // Initial audit + no second GET /v1/audit needed because POST /v1/act returned settled screen snapshot
+        assertEquals(1, auditGets)
+    }
+
+    @Test
+    fun `crawl command auto-discovers active Android package before checking DevServer adb forward`() {
+        val prevStdout = CliRuntime.stdoutWriterOverride
+        val prevSleep = CliRuntime.sleeperOverride
+        val prevDriver = FlowDebuggerCli.driverModeOverride
+        CliRuntime.sleeperOverride = {}
+        FlowDebuggerCli.driverModeOverride = "auto"
+        FlowDebuggerCli.hasResolvedDeviceSerial = false
+        FlowDebuggerCli.resolvedDeviceSerialCache = null
+        val stdout = mutableListOf<String>()
+        CliRuntime.stdoutWriterOverride = { stdout += it }
+        val tmpDir = PlatformFileSystem.createTempDir("fd_auto_pkg_")
+        DevServerClient.androidForwardCacheDirOverride = "$tmpDir/fwd"
+        DevServerClient.clearAndroidForwardCache()
+
+        try {
+            val adbCommands = mutableListOf<List<String>>()
+            DevServerClient.adbCommandRunner = { argv ->
+                adbCommands += argv
+                when {
+                    argv.contains("run-as") -> 0 to """{"port":45111,"token":"tok-auto","platform":"android"}"""
+                    argv.contains("forward") && argv.contains("tcp:0") -> 0 to "55111"
+                    else -> 0 to ""
+                }
+            }
+            CliRuntime.processExecutorOverride = FakeProcessExecutor(onCapture = { argv, _ ->
+                when {
+                    argv.contains("devices") -> 0 to "List of devices attached\nemulator-5554\tdevice\n"
+                    argv.contains("dumpsys") && argv.contains("window") ->
+                        0 to "  mCurrentFocus=Window{123 u0 com.example.shop/com.example.shop.MainActivity}"
+                    else -> 0 to ""
+                }
+            })
+            DevServerClient.requestOverride = { port, method, path, _, _ ->
+                when {
+                    port == 55111 && method == "GET" && path == "/v1/status" ->
+                        LoopbackHttpReply(200, """{"activeScreen":"ShopHome"}""")
+                    port == 55111 && method == "GET" && path.startsWith("/v1/audit") ->
+                        LoopbackHttpReply(200, """{"activity":"ShopHome","density":2.0,"screen_width_dp":412,"screen_height_dp":892,"touch_target_violations_count":0,"total_interactive_elements":0,"total_views_inspected":0,"interactive_elements":[],"views":[]}""")
+                    else -> LoopbackHttpReply(200, """{"ok":true}""")
+                }
+            }
+
+            val rc = FlowDebuggerCli.dispatchCommand(
+                "crawl",
+                device = null,
+                targetPackage = null,
+                commandArgs = listOf("--max-depth", "0", "--max-states", "1", "--format", "json")
+            )
+            assertEquals(0, rc)
+            assertTrue(adbCommands.any { it.contains("run-as") && it.contains("com.example.shop") })
+            assertTrue(stdout.joinToString("\n").contains("ShopHome"))
+        } finally {
+            DevServerClient.clearAndroidForwardCache()
+            DevServerClient.androidForwardCacheDirOverride = null
+            DevServerClient.adbCommandRunner = { args -> CliRuntime.captureProcess(args, mergeStderr = true) }
+            FlowDebuggerCli.driverModeOverride = prevDriver
+            FlowDebuggerCli.hasResolvedDeviceSerial = false
+            FlowDebuggerCli.resolvedDeviceSerialCache = null
+            CliRuntime.stdoutWriterOverride = prevStdout
+            CliRuntime.sleeperOverride = prevSleep
+            PlatformFileSystem.deleteRecursively(tmpDir)
         }
     }
 }

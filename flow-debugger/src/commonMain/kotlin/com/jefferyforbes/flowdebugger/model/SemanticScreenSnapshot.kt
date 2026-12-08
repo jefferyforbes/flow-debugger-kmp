@@ -19,7 +19,9 @@ data class SemanticScreenSnapshot(
     @SerialName("layout_issues_count") val layoutIssuesCount: Int,
     @SerialName("total_interactive_elements") val totalInteractiveElements: Int,
     @SerialName("elements") val elements: List<ActionableElement> = emptyList(),
-    @SerialName("defects") val defects: List<DefectSummary> = emptyList()
+    @SerialName("defects") val defects: List<DefectSummary> = emptyList(),
+    @SerialName("screenshot_base64") val screenshotBase64: String? = null,
+    @SerialName("screenshot_mime_type") val screenshotMimeType: String? = null
 ) {
     @Serializable
     data class ActionableElement(

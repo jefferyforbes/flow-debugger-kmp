@@ -2,6 +2,7 @@ package com.jefferyforbes.flowdebugger.server
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -204,6 +205,139 @@ class DesktopDevServerIntegrationTest {
             assertTrue(statusAfterCap.contains("Capture exploded"))
         } finally {
             PlatformScreenCapture.captureOverride = null
+            handle.stop()
+        }
+    }
+
+    @Test
+    fun `DesktopDevServer invalidates cached preSnapshot when async UI state changes before act`() = runComposeUiTest {
+        var showAsyncBanner by mutableStateOf(false)
+        setContent {
+            Column {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("btn_noop")
+                        .clickable { }
+                )
+                if (showAsyncBanner) {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("btn_async_banner")
+                            .clickable { }
+                    )
+                }
+            }
+        }
+        val owner = onRoot().fetchSemanticsNode().root?.semanticsOwner
+            ?: error("Expected SemanticsOwner")
+        DesktopFlowDebugger.registerSemanticsOwner("async_cache_root", owner)
+        val panel = JPanel().apply { size = Dimension(120, 80) }
+        DesktopFlowDebugger.init(rootComponent = panel, minTouchTargetDp = 48)
+
+        val handle = DesktopFlowDebugger.startDevServer(port = 0, discoveryId = "desktop_async_cache")
+        try {
+            val (screenCode, _) = awaitHttpCall(handle.port, "GET", "/v1/screen?min_touch=48", handle.token, null)
+            assertEquals(200, screenCode)
+
+            // Simulate an out-of-band UI change (e.g., async dialog/banner) without calling fd_act
+            showAsyncBanner = true
+            waitForIdle()
+
+            val actBody = """{"step":{"name":"TapNoop","type":"tap","selector":{"test_tag":"btn_noop"}},"timeout_ms":300,"min_quiet_frames":1,"min_touch":48}"""
+            val (actCode, actResp) = awaitHttpCall(handle.port, "POST", "/v1/act", handle.token, actBody)
+            assertEquals(200, actCode)
+            // Cache must miss on changed layoutSignature so preSnapshot reflects btn_async_banner already present
+            assertTrue(actResp.contains("\"screen_changed\":false"))
+            assertTrue(actResp.contains("\"added_element_ids\":[]"))
+        } finally {
+            handle.stop()
+        }
+    }
+
+    @Test
+    fun `DesktopDevServer supports ref acting, POST v1 wait, and inline include_screenshot`() = runComposeUiTest {
+        var clickedCount by mutableStateOf(0)
+        setContent {
+            Column {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("btn_ref_target")
+                        .clickable { clickedCount++ }
+                )
+                if (clickedCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("btn_appeared_after_ref")
+                            .clickable { }
+                    )
+                }
+            }
+        }
+        val owner = onRoot().fetchSemanticsNode().root?.semanticsOwner
+            ?: error("Expected SemanticsOwner")
+        DesktopFlowDebugger.registerSemanticsOwner("wave1_contract_root", owner)
+        val panel = JPanel().apply { size = Dimension(120, 80) }
+        DesktopFlowDebugger.init(rootComponent = panel, minTouchTargetDp = 48)
+
+        val handle = DesktopFlowDebugger.startDevServer(port = 0, discoveryId = "desktop_wave1_contract")
+        try {
+            val (screenCode, screenBody) = awaitHttpCall(
+                handle.port,
+                "GET",
+                "/v1/screen?min_touch=48&include_screenshot=true&scale=0.5",
+                handle.token,
+                null
+            )
+            assertEquals(200, screenCode)
+            assertTrue(screenBody.contains("\"ref\":\"e1\""))
+            assertTrue(screenBody.contains("\"screenshot_base64\":\"iVBOR"))
+
+            val (actCode, actResp) = awaitHttpCall(
+                handle.port,
+                "POST",
+                "/v1/act",
+                handle.token,
+                """{"ref":"e1","action":"tap","include_screenshot":true,"timeout_ms":300,"min_quiet_frames":1}"""
+            )
+            assertEquals(200, actCode)
+            assertEquals(1, clickedCount)
+            assertTrue(actResp.contains("\"btn_appeared_after_ref\""))
+            assertTrue(actResp.contains("\"screenshot_base64\":\"iVBOR"))
+
+            val (waitHitCode, waitHitResp) = awaitHttpCall(
+                handle.port,
+                "POST",
+                "/v1/wait",
+                handle.token,
+                """{"test_tag":"btn_appeared_after_ref","timeout_ms":400,"poll_interval_ms":20,"include_screenshot":true}"""
+            )
+            assertEquals(200, waitHitCode)
+            assertTrue(waitHitResp.contains("\"matched\":true"))
+            assertTrue(waitHitResp.contains("\"screenshot_base64\":\"iVBOR"))
+
+            val (waitMissCode, waitMissResp) = awaitHttpCall(
+                handle.port,
+                "POST",
+                "/v1/wait",
+                handle.token,
+                """{"test_tag":"nonexistent_node","timeout_ms":80,"poll_interval_ms":20}"""
+            )
+            assertEquals(408, waitMissCode)
+            assertTrue(waitMissResp.contains("\"matched\":false"))
+
+            val (actMissCode, _) = awaitHttpCall(
+                handle.port,
+                "POST",
+                "/v1/act",
+                handle.token,
+                """{"ref":"e999","action":"tap"}"""
+            )
+            assertEquals(422, actMissCode)
+        } finally {
             handle.stop()
         }
     }

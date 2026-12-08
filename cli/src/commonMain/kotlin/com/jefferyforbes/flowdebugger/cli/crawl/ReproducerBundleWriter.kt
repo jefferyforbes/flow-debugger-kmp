@@ -9,6 +9,7 @@ import com.jefferyforbes.flowdebugger.cli.capture.CaptureAnnotationSpec
 import com.jefferyforbes.flowdebugger.cli.capture.CaptureBanner
 import com.jefferyforbes.flowdebugger.cli.capture.CaptureCallout
 import com.jefferyforbes.flowdebugger.cli.capture.CaptureHighlight
+import com.jefferyforbes.flowdebugger.cli.codegen.JourneyTestExporter
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -43,7 +44,51 @@ internal object ReproducerBundleWriter {
         val driverMode: String = "adb"
     )
 
+    private data class BundlePaths(
+        val bundleDir: String,
+        val flowPath: String,
+        val semanticsPath: String,
+        val logsPath: String,
+        val capturePath: String,
+        val manifestPath: String,
+        val testPath: String
+    )
+
+    private data class EmittedCapture(
+        val hasCapture: Boolean,
+        val annotated: Boolean
+    )
+
+    private data class BundleEmissionContext(
+        val request: EmitRequest,
+        val cleanBundleId: String,
+        val paths: BundlePaths,
+        val failingNode: CrawlStateNode?,
+        val stepCount: Int,
+        val capture: EmittedCapture,
+        val wroteTest: Boolean
+    )
+
     fun emit(request: EmitRequest): ReproducerBundleInfo {
+        val (cleanBundleId, paths) = prepareBundleDir(request)
+        val flowPayload = buildFlowPayload(request, cleanBundleId)
+        CompareFiles.write(paths.flowPath, flowPayload.manifestJson)
+        val wroteTest = CompareFiles.write(
+            paths.testPath,
+            JourneyTestExporter.exportFromFlowManifest(cleanBundleId, flowPayload.manifestJson)
+        )
+        val semanticsJson = request.rawAuditJson?.takeIf { it.isNotBlank() } ?: "{}"
+        CompareFiles.write(paths.semanticsPath, semanticsJson)
+        CompareFiles.write(paths.logsPath, request.logsExcerpt.ifBlank { "No diagnostic logs captured." })
+
+        val failingNode = request.graph.getNode(request.failingStateHash)
+        val capture = emitBundleCapture(request, paths.capturePath, failingNode, flowPayload.stepCount, semanticsJson)
+        val ctx = BundleEmissionContext(request, cleanBundleId, paths, failingNode, flowPayload.stepCount, capture, wroteTest)
+        writeBundleManifest(ctx)
+        return buildBundleInfo(ctx)
+    }
+
+    private fun prepareBundleDir(request: EmitRequest): Pair<String, BundlePaths> {
         val cleanRoot = request.bundleRootDir.trim().trimEnd('/', '\\')
         require(cleanRoot.isNotEmpty()) { "bundleRootDir must not be blank" }
         val cleanBundleId = request.bundleId.trim()
@@ -52,15 +97,20 @@ internal object ReproducerBundleWriter {
         }
         val bundleDir = "$cleanRoot/$cleanBundleId"
         CompareFiles.mkdirs(bundleDir)
+        return cleanBundleId to BundlePaths(
+            bundleDir = bundleDir,
+            flowPath = "$bundleDir/flow.json",
+            semanticsPath = "$bundleDir/semantics.json",
+            logsPath = "$bundleDir/logs.txt",
+            capturePath = "$bundleDir/capture.png",
+            manifestPath = "$bundleDir/bundle.json",
+            testPath = "$bundleDir/reproducer_test.kt"
+        )
+    }
 
-        val flowPath = "$bundleDir/flow.json"
-        val semanticsPath = "$bundleDir/semantics.json"
-        val logsPath = "$bundleDir/logs.txt"
-        val capturePath = "$bundleDir/capture.png"
-        val manifestPath = "$bundleDir/bundle.json"
-
+    private fun buildFlowPayload(request: EmitRequest, cleanBundleId: String): FlowPathGenerator.FlowJsonPayload {
         val pathTargetHash = request.triggeringTransition?.fromHash ?: request.failingStateHash
-        val flowPayload = FlowPathGenerator.generateManifestJson(
+        return FlowPathGenerator.generateManifestJson(
             graph = request.graph,
             targetPackage = request.targetPackage,
             targetStateHash = pathTargetHash,
@@ -69,60 +119,59 @@ internal object ReproducerBundleWriter {
             flowName = "Reproducer (${request.reason.wireName()})",
             rootStateHash = request.rootStateHash
         )
-        CompareFiles.write(flowPath, flowPayload.manifestJson)
+    }
 
-        val semanticsJson = request.rawAuditJson?.takeIf { it.isNotBlank() } ?: "{}"
-        CompareFiles.write(semanticsPath, semanticsJson)
-
-        val logsText = request.logsExcerpt.ifBlank { "No diagnostic logs captured." }
-        CompareFiles.write(logsPath, logsText)
-
+    private fun emitBundleCapture(
+        request: EmitRequest,
+        capturePath: String,
+        failingNode: CrawlStateNode?,
+        stepCount: Int,
+        semanticsJson: String
+    ): EmittedCapture {
         val hasCapture = acquireScreenshot(request, capturePath)
-        val failingNode = request.graph.getNode(request.failingStateHash)
-        val captureAnnotated = if (hasCapture) {
-            annotateCapture(capturePath, request, failingNode, flowPayload.stepCount, semanticsJson)
-        } else {
-            false
-        }
+        val annotated = hasCapture && annotateCapture(capturePath, request, failingNode, stepCount, semanticsJson)
+        return EmittedCapture(hasCapture, annotated)
+    }
 
-        val replayCommand = buildReplayCommand(request.driverMode, request.targetPackage, flowPath)
-
+    private fun writeBundleManifest(ctx: BundleEmissionContext) {
         val files = ReproducerBundleFiles(
             flow = "flow.json",
             semantics = "semantics.json",
-            capture = if (hasCapture) "capture.png" else null,
+            capture = "capture.png".takeIf { ctx.capture.hasCapture },
             logs = "logs.txt",
-            manifest = "bundle.json"
+            manifest = "bundle.json",
+            test = "reproducer_test.kt".takeIf { ctx.wroteTest }
         )
         val manifest = ReproducerBundleManifest(
-            id = cleanBundleId,
-            reason = request.reason,
-            failingStateHash = request.failingStateHash,
-            failingActivity = failingNode?.activityName.orEmpty(),
-            targetPackage = request.targetPackage,
-            stepCount = flowPayload.stepCount,
-            errorMessage = request.errorSummary,
-            captureAnnotated = captureAnnotated,
-            replayCommand = replayCommand,
+            id = ctx.cleanBundleId,
+            reason = ctx.request.reason,
+            failingStateHash = ctx.request.failingStateHash,
+            failingActivity = ctx.failingNode?.activityName.orEmpty(),
+            targetPackage = ctx.request.targetPackage,
+            stepCount = ctx.stepCount,
+            errorMessage = ctx.request.errorSummary,
+            captureAnnotated = ctx.capture.annotated,
+            replayCommand = buildReplayCommand(ctx.request.driverMode, ctx.request.targetPackage, ctx.paths.flowPath),
             files = files
         )
-        CompareFiles.write(manifestPath, prettyJson.encodeToString(manifest))
-
-        return ReproducerBundleInfo(
-            id = cleanBundleId,
-            reason = request.reason,
-            bundleDir = bundleDir,
-            failingStateHash = request.failingStateHash,
-            failingActivity = failingNode?.activityName.orEmpty(),
-            stepCount = flowPayload.stepCount,
-            flowPath = flowPath,
-            semanticsPath = semanticsPath,
-            capturePath = if (hasCapture) capturePath else null,
-            logsPath = logsPath,
-            manifestPath = manifestPath,
-            errorSummary = request.errorSummary
-        )
+        CompareFiles.write(ctx.paths.manifestPath, prettyJson.encodeToString(manifest))
     }
+
+    private fun buildBundleInfo(ctx: BundleEmissionContext): ReproducerBundleInfo = ReproducerBundleInfo(
+        id = ctx.cleanBundleId,
+        reason = ctx.request.reason,
+        bundleDir = ctx.paths.bundleDir,
+        failingStateHash = ctx.request.failingStateHash,
+        failingActivity = ctx.failingNode?.activityName.orEmpty(),
+        stepCount = ctx.stepCount,
+        flowPath = ctx.paths.flowPath,
+        semanticsPath = ctx.paths.semanticsPath,
+        capturePath = ctx.paths.capturePath.takeIf { ctx.capture.hasCapture },
+        logsPath = ctx.paths.logsPath,
+        manifestPath = ctx.paths.manifestPath,
+        errorSummary = ctx.request.errorSummary,
+        testPath = ctx.paths.testPath.takeIf { ctx.wroteTest }
+    )
 
     private fun isSafeBundleId(bundleId: String): Boolean {
         if (bundleId.isEmpty()) return false

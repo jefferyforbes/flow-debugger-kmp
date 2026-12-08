@@ -14,4 +14,5 @@ internal interface SemanticCrawlActionRunner {
     fun lastHttpReply(): LoopbackHttpReply? = null
     fun fetchStatusJson(): String? = null
     fun capturePngBytes(): ByteArray? = null
+    fun consumePostActionSnapshotJson(): String? = null
 }

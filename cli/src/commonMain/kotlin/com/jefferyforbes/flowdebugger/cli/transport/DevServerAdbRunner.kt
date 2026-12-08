@@ -20,11 +20,15 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 internal class DevServerAdbRunner(
     private val endpoint: DevServerClient.EndpointConfig,
     private val simctlDevice: String? = null,
-    private val useSimctlScreenshots: Boolean = false
+    private val useSimctlScreenshots: Boolean = false,
+    private val hostAdbFallback: AdbRunner? = null
 ) : AdbRunner, SemanticCrawlActionRunner {
 
     @Volatile
     private var lastReply: LoopbackHttpReply? = null
+
+    @Volatile
+    private var lastPostActScreenJson: String? = null
 
     override fun run(args: List<String>): AdbResult {
         val cmd = args.firstOrNull() ?: return AdbResult(1, "Empty command")
@@ -39,15 +43,19 @@ internal class DevServerAdbRunner(
         val sub = args.getOrNull(1) ?: return AdbResult(0, "")
         return when {
             sub == "am" && args.getOrNull(2) == "broadcast" && args.size >= 4 -> handleBroadcast(args)
-            sub == "input" && args.size >= 3 -> handleInput(args)
+            sub == "input" && args.size >= 3 && args[2].equals("swipe", ignoreCase = true) -> handleInput(args)
+            hostAdbFallback != null && (sub in HOST_ADB_SUBCOMMANDS || sub == "input") -> hostAdbFallback.run(args)
             else -> AdbResult(0, "")
         }
     }
 
     private fun dispatchPull(args: List<String>): AdbResult {
-        if (!useSimctlScreenshots || args.size < 3) return AdbResult(0, "")
-        val (code, out) = IosSimctlClient.captureScreenshot(simctlDevice, args.last())
-        return AdbResult(code, out)
+        if (useSimctlScreenshots) {
+            if (args.size < 3) return AdbResult(0, "")
+            val (code, out) = IosSimctlClient.captureScreenshot(simctlDevice, args.last())
+            return AdbResult(code, out)
+        }
+        return hostAdbFallback?.run(args) ?: AdbResult(0, "")
     }
 
     private fun handleBroadcast(args: List<String>): AdbResult {
@@ -71,41 +79,46 @@ internal class DevServerAdbRunner(
             toSimpleResult(DevServerClient.dispatchOverlay(endpoint, "touch", action.endsWith("_ON"), readFlag(args, "min_touch_target")?.toIntOrNull() ?: 0))
         "SCENARIO" ->
             toSimpleResult(DevServerClient.dispatchScenario(endpoint, readFlag(args, "scenario"), readFlag(args, "reset")?.lowercase() == "true"))
-        "STATE_TOGGLE" -> {
-            val key = findFirstExtraKey(args)
-            toSimpleResult(DevServerClient.dispatchStateToggle(endpoint, key, key?.let { readFlag(args, it) }, readFlag(args, "reset")?.lowercase() == "true"))
-        }
+        "STATE_TOGGLE" -> handleStateToggleBroadcast(args)
         "DISPATCH_STEP" ->
             toSimpleResult(DevServerClient.dispatchStepJson(endpoint, readFlag(args, "step") ?: ""))
-        "ACTION" -> {
-            val subAction = readFlag(args, "action")?.lowercase()
-            if (subAction == "state_toggle") {
-                val reset = readFlag(args, "reset")?.lowercase() == "true"
-                val rawScenario = readFlag(args, "scenario")
-                if (rawScenario == null) {
-                    if (reset) toSimpleResult(DevServerClient.dispatchStateToggle(endpoint, null, null, reset = true))
-                    else AdbResult(0, "")
-                } else {
-                    val eqIdx = rawScenario.indexOf('=')
-                    if (eqIdx <= 0) {
-                        toSimpleResult(DevServerClient.dispatchStateToggle(endpoint, rawScenario, null, reset = reset))
-                    } else {
-                        val toggleKey = rawScenario.substring(0, eqIdx)
-                        val toggleValue = rawScenario.substring(eqIdx + 1)
-                        toSimpleResult(DevServerClient.dispatchStateToggle(endpoint, toggleKey, toggleValue, reset = reset))
-                    }
-                }
-            } else {
-                val preset = readFlag(args, "preset") ?: return AdbResult(0, "")
-                toSimpleResult(DevServerClient.dispatchPreset(endpoint, preset, subAction == "play"))
-            }
-        }
+        "ACTION" -> handleActionBroadcast(args)
         "SET_DELAY" ->
             toSimpleResult(DevServerClient.dispatchDelay(endpoint, readFlag(args, "delay")?.toIntOrNull() ?: 3))
         else -> AdbResult(0, "")
     }
 
+    private fun handleStateToggleBroadcast(args: List<String>): AdbResult {
+        val key = findFirstExtraKey(args)
+        val value = key?.let { readFlag(args, it) }
+        val reset = readFlag(args, "reset")?.lowercase() == "true"
+        return toSimpleResult(DevServerClient.dispatchStateToggle(endpoint, key, value, reset))
+    }
+
+    private fun handleActionBroadcast(args: List<String>): AdbResult {
+        val subAction = readFlag(args, "action")?.lowercase()
+        if (subAction != "state_toggle") {
+            val preset = readFlag(args, "preset") ?: return AdbResult(0, "")
+            return toSimpleResult(DevServerClient.dispatchPreset(endpoint, preset, subAction == "play"))
+        }
+        val reset = readFlag(args, "reset")?.lowercase() == "true"
+        val rawScenario = readFlag(args, "scenario") ?: return if (reset) {
+            toSimpleResult(DevServerClient.dispatchStateToggle(endpoint, null, null, reset = true))
+        } else {
+            AdbResult(0, "")
+        }
+        val eqIdx = rawScenario.indexOf('=')
+        return if (eqIdx <= 0) {
+            toSimpleResult(DevServerClient.dispatchStateToggle(endpoint, rawScenario, null, reset = reset))
+        } else {
+            val toggleKey = rawScenario.substring(0, eqIdx)
+            val toggleValue = rawScenario.substring(eqIdx + 1)
+            toSimpleResult(DevServerClient.dispatchStateToggle(endpoint, toggleKey, toggleValue, reset = reset))
+        }
+    }
+
     private companion object {
+        val HOST_ADB_SUBCOMMANDS = setOf("wm", "settings", "cmd", "monkey", "dumpsys", "logcat", "rm")
         val PLAYBACK_ACTION_SLUGS = mapOf(
             "PLAY" to "play",
             "PAUSE" to "pause",
@@ -138,12 +151,14 @@ internal class DevServerAdbRunner(
     }
 
     override fun fetchAuditJson(minTouchTargetDp: Int): String? {
+        lastPostActScreenJson = null
         val reply = DevServerClient.fetchAuditJson(endpoint, minTouchTargetDp)
         lastReply = reply
         return if (reply.statusCode in 200..299) reply.body else null
     }
 
     override fun executeCrawlAction(element: CrawlElement, inputValue: String?): AdbResult {
+        lastPostActScreenJson = null
         val selector = buildSelectorForElement(element)
         val step = buildJsonObject {
             put("name", "Crawl_${element.id}")
@@ -163,10 +178,27 @@ internal class DevServerAdbRunner(
         }.toString()
         val reply = DevServerClient.dispatchActJson(endpoint, step)
         lastReply = reply
+        if (reply.statusCode in 200..299) {
+            cachePostActionScreenIfSettled(reply.body)
+        }
         return toSimpleResult(reply)
     }
 
+    private fun cachePostActionScreenIfSettled(replyBody: String) {
+        val obj = SafeJson.parseObjectOrNull(replyBody) ?: return
+        if (SafeJson.boolOrNull(obj["dispatched"]) != true || SafeJson.boolOrNull(obj["settled"]) != true) return
+        val screenObj = SafeJson.objOrNull(obj["screen"]) ?: return
+        lastPostActScreenJson = screenObj.toString()
+    }
+
+    override fun consumePostActionSnapshotJson(): String? {
+        val cached = lastPostActScreenJson
+        lastPostActScreenJson = null
+        return cached
+    }
+
     override fun executeCrawlBacktrack(): AdbResult {
+        lastPostActScreenJson = null
         val step = buildJsonObject {
             put("name", "CrawlBacktrack")
             put("type", "route")
