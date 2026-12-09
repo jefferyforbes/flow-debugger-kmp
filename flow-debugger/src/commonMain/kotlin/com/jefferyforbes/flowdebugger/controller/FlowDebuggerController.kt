@@ -11,6 +11,8 @@ import com.jefferyforbes.flowdebugger.model.PlatformCapabilities
 import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.model.PlaybackState
 import com.jefferyforbes.flowdebugger.model.StepType
+import com.jefferyforbes.flowdebugger.telemetry.TelemetryEventKind
+import com.jefferyforbes.flowdebugger.telemetry.TelemetryRingBuffer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -347,14 +349,46 @@ object FlowDebuggerController {
 
     internal fun reportError(message: String) {
         _lastError.value = message
+        TelemetryRingBuffer.record(
+            kind = TelemetryEventKind.Exception,
+            name = "controller_error",
+            attributes = mapOf("message" to message)
+        )
+    }
+
+    fun recordBreadcrumb(name: String, attributes: Map<String, String> = emptyMap()) {
+        TelemetryRingBuffer.record(
+            kind = TelemetryEventKind.Breadcrumb,
+            name = name,
+            attributes = attributes
+        )
+    }
+
+    fun recordException(tag: String, throwable: Throwable) {
+        TelemetryRingBuffer.record(
+            kind = TelemetryEventKind.Exception,
+            name = tag,
+            attributes = mapOf(
+                "type" to (throwable::class.simpleName ?: "Throwable"),
+                "message" to (throwable.message ?: throwable.toString())
+            )
+        )
     }
 
     fun updateActiveScreen(name: String) {
+        var changed = false
         manifestLock.withLock {
             if (_activeScreenName.value != name) {
                 _activeScreenName.value = name
                 invalidateScreenSnapshotCacheLocked()
+                changed = true
             }
+        }
+        if (changed) {
+            TelemetryRingBuffer.record(
+                kind = TelemetryEventKind.Navigation,
+                name = name
+            )
         }
     }
 
@@ -408,6 +442,7 @@ object FlowDebuggerController {
             jobsToCancel
         }
         detachedJob.forEach { it.cancel() }
+        TelemetryRingBuffer.clear()
         onEngagedChanged()
     }
 

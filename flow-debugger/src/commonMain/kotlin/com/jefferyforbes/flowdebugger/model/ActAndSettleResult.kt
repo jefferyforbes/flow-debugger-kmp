@@ -1,5 +1,6 @@
 package com.jefferyforbes.flowdebugger.model
 
+import com.jefferyforbes.flowdebugger.telemetry.TelemetryEvent
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -21,5 +22,7 @@ data class ActAndSettleResult(
     @SerialName("new_layout_issues_count") val newLayoutIssuesCount: Int = 0,
     @SerialName("screen") val screen: SemanticScreenSnapshot,
     @SerialName("screenshot_base64") val screenshotBase64: String? = null,
-    @SerialName("screenshot_mime_type") val screenshotMimeType: String? = null
+    @SerialName("screenshot_mime_type") val screenshotMimeType: String? = null,
+    @SerialName("settle_duration_ms") val settleDurationMs: Long? = null,
+    @SerialName("events") val events: List<TelemetryEvent> = emptyList()
 )

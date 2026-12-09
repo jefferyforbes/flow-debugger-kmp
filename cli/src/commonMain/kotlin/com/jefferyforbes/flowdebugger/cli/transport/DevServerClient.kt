@@ -340,7 +340,8 @@ internal object DevServerClient {
         includeScreenshot: Boolean = false,
         scale: Float? = null,
         format: String? = null,
-        quality: Int? = null
+        quality: Int? = null,
+        includeEvents: Boolean = false
     ): LoopbackHttpReply {
         val parsed = SafeJson.parseObjectOrNull(stepJson)
         val payload = when {
@@ -356,7 +357,8 @@ internal object DevServerClient {
                     includeScreenshot = includeScreenshot,
                     scale = scale,
                     format = format,
-                    quality = quality
+                    quality = quality,
+                    includeEvents = includeEvents
                 )
             }.toString()
             else -> buildJsonObject {
@@ -370,7 +372,8 @@ internal object DevServerClient {
                     includeScreenshot = includeScreenshot,
                     scale = scale,
                     format = format,
-                    quality = quality
+                    quality = quality,
+                    includeEvents = includeEvents
                 )
             }.toString()
         }
@@ -389,7 +392,8 @@ internal object DevServerClient {
         includeScreenshot: Boolean = false,
         scale: Float? = null,
         format: String? = null,
-        quality: Int? = null
+        quality: Int? = null,
+        includeEvents: Boolean = false
     ): LoopbackHttpReply {
         val parsedArray = SafeJson.parseArrayOrNull(stepsJson)
         val payload = if (parsedArray != null) {
@@ -406,7 +410,8 @@ internal object DevServerClient {
                     includeScreenshot = includeScreenshot,
                     scale = scale,
                     format = format,
-                    quality = quality
+                    quality = quality,
+                    includeEvents = includeEvents
                 )
             }.toString()
         } else {
@@ -425,13 +430,15 @@ internal object DevServerClient {
         includeScreenshot: Boolean,
         scale: Float?,
         format: String?,
-        quality: Int?
+        quality: Int?,
+        includeEvents: Boolean = false
     ) {
         if ("timeout_ms" !in existingKeys) put("timeout_ms", timeoutMs.coerceIn(50L, 3_500L))
         if ("min_quiet_frames" !in existingKeys) put("min_quiet_frames", minQuietFrames.coerceIn(1, 5))
         minTouchTargetDp?.takeIf { it > 0 }?.let { putIfMissingInt(existingKeys, "min_touch", it) }
         if (diffOnly) putIfMissingBool(existingKeys, "diff_only", true)
         if (includeScreenshot) putIfMissingBool(existingKeys, "include_screenshot", true)
+        if (includeEvents) putIfMissingBool(existingKeys, "include_events", true)
         appendCaptureOptionsIfMissing(existingKeys, scale, format, quality)
     }
 
@@ -549,4 +556,22 @@ internal object DevServerClient {
         }.toString()
         return execute(endpoint.port, "POST", "/v1/faults", endpoint.token, payload)
     }
+
+    fun fetchEventsJson(
+        endpoint: EndpointConfig,
+        sinceSeq: Long? = null,
+        kind: String? = null,
+        limit: Int? = null
+    ): LoopbackHttpReply {
+        val query = buildList {
+            sinceSeq?.takeIf { it > 0L }?.let { add("since_seq=$it") }
+            kind?.trim()?.takeIf { it.isNotEmpty() }?.let { add("kind=${it.lowercase()}") }
+            limit?.takeIf { it > 0 }?.let { add("limit=$it") }
+        }.joinToString("&")
+        val path = if (query.isEmpty()) "/v1/events" else "/v1/events?$query"
+        return execute(endpoint.port, "GET", path, endpoint.token, null)
+    }
+
+    fun clearEvents(endpoint: EndpointConfig): LoopbackHttpReply =
+        execute(endpoint.port, "POST", "/v1/events/clear", endpoint.token, "")
 }

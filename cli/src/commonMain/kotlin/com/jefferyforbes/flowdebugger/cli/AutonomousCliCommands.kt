@@ -15,6 +15,21 @@ import kotlinx.serialization.json.put
  */
 internal object AutonomousCliCommands {
 
+    fun dispatchEvents(device: String?, targetPackage: String?, args: List<String>): Int {
+        val endpoint = CliDevServerBridge.requireEndpoint(device, targetPackage) ?: return 1
+        val reply = if (args.contains("--clear")) {
+            DevServerClient.clearEvents(endpoint)
+        } else {
+            val sinceSeq = flagValue(args, "--since-seq")?.toLongOrNull()
+            val kind = flagValue(args, "--kind")
+            val limit = flagValue(args, "--limit")?.toIntOrNull()
+            DevServerClient.fetchEventsJson(endpoint, sinceSeq, kind, limit)
+        }
+        val rc = CliDevServerBridge.checkReply("events", reply)
+        if (rc == 0) CliRuntime.writeStdoutLine(reply.body)
+        return rc
+    }
+
     fun dispatchFaults(device: String?, targetPackage: String?, args: List<String>): Int {
         val endpoint = CliDevServerBridge.requireEndpoint(device, targetPackage) ?: return 1
         val reset = args.contains("--reset")

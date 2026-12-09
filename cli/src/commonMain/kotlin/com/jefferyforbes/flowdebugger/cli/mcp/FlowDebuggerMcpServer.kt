@@ -200,14 +200,12 @@ internal object FlowDebuggerMcpServer {
                 )
                 add(
                     typedToolDef(
-                        "observe_screen",
-                        "Observe interactive UI nodes and active defects bounded to <= 4 KB",
-                        strProps("driver", "device", "package", "format") + listOf(
-                            PropSpec("min_touch_target", "integer"),
-                            PropSpec("compact", "boolean"),
-                            PropSpec("include_screenshot", "boolean"),
-                            PropSpec("scale", "number"),
-                            PropSpec("quality", "integer")
+                        "fd_events",
+                        "Query or clear in-process causal telemetry events (http, exception, navigation, frame_metrics, breadcrumb)",
+                        strProps("driver", "device", "package", "kind") + listOf(
+                            PropSpec("since_seq", "integer"),
+                            PropSpec("limit", "integer"),
+                            PropSpec("clear", "boolean")
                         )
                     )
                 )
@@ -224,6 +222,7 @@ internal object FlowDebuggerMcpServer {
                             PropSpec("min_touch_target", "integer"),
                             PropSpec("diff_only", "boolean"),
                             PropSpec("include_screenshot", "boolean"),
+                            PropSpec("include_events", "boolean"),
                             PropSpec("scale", "number"),
                             PropSpec("quality", "integer")
                         )
@@ -251,6 +250,7 @@ internal object FlowDebuggerMcpServer {
                             PropSpec("settle_between_steps", "boolean"),
                             PropSpec("diff_only", "boolean"),
                             PropSpec("include_screenshot", "boolean"),
+                            PropSpec("include_events", "boolean"),
                             PropSpec("scale", "number"),
                             PropSpec("quality", "integer")
                         )
@@ -356,6 +356,7 @@ internal object FlowDebuggerMcpServer {
     ): ToolExecutionResult? = when (name) {
         "fd_status" -> toResult(executeViaDevServerOrCli("status", driver, device, pkg, listOf("--json")))
         "fd_screen" -> executeScreenTool(driver, device, pkg, args)
+        "fd_events" -> toResult(executeEventsTool(driver, device, pkg, args))
         "fd_wait_for_idle" -> executeWaitForIdleTool(driver, device, pkg, args)
         "observe_screen" -> executeObserveScreenTool(driver, device, pkg, args)
         "assert_invariants" -> toResult(executeAssertInvariantsTool(driver, device, pkg, args, seq))
@@ -626,6 +627,7 @@ internal object FlowDebuggerMcpServer {
         val settleBetween: Boolean,
         val diffOnly: Boolean,
         val includeScreenshot: Boolean,
+        val includeEvents: Boolean,
         val scale: Float?,
         val format: String?,
         val quality: Int?
@@ -641,6 +643,7 @@ internal object FlowDebuggerMcpServer {
             ?: (SafeJson.strOrNull(args["settle_between_steps"])?.lowercase() != "false"),
         diffOnly = isTruthyArg(args["diff_only"]),
         includeScreenshot = isTruthyArg(args["include_screenshot"]),
+        includeEvents = isTruthyArg(args["include_events"]),
         scale = floatArg(args, "scale"),
         format = SafeJson.strOrNull(args["format"]),
         quality = intArg(args, "quality")
@@ -655,15 +658,37 @@ internal object FlowDebuggerMcpServer {
         val reply = if (stepsJson != null) {
             DevServerClient.dispatchActBatchJson(
                 endpoint, stepsJson, opts.timeoutMs, opts.quietFrames, opts.minTouch,
-                opts.stopOnFailure, opts.settleBetween, opts.diffOnly, opts.includeScreenshot, opts.scale, opts.format, opts.quality
+                opts.stopOnFailure, opts.settleBetween, opts.diffOnly, opts.includeScreenshot,
+                opts.scale, opts.format, opts.quality, opts.includeEvents
             )
         } else {
             DevServerClient.dispatchActJson(
                 endpoint, stepJson!!, opts.timeoutMs, opts.quietFrames, opts.minTouch,
-                opts.diffOnly, opts.includeScreenshot, opts.scale, opts.format, opts.quality
+                opts.diffOnly, opts.includeScreenshot, opts.scale, opts.format, opts.quality, opts.includeEvents
             )
         }
         return extractReplyWithOptionalImage(reply.statusCode in 200..299, reply.error ?: reply.body)
+    }
+
+    private fun executeEventsTool(
+        driver: String,
+        device: String?,
+        pkg: String?,
+        args: JsonObject
+    ): Pair<Boolean, String> {
+        val endpoint = CliDevServerBridge.tryResolveForSimctlOrDevServer(driver, device, pkg)
+            ?: return false to "No active DevServer endpoint found for telemetry events"
+        val reply = if (isTruthyArg(args["clear"])) {
+            DevServerClient.clearEvents(endpoint)
+        } else {
+            DevServerClient.fetchEventsJson(
+                endpoint = endpoint,
+                sinceSeq = longArg(args, "since_seq"),
+                kind = SafeJson.strOrNull(args["kind"]),
+                limit = intArg(args, "limit")
+            )
+        }
+        return (reply.statusCode in 200..299) to (reply.error ?: reply.body)
     }
 
     private fun resolveActStepPayload(args: JsonObject): String? {
