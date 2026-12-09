@@ -234,7 +234,11 @@ class CliTransportR3MutationTest {
 
         // DevServerClient boundary clamps on dispatchActJson, dispatchActBatchJson, dispatchOverlay
         calls.clear()
-        DevServerClient.dispatchActJson(testEndpoint(), """{"type":"tap"}""", timeoutMs = 49L, minQuietFrames = 0, minTouchTargetDp = 0, scale = 0.25f, format = "WEBP", quality = 10)
+        DevServerClient.dispatchActJson(
+            testEndpoint(),
+            """{"type":"tap"}""",
+            DevServerClient.ActOptions(timeoutMs = 49L, minQuietFrames = 0, minTouchTargetDp = 0, scale = 0.25f, format = "WEBP", quality = 10)
+        )
         val act1 = SafeJson.parseObjectOrNull(calls.last().third!!)!!
         assertEquals("50", act1["timeout_ms"]?.jsonPrimitive?.content)
         assertEquals("1", act1["min_quiet_frames"]?.jsonPrimitive?.content)
@@ -243,7 +247,11 @@ class CliTransportR3MutationTest {
         assertEquals("10", act1["quality"]?.jsonPrimitive?.content)
         assertNotNull(act1["scale"])
 
-        DevServerClient.dispatchActJson(testEndpoint(), """{"type":"tap"}""", timeoutMs = 5000L, minQuietFrames = 9, minTouchTargetDp = 1, scale = 1.01f, format = "bmp", quality = 101)
+        DevServerClient.dispatchActJson(
+            testEndpoint(),
+            """{"type":"tap"}""",
+            DevServerClient.ActOptions(timeoutMs = 5000L, minQuietFrames = 9, minTouchTargetDp = 1, scale = 1.01f, format = "bmp", quality = 101)
+        )
         val act2 = SafeJson.parseObjectOrNull(calls.last().third!!)!!
         assertEquals("3500", act2["timeout_ms"]?.jsonPrimitive?.content)
         assertEquals("5", act2["min_quiet_frames"]?.jsonPrimitive?.content)
@@ -252,7 +260,13 @@ class CliTransportR3MutationTest {
         assertNull(act2["format"])
         assertNull(act2["quality"])
 
-        DevServerClient.dispatchActBatchJson(testEndpoint(), """[{"type":"tap"}]""", timeoutMs = 1500L, minQuietFrames = 2, minTouchTargetDp = 48, scale = 1.0f, format = "PNG", quality = 100)
+        DevServerClient.dispatchActBatchJson(
+            testEndpoint(),
+            """[{"type":"tap"}]""",
+            DevServerClient.ActBatchOptions(
+                act = DevServerClient.ActOptions(timeoutMs = 1500L, minQuietFrames = 2, minTouchTargetDp = 48, scale = 1.0f, format = "PNG", quality = 100)
+            )
+        )
         val batchObj = SafeJson.parseObjectOrNull(calls.last().third!!)!!
         assertEquals("100", batchObj["quality"]?.jsonPrimitive?.content)
         assertEquals("png", batchObj["format"]?.jsonPrimitive?.content)

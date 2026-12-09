@@ -167,7 +167,7 @@ internal object UiAutomatorDumpParser {
         } else {
             appendParsedNode(attrs, density, stack, out, nextOrder())
         }
-        recordOpeningFrame(selfClosing, nodeIdx, isSubtreeSkipped, parent, stack, out, nextOrder)
+        recordOpeningFrame(selfClosing, nodeIdx, isSubtreeSkipped, stack, out, nextOrder)
         return true
     }
 
@@ -181,13 +181,13 @@ internal object UiAutomatorDumpParser {
         selfClosing: Boolean,
         nodeIdx: Int,
         isSubtreeSkipped: Boolean,
-        parent: StackFrame?,
         stack: ArrayDeque<StackFrame>,
         out: MutableList<ParsedXmlNode>,
         nextOrder: () -> Int
     ) {
         if (nodeIdx < 0) {
             if (!selfClosing) {
+                val parent = stack.lastOrNull()
                 stack.addLast(StackFrame(-1, "", parent?.isScrollable == true, skipSubtree = isSubtreeSkipped))
             }
             return

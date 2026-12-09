@@ -142,14 +142,18 @@ dependencies {
     pitestConfiguration(libs.pitest.command.line)
 }
 
-fun registerAndroidPitestShard(
+private data class PitestShardTuning(
+    val threads: String = Runtime.getRuntime().availableProcessors().coerceIn(2, 4).toString(),
+    val timeoutConst: String = "10000",
+    val mutationUnitSize: String = "15"
+)
+
+private fun registerAndroidPitestShard(
     taskName: String,
     reportSubdir: String,
     targetClasses: String,
     shardDescription: String,
-    threads: String = Runtime.getRuntime().availableProcessors().coerceIn(2, 4).toString(),
-    timeoutConst: String = "10000",
-    mutationUnitSize: String = "15"
+    tuning: PitestShardTuning = PitestShardTuning()
 ): TaskProvider<JavaExec> = tasks.register<JavaExec>(taskName) {
     group = "verification"
     description = shardDescription
@@ -177,9 +181,9 @@ fun registerAndroidPitestShard(
         "--sourceDirs", "${projectDir}/src/commonMain/kotlin,${projectDir}/src/androidMain/kotlin",
         "--avoidCallsTo", "java.util.logging,org.apache.log4j,org.apache.logging.log4j,org.slf4j,org.apache.commons.logging,org.jboss.logging,androidx.compose.runtime.ComposerKt,androidx.compose.runtime.Composer",
         "--outputFormats", "HTML,XML,CSV",
-        "--threads", threads,
-        "--mutationUnitSize", mutationUnitSize,
-        "--timeoutConst", timeoutConst,
+        "--threads", tuning.threads,
+        "--mutationUnitSize", tuning.mutationUnitSize,
+        "--timeoutConst", tuning.timeoutConst,
         "--timestampedReports=false"
     )
 }
@@ -196,9 +200,7 @@ val pitestAndroidController = registerAndroidPitestShard(
     reportSubdir = "pitest-android-controller",
     targetClasses = "com.jefferyforbes.flowdebugger.controller.FlowDebuggerController*",
     shardDescription = "Executes Pitest mutation testing on Android FlowDebuggerController.",
-    threads = "3",
-    timeoutConst = "10000",
-    mutationUnitSize = "12"
+    tuning = PitestShardTuning(threads = "3", timeoutConst = "10000", mutationUnitSize = "12")
 )
 
 val pitestAndroidReceiver = registerAndroidPitestShard(
@@ -206,9 +208,7 @@ val pitestAndroidReceiver = registerAndroidPitestShard(
     reportSubdir = "pitest-android-receiver",
     targetClasses = "com.jefferyforbes.flowdebugger.receiver.FlowDebuggerBroadcastReceiver*",
     shardDescription = "Executes Pitest mutation testing on Android FlowDebuggerBroadcastReceiver.",
-    threads = "4",
-    timeoutConst = "8000",
-    mutationUnitSize = "12"
+    tuning = PitestShardTuning(threads = "4", timeoutConst = "8000", mutationUnitSize = "12")
 )
 
 val pitestAndroidReceiverAuth = registerAndroidPitestShard(
@@ -216,9 +216,7 @@ val pitestAndroidReceiverAuth = registerAndroidPitestShard(
     reportSubdir = "pitest-android-receiver-auth",
     targetClasses = "com.jefferyforbes.flowdebugger.receiver.BroadcastAuthGuard*,com.jefferyforbes.flowdebugger.receiver.HotReload*",
     shardDescription = "Executes Pitest mutation testing on BroadcastAuthGuard and HotReload.",
-    threads = "4",
-    timeoutConst = "5000",
-    mutationUnitSize = "12"
+    tuning = PitestShardTuning(threads = "4", timeoutConst = "5000", mutationUnitSize = "12")
 )
 
 val pitestAndroidReceiverParser = registerAndroidPitestShard(
@@ -226,9 +224,7 @@ val pitestAndroidReceiverParser = registerAndroidPitestShard(
     reportSubdir = "pitest-android-receiver-parser",
     targetClasses = "com.jefferyforbes.flowdebugger.receiver.ReceiverIntentParser*",
     shardDescription = "Executes Pitest mutation testing on ReceiverIntentParser.",
-    threads = "3",
-    timeoutConst = "12000",
-    mutationUnitSize = "20"
+    tuning = PitestShardTuning(threads = "3", timeoutConst = "12000", mutationUnitSize = "20")
 )
 
 val pitestAndroidUi = registerAndroidPitestShard(
@@ -236,9 +232,7 @@ val pitestAndroidUi = registerAndroidPitestShard(
     reportSubdir = "pitest-android-ui",
     targetClasses = "com.jefferyforbes.flowdebugger.ui.FlowDebuggerDrawerState*,com.jefferyforbes.flowdebugger.ui.PullTabSuppressionModifierKt*,com.jefferyforbes.flowdebugger.ui.window.*",
     shardDescription = "Executes Pitest mutation testing on Android UI state, pull-tab modifier, and window helpers.",
-    threads = "3",
-    timeoutConst = "12000",
-    mutationUnitSize = "20"
+    tuning = PitestShardTuning(threads = "3", timeoutConst = "12000", mutationUnitSize = "20")
 )
 
 val pitestAndroidLifecycle = registerAndroidPitestShard(
@@ -246,9 +240,7 @@ val pitestAndroidLifecycle = registerAndroidPitestShard(
     reportSubdir = "pitest-android-lifecycle",
     targetClasses = "com.jefferyforbes.flowdebugger.ui.lifecycle.FlowDebuggerLifecycleCallbacks*",
     shardDescription = "Executes Pitest mutation testing on Android FlowDebuggerLifecycleCallbacks.",
-    threads = "3",
-    timeoutConst = "12000",
-    mutationUnitSize = "20"
+    tuning = PitestShardTuning(threads = "3", timeoutConst = "12000", mutationUnitSize = "20")
 )
 
 val pitestAndroidLifecycleHelpers = registerAndroidPitestShard(
@@ -256,9 +248,7 @@ val pitestAndroidLifecycleHelpers = registerAndroidPitestShard(
     reportSubdir = "pitest-android-lifecycle-helpers",
     targetClasses = "com.jefferyforbes.flowdebugger.ui.lifecycle.WindowCallbackWrapper*,com.jefferyforbes.flowdebugger.ui.lifecycle.Api33BackCallbackHelper*,com.jefferyforbes.flowdebugger.ui.lifecycle.DefaultFlowDebuggerLifecycleBridge*,com.jefferyforbes.flowdebugger.ui.lifecycle.FallbackActivityLifecycleOwner*",
     shardDescription = "Executes Pitest mutation testing on Android WindowCallbackWrapper and lifecycle helpers.",
-    threads = "3",
-    timeoutConst = "12000",
-    mutationUnitSize = "20"
+    tuning = PitestShardTuning(threads = "3", timeoutConst = "12000", mutationUnitSize = "20")
 )
 
 val pitestAndroidInspectorCore = registerAndroidPitestShard(
@@ -266,9 +256,7 @@ val pitestAndroidInspectorCore = registerAndroidPitestShard(
     reportSubdir = "pitest-android-inspector-core",
     targetClasses = "com.jefferyforbes.flowdebugger.inspector.LayoutAuditor",
     shardDescription = "Executes Pitest mutation testing on Android LayoutAuditor.",
-    threads = "3",
-    timeoutConst = "12000",
-    mutationUnitSize = "20"
+    tuning = PitestShardTuning(threads = "3", timeoutConst = "12000", mutationUnitSize = "20")
 )
 
 val pitestAndroidInspectorStructs = registerAndroidPitestShard(
@@ -276,9 +264,7 @@ val pitestAndroidInspectorStructs = registerAndroidPitestShard(
     reportSubdir = "pitest-android-inspector-structs",
     targetClasses = "com.jefferyforbes.flowdebugger.inspector.LayoutAuditor\$*",
     shardDescription = "Executes Pitest mutation testing on LayoutAuditor nested structs.",
-    threads = "3",
-    timeoutConst = "12000",
-    mutationUnitSize = "20"
+    tuning = PitestShardTuning(threads = "3", timeoutConst = "12000", mutationUnitSize = "20")
 )
 
 val pitestAndroidWindowWriter = registerAndroidPitestShard(
@@ -286,9 +272,7 @@ val pitestAndroidWindowWriter = registerAndroidPitestShard(
     reportSubdir = "pitest-android-window-writer",
     targetClasses = "com.jefferyforbes.flowdebugger.inspector.WindowRootResolver*,com.jefferyforbes.flowdebugger.inspector.AuditReportWriter*",
     shardDescription = "Executes Pitest mutation testing on WindowRootResolver and AuditReportWriter.",
-    threads = "3",
-    timeoutConst = "12000",
-    mutationUnitSize = "20"
+    tuning = PitestShardTuning(threads = "3", timeoutConst = "12000", mutationUnitSize = "20")
 )
 
 val pitestAndroidCompose = registerAndroidPitestShard(
@@ -296,9 +280,7 @@ val pitestAndroidCompose = registerAndroidPitestShard(
     reportSubdir = "pitest-android-compose",
     targetClasses = "com.jefferyforbes.flowdebugger.inspector.ComposeSemanticsExtractor*,com.jefferyforbes.flowdebugger.inspector.ReflectionMemberCache*",
     shardDescription = "Executes Pitest mutation testing on ComposeSemanticsExtractor and ReflectionMemberCache.",
-    threads = "3",
-    timeoutConst = "12000",
-    mutationUnitSize = "20"
+    tuning = PitestShardTuning(threads = "3", timeoutConst = "12000", mutationUnitSize = "20")
 )
 
 val pitestAndroidSpatial = registerAndroidPitestShard(
@@ -306,9 +288,7 @@ val pitestAndroidSpatial = registerAndroidPitestShard(
     reportSubdir = "pitest-android-spatial",
     targetClasses = "com.jefferyforbes.flowdebugger.inspector.SweepLineLayoutAnalyzer*,com.jefferyforbes.flowdebugger.inspector.PrimitiveBoundsTable*,com.jefferyforbes.flowdebugger.inspector.LayoutDefectDetector*",
     shardDescription = "Executes Pitest mutation testing on SweepLine, PrimitiveBoundsTable, and LayoutDefectDetector.",
-    threads = "2",
-    timeoutConst = "8000",
-    mutationUnitSize = "30"
+    tuning = PitestShardTuning(threads = "2", timeoutConst = "8000", mutationUnitSize = "30")
 )
 
 val pitestAndroidActions = registerAndroidPitestShard(
@@ -316,9 +296,7 @@ val pitestAndroidActions = registerAndroidPitestShard(
     reportSubdir = "pitest-android-actions",
     targetClasses = "com.jefferyforbes.flowdebugger.inspector.UiActionExecutor*,com.jefferyforbes.flowdebugger.inspector.FrameSettlementMonitor*",
     shardDescription = "Executes Pitest mutation testing on UiActionExecutor and FrameSettlementMonitor.",
-    threads = "2",
-    timeoutConst = "8000",
-    mutationUnitSize = "30"
+    tuning = PitestShardTuning(threads = "2", timeoutConst = "8000", mutationUnitSize = "30")
 )
 
 val pitestAndroidOverlays = registerAndroidPitestShard(
@@ -326,9 +304,7 @@ val pitestAndroidOverlays = registerAndroidPitestShard(
     reportSubdir = "pitest-android-overlays",
     targetClasses = "com.jefferyforbes.flowdebugger.inspector.LayoutBoundsOverlayView*,com.jefferyforbes.flowdebugger.inspector.TouchTargetOverlayView*,com.jefferyforbes.flowdebugger.inspector.BaseDebuggerOverlayView*",
     shardDescription = "Executes Pitest mutation testing on Android LayoutBounds, TouchTarget, and BaseDebugger overlays.",
-    threads = "3",
-    timeoutConst = "12000",
-    mutationUnitSize = "20"
+    tuning = PitestShardTuning(threads = "3", timeoutConst = "12000", mutationUnitSize = "20")
 )
 
 tasks.register("pitestAndroid") {

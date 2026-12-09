@@ -68,24 +68,28 @@ internal object SemanticScreenSnapshotBuilder {
         )
     }
 
+    data class ActResultOptions(
+        val diffOnly: Boolean = false,
+        val screenshotBase64: String? = null,
+        val screenshotMimeType: String? = null
+    )
+
     fun buildActResult(
         stepName: String,
         dispatched: Boolean,
         settled: Boolean,
         before: SemanticScreenSnapshot,
         after: SemanticScreenSnapshot,
-        diffOnly: Boolean = false,
-        screenshotBase64: String? = null,
-        screenshotMimeType: String? = null
+        options: ActResultOptions = ActResultOptions()
     ): ActAndSettleResult {
         val beforeIds = before.elements.map { it.id }.toSet()
         val afterIds = after.elements.map { it.id }.toSet()
         val added = afterIds.filter { it !in beforeIds }.sorted()
         val removed = beforeIds.filter { it !in afterIds }.sorted()
-        val addedSet = if (diffOnly) added.toSet() else emptySet()
+        val addedSet = if (options.diffOnly) added.toSet() else emptySet()
         val newTouchViolations = (after.touchTargetViolationsCount - before.touchTargetViolationsCount).coerceAtLeast(0)
         val newLayoutIssues = (after.layoutIssuesCount - before.layoutIssuesCount).coerceAtLeast(0)
-        val projectedScreen = if (diffOnly) {
+        val projectedScreen = if (options.diffOnly) {
             after.copy(
                 elements = after.elements.filter { it.id in addedSet },
                 defects = emptyList()
@@ -105,8 +109,8 @@ internal object SemanticScreenSnapshotBuilder {
             newTouchViolationsCount = newTouchViolations,
             newLayoutIssuesCount = newLayoutIssues,
             screen = projectedScreen,
-            screenshotBase64 = screenshotBase64,
-            screenshotMimeType = screenshotMimeType
+            screenshotBase64 = options.screenshotBase64,
+            screenshotMimeType = options.screenshotMimeType
         )
     }
 

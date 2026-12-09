@@ -27,7 +27,10 @@ internal object AutonomousCliCommands {
         val reply = if (!reset && !recreate && fontScale == null && darkMode == null && rtl == null && orientation == null) {
             DevServerClient.fetchEnvJson(endpoint)
         } else {
-            DevServerClient.configureEnv(endpoint, fontScale, darkMode, rtl, orientation, recreate, reset)
+            DevServerClient.configureEnv(
+                endpoint,
+                DevServerClient.EnvConfigRequest(fontScale, darkMode, rtl, orientation, recreate, reset)
+            )
         }
         val rc = CliDevServerBridge.checkReply("env", reply)
         if (rc == 0) CliRuntime.writeStdoutLine(reply.body)

@@ -144,7 +144,15 @@ internal object CliDevServerBridge {
         minQuietFrames: Int = 2,
         minTouchTargetDp: Int? = null
     ): Int {
-        val reply = DevServerClient.dispatchActJson(endpoint, rawStep, timeoutMs, minQuietFrames, minTouchTargetDp)
+        val reply = DevServerClient.dispatchActJson(
+            endpoint,
+            rawStep,
+            DevServerClient.ActOptions(
+                timeoutMs = timeoutMs,
+                minQuietFrames = minQuietFrames,
+                minTouchTargetDp = minTouchTargetDp
+            )
+        )
         val code = checkReply("act", reply)
         if (code == 0) CliRuntime.writeStdoutLine(reply.body)
         return code
@@ -157,11 +165,13 @@ internal object CliDevServerBridge {
     ): Int {
         val reply = DevServerClient.capturePng(
             endpoint = endpoint,
-            bounds = options.enableBoundsOverlay,
-            touch = options.enableTouchOverlay,
-            keepOverlays = options.keepOverlays,
-            minTouchTargetDp = options.minTouchTargetDp,
-            keepPullTab = options.keepPullTab
+            options = DevServerClient.CaptureOptions(
+                bounds = options.enableBoundsOverlay,
+                touch = options.enableTouchOverlay,
+                keepOverlays = options.keepOverlays,
+                minTouchTargetDp = options.minTouchTargetDp,
+                keepPullTab = options.keepPullTab
+            )
         )
         if (checkReply("capture", reply) != 0) return 1
         val obj = SafeJson.parseObjectOrNull(reply.body)

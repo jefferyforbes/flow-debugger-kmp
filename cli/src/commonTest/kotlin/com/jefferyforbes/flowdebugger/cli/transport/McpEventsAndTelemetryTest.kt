@@ -55,7 +55,11 @@ class McpEventsAndTelemetryTest {
         assertEquals(200, clrReply.statusCode)
         assertTrue(seen.any { it.startsWith("POST /v1/events/clear") })
 
-        val actReply = DevServerClient.dispatchActJson(ep, """{"name":"tap","type":"tap"}""", includeEvents = true)
+        val actReply = DevServerClient.dispatchActJson(
+            ep,
+            """{"name":"tap","type":"tap"}""",
+            DevServerClient.ActOptions(includeEvents = true)
+        )
         assertEquals(200, actReply.statusCode)
         assertTrue(seen.any { it.contains("POST /v1/act") && it.contains("\"include_events\":true") })
 

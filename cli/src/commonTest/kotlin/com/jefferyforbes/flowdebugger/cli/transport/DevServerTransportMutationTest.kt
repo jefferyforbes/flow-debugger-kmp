@@ -56,14 +56,16 @@ class DevServerTransportMutationTest {
         DevServerClient.dispatchActJson(
             endpoint = ep,
             stepJson = """{"action":"tap","target":"btn_a"}""",
-            timeoutMs = 10L,
-            minQuietFrames = 0,
-            minTouchTargetDp = 24,
-            diffOnly = true,
-            includeScreenshot = true,
-            scale = 0.25f,
-            format = " WEBP ",
-            quality = 10
+            options = DevServerClient.ActOptions(
+                timeoutMs = 10L,
+                minQuietFrames = 0,
+                minTouchTargetDp = 24,
+                diffOnly = true,
+                includeScreenshot = true,
+                scale = 0.25f,
+                format = " WEBP ",
+                quality = 10
+            )
         )
         val p1 = SafeJson.parseObjectOrNull(sentPayloads.last().second)!!
         assertNotNull(SafeJson.objOrNull(p1["step"]))
@@ -80,14 +82,16 @@ class DevServerTransportMutationTest {
         DevServerClient.dispatchActJson(
             endpoint = ep,
             stepJson = """{"action":"tap","target":"btn_b"}""",
-            timeoutMs = 9999L,
-            minQuietFrames = 9,
-            minTouchTargetDp = 0,
-            diffOnly = false,
-            includeScreenshot = false,
-            scale = 0.24f,
-            format = "gif",
-            quality = 9
+            options = DevServerClient.ActOptions(
+                timeoutMs = 9999L,
+                minQuietFrames = 9,
+                minTouchTargetDp = 0,
+                diffOnly = false,
+                includeScreenshot = false,
+                scale = 0.24f,
+                format = "gif",
+                quality = 9
+            )
         )
         val p2 = SafeJson.parseObjectOrNull(sentPayloads.last().second)!!
         assertEquals(3500, SafeJson.intOrNull(p2["timeout_ms"]))
@@ -103,14 +107,16 @@ class DevServerTransportMutationTest {
         DevServerClient.dispatchActJson(
             endpoint = ep,
             stepJson = """{"element_id":"btn_c"}""",
-            timeoutMs = 500L,
-            minQuietFrames = 2,
-            minTouchTargetDp = 48,
-            diffOnly = true,
-            includeScreenshot = true,
-            scale = 1.0f,
-            format = "JPG",
-            quality = 100
+            options = DevServerClient.ActOptions(
+                timeoutMs = 500L,
+                minQuietFrames = 2,
+                minTouchTargetDp = 48,
+                diffOnly = true,
+                includeScreenshot = true,
+                scale = 1.0f,
+                format = "JPG",
+                quality = 100
+            )
         )
         val p3 = SafeJson.parseObjectOrNull(sentPayloads.last().second)!!
         assertEquals("btn_c", SafeJson.strOrNull(p3["element_id"]))
@@ -123,14 +129,16 @@ class DevServerTransportMutationTest {
         DevServerClient.dispatchActJson(
             endpoint = ep,
             stepJson = """{"step":{"action":"tap"},"timeout_ms":777,"min_quiet_frames":3,"min_touch":32,"diff_only":false,"include_screenshot":false,"scale":0.5,"format":"png","quality":80}""",
-            timeoutMs = 1500L,
-            minQuietFrames = 1,
-            minTouchTargetDp = 48,
-            diffOnly = true,
-            includeScreenshot = true,
-            scale = 0.75f,
-            format = "jpeg",
-            quality = 50
+            options = DevServerClient.ActOptions(
+                timeoutMs = 1500L,
+                minQuietFrames = 1,
+                minTouchTargetDp = 48,
+                diffOnly = true,
+                includeScreenshot = true,
+                scale = 0.75f,
+                format = "jpeg",
+                quality = 50
+            )
         )
         val p4 = SafeJson.parseObjectOrNull(sentPayloads.last().second)!!
         assertEquals(777, SafeJson.intOrNull(p4["timeout_ms"]))
@@ -146,8 +154,7 @@ class DevServerTransportMutationTest {
         DevServerClient.dispatchActJson(
             endpoint = ep,
             stepJson = """{"element_id":"btn_d"}""",
-            scale = Float.NaN,
-            quality = 101
+            options = DevServerClient.ActOptions(scale = Float.NaN, quality = 101)
         )
         val p5 = SafeJson.parseObjectOrNull(sentPayloads.last().second)!!
         assertFalse("scale" in p5)
@@ -156,7 +163,7 @@ class DevServerTransportMutationTest {
         DevServerClient.dispatchActJson(
             endpoint = ep,
             stepJson = """{"element_id":"btn_e"}""",
-            scale = 1.05f
+            options = DevServerClient.ActOptions(scale = 1.05f)
         )
         assertFalse("scale" in SafeJson.parseObjectOrNull(sentPayloads.last().second)!!)
 
@@ -164,16 +171,20 @@ class DevServerTransportMutationTest {
         DevServerClient.dispatchActBatchJson(
             endpoint = ep,
             stepsJson = """[{"action":"tap","target":"x"}]""",
-            timeoutMs = 10L,
-            minQuietFrames = 0,
-            minTouchTargetDp = 24,
-            stopOnFailure = false,
-            settleBetweenSteps = false,
-            diffOnly = true,
-            includeScreenshot = true,
-            scale = 0.25f,
-            format = "PNG",
-            quality = 100
+            options = DevServerClient.ActBatchOptions(
+                stopOnFailure = false,
+                settleBetweenSteps = false,
+                act = DevServerClient.ActOptions(
+                    timeoutMs = 10L,
+                    minQuietFrames = 0,
+                    minTouchTargetDp = 24,
+                    diffOnly = true,
+                    includeScreenshot = true,
+                    scale = 0.25f,
+                    format = "PNG",
+                    quality = 100
+                )
+            )
         )
         val b1 = SafeJson.parseObjectOrNull(sentPayloads.last().second)!!
         assertEquals("/v1/act/batch", sentPayloads.last().first)
@@ -191,12 +202,16 @@ class DevServerTransportMutationTest {
         DevServerClient.dispatchActBatchJson(
             endpoint = ep,
             stepsJson = """[{"action":"tap","target":"y"}]""",
-            timeoutMs = 9999L,
-            minQuietFrames = 9,
-            minTouchTargetDp = 0,
-            scale = 1.2f,
-            format = "bmp",
-            quality = 105
+            options = DevServerClient.ActBatchOptions(
+                act = DevServerClient.ActOptions(
+                    timeoutMs = 9999L,
+                    minQuietFrames = 9,
+                    minTouchTargetDp = 0,
+                    scale = 1.2f,
+                    format = "bmp",
+                    quality = 105
+                )
+            )
         )
         val b2 = SafeJson.parseObjectOrNull(sentPayloads.last().second)!!
         assertEquals(3500, SafeJson.intOrNull(b2["timeout_ms"]))

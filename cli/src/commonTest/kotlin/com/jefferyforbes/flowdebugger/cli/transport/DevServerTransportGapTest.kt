@@ -47,7 +47,19 @@ class DevServerTransportGapTest {
         val ep = DevServerClient.EndpointConfig(45100, "tok-gap", "desktop")
 
         // capturePng edge cases: bounds=null, touch=null, minTouch=0, boundary scale/format/quality
-        DevServerClient.capturePng(ep, null, null, keepOverlays = true, minTouchTargetDp = 0, keepPullTab = true, scale = 0.25f, format = "JPEG", quality = 10)
+        DevServerClient.capturePng(
+            ep,
+            DevServerClient.CaptureOptions(
+                bounds = null,
+                touch = null,
+                keepOverlays = true,
+                minTouchTargetDp = 0,
+                keepPullTab = true,
+                scale = 0.25f,
+                format = "JPEG",
+                quality = 10
+            )
+        )
         val capPath1 = calls.last().second
         assertFalse(capPath1.contains("bounds="))
         assertFalse(capPath1.contains("touch="))
@@ -58,7 +70,19 @@ class DevServerTransportGapTest {
         assertTrue(capPath1.contains("format=jpeg"))
         assertTrue(capPath1.contains("quality=10"))
 
-        DevServerClient.capturePng(ep, false, false, false, 48, false, scale = 2.0f, format = "bmp", quality = 101)
+        DevServerClient.capturePng(
+            ep,
+            DevServerClient.CaptureOptions(
+                bounds = false,
+                touch = false,
+                keepOverlays = false,
+                minTouchTargetDp = 48,
+                keepPullTab = false,
+                scale = 2.0f,
+                format = "bmp",
+                quality = 101
+            )
+        )
         val capPath2 = calls.last().second
         assertFalse(capPath2.contains("scale="))
         assertFalse(capPath2.contains("format="))
@@ -68,19 +92,21 @@ class DevServerTransportGapTest {
         DevServerClient.dispatchActJson(
             ep,
             """{"step":{"name":"S","type":"tap"},"timeout_ms":50,"min_quiet_frames":1}""",
-            minTouchTargetDp = 44,
-            diffOnly = true,
-            includeScreenshot = true,
-            scale = 1.0f,
-            format = "png",
-            quality = 100
+            DevServerClient.ActOptions(
+                minTouchTargetDp = 44,
+                diffOnly = true,
+                includeScreenshot = true,
+                scale = 1.0f,
+                format = "png",
+                quality = 100
+            )
         )
         val act1 = SafeJson.parseObjectOrNull(calls.last().third!!)!!
         assertEquals(44, SafeJson.intOrNull(act1["min_touch"]))
         assertEquals(true, SafeJson.boolOrNull(act1["diff_only"]))
         assertEquals(true, SafeJson.boolOrNull(act1["include_screenshot"]))
 
-        DevServerClient.dispatchActJson(ep, """{"element_id":"btn_1"}""", minTouchTargetDp = 0)
+        DevServerClient.dispatchActJson(ep, """{"element_id":"btn_1"}""", DevServerClient.ActOptions(minTouchTargetDp = 0))
         val act2 = SafeJson.parseObjectOrNull(calls.last().third!!)!!
         assertEquals("btn_1", SafeJson.strOrNull(act2["element_id"]))
         assertNull(act2["min_touch"])
@@ -94,12 +120,16 @@ class DevServerTransportGapTest {
         DevServerClient.dispatchActBatchJson(
             ep,
             """[{"name":"A","type":"tap"}]""",
-            minTouchTargetDp = 36,
-            diffOnly = true,
-            includeScreenshot = true,
-            scale = 0.5f,
-            format = "jpg",
-            quality = 50
+            DevServerClient.ActBatchOptions(
+                act = DevServerClient.ActOptions(
+                    minTouchTargetDp = 36,
+                    diffOnly = true,
+                    includeScreenshot = true,
+                    scale = 0.5f,
+                    format = "jpg",
+                    quality = 50
+                )
+            )
         )
         assertTrue(calls.last().third!!.contains("\"min_touch\":36"))
 
@@ -112,9 +142,9 @@ class DevServerTransportGapTest {
         DevServerClient.dispatchStateToggle(ep, "   ", null, reset = true)
         assertFalse(calls.last().third!!.contains("\"key\""))
         assertFalse(calls.last().third!!.contains("\"value\""))
-        DevServerClient.fetchScreenJson(ep, minTouchTargetDp = 0, interactiveOnly = false)
+        DevServerClient.fetchScreenJson(ep, minTouchTargetDp = 0, options = DevServerClient.ScreenOptions(interactiveOnly = false))
         assertEquals("/v1/screen?min_touch=1", calls.last().second)
-        DevServerClient.fetchScreenJson(ep, minTouchTargetDp = 44, interactiveOnly = true)
+        DevServerClient.fetchScreenJson(ep, minTouchTargetDp = 44, options = DevServerClient.ScreenOptions(interactiveOnly = true))
         assertEquals("/v1/screen?min_touch=44&interactive_only=true", calls.last().second)
 
         // resolveFromAdbForward error paths with isolated cache dir

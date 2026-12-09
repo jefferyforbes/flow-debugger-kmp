@@ -529,41 +529,49 @@ object DevServerRouter {
         val beforeSeq = TelemetryRingBuffer.latestSeq()
         val actMark = TimeSource.Monotonic.markNow()
         return when (val outcome = PlatformDispatcher.dispatchStepOutcome(parsed.step)) {
-            PlatformDispatchOutcome.Dispatched -> {
-                FlowDebuggerController.invalidateScreenSnapshotCache()
-                val settled = if (awaitSettlement) {
-                    PlatformSettlementMonitor.awaitSettled(parsed.timeoutMs, parsed.minQuietFrames)
-                } else {
-                    true
-                }
-                val settleDurationMs = actMark.elapsedNow().inWholeMilliseconds
-                TelemetryRingBuffer.record(
-                    kind = TelemetryEventKind.FrameMetrics,
-                    name = "act:${parsed.step.name}",
-                    durationMs = settleDurationMs,
-                    attributes = mapOf("settled" to settled.toString())
-                )
-                val postOutcome = PlatformDispatcher.auditLayoutOutcome(parsed.minTouch)
-                val screenshot = if (parsed.includeScreenshot) {
-                    captureInlineScreenshot(parsed.captureOptions, awaitOverlayRedraw = true)
-                } else {
-                    null
-                }
-                val actEvents = TelemetryRingBuffer.query(sinceSeq = beforeSeq)
-                val meta = ActResponseMeta(
-                    diffOnly = parsed.diffOnly,
-                    screenshot = screenshot,
-                    settleDurationMs = settleDurationMs,
-                    events = if (parsed.includeEvents) actEvents else emptyList(),
-                    step = parsed.step,
-                    oracleEvents = actEvents
-                )
-                buildActResponse(parsed.step.name, settled, preSnapshot, postOutcome, meta)
-            }
+            PlatformDispatchOutcome.Dispatched ->
+                completeDispatchedAct(parsed, awaitSettlement, preSnapshot, beforeSeq, actMark)
             is PlatformDispatchOutcome.Unsupported -> errorResponse(501, "Not Implemented", outcome.reason)
             is PlatformDispatchOutcome.Failed -> errorResponse(422, "Unprocessable Entity", outcome.reason)
         }
     }
+
+    private suspend fun completeDispatchedAct(
+        parsed: ParsedActPayload,
+        awaitSettlement: Boolean,
+        preSnapshot: SemanticScreenSnapshot,
+        beforeSeq: Long,
+        actMark: TimeSource.Monotonic.ValueTimeMark
+    ): HttpFrameCodec.HttpResponse {
+        FlowDebuggerController.invalidateScreenSnapshotCache()
+        val settled = if (awaitSettlement) {
+            PlatformSettlementMonitor.awaitSettled(parsed.timeoutMs, parsed.minQuietFrames)
+        } else {
+            true
+        }
+        val settleDurationMs = actMark.elapsedNow().inWholeMilliseconds
+        TelemetryRingBuffer.record(
+            kind = TelemetryEventKind.FrameMetrics,
+            name = "act:${parsed.step.name}",
+            durationMs = settleDurationMs,
+            attributes = mapOf("settled" to settled.toString())
+        )
+        val postOutcome = PlatformDispatcher.auditLayoutOutcome(parsed.minTouch)
+        val screenshot = captureOptionalActScreenshot(parsed)
+        val actEvents = TelemetryRingBuffer.query(sinceSeq = beforeSeq)
+        val meta = ActResponseMeta(
+            diffOnly = parsed.diffOnly,
+            screenshot = screenshot,
+            settleDurationMs = settleDurationMs,
+            events = if (parsed.includeEvents) actEvents else emptyList(),
+            step = parsed.step,
+            oracleEvents = actEvents
+        )
+        return buildActResponse(parsed.step.name, settled, preSnapshot, postOutcome, meta)
+    }
+
+    private suspend fun captureOptionalActScreenshot(parsed: ParsedActPayload): Pair<String, String>? =
+        if (parsed.includeScreenshot) captureInlineScreenshot(parsed.captureOptions, awaitOverlayRedraw = true) else null
 
     private fun executeAct(parsed: ParsedActPayload, settled: Boolean): HttpFrameCodec.HttpResponse {
         val preSnapshot = captureSnapshotOrEmpty(parsed.minTouch)
@@ -637,18 +645,45 @@ object DevServerRouter {
         val entry: JsonObject
     )
 
+    private data class BatchRunSummary(
+        val lastStepName: String,
+        val allDispatched: Boolean,
+        val lastSettled: Boolean,
+        val stepResults: List<JsonObject>,
+        val invalidIndex: Int? = null
+    )
+
+    private data class BatchResponseContext(
+        val summary: BatchRunSummary,
+        val preSnapshot: SemanticScreenSnapshot,
+        val parsed: ParsedBatchPayload,
+        val screenshot: Pair<String, String>?,
+        val settleDurationMs: Long,
+        val events: List<TelemetryEvent>
+    )
+
     private fun handleActBatchSync(request: HttpFrameCodec.HttpRequest): HttpFrameCodec.HttpResponse {
         val parsed = parseBatchPayload(request)
             ?: return errorResponse(400, "Bad Request", "Invalid batch payload (expected 1..20 steps)")
         val preSnapshot = captureSnapshotOrEmpty(parsed.minTouch)
         val beforeSeq = TelemetryRingBuffer.latestSeq()
         val batchMark = TimeSource.Monotonic.markNow()
+        val summary = runBatchStepsSync(parsed)
+        summary.invalidIndex?.let { return errorResponse(400, "Bad Request", "Invalid step object at index $it") }
+        val screenshot = if (parsed.includeScreenshot) captureInlineScreenshotSync(parsed.captureOptions) else null
+        val events = if (parsed.includeEvents) TelemetryRingBuffer.query(sinceSeq = beforeSeq) else emptyList()
+        return buildBatchActResponse(
+            BatchResponseContext(summary, preSnapshot, parsed, screenshot, batchMark.elapsedNow().inWholeMilliseconds, events)
+        )
+    }
+
+    private fun runBatchStepsSync(parsed: ParsedBatchPayload): BatchRunSummary {
         val stepResults = mutableListOf<JsonObject>()
         var allDispatched = true
         var lastStepName = "batch"
         for ((index, stepObj) in parsed.stepObjects.withIndex()) {
             val stepOutcome = executeSingleBatchStepSync(index, stepObj, parsed.minTouch)
-                ?: return errorResponse(400, "Bad Request", "Invalid step object at index $index")
+                ?: return BatchRunSummary(lastStepName, false, true, stepResults, invalidIndex = index)
             lastStepName = stepOutcome.stepName
             stepResults += stepOutcome.entry
             if (!stepOutcome.dispatched) {
@@ -656,12 +691,7 @@ object DevServerRouter {
                 if (parsed.stopOnFailure) break
             }
         }
-        val screenshot = if (parsed.includeScreenshot) captureInlineScreenshotSync(parsed.captureOptions) else null
-        val events = if (parsed.includeEvents) TelemetryRingBuffer.query(sinceSeq = beforeSeq) else emptyList()
-        return buildBatchActResponse(
-            lastStepName, allDispatched, true, preSnapshot, stepResults, parsed.minTouch,
-            parsed.diffOnly, screenshot, batchMark.elapsedNow().inWholeMilliseconds, events
-        )
+        return BatchRunSummary(lastStepName, allDispatched, true, stepResults)
     }
 
     private suspend fun handleActBatch(
@@ -673,13 +703,30 @@ object DevServerRouter {
         val preSnapshot = captureSnapshotOrEmpty(parsed.minTouch)
         val beforeSeq = TelemetryRingBuffer.latestSeq()
         val batchMark = TimeSource.Monotonic.markNow()
+        val summary = runBatchStepsSuspend(parsed, awaitSettlement)
+        summary.invalidIndex?.let { return errorResponse(400, "Bad Request", "Invalid step object at index $it") }
+        val screenshot = if (parsed.includeScreenshot) {
+            captureInlineScreenshot(parsed.captureOptions, awaitOverlayRedraw = true)
+        } else {
+            null
+        }
+        val events = if (parsed.includeEvents) TelemetryRingBuffer.query(sinceSeq = beforeSeq) else emptyList()
+        return buildBatchActResponse(
+            BatchResponseContext(summary, preSnapshot, parsed, screenshot, batchMark.elapsedNow().inWholeMilliseconds, events)
+        )
+    }
+
+    private suspend fun runBatchStepsSuspend(
+        parsed: ParsedBatchPayload,
+        awaitSettlement: Boolean
+    ): BatchRunSummary {
         val stepResults = mutableListOf<JsonObject>()
         var allDispatched = true
         var lastSettled = true
         var lastStepName = "batch"
         for ((index, stepObj) in parsed.stepObjects.withIndex()) {
             val stepOutcome = executeSingleBatchStepSuspend(index, stepObj, parsed, awaitSettlement)
-                ?: return errorResponse(400, "Bad Request", "Invalid step object at index $index")
+                ?: return BatchRunSummary(lastStepName, false, lastSettled, stepResults, invalidIndex = index)
             lastStepName = stepOutcome.stepName
             lastSettled = stepOutcome.settled
             stepResults += stepOutcome.entry
@@ -688,16 +735,7 @@ object DevServerRouter {
                 if (parsed.stopOnFailure) break
             }
         }
-        val screenshot = if (parsed.includeScreenshot) {
-            captureInlineScreenshot(parsed.captureOptions, awaitOverlayRedraw = true)
-        } else {
-            null
-        }
-        val events = if (parsed.includeEvents) TelemetryRingBuffer.query(sinceSeq = beforeSeq) else emptyList()
-        return buildBatchActResponse(
-            lastStepName, allDispatched, lastSettled, preSnapshot, stepResults, parsed.minTouch,
-            parsed.diffOnly, screenshot, batchMark.elapsedNow().inWholeMilliseconds, events
-        )
+        return BatchRunSummary(lastStepName, allDispatched, lastSettled, stepResults)
     }
 
     private fun executeSingleBatchStepSync(
@@ -764,17 +802,8 @@ object DevServerRouter {
     }
 
     private fun buildBatchActResponse(
-        lastStepName: String,
-        allDispatched: Boolean,
-        lastSettled: Boolean,
-        preSnapshot: SemanticScreenSnapshot,
-        stepResults: List<JsonObject>,
-        minTouch: Int,
-        diffOnly: Boolean = false,
-        screenshot: Pair<String, String>? = null,
-        settleDurationMs: Long? = null,
-        events: List<TelemetryEvent> = emptyList()
-    ): HttpFrameCodec.HttpResponse = when (val postOutcome = PlatformDispatcher.auditLayoutOutcome(minTouch)) {
+        ctx: BatchResponseContext
+    ): HttpFrameCodec.HttpResponse = when (val postOutcome = PlatformDispatcher.auditLayoutOutcome(ctx.parsed.minTouch)) {
         is PlatformAuditOutcome.Supported -> {
             FlowDebuggerController.updateLastAuditReport(postOutcome.report)
             val afterSnapshot = SemanticScreenSnapshotBuilder.fromReport(postOutcome.report)
@@ -785,22 +814,24 @@ object DevServerRouter {
                 PlatformSettlementMonitor.captureLayoutSignature()
             )
             val actResult = SemanticScreenSnapshotBuilder.buildActResult(
-                stepName = lastStepName,
-                dispatched = allDispatched,
-                settled = lastSettled,
-                before = preSnapshot,
+                stepName = ctx.summary.lastStepName,
+                dispatched = ctx.summary.allDispatched,
+                settled = ctx.summary.lastSettled,
+                before = ctx.preSnapshot,
                 after = afterSnapshot,
-                diffOnly = diffOnly,
-                screenshotBase64 = screenshot?.first,
-                screenshotMimeType = screenshot?.second
-            ).copy(settleDurationMs = settleDurationMs, events = events)
+                options = SemanticScreenSnapshotBuilder.ActResultOptions(
+                    diffOnly = ctx.parsed.diffOnly,
+                    screenshotBase64 = ctx.screenshot?.first,
+                    screenshotMimeType = ctx.screenshot?.second
+                )
+            ).copy(settleDurationMs = ctx.settleDurationMs, events = ctx.events)
             val actObj = json.encodeToJsonElement(ActAndSettleResult.serializer(), actResult)
             okJson(
                 buildJsonObject {
-                    put("stepsExecuted", stepResults.size)
-                    put("allDispatched", allDispatched)
-                    put("settled", lastSettled)
-                    put("stepResults", buildJsonArray { stepResults.forEach { add(it) } })
+                    put("stepsExecuted", ctx.summary.stepResults.size)
+                    put("allDispatched", ctx.summary.allDispatched)
+                    put("settled", ctx.summary.lastSettled)
+                    put("stepResults", buildJsonArray { ctx.summary.stepResults.forEach { add(it) } })
                     put("result", actObj)
                 }.toString()
             )
@@ -849,9 +880,11 @@ object DevServerRouter {
                 settled = settled,
                 before = preSnapshot,
                 after = enrichedAfter,
-                diffOnly = meta.diffOnly,
-                screenshotBase64 = meta.screenshot?.first,
-                screenshotMimeType = meta.screenshot?.second
+                options = SemanticScreenSnapshotBuilder.ActResultOptions(
+                    diffOnly = meta.diffOnly,
+                    screenshotBase64 = meta.screenshot?.first,
+                    screenshotMimeType = meta.screenshot?.second
+                )
             ).copy(settleDurationMs = meta.settleDurationMs, events = meta.events)
             okJson(json.encodeToString(ActAndSettleResult.serializer(), result))
         }

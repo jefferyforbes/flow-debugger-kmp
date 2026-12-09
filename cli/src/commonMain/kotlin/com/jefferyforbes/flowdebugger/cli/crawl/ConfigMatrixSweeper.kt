@@ -20,7 +20,7 @@ internal object ConfigMatrixSweeper {
                 outcomes += evaluateCell(endpoint, cell, minTouchTargetDp)
             }
         } finally {
-            DevServerClient.configureEnv(endpoint, reset = true)
+            DevServerClient.configureEnv(endpoint, DevServerClient.EnvConfigRequest(reset = true))
         }
         return outcomes
     }
@@ -32,12 +32,14 @@ internal object ConfigMatrixSweeper {
     ): ConfigMatrixOutcome {
         val envReply = DevServerClient.configureEnv(
             endpoint = endpoint,
-            fontScale = cell.fontScale,
-            darkMode = cell.darkMode,
-            rtl = cell.rtl,
-            orientation = cell.orientation,
-            recreate = cell.recreate,
-            reset = false
+            request = DevServerClient.EnvConfigRequest(
+                fontScale = cell.fontScale,
+                darkMode = cell.darkMode,
+                rtl = cell.rtl,
+                orientation = cell.orientation,
+                recreate = cell.recreate,
+                reset = false
+            )
         )
         if (envReply.statusCode !in 200..299) {
             return ConfigMatrixOutcome(

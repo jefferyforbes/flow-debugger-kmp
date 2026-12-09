@@ -236,23 +236,86 @@ internal object DevServerClient {
         )
     }
 
+    data class ScreenOptions(
+        val interactiveOnly: Boolean = false,
+        val includeScreenshot: Boolean = false,
+        val scale: Float? = null,
+        val format: String? = null,
+        val quality: Int? = null
+    )
+
+    data class WaitConditionRequest(
+        val text: String? = null,
+        val goneText: String? = null,
+        val testTag: String? = null,
+        val resourceId: String? = null,
+        val contentDesc: String? = null,
+        val activity: String? = null,
+        val exactText: Boolean = false,
+        val screenChanged: Boolean = false,
+        val sinceFingerprint: String? = null,
+        val settled: Boolean = false,
+        val timeoutMs: Long = 5_000L,
+        val pollIntervalMs: Long = 100L,
+        val minTouchTargetDp: Int = 48,
+        val interactiveOnly: Boolean = false,
+        val includeScreenshot: Boolean = false,
+        val scale: Float? = null,
+        val format: String? = null,
+        val quality: Int? = null
+    )
+
+    data class CaptureOptions(
+        val bounds: Boolean? = null,
+        val touch: Boolean? = null,
+        val keepOverlays: Boolean = false,
+        val minTouchTargetDp: Int = 48,
+        val keepPullTab: Boolean = false,
+        val scale: Float? = null,
+        val format: String? = null,
+        val quality: Int? = null
+    )
+
+    data class ActOptions(
+        val timeoutMs: Long = 1_500L,
+        val minQuietFrames: Int = 2,
+        val minTouchTargetDp: Int? = null,
+        val diffOnly: Boolean = false,
+        val includeScreenshot: Boolean = false,
+        val scale: Float? = null,
+        val format: String? = null,
+        val quality: Int? = null,
+        val includeEvents: Boolean = false
+    )
+
+    data class ActBatchOptions(
+        val stopOnFailure: Boolean = true,
+        val settleBetweenSteps: Boolean = true,
+        val act: ActOptions = ActOptions()
+    )
+
+    data class EnvConfigRequest(
+        val fontScale: Float? = null,
+        val darkMode: Boolean? = null,
+        val rtl: Boolean? = null,
+        val orientation: String? = null,
+        val recreate: Boolean = false,
+        val reset: Boolean = false
+    )
+
     fun fetchScreenJson(
         endpoint: EndpointConfig,
         minTouchTargetDp: Int,
-        interactiveOnly: Boolean = false,
-        includeScreenshot: Boolean = false,
-        scale: Float? = null,
-        format: String? = null,
-        quality: Int? = null
+        options: ScreenOptions = ScreenOptions()
     ): LoopbackHttpReply {
         val query = buildList {
             add("min_touch=${minTouchTargetDp.coerceAtLeast(1)}")
-            if (interactiveOnly) add("interactive_only=true")
-            if (includeScreenshot) {
+            if (options.interactiveOnly) add("interactive_only=true")
+            if (options.includeScreenshot) {
                 add("include_screenshot=true")
-                scale?.takeIf { it.isFinite() && it in 0.25f..1.0f }?.let { add("scale=$it") }
-                format?.trim()?.lowercase()?.takeIf { it in setOf("png", "jpeg", "jpg", "webp") }?.let { add("format=$it") }
-                quality?.takeIf { it in 10..100 }?.let { add("quality=$it") }
+                options.scale?.takeIf { it.isFinite() && it in 0.25f..1.0f }?.let { add("scale=$it") }
+                options.format?.trim()?.lowercase()?.takeIf { it in setOf("png", "jpeg", "jpg", "webp") }?.let { add("format=$it") }
+                options.quality?.takeIf { it in 10..100 }?.let { add("quality=$it") }
             }
         }.joinToString("&")
         return execute(endpoint.port, "GET", "/v1/screen?$query", endpoint.token, null)
@@ -260,46 +323,29 @@ internal object DevServerClient {
 
     fun waitForCondition(
         endpoint: EndpointConfig,
-        text: String? = null,
-        goneText: String? = null,
-        testTag: String? = null,
-        resourceId: String? = null,
-        contentDesc: String? = null,
-        activity: String? = null,
-        exactText: Boolean = false,
-        screenChanged: Boolean = false,
-        sinceFingerprint: String? = null,
-        settled: Boolean = false,
-        timeoutMs: Long = 5_000L,
-        pollIntervalMs: Long = 100L,
-        minTouchTargetDp: Int = 48,
-        interactiveOnly: Boolean = false,
-        includeScreenshot: Boolean = false,
-        scale: Float? = null,
-        format: String? = null,
-        quality: Int? = null
+        request: WaitConditionRequest = WaitConditionRequest()
     ): LoopbackHttpReply {
-        val clampedTimeout = timeoutMs.coerceIn(50L, 30_000L)
+        val clampedTimeout = request.timeoutMs.coerceIn(50L, 30_000L)
         val payload = buildJsonObject {
-            text?.takeIf { it.isNotBlank() }?.let { put("text", it) }
-            goneText?.takeIf { it.isNotBlank() }?.let { put("gone_text", it) }
-            testTag?.takeIf { it.isNotBlank() }?.let { put("test_tag", it) }
-            resourceId?.takeIf { it.isNotBlank() }?.let { put("resource_id", it) }
-            contentDesc?.takeIf { it.isNotBlank() }?.let { put("content_desc", it) }
-            activity?.takeIf { it.isNotBlank() }?.let { put("activity", it) }
-            if (exactText) put("exact_text", true)
-            if (screenChanged) put("screen_changed", true)
-            sinceFingerprint?.takeIf { it.isNotBlank() }?.let { put("since_fingerprint", it) }
-            if (settled) put("settled", true)
+            request.text?.takeIf { it.isNotBlank() }?.let { put("text", it) }
+            request.goneText?.takeIf { it.isNotBlank() }?.let { put("gone_text", it) }
+            request.testTag?.takeIf { it.isNotBlank() }?.let { put("test_tag", it) }
+            request.resourceId?.takeIf { it.isNotBlank() }?.let { put("resource_id", it) }
+            request.contentDesc?.takeIf { it.isNotBlank() }?.let { put("content_desc", it) }
+            request.activity?.takeIf { it.isNotBlank() }?.let { put("activity", it) }
+            if (request.exactText) put("exact_text", true)
+            if (request.screenChanged) put("screen_changed", true)
+            request.sinceFingerprint?.takeIf { it.isNotBlank() }?.let { put("since_fingerprint", it) }
+            if (request.settled) put("settled", true)
             put("timeout_ms", clampedTimeout)
-            put("poll_interval_ms", pollIntervalMs.coerceIn(16L, 1_000L))
-            put("min_touch", minTouchTargetDp.coerceAtLeast(1))
-            if (interactiveOnly) put("interactive_only", true)
-            if (includeScreenshot) {
+            put("poll_interval_ms", request.pollIntervalMs.coerceIn(16L, 1_000L))
+            put("min_touch", request.minTouchTargetDp.coerceAtLeast(1))
+            if (request.interactiveOnly) put("interactive_only", true)
+            if (request.includeScreenshot) {
                 put("include_screenshot", true)
-                scale?.takeIf { it.isFinite() && it in 0.25f..1.0f }?.let { put("scale", it) }
-                format?.trim()?.lowercase()?.takeIf { it in setOf("png", "jpeg", "jpg", "webp") }?.let { put("format", it) }
-                quality?.takeIf { it in 10..100 }?.let { put("quality", it) }
+                request.scale?.takeIf { it.isFinite() && it in 0.25f..1.0f }?.let { put("scale", it) }
+                request.format?.trim()?.lowercase()?.takeIf { it in setOf("png", "jpeg", "jpg", "webp") }?.let { put("format", it) }
+                request.quality?.takeIf { it in 10..100 }?.let { put("quality", it) }
             }
         }.toString()
         val socketTimeout = (clampedTimeout + 3_000L).coerceIn(5_000L, 35_000L).toInt()
@@ -308,24 +354,17 @@ internal object DevServerClient {
 
     fun capturePng(
         endpoint: EndpointConfig,
-        bounds: Boolean?,
-        touch: Boolean?,
-        keepOverlays: Boolean,
-        minTouchTargetDp: Int,
-        keepPullTab: Boolean,
-        scale: Float? = null,
-        format: String? = null,
-        quality: Int? = null
+        options: CaptureOptions = CaptureOptions()
     ): LoopbackHttpReply {
         val params = buildList {
-            bounds?.let { add("bounds=$it") }
-            touch?.let { add("touch=$it") }
-            add("keep_overlays=$keepOverlays")
-            add("keep_pull_tab=$keepPullTab")
-            if (minTouchTargetDp > 0) add("min_touch=$minTouchTargetDp")
-            scale?.takeIf { it.isFinite() && it in 0.25f..1.0f }?.let { add("scale=$it") }
-            format?.trim()?.lowercase()?.takeIf { it in setOf("png", "jpeg", "jpg", "webp") }?.let { add("format=$it") }
-            quality?.takeIf { it in 10..100 }?.let { add("quality=$it") }
+            options.bounds?.let { add("bounds=$it") }
+            options.touch?.let { add("touch=$it") }
+            add("keep_overlays=${options.keepOverlays}")
+            add("keep_pull_tab=${options.keepPullTab}")
+            if (options.minTouchTargetDp > 0) add("min_touch=${options.minTouchTargetDp}")
+            options.scale?.takeIf { it.isFinite() && it in 0.25f..1.0f }?.let { add("scale=$it") }
+            options.format?.trim()?.lowercase()?.takeIf { it in setOf("png", "jpeg", "jpg", "webp") }?.let { add("format=$it") }
+            options.quality?.takeIf { it in 10..100 }?.let { add("quality=$it") }
         }.joinToString("&")
         return execute(endpoint.port, "GET", "/v1/capture?$params", endpoint.token, null)
     }
@@ -333,48 +372,18 @@ internal object DevServerClient {
     fun dispatchActJson(
         endpoint: EndpointConfig,
         stepJson: String,
-        timeoutMs: Long = 1_500L,
-        minQuietFrames: Int = 2,
-        minTouchTargetDp: Int? = null,
-        diffOnly: Boolean = false,
-        includeScreenshot: Boolean = false,
-        scale: Float? = null,
-        format: String? = null,
-        quality: Int? = null,
-        includeEvents: Boolean = false
+        options: ActOptions = ActOptions()
     ): LoopbackHttpReply {
         val parsed = SafeJson.parseObjectOrNull(stepJson)
         val payload = when {
             parsed == null -> stepJson
             "step" in parsed || "element_id" in parsed || "ref" in parsed -> buildJsonObject {
                 for ((k, v) in parsed) put(k, v)
-                appendCommonActOptions(
-                    existingKeys = parsed.keys,
-                    timeoutMs = timeoutMs,
-                    minQuietFrames = minQuietFrames,
-                    minTouchTargetDp = minTouchTargetDp,
-                    diffOnly = diffOnly,
-                    includeScreenshot = includeScreenshot,
-                    scale = scale,
-                    format = format,
-                    quality = quality,
-                    includeEvents = includeEvents
-                )
+                appendCommonActOptions(parsed.keys, options)
             }.toString()
             else -> buildJsonObject {
                 put("step", parsed)
-                appendCommonActOptions(
-                    existingKeys = emptySet(),
-                    timeoutMs = timeoutMs,
-                    minQuietFrames = minQuietFrames,
-                    minTouchTargetDp = minTouchTargetDp,
-                    diffOnly = diffOnly,
-                    includeScreenshot = includeScreenshot,
-                    scale = scale,
-                    format = format,
-                    quality = quality,
-                    includeEvents = includeEvents
-                )
+                appendCommonActOptions(emptySet(), options)
             }.toString()
         }
         return execute(endpoint.port, "POST", "/v1/act", endpoint.token, payload)
@@ -383,63 +392,34 @@ internal object DevServerClient {
     fun dispatchActBatchJson(
         endpoint: EndpointConfig,
         stepsJson: String,
-        timeoutMs: Long = 1_500L,
-        minQuietFrames: Int = 2,
-        minTouchTargetDp: Int? = null,
-        stopOnFailure: Boolean = true,
-        settleBetweenSteps: Boolean = true,
-        diffOnly: Boolean = false,
-        includeScreenshot: Boolean = false,
-        scale: Float? = null,
-        format: String? = null,
-        quality: Int? = null,
-        includeEvents: Boolean = false
+        options: ActBatchOptions = ActBatchOptions()
     ): LoopbackHttpReply {
         val parsedArray = SafeJson.parseArrayOrNull(stepsJson)
         val payload = if (parsedArray != null) {
             buildJsonObject {
                 put("steps", parsedArray)
-                put("stop_on_failure", stopOnFailure)
-                put("settle_between_steps", settleBetweenSteps)
-                appendCommonActOptions(
-                    existingKeys = emptySet(),
-                    timeoutMs = timeoutMs,
-                    minQuietFrames = minQuietFrames,
-                    minTouchTargetDp = minTouchTargetDp,
-                    diffOnly = diffOnly,
-                    includeScreenshot = includeScreenshot,
-                    scale = scale,
-                    format = format,
-                    quality = quality,
-                    includeEvents = includeEvents
-                )
+                put("stop_on_failure", options.stopOnFailure)
+                put("settle_between_steps", options.settleBetweenSteps)
+                appendCommonActOptions(emptySet(), options.act)
             }.toString()
         } else {
             stepsJson
         }
-        val socketTimeout = (parsedArray?.size?.times(timeoutMs) ?: 5_000L).coerceIn(5_000L, 35_000L).toInt()
+        val socketTimeout = (parsedArray?.size?.times(options.act.timeoutMs) ?: 5_000L).coerceIn(5_000L, 35_000L).toInt()
         return execute(endpoint.port, "POST", "/v1/act/batch", endpoint.token, payload, socketTimeoutMs = socketTimeout)
     }
 
     private fun JsonObjectBuilder.appendCommonActOptions(
         existingKeys: Set<String>,
-        timeoutMs: Long,
-        minQuietFrames: Int,
-        minTouchTargetDp: Int?,
-        diffOnly: Boolean,
-        includeScreenshot: Boolean,
-        scale: Float?,
-        format: String?,
-        quality: Int?,
-        includeEvents: Boolean = false
+        options: ActOptions
     ) {
-        if ("timeout_ms" !in existingKeys) put("timeout_ms", timeoutMs.coerceIn(50L, 3_500L))
-        if ("min_quiet_frames" !in existingKeys) put("min_quiet_frames", minQuietFrames.coerceIn(1, 5))
-        minTouchTargetDp?.takeIf { it > 0 }?.let { putIfMissingInt(existingKeys, "min_touch", it) }
-        if (diffOnly) putIfMissingBool(existingKeys, "diff_only", true)
-        if (includeScreenshot) putIfMissingBool(existingKeys, "include_screenshot", true)
-        if (includeEvents) putIfMissingBool(existingKeys, "include_events", true)
-        appendCaptureOptionsIfMissing(existingKeys, scale, format, quality)
+        if ("timeout_ms" !in existingKeys) put("timeout_ms", options.timeoutMs.coerceIn(50L, 3_500L))
+        if ("min_quiet_frames" !in existingKeys) put("min_quiet_frames", options.minQuietFrames.coerceIn(1, 5))
+        options.minTouchTargetDp?.takeIf { it > 0 }?.let { putIfMissingInt(existingKeys, "min_touch", it) }
+        if (options.diffOnly) putIfMissingBool(existingKeys, "diff_only", true)
+        if (options.includeScreenshot) putIfMissingBool(existingKeys, "include_screenshot", true)
+        if (options.includeEvents) putIfMissingBool(existingKeys, "include_events", true)
+        appendCaptureOptionsIfMissing(existingKeys, options.scale, options.format, options.quality)
     }
 
     private fun JsonObjectBuilder.appendCaptureOptionsIfMissing(
@@ -580,20 +560,15 @@ internal object DevServerClient {
 
     fun configureEnv(
         endpoint: EndpointConfig,
-        fontScale: Float? = null,
-        darkMode: Boolean? = null,
-        rtl: Boolean? = null,
-        orientation: String? = null,
-        recreate: Boolean = false,
-        reset: Boolean = false
+        request: EnvConfigRequest = EnvConfigRequest()
     ): LoopbackHttpReply {
         val payload = buildJsonObject {
-            if (reset) put("reset", true)
-            fontScale?.let { put("font_scale", it) }
-            darkMode?.let { put("dark_mode", it) }
-            rtl?.let { put("rtl", it) }
-            orientation?.takeIf { it.isNotBlank() }?.let { put("orientation", it) }
-            if (recreate) put("recreate", true)
+            if (request.reset) put("reset", true)
+            request.fontScale?.let { put("font_scale", it) }
+            request.darkMode?.let { put("dark_mode", it) }
+            request.rtl?.let { put("rtl", it) }
+            request.orientation?.takeIf { it.isNotBlank() }?.let { put("orientation", it) }
+            if (request.recreate) put("recreate", true)
         }.toString()
         return execute(endpoint.port, "POST", "/v1/env", endpoint.token, payload)
     }

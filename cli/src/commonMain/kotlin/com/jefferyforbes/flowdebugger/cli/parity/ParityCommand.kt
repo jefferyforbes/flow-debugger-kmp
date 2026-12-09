@@ -85,8 +85,16 @@ internal object ParityCommand {
         var firstDivergence: Int? = null
 
         for ((idx, stepJson) in stepJsons.withIndex()) {
-            val replyA = DevServerClient.dispatchActJson(endpointA, stepJson, minTouchTargetDp = minTouchA, includeEvents = true)
-            val replyB = DevServerClient.dispatchActJson(endpointB, stepJson, minTouchTargetDp = minTouchB, includeEvents = true)
+            val replyA = DevServerClient.dispatchActJson(
+                endpointA,
+                stepJson,
+                DevServerClient.ActOptions(minTouchTargetDp = minTouchA, includeEvents = true)
+            )
+            val replyB = DevServerClient.dispatchActJson(
+                endpointB,
+                stepJson,
+                DevServerClient.ActOptions(minTouchTargetDp = minTouchB, includeEvents = true)
+            )
             val stepReport = buildLockstepStepReport(idx, replyA.statusCode in 200..299, replyA.body, replyB.statusCode in 200..299, replyB.body)
             reports += stepReport
             if (!stepReport.inSync && firstDivergence == null) {

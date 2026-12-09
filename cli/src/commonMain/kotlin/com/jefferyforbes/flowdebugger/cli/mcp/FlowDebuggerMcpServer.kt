@@ -412,11 +412,13 @@ internal object FlowDebuggerMcpServer {
             val reply = DevServerClient.fetchScreenJson(
                 endpoint = endpoint,
                 minTouchTargetDp = minTouch,
-                interactiveOnly = interactiveOnly,
-                includeScreenshot = includeScreenshot,
-                scale = scale,
-                format = format,
-                quality = quality
+                options = DevServerClient.ScreenOptions(
+                    interactiveOnly = interactiveOnly,
+                    includeScreenshot = includeScreenshot,
+                    scale = scale,
+                    format = format,
+                    quality = quality
+                )
             )
             return extractReplyWithOptionalImage(reply.statusCode in 200..299, reply.error ?: reply.body)
         }
@@ -450,24 +452,26 @@ internal object FlowDebuggerMcpServer {
         }
         val reply = DevServerClient.waitForCondition(
             endpoint = endpoint,
-            text = text,
-            goneText = goneText,
-            testTag = testTag,
-            resourceId = resourceId,
-            contentDesc = contentDesc,
-            activity = activity,
-            exactText = isTruthyArg(args["exact_text"]),
-            screenChanged = screenChanged,
-            sinceFingerprint = SafeJson.strOrNull(args["since_fingerprint"])?.takeIf { it.isNotBlank() },
-            settled = settled,
-            timeoutMs = timeoutMs,
-            pollIntervalMs = longArg(args, "poll_interval_ms") ?: 100L,
-            minTouchTargetDp = intArg(args, "min_touch_target")?.takeIf { it > 0 } ?: 48,
-            interactiveOnly = isTruthyArg(args["interactive_only"]),
-            includeScreenshot = isTruthyArg(args["include_screenshot"]),
-            scale = floatArg(args, "scale"),
-            format = SafeJson.strOrNull(args["format"]),
-            quality = intArg(args, "quality")
+            request = DevServerClient.WaitConditionRequest(
+                text = text,
+                goneText = goneText,
+                testTag = testTag,
+                resourceId = resourceId,
+                contentDesc = contentDesc,
+                activity = activity,
+                exactText = isTruthyArg(args["exact_text"]),
+                screenChanged = screenChanged,
+                sinceFingerprint = SafeJson.strOrNull(args["since_fingerprint"])?.takeIf { it.isNotBlank() },
+                settled = settled,
+                timeoutMs = timeoutMs,
+                pollIntervalMs = longArg(args, "poll_interval_ms") ?: 100L,
+                minTouchTargetDp = intArg(args, "min_touch_target")?.takeIf { it > 0 } ?: 48,
+                interactiveOnly = isTruthyArg(args["interactive_only"]),
+                includeScreenshot = isTruthyArg(args["include_screenshot"]),
+                scale = floatArg(args, "scale"),
+                format = SafeJson.strOrNull(args["format"]),
+                quality = intArg(args, "quality")
+            )
         )
         return extractReplyWithOptionalImage(reply.statusCode in 200..299, reply.error ?: reply.body)
     }
@@ -513,43 +517,51 @@ internal object FlowDebuggerMcpServer {
             val reply = DevServerClient.dispatchActBatchJson(
                 endpoint = endpoint,
                 stepsJson = stepsArray.toString(),
-                timeoutMs = timeoutMs,
-                minQuietFrames = quietFrames,
-                minTouchTargetDp = minTouch,
-                stopOnFailure = stopOnFailure,
-                settleBetweenSteps = settleBetween,
-                diffOnly = diffOnly,
-                includeScreenshot = includeScreenshot,
-                scale = scale,
-                format = format,
-                quality = quality
+                options = DevServerClient.ActBatchOptions(
+                    stopOnFailure = stopOnFailure,
+                    settleBetweenSteps = settleBetween,
+                    act = DevServerClient.ActOptions(
+                        timeoutMs = timeoutMs,
+                        minQuietFrames = quietFrames,
+                        minTouchTargetDp = minTouch,
+                        diffOnly = diffOnly,
+                        includeScreenshot = includeScreenshot,
+                        scale = scale,
+                        format = format,
+                        quality = quality
+                    )
+                )
             )
             return extractReplyWithOptionalImage(reply.statusCode in 200..299, reply.error ?: reply.body)
         }
         if (driver == "devserver") return ToolExecutionResult(false, "No active DevServer endpoint found")
-        return executeCliStepBatch(driver, device, pkg, stepsArray, timeoutMs, quietFrames, minTouch, stopOnFailure)
+        return executeCliStepBatch(
+            CliStepBatchRequest(driver, device, pkg, stepsArray, timeoutMs, quietFrames, minTouch, stopOnFailure)
+        )
     }
 
-    private fun executeCliStepBatch(
-        driver: String,
-        device: String?,
-        pkg: String?,
-        stepsArray: kotlinx.serialization.json.JsonArray,
-        timeoutMs: Long,
-        quietFrames: Int,
-        minTouch: Int?,
-        stopOnFailure: Boolean
-    ): ToolExecutionResult {
+    private data class CliStepBatchRequest(
+        val driver: String,
+        val device: String?,
+        val pkg: String?,
+        val stepsArray: JsonArray,
+        val timeoutMs: Long,
+        val quietFrames: Int,
+        val minTouch: Int?,
+        val stopOnFailure: Boolean
+    )
+
+    private fun executeCliStepBatch(request: CliStepBatchRequest): ToolExecutionResult {
         var lastResult: Pair<Boolean, String> = true to "No steps executed"
-        for (el in stepsArray) {
+        for (el in request.stepsArray) {
             val cmdArgs = mutableListOf(
                 el.toString(),
-                "--timeout-ms", timeoutMs.toString(),
-                "--min-quiet-frames", quietFrames.toString()
+                "--timeout-ms", request.timeoutMs.toString(),
+                "--min-quiet-frames", request.quietFrames.toString()
             )
-            if (minTouch != null) cmdArgs.addAll(listOf("--min-touch-target", minTouch.toString()))
-            lastResult = executeCliTool("act", driver, device, pkg, cmdArgs)
-            if (!lastResult.first && stopOnFailure) return toResult(lastResult)
+            if (request.minTouch != null) cmdArgs.addAll(listOf("--min-touch-target", request.minTouch.toString()))
+            lastResult = executeCliTool("act", request.driver, request.device, request.pkg, cmdArgs)
+            if (!lastResult.first && request.stopOnFailure) return toResult(lastResult)
         }
         return toResult(lastResult)
     }
@@ -619,7 +631,9 @@ internal object FlowDebuggerMcpServer {
         if (stepsJson != null) {
             val arr = SafeJson.parseArrayOrNull(stepsJson)
                 ?: return ToolExecutionResult(false, "Invalid JSON array in 'steps_json'")
-            return executeCliStepBatch(driver, device, pkg, arr, opts.timeoutMs, opts.quietFrames, opts.minTouch, stopOnFailure = true)
+            return executeCliStepBatch(
+                CliStepBatchRequest(driver, device, pkg, arr, opts.timeoutMs, opts.quietFrames, opts.minTouch, stopOnFailure = true)
+            )
         }
         val cmdArgs = mutableListOf(stepJson!!, "--timeout-ms", opts.timeoutMs.toString(), "--min-quiet-frames", opts.quietFrames.toString())
         opts.minTouch?.let { cmdArgs.addAll(listOf("--min-touch-target", it.toString())) }
@@ -662,17 +676,25 @@ internal object FlowDebuggerMcpServer {
         stepsJson: String?,
         opts: ActCallOptions
     ): ToolExecutionResult {
+        val actOpts = DevServerClient.ActOptions(
+            timeoutMs = opts.timeoutMs,
+            minQuietFrames = opts.quietFrames,
+            minTouchTargetDp = opts.minTouch,
+            diffOnly = opts.diffOnly,
+            includeScreenshot = opts.includeScreenshot,
+            scale = opts.scale,
+            format = opts.format,
+            quality = opts.quality,
+            includeEvents = opts.includeEvents
+        )
         val reply = if (stepsJson != null) {
             DevServerClient.dispatchActBatchJson(
-                endpoint, stepsJson, opts.timeoutMs, opts.quietFrames, opts.minTouch,
-                opts.stopOnFailure, opts.settleBetween, opts.diffOnly, opts.includeScreenshot,
-                opts.scale, opts.format, opts.quality, opts.includeEvents
+                endpoint,
+                stepsJson,
+                DevServerClient.ActBatchOptions(opts.stopOnFailure, opts.settleBetween, actOpts)
             )
         } else {
-            DevServerClient.dispatchActJson(
-                endpoint, stepJson!!, opts.timeoutMs, opts.quietFrames, opts.minTouch,
-                opts.diffOnly, opts.includeScreenshot, opts.scale, opts.format, opts.quality, opts.includeEvents
-            )
+            DevServerClient.dispatchActJson(endpoint, stepJson!!, actOpts)
         }
         return extractReplyWithOptionalImage(reply.statusCode in 200..299, reply.error ?: reply.body)
     }
@@ -740,7 +762,10 @@ internal object FlowDebuggerMcpServer {
         val reply = if (!reset && !recreate && fontScale == null && darkMode == null && rtl == null && orientation == null) {
             DevServerClient.fetchEnvJson(endpoint)
         } else {
-            DevServerClient.configureEnv(endpoint, fontScale, darkMode, rtl, orientation, recreate, reset)
+            DevServerClient.configureEnv(
+                endpoint,
+                DevServerClient.EnvConfigRequest(fontScale, darkMode, rtl, orientation, recreate, reset)
+            )
         }
         return (reply.statusCode in 200..299) to (reply.error ?: reply.body)
     }
@@ -1045,14 +1070,16 @@ internal object FlowDebuggerMcpServer {
     ): ToolExecutionResult? {
         val reply = DevServerClient.capturePng(
             endpoint = endpoint,
-            bounds = true,
-            touch = true,
-            keepOverlays = false,
-            minTouchTargetDp = 48,
-            keepPullTab = false,
-            scale = capArgs.scale,
-            format = capArgs.format,
-            quality = capArgs.quality
+            options = DevServerClient.CaptureOptions(
+                bounds = true,
+                touch = true,
+                keepOverlays = false,
+                minTouchTargetDp = 48,
+                keepPullTab = false,
+                scale = capArgs.scale,
+                format = capArgs.format,
+                quality = capArgs.quality
+            )
         )
         if (reply.statusCode !in 200..299) return null
         val obj = SafeJson.parseObjectOrNull(reply.body) ?: return null

@@ -134,8 +134,7 @@ class FlowPathGeneratorTest {
             targetPackage = "com.example.shop",
             targetStateHash = "h2",
             terminalStep = terminalCrash,
-            flowId = "crash_1",
-            flowName = "Crash Repro"
+            options = FlowPathGenerator.ManifestOptions(flowId = "crash_1", flowName = "Crash Repro")
         )
         assertEquals(3, payload.stepCount)
         assertEquals(payload, payload.copy())
@@ -273,7 +272,7 @@ class FlowPathGeneratorTest {
             targetPackage = "com.example.shop",
             targetStateHash = "env1_detail",
             terminalStep = CrawlTransition("env1_detail", "env1_detail", "tap", sib3.id, targetElementKey = sib3.uniqueKey()),
-            rootStateHash = "env1_root"
+            options = FlowPathGenerator.ManifestOptions(rootStateHash = "env1_root")
         )
         assertEquals(2, payload.stepCount)
         val steps = SafeJson.parseObjectOrNull(payload.manifestJson)!!["flows"]!!.jsonArray[0].jsonObject["steps"]!!.jsonArray

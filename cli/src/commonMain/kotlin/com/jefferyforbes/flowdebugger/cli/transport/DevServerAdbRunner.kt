@@ -220,11 +220,13 @@ internal class DevServerAdbRunner(
     override fun capturePngBytes(): ByteArray? {
         val reply = DevServerClient.capturePng(
             endpoint = endpoint,
-            bounds = null,
-            touch = null,
-            keepOverlays = false,
-            minTouchTargetDp = 48,
-            keepPullTab = false
+            options = DevServerClient.CaptureOptions(
+                bounds = null,
+                touch = null,
+                keepOverlays = false,
+                minTouchTargetDp = 48,
+                keepPullTab = false
+            )
         )
         if (reply.statusCode !in 200..299) return null
         val obj = SafeJson.parseObjectOrNull(reply.body) ?: return null

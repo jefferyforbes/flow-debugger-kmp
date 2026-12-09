@@ -627,7 +627,19 @@ class DevServerCliAndMcpTest {
             assertTrue(toolsResp.contains("scale"))
 
             val ep = DevServerClient.EndpointConfig(port = 41234, token = "tok", platform = "android")
-            val capReply = DevServerClient.capturePng(ep, bounds = true, touch = true, keepOverlays = false, minTouchTargetDp = 48, keepPullTab = false, scale = 0.5f, format = "webp", quality = 80)
+            val capReply = DevServerClient.capturePng(
+                ep,
+                DevServerClient.CaptureOptions(
+                    bounds = true,
+                    touch = true,
+                    keepOverlays = false,
+                    minTouchTargetDp = 48,
+                    keepPullTab = false,
+                    scale = 0.5f,
+                    format = "webp",
+                    quality = 80
+                )
+            )
             assertEquals(200, capReply.statusCode)
             assertTrue(capturedPaths.any { it.contains("/v1/capture?") && it.contains("scale=0.5") && it.contains("format=webp") })
 

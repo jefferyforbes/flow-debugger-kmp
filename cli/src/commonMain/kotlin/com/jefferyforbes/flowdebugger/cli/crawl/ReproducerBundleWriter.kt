@@ -115,9 +115,11 @@ internal object ReproducerBundleWriter {
             targetPackage = request.targetPackage,
             targetStateHash = pathTargetHash,
             terminalStep = request.triggeringTransition,
-            flowId = cleanBundleId,
-            flowName = "Reproducer (${request.reason.wireName()})",
-            rootStateHash = request.rootStateHash
+            options = FlowPathGenerator.ManifestOptions(
+                flowId = cleanBundleId,
+                flowName = "Reproducer (${request.reason.wireName()})",
+                rootStateHash = request.rootStateHash
+            )
         )
     }
 

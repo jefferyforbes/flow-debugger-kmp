@@ -45,6 +45,12 @@ internal object FlowPathGenerator {
         return bfsPath(graph, rootHash, targetStateHash, ALL_REPLAYABLE_ACTIONS) ?: emptyList()
     }
 
+    data class ManifestOptions(
+        val flowId: String = "repro_flow",
+        val flowName: String = "Reproducer Flow",
+        val rootStateHash: String? = null
+    )
+
     /**
      * Generates a pretty-printed `FlowManifest` v1 JSON payload reproducing [targetStateHash]
      * (plus optional [terminalStep] when a crash/ANR occurred before a new state settled).
@@ -54,12 +60,10 @@ internal object FlowPathGenerator {
         targetPackage: String,
         targetStateHash: String,
         terminalStep: CrawlTransition? = null,
-        flowId: String = "repro_flow",
-        flowName: String = "Reproducer Flow",
-        rootStateHash: String? = null
+        options: ManifestOptions = ManifestOptions()
     ): FlowJsonPayload {
         val pathTargetHash = terminalStep?.fromHash ?: targetStateHash
-        val basePath = findShortestPath(graph, pathTargetHash, rootStateHash)
+        val basePath = findShortestPath(graph, pathTargetHash, options.rootStateHash)
         val transitions = if (terminalStep != null) {
             basePath + normalizeTerminalTransition(terminalStep)
         } else {
@@ -72,8 +76,8 @@ internal object FlowPathGenerator {
             putJsonArray("flows") {
                 add(
                     buildJsonObject {
-                        put("id", flowId)
-                        put("name", flowName)
+                        put("id", options.flowId)
+                        put("name", options.flowName)
                         put("description", "Shortest-path reproducer flow (${transitions.size} steps)")
                         put("steps", stepsArray)
                     }
