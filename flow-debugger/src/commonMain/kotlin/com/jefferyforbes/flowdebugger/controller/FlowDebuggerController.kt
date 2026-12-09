@@ -13,6 +13,7 @@ import com.jefferyforbes.flowdebugger.model.PlaybackState
 import com.jefferyforbes.flowdebugger.model.StepType
 import com.jefferyforbes.flowdebugger.telemetry.TelemetryEventKind
 import com.jefferyforbes.flowdebugger.telemetry.TelemetryRingBuffer
+import com.jefferyforbes.flowdebugger.ui.FlowDebuggerEnvOverride
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -443,6 +444,7 @@ object FlowDebuggerController {
         }
         detachedJob.forEach { it.cancel() }
         TelemetryRingBuffer.clear()
+        FlowDebuggerEnvOverride.reset()
         onEngagedChanged()
     }
 
@@ -1059,8 +1061,12 @@ object FlowDebuggerController {
 
     private val ACTION_PLAYBACK_FAILURE_STEPS = setOf(
         StepType.TAP,
+        StepType.LONG_PRESS,
         StepType.INPUT,
         StepType.SCROLL,
+        StepType.SWIPE,
+        StepType.BACK,
+        StepType.DISMISS_KEYBOARD,
         StepType.WAIT_FOR,
         StepType.ASSERT
     )

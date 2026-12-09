@@ -49,9 +49,14 @@ object CrawlCommand {
             printError("[-] Error: ${e.message}")
             return 1
         }
-        val (result, faultErr) = attachFaultMatrixResults(baseResult, config, device, pkg, adb)
+        val (withFaults, faultErr) = attachFaultMatrixResults(baseResult, config, device, pkg, adb)
         if (faultErr != null) {
             printError("[-] Error: $faultErr")
+            return 1
+        }
+        val (result, cfgErr) = attachConfigMatrixResults(withFaults, config, device, pkg, adb)
+        if (cfgErr != null) {
+            printError("[-] Error: $cfgErr")
             return 1
         }
         val baselineDiff = baselineCrawl?.let { CrawlBaselineDiff.compare(it, result, config.minTouchTargetDp) }
@@ -82,6 +87,31 @@ object CrawlCommand {
                 "Fault profile '${it.profile}' failed: ${it.failureReason}"
             },
             faultMatrixResults = outcomes
+        )
+        return updated to null
+    }
+
+    private fun attachConfigMatrixResults(
+        baseResult: CrawlResult,
+        config: CrawlCommandConfig,
+        device: String?,
+        pkg: String,
+        adb: AdbRunner
+    ): Pair<CrawlResult, String?> {
+        val spec = config.configMatrixSpec ?: return baseResult to null
+        val (cells, parseErr) = ConfigMatrixCell.resolveCsv(spec)
+        if (parseErr != null || cells == null) return baseResult to (parseErr ?: "Invalid config matrix spec.")
+        val endpoint = (adb as? DevServerAdbRunner)?.endpoint
+            ?: CliDevServerBridge.tryResolveForSimctlOrDevServer("auto", device, pkg)
+            ?: return baseResult to "Option '--config-matrix' requires an active DevServer endpoint."
+        val outcomes = ConfigMatrixSweeper.sweep(endpoint, cells, config.minTouchTargetDp)
+        val allPassed = outcomes.all { it.passed }
+        val updated = baseResult.copy(
+            isSuccess = baseResult.isSuccess && allPassed,
+            errorMessage = baseResult.errorMessage ?: outcomes.firstOrNull { !it.passed }?.let {
+                "Config cell '${it.cell}' failed: ${it.failureReason}"
+            },
+            configMatrixResults = outcomes
         )
         return updated to null
     }
@@ -311,6 +341,7 @@ object CrawlCommand {
         "--summary-out" -> parseSafePathOption(args, idx, arg, "Summary output path") { state.summaryOutPath = it }
         "--sarif-out" -> parseSafePathOption(args, idx, arg, "SARIF output path") { state.sarifOutPath = it }
         "--fault-matrix" -> parseNonBlankStringOption(args, idx, arg, "Fault matrix spec") { state.faultMatrixSpec = it }
+        "--config-matrix" -> parseNonBlankStringOption(args, idx, arg, "Config matrix spec") { state.configMatrixSpec = it }
         else -> null
     }
 
@@ -438,6 +469,7 @@ object CrawlCommand {
         var summaryOutPath: String? = null
         var sarifOutPath: String? = null
         var faultMatrixSpec: String? = null
+        var configMatrixSpec: String? = null
 
         fun toConfig(): CrawlCommandConfig = CrawlCommandConfig(
             maxDepth = maxDepth,
@@ -455,7 +487,8 @@ object CrawlCommand {
             transitionRetries = transitionRetries,
             summaryOutPath = summaryOutPath,
             sarifOutPath = sarifOutPath,
-            faultMatrixSpec = faultMatrixSpec
+            faultMatrixSpec = faultMatrixSpec,
+            configMatrixSpec = configMatrixSpec
         )
     }
 

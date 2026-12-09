@@ -1,5 +1,6 @@
 package com.jefferyforbes.flowdebugger.dispatch
 
+import com.jefferyforbes.flowdebugger.model.EnvOverrideState
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.PlatformAuditOutcome
 import com.jefferyforbes.flowdebugger.model.PlatformCapabilities
@@ -19,4 +20,5 @@ expect object PlatformDispatcher {
     fun auditLayout(minTouchTargetDp: Int): String
     fun auditLayoutOutcome(minTouchTargetDp: Int): PlatformAuditOutcome
     fun setKeepScreenOn(enabled: Boolean)
+    fun applyEnvOverride(state: EnvOverrideState, recreate: Boolean = false): Boolean
 }

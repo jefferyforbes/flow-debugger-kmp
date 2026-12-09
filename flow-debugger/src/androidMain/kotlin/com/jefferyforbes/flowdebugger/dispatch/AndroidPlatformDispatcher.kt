@@ -8,7 +8,9 @@ import android.os.Looper
 import android.util.Log
 import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
 import com.jefferyforbes.flowdebugger.inspector.UiActionExecutor
+import com.jefferyforbes.flowdebugger.model.EnvOverrideState
 import com.jefferyforbes.flowdebugger.model.FlowStep
+import com.jefferyforbes.flowdebugger.ui.FlowDebuggerEnvOverride
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.PlatformAuditOutcome
 import com.jefferyforbes.flowdebugger.model.PlatformCapabilities
@@ -169,7 +171,9 @@ actual object PlatformDispatcher {
                     routeTarget = step.target
                 )
             }
-            StepType.TAP, StepType.INPUT, StepType.SCROLL, StepType.WAIT_FOR, StepType.ASSERT -> {
+            StepType.BACK -> dispatchBackNavigation(activity, step)
+            StepType.TAP, StepType.LONG_PRESS, StepType.INPUT, StepType.SCROLL, StepType.SWIPE,
+            StepType.DISMISS_KEYBOARD, StepType.WAIT_FOR, StepType.ASSERT -> {
                 val outcome = UiActionExecutor.execute(activity, step)
                 if (outcome is PlatformDispatchOutcome.Failed) {
                     controllerBridge?.reportError(outcome.reason)
@@ -392,6 +396,21 @@ actual object PlatformDispatcher {
         if (effectiveScenario != null) {
             intent.putExtra("scenario_id", effectiveScenario)
         }
+    }
+
+    actual fun applyEnvOverride(state: EnvOverrideState, recreate: Boolean): Boolean {
+        FlowDebuggerEnvOverride.update(state)
+        if (!recreate) return true
+        val activity = currentActivityRef?.get() ?: return false
+        return runCatching {
+            val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+            if (mainLooper == null || Looper.myLooper() == mainLooper) {
+                activity.recreate()
+            } else {
+                Handler(mainLooper).post { activity.recreate() }
+            }
+            true
+        }.getOrDefault(false)
     }
 
     private fun logDispatchFailure(step: FlowStep, error: Exception): String {

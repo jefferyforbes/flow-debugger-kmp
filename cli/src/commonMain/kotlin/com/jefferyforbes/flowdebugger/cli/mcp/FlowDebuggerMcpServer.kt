@@ -211,20 +211,14 @@ internal object FlowDebuggerMcpServer {
                 )
                 add(
                     typedToolDef(
-                        "run_journey",
-                        "Execute a multi-step action batch with settlement between steps",
-                        strProps("driver", "device", "package", "format") + listOf(
-                            PropSpec("steps", "array", itemType = "object"),
-                            PropSpec("stop_on_failure", "boolean"),
-                            PropSpec("settle_between_steps", "boolean"),
-                            PropSpec("timeout_ms", "integer"),
-                            PropSpec("min_quiet_frames", "integer"),
-                            PropSpec("min_touch_target", "integer"),
-                            PropSpec("diff_only", "boolean"),
-                            PropSpec("include_screenshot", "boolean"),
-                            PropSpec("include_events", "boolean"),
-                            PropSpec("scale", "number"),
-                            PropSpec("quality", "integer")
+                        "fd_env",
+                        "Query or mutate runtime environment overrides (font_scale, dark_mode, rtl, orientation, recreate, reset)",
+                        strProps("driver", "device", "package", "orientation") + listOf(
+                            PropSpec("font_scale", "number"),
+                            PropSpec("dark_mode", "boolean"),
+                            PropSpec("rtl", "boolean"),
+                            PropSpec("recreate", "boolean"),
+                            PropSpec("reset", "boolean")
                         )
                     )
                 )
@@ -273,7 +267,7 @@ internal object FlowDebuggerMcpServer {
                         )
                     )
                 )
-                add(typedToolDef("fd_crawl", "Run autonomous UI semantics crawler and return state graph & violations (supports baseline diff, fault matrix, transition retries, & format)", strProps("driver", "device", "package", "max_states", "max_depth", "strength", "min_touch_target", "assert_touch", "bundle_dir", "baseline", "format", "assert_regressions", "transition_retries", "summary_out", "sarif_out", "fault_matrix")))
+                add(typedToolDef("fd_crawl", "Run autonomous UI semantics crawler and return state graph & violations (supports baseline diff, fault/config matrix, transition retries, & format)", strProps("driver", "device", "package", "max_states", "max_depth", "strength", "min_touch_target", "assert_touch", "bundle_dir", "baseline", "format", "assert_regressions", "transition_retries", "summary_out", "sarif_out", "fault_matrix", "config_matrix")))
             }
         )
     }
@@ -375,6 +369,7 @@ internal object FlowDebuggerMcpServer {
     ): ToolExecutionResult? = when (name) {
         "run_journey" -> executeRunJourneyTool(driver, device, pkg, args)
         "fd_act" -> executeActTool(driver, device, pkg, args)
+        "fd_env" -> toResult(executeEnvTool(driver, device, pkg, args))
         "fd_overlay" -> toResult(executeOverlayTool(driver, device, pkg, args))
         "fd_push_manifest" -> toResult(executePushManifestTool(driver, device, pkg, args))
         "fd_dispatch_step" -> toResult(executeDispatchStepTool(driver, device, pkg, args))
@@ -670,6 +665,28 @@ internal object FlowDebuggerMcpServer {
         return extractReplyWithOptionalImage(reply.statusCode in 200..299, reply.error ?: reply.body)
     }
 
+    private fun executeEnvTool(
+        driver: String,
+        device: String?,
+        pkg: String?,
+        args: JsonObject
+    ): Pair<Boolean, String> {
+        val endpoint = CliDevServerBridge.tryResolveForSimctlOrDevServer(driver, device, pkg)
+            ?: return false to "No active DevServer endpoint found for env override"
+        val reset = isTruthyArg(args["reset"])
+        val recreate = isTruthyArg(args["recreate"])
+        val fontScale = floatArg(args, "font_scale")
+        val darkMode = SafeJson.boolOrNull(args["dark_mode"])
+        val rtl = SafeJson.boolOrNull(args["rtl"])
+        val orientation = SafeJson.strOrNull(args["orientation"])
+        val reply = if (!reset && !recreate && fontScale == null && darkMode == null && rtl == null && orientation == null) {
+            DevServerClient.fetchEnvJson(endpoint)
+        } else {
+            DevServerClient.configureEnv(endpoint, fontScale, darkMode, rtl, orientation, recreate, reset)
+        }
+        return (reply.statusCode in 200..299) to (reply.error ?: reply.body)
+    }
+
     private fun executeEventsTool(
         driver: String,
         device: String?,
@@ -854,6 +871,7 @@ internal object FlowDebuggerMcpServer {
         SafeJson.strOrNull(args["summary_out"])?.let { cmdArgs.addAll(listOf("--summary-out", it)) }
         SafeJson.strOrNull(args["sarif_out"])?.let { cmdArgs.addAll(listOf("--sarif-out", it)) }
         SafeJson.strOrNull(args["fault_matrix"])?.let { cmdArgs.addAll(listOf("--fault-matrix", it)) }
+        SafeJson.strOrNull(args["config_matrix"])?.let { cmdArgs.addAll(listOf("--config-matrix", it)) }
         if (isTruthyArg(args["assert_touch"])) cmdArgs.add("--assert-touch")
         if (isTruthyArg(args["assert_regressions"])) cmdArgs.add("--assert-regressions")
         val (ok, msg) = executeCliTool("crawl", driver, device, pkg, cmdArgs)

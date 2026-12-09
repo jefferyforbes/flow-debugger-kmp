@@ -99,7 +99,11 @@ internal object DevServerWaitAndSelectorHelper {
     private fun parseActionType(raw: String?): StepType? = when (raw?.trim()?.lowercase()) {
         null, "", "tap", "click" -> StepType.TAP
         "input", "type" -> StepType.INPUT
-        "scroll", "swipe" -> StepType.SCROLL
+        "scroll" -> StepType.SCROLL
+        "swipe" -> StepType.SWIPE
+        "long_press", "long-press" -> StepType.LONG_PRESS
+        "back" -> StepType.BACK
+        "dismiss_keyboard", "dismiss-keyboard" -> StepType.DISMISS_KEYBOARD
         "assert" -> StepType.ASSERT
         "wait", "wait_for" -> StepType.WAIT_FOR
         else -> null

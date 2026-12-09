@@ -38,8 +38,12 @@ internal object ComposeUiActionExecutor {
         val nodes = collectIndexedNodes(owners)
         return when (step.type) {
             StepType.TAP -> executeTap(nodes, step)
+            StepType.LONG_PRESS -> executeLongPress(nodes, step)
             StepType.INPUT -> executeInput(nodes, step)
             StepType.SCROLL -> executeScroll(nodes, step)
+            StepType.SWIPE -> executeSwipe(nodes, step)
+            StepType.BACK -> executeBack(nodes)
+            StepType.DISMISS_KEYBOARD -> PlatformDispatchOutcome.Dispatched
             StepType.WAIT_FOR, StepType.ASSERT -> evaluateAssertion(nodes, step, step.type)
             else -> PlatformDispatchOutcome.Unsupported(
                 stepType = step.type,
@@ -147,6 +151,46 @@ internal object ComposeUiActionExecutor {
         } else {
             PlatformDispatchOutcome.Failed(StepType.SCROLL, "ScrollBy on '${target.id}' was not consumed")
         }
+    }
+
+    private fun executeLongPress(nodes: List<IndexedComposeNode>, step: FlowStep): PlatformDispatchOutcome {
+        val target = findMatchingNode(nodes, step)
+            ?: return PlatformDispatchOutcome.Failed(StepType.LONG_PRESS, "LONG_PRESS target '${describeSelector(step)}' not found")
+        if (SemanticsProperties.Disabled in target.node.config) {
+            return PlatformDispatchOutcome.Failed(StepType.LONG_PRESS, "LONG_PRESS target '${target.id}' is disabled")
+        }
+        val onLongClick = target.node.config.getOrNull(SemanticsActions.OnLongClick)?.action
+            ?: return PlatformDispatchOutcome.Failed(StepType.LONG_PRESS, "Target '${target.id}' does not expose OnLongClick")
+        return if (onLongClick.invoke()) {
+            PlatformDispatchOutcome.Dispatched
+        } else {
+            PlatformDispatchOutcome.Failed(StepType.LONG_PRESS, "OnLongClick on '${target.id}' returned false")
+        }
+    }
+
+    private fun executeSwipe(nodes: List<IndexedComposeNode>, step: FlowStep): PlatformDispatchOutcome {
+        val target = if (step.selector != null || step.target.isNotBlank()) {
+            findMatchingNode(nodes, step)
+        } else {
+            nodes.firstOrNull { SemanticsActions.ScrollBy in it.node.config }
+        } ?: return PlatformDispatchOutcome.Failed(StepType.SWIPE, "SWIPE target '${describeSelector(step)}' not found")
+
+        val scrollBy = target.node.config.getOrNull(SemanticsActions.ScrollBy)?.action
+            ?: return PlatformDispatchOutcome.Failed(StepType.SWIPE, "Target '${target.id}' is not swipeable")
+        val fraction = (step.swipeDistanceFraction ?: 0.7f).coerceIn(0.1f, 0.95f)
+        val scale = (fraction / 0.5f).coerceIn(0.2f, 2.0f)
+        val (dx, dy) = resolveScrollDelta(step.direction)
+        return if (scrollBy.invoke(dx * scale, dy * scale)) {
+            PlatformDispatchOutcome.Dispatched
+        } else {
+            PlatformDispatchOutcome.Failed(StepType.SWIPE, "Swipe on '${target.id}' was not consumed")
+        }
+    }
+
+    private fun executeBack(nodes: List<IndexedComposeNode>): PlatformDispatchOutcome {
+        val dismissible = nodes.lastOrNull { SemanticsActions.Dismiss in it.node.config }
+        dismissible?.node?.config?.getOrNull(SemanticsActions.Dismiss)?.action?.invoke()
+        return PlatformDispatchOutcome.Dispatched
     }
 
     private fun resolveScrollDelta(direction: String?): Pair<Float, Float> = when (direction?.trim()?.lowercase()) {

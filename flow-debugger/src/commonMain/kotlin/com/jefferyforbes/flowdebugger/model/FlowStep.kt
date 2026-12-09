@@ -21,5 +21,6 @@ data class FlowStep(
     @SerialName("timeout_ms") val timeoutMs: Long? = null,
     @SerialName("expected_text") val expectedText: String? = null,
     @SerialName("expected_visible") val expectedVisible: Boolean? = null,
-    @SerialName("require_exact_unicode") val requireExactUnicode: Boolean = false
+    @SerialName("require_exact_unicode") val requireExactUnicode: Boolean = false,
+    @SerialName("swipe_distance_fraction") val swipeDistanceFraction: Float? = null
 )

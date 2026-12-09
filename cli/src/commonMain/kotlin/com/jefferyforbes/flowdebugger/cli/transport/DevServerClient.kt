@@ -574,4 +574,27 @@ internal object DevServerClient {
 
     fun clearEvents(endpoint: EndpointConfig): LoopbackHttpReply =
         execute(endpoint.port, "POST", "/v1/events/clear", endpoint.token, "")
+
+    fun fetchEnvJson(endpoint: EndpointConfig): LoopbackHttpReply =
+        execute(endpoint.port, "GET", "/v1/env", endpoint.token, null)
+
+    fun configureEnv(
+        endpoint: EndpointConfig,
+        fontScale: Float? = null,
+        darkMode: Boolean? = null,
+        rtl: Boolean? = null,
+        orientation: String? = null,
+        recreate: Boolean = false,
+        reset: Boolean = false
+    ): LoopbackHttpReply {
+        val payload = buildJsonObject {
+            if (reset) put("reset", true)
+            fontScale?.let { put("font_scale", it) }
+            darkMode?.let { put("dark_mode", it) }
+            rtl?.let { put("rtl", it) }
+            orientation?.takeIf { it.isNotBlank() }?.let { put("orientation", it) }
+            if (recreate) put("recreate", true)
+        }.toString()
+        return execute(endpoint.port, "POST", "/v1/env", endpoint.token, payload)
+    }
 }

@@ -1,12 +1,14 @@
 package com.jefferyforbes.flowdebugger.inspector
 
 import android.app.Activity
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.TextView
 import com.jefferyforbes.flowdebugger.model.FlowStep
@@ -53,8 +55,11 @@ internal object UiActionExecutor {
             runOnMainThread(activity, step.type) {
                 when (step.type) {
                     StepType.TAP -> executeTap(activity, step)
+                    StepType.LONG_PRESS -> executeLongPress(activity, step)
                     StepType.INPUT -> executeInput(activity, step)
                     StepType.SCROLL -> executeScroll(activity, step)
+                    StepType.SWIPE -> executeSwipe(activity, step)
+                    StepType.DISMISS_KEYBOARD -> executeDismissKeyboard(activity)
                     StepType.ASSERT -> executeAssert(activity, step)
                     else -> PlatformDispatchOutcome.Dispatched
                 }
@@ -182,6 +187,56 @@ internal object UiActionExecutor {
             return PlatformDispatchOutcome.Dispatched
         }
         return PlatformDispatchOutcome.Failed(StepType.SCROLL, "Target '${target.id}' is not scrollable")
+    }
+
+    private fun executeLongPress(activity: Activity, step: FlowStep): PlatformDispatchOutcome {
+        val target = findMatchingElement(activity, step)
+            ?: return PlatformDispatchOutcome.Failed(StepType.LONG_PRESS, "LONG_PRESS target '${describeSelector(step)}' not found")
+        target.view?.let { view ->
+            if (!view.isEnabled || !view.isShown) {
+                return PlatformDispatchOutcome.Failed(StepType.LONG_PRESS, "LONG_PRESS target '${target.id}' is disabled or hidden")
+            }
+            return if (view.performLongClick()) {
+                PlatformDispatchOutcome.Dispatched
+            } else {
+                PlatformDispatchOutcome.Failed(StepType.LONG_PRESS, "View '${target.id}' did not consume performLongClick")
+            }
+        }
+        if (invokeComposeSemanticsAction(target.composeNode, "OnLongClick")) {
+            return PlatformDispatchOutcome.Dispatched
+        }
+        return PlatformDispatchOutcome.Failed(StepType.LONG_PRESS, "Target '${target.id}' does not expose OnLongClick")
+    }
+
+    private fun executeSwipe(activity: Activity, step: FlowStep): PlatformDispatchOutcome {
+        val target = findScrollTarget(activity, step)
+            ?: return PlatformDispatchOutcome.Failed(StepType.SWIPE, "SWIPE target '${describeSelector(step)}' not found")
+        val fraction = (step.swipeDistanceFraction ?: 0.7f).coerceIn(0.1f, 0.95f)
+        val scale = (fraction / 0.5f).coerceIn(0.2f, 2.0f)
+        val (baseDx, baseDy) = resolveScrollDelta(step.direction)
+        val dx = (baseDx * scale).toInt()
+        val dy = (baseDy * scale).toInt()
+        target.view?.let { view ->
+            if (!canScrollViewOrContainer(view, dx, dy)) {
+                return PlatformDispatchOutcome.Failed(StepType.SWIPE, "Target '${target.id}' is not swipeable")
+            }
+            view.scrollBy(dx, dy)
+            return PlatformDispatchOutcome.Dispatched
+        }
+        if (invokeComposeScrollAction(target.composeNode, dx.toFloat(), dy.toFloat())) {
+            return PlatformDispatchOutcome.Dispatched
+        }
+        return PlatformDispatchOutcome.Failed(StepType.SWIPE, "Target '${target.id}' is not swipeable")
+    }
+
+    private fun executeDismissKeyboard(activity: Activity): PlatformDispatchOutcome {
+        runCatching {
+            val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            val token = activity.currentFocus?.windowToken ?: activity.window?.decorView?.windowToken
+            if (token != null) imm?.hideSoftInputFromWindow(token, 0)
+            activity.currentFocus?.clearFocus()
+        }
+        return PlatformDispatchOutcome.Dispatched
     }
 
     private fun findScrollTarget(activity: Activity, step: FlowStep): ResolvedElement? {

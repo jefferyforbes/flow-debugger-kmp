@@ -15,6 +15,24 @@ import kotlinx.serialization.json.put
  */
 internal object AutonomousCliCommands {
 
+    fun dispatchEnv(device: String?, targetPackage: String?, args: List<String>): Int {
+        val endpoint = CliDevServerBridge.requireEndpoint(device, targetPackage) ?: return 1
+        val reset = args.contains("--reset")
+        val recreate = args.contains("--recreate")
+        val fontScale = flagValue(args, "--font-scale")?.toFloatOrNull()
+        val darkMode = flagValue(args, "--dark")?.lowercase()?.toBooleanStrictOrNull()
+        val rtl = flagValue(args, "--rtl")?.lowercase()?.toBooleanStrictOrNull()
+        val orientation = flagValue(args, "--orientation")
+        val reply = if (!reset && !recreate && fontScale == null && darkMode == null && rtl == null && orientation == null) {
+            DevServerClient.fetchEnvJson(endpoint)
+        } else {
+            DevServerClient.configureEnv(endpoint, fontScale, darkMode, rtl, orientation, recreate, reset)
+        }
+        val rc = CliDevServerBridge.checkReply("env", reply)
+        if (rc == 0) CliRuntime.writeStdoutLine(reply.body)
+        return rc
+    }
+
     fun dispatchEvents(device: String?, targetPackage: String?, args: List<String>): Int {
         val endpoint = CliDevServerBridge.requireEndpoint(device, targetPackage) ?: return 1
         val reply = if (args.contains("--clear")) {

@@ -10,7 +10,9 @@ import com.jefferyforbes.flowdebugger.inspector.ScreenCaptureOptions
 import com.jefferyforbes.flowdebugger.inspector.ScreenCaptureOutcome
 import com.jefferyforbes.flowdebugger.inspector.SemanticScreenSnapshotBuilder
 import com.jefferyforbes.flowdebugger.model.ActAndSettleResult
+import com.jefferyforbes.flowdebugger.model.EnvOverrideState
 import com.jefferyforbes.flowdebugger.model.FlowStep
+import com.jefferyforbes.flowdebugger.ui.FlowDebuggerEnvOverride
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.PlatformAuditOutcome
 import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
@@ -212,6 +214,8 @@ object DevServerRouter {
             "POST /v1/faults" -> handleFaults(request)
             "GET /v1/events" -> handleEvents(request.query)
             "POST /v1/events/clear" -> okCommand("clear_events") { TelemetryRingBuffer.clear() }
+            "GET /v1/env" -> okJson(json.encodeToString(EnvOverrideState.serializer(), FlowDebuggerEnvOverride.current()))
+            "POST /v1/env" -> handleEnv(request)
             "POST /v1/act" -> handleActSync(request)
             "POST /v1/act/batch" -> handleActBatchSync(request)
             "POST /v1/wait" -> handleWaitSync(request)
@@ -843,6 +847,30 @@ object DevServerRouter {
             })
         }.toString()
         return okJson(payload)
+    }
+
+    private fun handleEnv(request: HttpFrameCodec.HttpRequest): HttpFrameCodec.HttpResponse {
+        val bodyObj = parseBodyObject(request.body)
+        if (bodyBool(bodyObj, "reset") == true) {
+            FlowDebuggerEnvOverride.reset()
+            FlowDebuggerController.invalidateScreenSnapshotCache()
+            return okJson(json.encodeToString(EnvOverrideState.serializer(), FlowDebuggerEnvOverride.current()))
+        }
+        val current = FlowDebuggerEnvOverride.current()
+        val fontScale = (bodyObj?.get("font_scale") as? JsonPrimitive)?.contentOrNull?.toFloatOrNull()
+        val darkMode = bodyBool(bodyObj, "dark_mode")
+        val rtl = bodyBool(bodyObj, "rtl")
+        val orientation = bodyStr(bodyObj, "orientation")
+        val recreate = bodyBool(bodyObj, "recreate") ?: false
+        val next = EnvOverrideState(
+            fontScale = fontScale ?: current.fontScale,
+            darkMode = darkMode ?: current.darkMode,
+            rtl = rtl ?: current.rtl,
+            orientation = orientation ?: current.orientation
+        )
+        PlatformDispatcher.applyEnvOverride(next, recreate = recreate)
+        FlowDebuggerController.invalidateScreenSnapshotCache()
+        return okJson(json.encodeToString(EnvOverrideState.serializer(), FlowDebuggerEnvOverride.current()))
     }
 
     private fun captureSnapshotOrEmpty(minTouch: Int): SemanticScreenSnapshot {

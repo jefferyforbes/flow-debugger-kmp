@@ -3,7 +3,9 @@ package com.jefferyforbes.flowdebugger.dispatch
 import com.jefferyforbes.flowdebugger.inspector.ComposeSemanticsRegistry
 import com.jefferyforbes.flowdebugger.inspector.ComposeUiActionExecutor
 import com.jefferyforbes.flowdebugger.inspector.IosLayoutAuditor
+import com.jefferyforbes.flowdebugger.model.EnvOverrideState
 import com.jefferyforbes.flowdebugger.model.FlowStep
+import com.jefferyforbes.flowdebugger.ui.FlowDebuggerEnvOverride
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.PlatformAuditOutcome
 import com.jefferyforbes.flowdebugger.model.PlatformCapabilities
@@ -116,7 +118,8 @@ actual object PlatformDispatcher {
             StepType.DEEPLINK -> dispatchDeeplink(step)
             StepType.BROADCAST -> dispatchBroadcast(step)
             StepType.ROUTE, StepType.ACTIVITY -> dispatchRouteOrActivity(step)
-            StepType.TAP, StepType.INPUT, StepType.SCROLL, StepType.WAIT_FOR, StepType.ASSERT ->
+            StepType.TAP, StepType.LONG_PRESS, StepType.INPUT, StepType.SCROLL, StepType.SWIPE,
+            StepType.BACK, StepType.DISMISS_KEYBOARD, StepType.WAIT_FOR, StepType.ASSERT ->
                 dispatchActionStep(step)
         }
     }
@@ -327,6 +330,11 @@ actual object PlatformDispatcher {
         idleTimerSetter = ::defaultSetIdleTimer
         controllerAuditDepth.value = 0
         ComposeSemanticsRegistry.clear()
+    }
+
+    actual fun applyEnvOverride(state: EnvOverrideState, recreate: Boolean): Boolean {
+        FlowDebuggerEnvOverride.update(state)
+        return true
     }
 
     private fun defaultOpenUrl(urlString: String): Boolean {

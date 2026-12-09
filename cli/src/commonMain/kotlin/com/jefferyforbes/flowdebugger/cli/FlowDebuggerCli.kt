@@ -1101,6 +1101,7 @@ internal object FlowDebuggerCli {
         "clear_toggles" to "clear_toggles",
         "faults" to "faults",
         "events" to "events",
+        "env" to "env",
         "parity" to "parity",
         "scroll-to" to "scroll_to",
         "scroll_to" to "scroll_to",
@@ -1373,6 +1374,7 @@ internal object FlowDebuggerCli {
         "clear_toggles" to { d, p, _ -> dispatchClearTogglesCommand(d, p) },
         "faults" to { d, p, args -> AutonomousCliCommands.dispatchFaults(d, p, args) },
         "events" to { d, p, args -> AutonomousCliCommands.dispatchEvents(d, p, args) },
+        "env" to { d, p, args -> AutonomousCliCommands.dispatchEnv(d, p, args) },
         "parity" to { _, _, args -> AutonomousCliCommands.dispatchParity(args) },
         "scroll_to" to { d, p, args -> AutonomousCliCommands.dispatchScrollTo(d, p, args) },
         "export_test" to { _, _, args -> AutonomousCliCommands.dispatchExportTest(args) }
