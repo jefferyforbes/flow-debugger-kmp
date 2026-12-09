@@ -8,6 +8,7 @@ import com.jefferyforbes.flowdebugger.inspector.PlatformScreenCapture
 import com.jefferyforbes.flowdebugger.inspector.PlatformSettlementMonitor
 import com.jefferyforbes.flowdebugger.inspector.ScreenCaptureOptions
 import com.jefferyforbes.flowdebugger.inspector.ScreenCaptureOutcome
+import com.jefferyforbes.flowdebugger.inspector.SemanticOracleDetector
 import com.jefferyforbes.flowdebugger.inspector.SemanticScreenSnapshotBuilder
 import com.jefferyforbes.flowdebugger.model.ActAndSettleResult
 import com.jefferyforbes.flowdebugger.model.EnvOverrideState
@@ -543,10 +544,13 @@ object DevServerRouter {
                 } else {
                     null
                 }
-                val actEvents = if (parsed.includeEvents) TelemetryRingBuffer.query(sinceSeq = beforeSeq) else emptyList()
+                val actEvents = TelemetryRingBuffer.query(sinceSeq = beforeSeq)
                 buildActResponse(
                     parsed.step.name, settled, preSnapshot, postOutcome, parsed.diffOnly, screenshot,
-                    settleDurationMs = settleDurationMs, events = actEvents
+                    settleDurationMs = settleDurationMs,
+                    events = if (parsed.includeEvents) actEvents else emptyList(),
+                    step = parsed.step,
+                    oracleEvents = actEvents
                 )
             }
             is PlatformDispatchOutcome.Unsupported -> errorResponse(501, "Not Implemented", outcome.reason)
@@ -564,10 +568,13 @@ object DevServerRouter {
                 val settleDurationMs = actMark.elapsedNow().inWholeMilliseconds
                 val postOutcome = PlatformDispatcher.auditLayoutOutcome(parsed.minTouch)
                 val screenshot = if (parsed.includeScreenshot) captureInlineScreenshotSync(parsed.captureOptions) else null
-                val actEvents = if (parsed.includeEvents) TelemetryRingBuffer.query(sinceSeq = beforeSeq) else emptyList()
+                val actEvents = TelemetryRingBuffer.query(sinceSeq = beforeSeq)
                 buildActResponse(
                     parsed.step.name, settled, preSnapshot, postOutcome, parsed.diffOnly, screenshot,
-                    settleDurationMs = settleDurationMs, events = actEvents
+                    settleDurationMs = settleDurationMs,
+                    events = if (parsed.includeEvents) actEvents else emptyList(),
+                    step = parsed.step,
+                    oracleEvents = actEvents
                 )
             }
             is PlatformDispatchOutcome.Unsupported -> errorResponse(501, "Not Implemented", outcome.reason)
@@ -801,7 +808,9 @@ object DevServerRouter {
         diffOnly: Boolean = false,
         screenshot: Pair<String, String>? = null,
         settleDurationMs: Long? = null,
-        events: List<TelemetryEvent> = emptyList()
+        events: List<TelemetryEvent> = emptyList(),
+        step: FlowStep? = null,
+        oracleEvents: List<TelemetryEvent> = events
     ): HttpFrameCodec.HttpResponse = when (postOutcome) {
         is PlatformAuditOutcome.Supported -> {
             FlowDebuggerController.updateLastAuditReport(postOutcome.report)
@@ -812,12 +821,21 @@ object DevServerRouter {
                 afterSnapshot,
                 PlatformSettlementMonitor.captureLayoutSignature()
             )
+            val oracleDefects = collectPostActOracleDefects(step, settled, preSnapshot, afterSnapshot, oracleEvents)
+            val enrichedAfter = if (oracleDefects.isNotEmpty()) {
+                afterSnapshot.copy(
+                    defects = afterSnapshot.defects + oracleDefects,
+                    layoutIssuesCount = afterSnapshot.layoutIssuesCount + oracleDefects.size
+                )
+            } else {
+                afterSnapshot
+            }
             val result = SemanticScreenSnapshotBuilder.buildActResult(
                 stepName = stepName,
                 dispatched = true,
                 settled = settled,
                 before = preSnapshot,
-                after = afterSnapshot,
+                after = enrichedAfter,
                 diffOnly = diffOnly,
                 screenshotBase64 = screenshot?.first,
                 screenshotMimeType = screenshot?.second
@@ -826,6 +844,28 @@ object DevServerRouter {
         }
         is PlatformAuditOutcome.Unsupported -> errorResponse(501, "Not Implemented", postOutcome.reason)
         is PlatformAuditOutcome.Error -> errorResponse(500, "Internal Server Error", postOutcome.reason)
+    }
+
+    private fun collectPostActOracleDefects(
+        step: FlowStep?,
+        settled: Boolean,
+        before: SemanticScreenSnapshot,
+        after: SemanticScreenSnapshot,
+        events: List<TelemetryEvent>
+    ): List<SemanticScreenSnapshot.DefectSummary> {
+        val out = mutableListOf<SemanticScreenSnapshot.DefectSummary>()
+        if (step != null) {
+            val targetLabel = step.selector?.testTag ?: step.selector?.resourceId ?: step.target.ifBlank { step.name }
+            SemanticOracleDetector.detectDeadTap(
+                stepType = step.type,
+                targetId = targetLabel,
+                beforeFingerprint = before.screenFingerprint,
+                afterFingerprint = after.screenFingerprint,
+                events = events
+            )?.let(out::add)
+        }
+        SemanticOracleDetector.detectStuckLoading(settled, after)?.let(out::add)
+        return out
     }
 
     private fun handleEvents(query: Map<String, String>): HttpFrameCodec.HttpResponse {

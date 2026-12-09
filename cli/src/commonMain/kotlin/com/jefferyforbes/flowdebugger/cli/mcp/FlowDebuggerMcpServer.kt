@@ -4,6 +4,8 @@ import com.jefferyforbes.flowdebugger.cli.CLI_VERSION
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.FlowDebuggerCli
 import com.jefferyforbes.flowdebugger.cli.SafeJson
+import com.jefferyforbes.flowdebugger.cli.codegen.AgentSessionRecorder
+import com.jefferyforbes.flowdebugger.cli.codegen.JourneyTestExporter
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.transport.CliDevServerBridge
 import com.jefferyforbes.flowdebugger.cli.transport.DevServerClient
@@ -255,7 +257,7 @@ internal object FlowDebuggerMcpServer {
                 add(typedToolDef("fd_capture", "Capture annotated layout screenshot (set inline_image=true for MCP image content; supports scale & format=png|webp|jpeg)", strProps("driver", "device", "package", "output_path", "banner", "inline_image", "scale", "format", "quality")))
                 add(typedToolDef("fd_push_manifest", "Hot-reload FlowManifest JSON to running target", strProps("driver", "device", "package", "manifest_path")))
                 add(typedToolDef("fd_dispatch_step", "Execute a FlowStep JSON action (tap, input, scroll, assert)", strProps("driver", "device", "package", "step_json")))
-                add(typedToolDef("fd_playback", "Control journey playback (play, pause, stop, next, prev, toggle, preset, delay)", strProps("driver", "device", "package", "action", "preset_id", "delay_seconds")))
+                add(typedToolDef("fd_playback", "Control journey playback and session recording/test graduation (play, pause, stop, next, prev, toggle, preset, delay, record_start, record_stop, export_test)", strProps("driver", "device", "package", "action", "preset_id", "delay_seconds", "test_name", "format", "output_path")))
                 add(
                     typedToolDef(
                         "fd_scenario",
@@ -598,6 +600,7 @@ internal object FlowDebuggerMcpServer {
         if (stepsJson == null && stepJson == null) {
             return ToolExecutionResult(false, "Missing required argument 'step_json', 'steps_json', 'ref', or 'element_id'")
         }
+        stepJson?.let { AgentSessionRecorder.recordStepJson(it) }
         val opts = parseActOptions(args)
         val endpoint = CliDevServerBridge.tryResolveForSimctlOrDevServer(driver, device, pkg)
         if (endpoint != null) {
@@ -764,8 +767,34 @@ internal object FlowDebuggerMcpServer {
                     ?: return false to "Missing required argument 'delay_seconds' for delay action"
                 executeCliTool("delay", driver, device, pkg, listOf(seconds))
             }
+            "record_start" -> {
+                AgentSessionRecorder.start(clearExisting = true)
+                true to """{"recording":true,"recorded_steps":0}"""
+            }
+            "record_stop" -> {
+                val recorded = AgentSessionRecorder.stop()
+                true to """{"recording":false,"recorded_steps":${recorded.size}}"""
+            }
+            "export_test" -> exportRecordedSession(args, pkg)
             else -> false to "Unsupported playback action '$action'"
         }
+    }
+
+    private fun exportRecordedSession(args: JsonObject, pkg: String?): Pair<Boolean, String> {
+        val steps = AgentSessionRecorder.snapshot()
+        if (steps.isEmpty()) return false to "No recorded steps to export (call fd_playback action=record_start first)"
+        val testName = SafeJson.strOrNull(args["test_name"])?.takeIf { it.isNotBlank() } ?: "RecordedJourney"
+        val format = SafeJson.strOrNull(args["format"])?.trim()?.lowercase() ?: "compose"
+        val rendered = if (format == "manifest") {
+            JourneyTestExporter.exportFlowManifest(testName, steps, appId = pkg ?: "com.example.app")
+        } else {
+            JourneyTestExporter.exportComposeUiTest(testName, steps)
+        }
+        val outPath = SafeJson.strOrNull(args["output_path"])?.takeIf { it.isNotBlank() }
+        if (outPath != null) {
+            CompareFiles.write(outPath, rendered)
+        }
+        return true to rendered
     }
 
     private data class ScenarioFaultParams(

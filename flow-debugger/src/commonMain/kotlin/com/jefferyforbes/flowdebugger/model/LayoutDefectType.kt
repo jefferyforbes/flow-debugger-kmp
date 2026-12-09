@@ -15,5 +15,8 @@ enum class LayoutDefectType {
     @SerialName("sibling_crowding") SIBLING_CROWDING,
     @SerialName("missing_semantic_role_or_state") MISSING_SEMANTIC_ROLE_OR_STATE,
     @SerialName("nested_clickable_trap") NESTED_CLICKABLE_TRAP,
-    @SerialName("text_overflow") TEXT_OVERFLOW
+    @SerialName("text_overflow") TEXT_OVERFLOW,
+    @SerialName("leaked_placeholder") LEAKED_PLACEHOLDER,
+    @SerialName("stuck_loading_indicator") STUCK_LOADING_INDICATOR,
+    @SerialName("dead_tap") DEAD_TAP
 }

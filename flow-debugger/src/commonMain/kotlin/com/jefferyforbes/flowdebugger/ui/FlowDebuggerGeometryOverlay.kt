@@ -165,7 +165,10 @@ private fun defectColorFor(type: LayoutDefectType): Color = when (type) {
     LayoutDefectType.MISSING_CONTENT_DESCRIPTION,
     LayoutDefectType.MISSING_SEMANTIC_ROLE_OR_STATE,
     LayoutDefectType.NESTED_CLICKABLE_TRAP,
-    LayoutDefectType.TEXT_OVERFLOW -> A11yDefectPurple
+    LayoutDefectType.TEXT_OVERFLOW,
+    LayoutDefectType.LEAKED_PLACEHOLDER,
+    LayoutDefectType.STUCK_LOADING_INDICATOR,
+    LayoutDefectType.DEAD_TAP -> A11yDefectPurple
 }
 
 private fun DrawScope.drawTouchTarget(

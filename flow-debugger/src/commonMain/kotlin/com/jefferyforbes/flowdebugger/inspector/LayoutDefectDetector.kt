@@ -169,6 +169,7 @@ internal object LayoutDefectDetector {
         if (node.hasTextOverflow) out.add(buildTextOverflowDefect(node))
         if (node.hasNestedClickableTrap) out.add(buildNestedClickableDefect(node))
         if (node.isMissingRoleOrState) out.add(buildMissingRoleOrStateDefect(node))
+        SemanticOracleDetector.detectLeakedPlaceholderDefect(node)?.let { out.add(it) }
     }
 
     private fun buildClippedDefect(node: AuditedNodeRecord): LayoutDefect = LayoutDefect(
