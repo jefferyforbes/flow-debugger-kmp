@@ -211,16 +211,21 @@ object DevServerRouter {
             "POST /v1/overlay" -> handleOverlay(request)
             "POST /v1/scenario" -> handleScenario(request)
             "POST /v1/state-toggle" -> handleStateToggle(request)
+            "POST /v1/act" -> handleActSync(request)
+            "POST /v1/act/batch" -> handleActBatchSync(request)
+            "POST /v1/wait" -> handleWaitSync(request)
+            "GET /v1/capture" -> handleCaptureSync(request.query)
+            else -> dispatchObservabilityRoute(key, request)
+        }
+
+    private fun dispatchObservabilityRoute(key: String, request: HttpFrameCodec.HttpRequest): HttpFrameCodec.HttpResponse =
+        when (key) {
             "GET /v1/faults" -> buildFaultsResponse()
             "POST /v1/faults" -> handleFaults(request)
             "GET /v1/events" -> handleEvents(request.query)
             "POST /v1/events/clear" -> okCommand("clear_events") { TelemetryRingBuffer.clear() }
             "GET /v1/env" -> okJson(json.encodeToString(EnvOverrideState.serializer(), FlowDebuggerEnvOverride.current()))
             "POST /v1/env" -> handleEnv(request)
-            "POST /v1/act" -> handleActSync(request)
-            "POST /v1/act/batch" -> handleActBatchSync(request)
-            "POST /v1/wait" -> handleWaitSync(request)
-            "GET /v1/capture" -> handleCaptureSync(request.query)
             else -> errorResponse(404, "Not Found", "Unknown endpoint '$key'")
         }
 
@@ -545,13 +550,15 @@ object DevServerRouter {
                     null
                 }
                 val actEvents = TelemetryRingBuffer.query(sinceSeq = beforeSeq)
-                buildActResponse(
-                    parsed.step.name, settled, preSnapshot, postOutcome, parsed.diffOnly, screenshot,
+                val meta = ActResponseMeta(
+                    diffOnly = parsed.diffOnly,
+                    screenshot = screenshot,
                     settleDurationMs = settleDurationMs,
                     events = if (parsed.includeEvents) actEvents else emptyList(),
                     step = parsed.step,
                     oracleEvents = actEvents
                 )
+                buildActResponse(parsed.step.name, settled, preSnapshot, postOutcome, meta)
             }
             is PlatformDispatchOutcome.Unsupported -> errorResponse(501, "Not Implemented", outcome.reason)
             is PlatformDispatchOutcome.Failed -> errorResponse(422, "Unprocessable Entity", outcome.reason)
@@ -569,13 +576,15 @@ object DevServerRouter {
                 val postOutcome = PlatformDispatcher.auditLayoutOutcome(parsed.minTouch)
                 val screenshot = if (parsed.includeScreenshot) captureInlineScreenshotSync(parsed.captureOptions) else null
                 val actEvents = TelemetryRingBuffer.query(sinceSeq = beforeSeq)
-                buildActResponse(
-                    parsed.step.name, settled, preSnapshot, postOutcome, parsed.diffOnly, screenshot,
+                val meta = ActResponseMeta(
+                    diffOnly = parsed.diffOnly,
+                    screenshot = screenshot,
                     settleDurationMs = settleDurationMs,
                     events = if (parsed.includeEvents) actEvents else emptyList(),
                     step = parsed.step,
                     oracleEvents = actEvents
                 )
+                buildActResponse(parsed.step.name, settled, preSnapshot, postOutcome, meta)
             }
             is PlatformDispatchOutcome.Unsupported -> errorResponse(501, "Not Implemented", outcome.reason)
             is PlatformDispatchOutcome.Failed -> errorResponse(422, "Unprocessable Entity", outcome.reason)
@@ -800,17 +809,21 @@ object DevServerRouter {
         is PlatformAuditOutcome.Error -> errorResponse(500, "Internal Server Error", postOutcome.reason)
     }
 
+    private data class ActResponseMeta(
+        val diffOnly: Boolean = false,
+        val screenshot: Pair<String, String>? = null,
+        val settleDurationMs: Long? = null,
+        val events: List<TelemetryEvent> = emptyList(),
+        val step: FlowStep? = null,
+        val oracleEvents: List<TelemetryEvent> = events
+    )
+
     private fun buildActResponse(
         stepName: String,
         settled: Boolean,
         preSnapshot: SemanticScreenSnapshot,
         postOutcome: PlatformAuditOutcome,
-        diffOnly: Boolean = false,
-        screenshot: Pair<String, String>? = null,
-        settleDurationMs: Long? = null,
-        events: List<TelemetryEvent> = emptyList(),
-        step: FlowStep? = null,
-        oracleEvents: List<TelemetryEvent> = events
+        meta: ActResponseMeta = ActResponseMeta()
     ): HttpFrameCodec.HttpResponse = when (postOutcome) {
         is PlatformAuditOutcome.Supported -> {
             FlowDebuggerController.updateLastAuditReport(postOutcome.report)
@@ -821,7 +834,7 @@ object DevServerRouter {
                 afterSnapshot,
                 PlatformSettlementMonitor.captureLayoutSignature()
             )
-            val oracleDefects = collectPostActOracleDefects(step, settled, preSnapshot, afterSnapshot, oracleEvents)
+            val oracleDefects = collectPostActOracleDefects(meta.step, settled, preSnapshot, afterSnapshot, meta.oracleEvents)
             val enrichedAfter = if (oracleDefects.isNotEmpty()) {
                 afterSnapshot.copy(
                     defects = afterSnapshot.defects + oracleDefects,
@@ -836,10 +849,10 @@ object DevServerRouter {
                 settled = settled,
                 before = preSnapshot,
                 after = enrichedAfter,
-                diffOnly = diffOnly,
-                screenshotBase64 = screenshot?.first,
-                screenshotMimeType = screenshot?.second
-            ).copy(settleDurationMs = settleDurationMs, events = events)
+                diffOnly = meta.diffOnly,
+                screenshotBase64 = meta.screenshot?.first,
+                screenshotMimeType = meta.screenshot?.second
+            ).copy(settleDurationMs = meta.settleDurationMs, events = meta.events)
             okJson(json.encodeToString(ActAndSettleResult.serializer(), result))
         }
         is PlatformAuditOutcome.Unsupported -> errorResponse(501, "Not Implemented", postOutcome.reason)

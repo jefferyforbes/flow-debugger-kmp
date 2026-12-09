@@ -102,18 +102,7 @@ internal object AutonomousCliCommands {
     }
 
     fun dispatchVisualDiff(args: List<String>): Int {
-        val positionals = mutableListOf<String>()
-        var idx = 0
-        while (idx < args.size) {
-            if (args[idx] == "--threshold" && idx + 1 < args.size) {
-                idx += 2
-            } else if (args[idx].startsWith("-")) {
-                idx++
-            } else {
-                positionals += args[idx]
-                idx++
-            }
-        }
+        val positionals = collectVisualDiffPositionals(args)
         if (positionals.size < 2) {
             FlowDebuggerCli.printError("[-] Error: visual-diff requires <baseline-image> <candidate-image> [--threshold 0.985] [--assert].")
             return 1
@@ -125,30 +114,63 @@ internal object AutonomousCliCommands {
         return if ((args.contains("--assert") && !result.passed) || result.error != null) 1 else 0
     }
 
-    fun dispatchParity(args: List<String>): Int {
-        val portA = flagValue(args, "--port-a")?.toIntOrNull()
-        val portB = flagValue(args, "--port-b")?.toIntOrNull()
-        if (portA == null || portB == null || portA <= 0 || portB <= 0) {
-            FlowDebuggerCli.printError("[-] Error: parity requires --port-a <port> and --port-b <port>.")
-            return 1
+    private fun collectVisualDiffPositionals(args: List<String>): List<String> {
+        val positionals = mutableListOf<String>()
+        var idx = 0
+        while (idx < args.size) {
+            val token = args[idx]
+            idx += when {
+                token == "--threshold" && idx + 1 < args.size -> 2
+                token.startsWith("-") -> 1
+                else -> {
+                    positionals += token
+                    1
+                }
+            }
         }
-        val epA = DevServerClient.EndpointConfig(portA, flagValue(args, "--token-a").orEmpty(), "endpoint_a")
-        val epB = DevServerClient.EndpointConfig(portB, flagValue(args, "--token-b").orEmpty(), "endpoint_b")
+        return positionals
+    }
+
+    fun dispatchParity(args: List<String>): Int {
+        val (epA, epB) = parseParityEndpoints(args) ?: return 1
         val manifestPath = flagValue(args, "--manifest")
         val stepsJsonRaw = flagValue(args, "--steps-json")
         if (manifestPath != null || stepsJsonRaw != null) {
-            val steps = resolveLockstepSteps(manifestPath, stepsJsonRaw)
-                ?: return 1
-            val minTouchA = flagValue(args, "--min-touch-a")?.toIntOrNull()?.takeIf { it > 0 } ?: 48
-            val minTouchB = flagValue(args, "--min-touch-b")?.toIntOrNull()?.takeIf { it > 0 } ?: 44
-            val result = ParityCommand.compareJourneyLockstep(epA, epB, steps, minTouchA, minTouchB)
-            CliRuntime.writeStdoutLine(result.reportJson)
-            return if (args.contains("--assert") && !result.inSync) 1 else 0
+            return dispatchLockstepParity(epA, epB, manifestPath, stepsJsonRaw, args)
         }
         val minTouch = flagValue(args, "--min-touch-target")?.toIntOrNull()?.takeIf { it > 0 } ?: 48
         val diff = ParityCommand.compareEndpoints(epA, epB, minTouch)
         CliRuntime.writeStdoutLine(diff.reportJson)
         return if (args.contains("--assert") && !diff.inSync) 1 else 0
+    }
+
+    private fun parseParityEndpoints(
+        args: List<String>
+    ): Pair<DevServerClient.EndpointConfig, DevServerClient.EndpointConfig>? {
+        val portA = flagValue(args, "--port-a")?.toIntOrNull()
+        val portB = flagValue(args, "--port-b")?.toIntOrNull()
+        if (portA == null || portB == null || portA <= 0 || portB <= 0) {
+            FlowDebuggerCli.printError("[-] Error: parity requires --port-a <port> and --port-b <port>.")
+            return null
+        }
+        val epA = DevServerClient.EndpointConfig(portA, flagValue(args, "--token-a").orEmpty(), "endpoint_a")
+        val epB = DevServerClient.EndpointConfig(portB, flagValue(args, "--token-b").orEmpty(), "endpoint_b")
+        return epA to epB
+    }
+
+    private fun dispatchLockstepParity(
+        epA: DevServerClient.EndpointConfig,
+        epB: DevServerClient.EndpointConfig,
+        manifestPath: String?,
+        stepsJsonRaw: String?,
+        args: List<String>
+    ): Int {
+        val steps = resolveLockstepSteps(manifestPath, stepsJsonRaw) ?: return 1
+        val minTouchA = flagValue(args, "--min-touch-a")?.toIntOrNull()?.takeIf { it > 0 } ?: 48
+        val minTouchB = flagValue(args, "--min-touch-b")?.toIntOrNull()?.takeIf { it > 0 } ?: 44
+        val result = ParityCommand.compareJourneyLockstep(epA, epB, steps, minTouchA, minTouchB)
+        CliRuntime.writeStdoutLine(result.reportJson)
+        return if (args.contains("--assert") && !result.inSync) 1 else 0
     }
 
     private fun resolveLockstepSteps(manifestPath: String?, stepsJsonRaw: String?): List<String>? {

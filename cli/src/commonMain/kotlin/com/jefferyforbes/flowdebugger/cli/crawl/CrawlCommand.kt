@@ -224,21 +224,24 @@ object CrawlCommand {
                 CliRuntime.writeStdoutLine("  - [${bundle.reason.wireName()}] ${bundle.bundleDir} (steps=${bundle.stepCount}, manifest=${bundle.manifestPath})")
             }
         }
-        if (result.faultMatrixResults.isNotEmpty()) {
-            val passedCount = result.faultMatrixResults.count { it.passed }
-            CliRuntime.writeStdoutLine("Fault Matrix Profiles:   $passedCount/${result.faultMatrixResults.size} passed")
-            for (outcome in result.faultMatrixResults) {
-                val mark = if (outcome.passed) "PASS" else "FAIL"
-                val detail = outcome.failureReason?.let { " ($it)" }.orEmpty()
-                CliRuntime.writeStdoutLine("  - [$mark] ${outcome.profile}$detail")
-            }
-        }
+        printFaultMatrixSummary(result.faultMatrixResults)
         CliRuntime.writeStdoutLine("--------------------------------------------------------------------------------")
         baselineDiff?.let { diff ->
             CrawlReportFormatter.formatBaselineDeltaLines(diff).forEach { CliRuntime.writeStdoutLine(it) }
         }
         CliRuntime.writeStdoutLine("DISCOVERED STATE DIAGRAM:")
         CliRuntime.writeStdoutLine(result.graph.toMermaidDiagram())
+    }
+
+    private fun printFaultMatrixSummary(results: List<FaultMatrixOutcome>) {
+        if (results.isEmpty()) return
+        val passedCount = results.count { it.passed }
+        CliRuntime.writeStdoutLine("Fault Matrix Profiles:   $passedCount/${results.size} passed")
+        for (outcome in results) {
+            val mark = if (outcome.passed) "PASS" else "FAIL"
+            val detail = outcome.failureReason?.let { " ($it)" }.orEmpty()
+            CliRuntime.writeStdoutLine("  - [$mark] ${outcome.profile}$detail")
+        }
     }
 
     private fun writeOutputFile(outputPath: String, content: String, announce: Boolean): Boolean {

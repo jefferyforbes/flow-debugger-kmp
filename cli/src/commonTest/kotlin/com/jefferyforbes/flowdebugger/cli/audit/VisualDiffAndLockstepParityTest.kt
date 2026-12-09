@@ -109,5 +109,20 @@ class VisualDiffAndLockstepParityTest {
         assertTrue(listRaw.contains("\"fd_env\""))
         assertTrue(listRaw.contains("\"fd_parity\""))
         assertTrue(listRaw.contains("\"baseline_image\""))
+
+        DevServerClient.requestOverride = { _, _, path, _, _ ->
+            if (path == "/v1/act") {
+                LoopbackHttpReply(200, """{"dispatched":true,"settled":true,"screen":{"elements":[{"test_tag":"cta","class":"Button"}],"defects":[]}}""")
+            } else {
+                LoopbackHttpReply(200, """{"idle":true}""")
+            }
+        }
+        val parityRpc = FlowDebuggerMcpServer.handleJsonRpcRequest(
+            SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"fd_parity","arguments":{"port_a":41001,"port_b":41002,"steps_json":"[{\"name\":\"tap\",\"type\":\"tap\"}]","assert":true}}}"""
+            )!!
+        )!!
+        assertTrue(parityRpc.contains("in_sync"))
+        assertTrue(parityRpc.contains("\"isError\":false"))
     }
 }

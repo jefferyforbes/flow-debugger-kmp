@@ -685,26 +685,42 @@ internal object FlowDebuggerMcpServer {
         }
         val epA = DevServerClient.EndpointConfig(portA, SafeJson.strOrNull(args["token_a"]).orEmpty(), "endpoint_a")
         val epB = DevServerClient.EndpointConfig(portB, SafeJson.strOrNull(args["token_b"]).orEmpty(), "endpoint_b")
+        val assertSync = isTruthyArg(args["assert"])
         val manifestPath = SafeJson.strOrNull(args["manifest_path"])?.takeIf { it.isNotBlank() }
         val stepsJson = SafeJson.strOrNull(args["steps_json"])?.takeIf { it.isNotBlank() }
-        val assertSync = isTruthyArg(args["assert"])
         if (manifestPath != null || stepsJson != null) {
-            val steps = if (manifestPath != null) {
-                val raw = CompareFiles.read(manifestPath) ?: return false to "Unable to read manifest '$manifestPath'"
-                ParityCommand.extractStepJsonsFromManifest(raw)
-            } else {
-                SafeJson.parseArrayOrNull(stepsJson.orEmpty()).orEmpty().mapNotNull { SafeJson.objOrNull(it)?.toString() }
-            }
-            if (steps.isEmpty()) return false to "No steps provided for lockstep parity replay"
-            val result = ParityCommand.compareJourneyLockstep(
-                epA, epB, steps,
-                minTouchA = intArg(args, "min_touch_a") ?: 48,
-                minTouchB = intArg(args, "min_touch_b") ?: 44
-            )
-            return (!assertSync || result.inSync) to result.reportJson
+            return executeLockstepParityTool(epA, epB, manifestPath, stepsJson, args, assertSync)
         }
         val diff = ParityCommand.compareEndpoints(epA, epB, intArg(args, "min_touch_a") ?: 48)
         return (!assertSync || diff.inSync) to diff.reportJson
+    }
+
+    private fun executeLockstepParityTool(
+        epA: DevServerClient.EndpointConfig,
+        epB: DevServerClient.EndpointConfig,
+        manifestPath: String?,
+        stepsJson: String?,
+        args: JsonObject,
+        assertSync: Boolean
+    ): Pair<Boolean, String> {
+        val steps = resolveMcpLockstepSteps(manifestPath, stepsJson)
+            ?: return false to "Unable to resolve lockstep parity steps from manifest_path or steps_json"
+        val result = ParityCommand.compareJourneyLockstep(
+            epA, epB, steps,
+            minTouchA = intArg(args, "min_touch_a") ?: 48,
+            minTouchB = intArg(args, "min_touch_b") ?: 44
+        )
+        return (!assertSync || result.inSync) to result.reportJson
+    }
+
+    private fun resolveMcpLockstepSteps(manifestPath: String?, stepsJson: String?): List<String>? {
+        val steps = if (manifestPath != null) {
+            val raw = CompareFiles.read(manifestPath) ?: return null
+            ParityCommand.extractStepJsonsFromManifest(raw)
+        } else {
+            SafeJson.parseArrayOrNull(stepsJson.orEmpty()).orEmpty().mapNotNull { SafeJson.objOrNull(it)?.toString() }
+        }
+        return steps.takeIf { it.isNotEmpty() }
     }
 
     private fun executeEnvTool(

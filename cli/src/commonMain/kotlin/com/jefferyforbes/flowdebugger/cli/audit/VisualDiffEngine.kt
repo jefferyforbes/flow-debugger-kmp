@@ -105,35 +105,35 @@ internal object VisualDiffEngine {
         return sum.toDouble() / (BLOCK_SIZE * BLOCK_SIZE).toDouble()
     }
 
+    private class BlockGrid(
+        val active: Array<BooleanArray>,
+        val means: Array<DoubleArray>,
+        val visited: Array<BooleanArray>,
+        val cols: Int,
+        val rows: Int
+    )
+
     private fun clusterActiveBlocks(
         active: Array<BooleanArray>,
         means: Array<DoubleArray>,
         cols: Int,
         rows: Int
     ): List<VisualDiffResult.DiffRegion> {
-        val visited = Array(rows) { BooleanArray(cols) }
+        val grid = BlockGrid(active, means, Array(rows) { BooleanArray(cols) }, cols, rows)
         val regions = mutableListOf<VisualDiffResult.DiffRegion>()
         for (r in 0 until rows) {
             for (c in 0 until cols) {
-                if (!active[r][c] || visited[r][c]) continue
-                regions += floodFillRegion(active, means, visited, r, c, cols, rows)
+                if (!grid.active[r][c] || grid.visited[r][c]) continue
+                regions += floodFillRegion(grid, r, c)
             }
         }
         return regions.sortedByDescending { it.meanDelta }
     }
 
-    private fun floodFillRegion(
-        active: Array<BooleanArray>,
-        means: Array<DoubleArray>,
-        visited: Array<BooleanArray>,
-        startR: Int,
-        startC: Int,
-        cols: Int,
-        rows: Int
-    ): VisualDiffResult.DiffRegion {
+    private fun floodFillRegion(grid: BlockGrid, startR: Int, startC: Int): VisualDiffResult.DiffRegion {
         val queue = ArrayDeque<Pair<Int, Int>>()
         queue.addLast(startR to startC)
-        visited[startR][startC] = true
+        grid.visited[startR][startC] = true
         var minR = startR
         var maxR = startR
         var minC = startC
@@ -146,34 +146,26 @@ internal object VisualDiffEngine {
             maxR = maxOf(maxR, cr)
             minC = minOf(minC, cc)
             maxC = maxOf(maxC, cc)
-            deltaSum += means[cr][cc]
+            deltaSum += grid.means[cr][cc]
             count++
-            enqueueNeighbors(active, visited, cr, cc, cols, rows, queue)
+            enqueueNeighbors(grid, cr, cc, queue)
         }
         return VisualDiffResult.DiffRegion(
-            xPct = minC.toDouble() / cols.toDouble(),
-            yPct = minR.toDouble() / rows.toDouble(),
-            widthPct = (maxC - minC + 1).toDouble() / cols.toDouble(),
-            heightPct = (maxR - minR + 1).toDouble() / rows.toDouble(),
+            xPct = minC.toDouble() / grid.cols.toDouble(),
+            yPct = minR.toDouble() / grid.rows.toDouble(),
+            widthPct = (maxC - minC + 1).toDouble() / grid.cols.toDouble(),
+            heightPct = (maxR - minR + 1).toDouble() / grid.rows.toDouble(),
             meanDelta = if (count > 0) deltaSum / count else 0.0
         )
     }
 
-    private fun enqueueNeighbors(
-        active: Array<BooleanArray>,
-        visited: Array<BooleanArray>,
-        r: Int,
-        c: Int,
-        cols: Int,
-        rows: Int,
-        queue: ArrayDeque<Pair<Int, Int>>
-    ) {
+    private fun enqueueNeighbors(grid: BlockGrid, r: Int, c: Int, queue: ArrayDeque<Pair<Int, Int>>) {
         val offsets = arrayOf(-1 to 0, 1 to 0, 0 to -1, 0 to 1)
         for ((dr, dc) in offsets) {
             val nr = r + dr
             val nc = c + dc
-            if (nr in 0 until rows && nc in 0 until cols && active[nr][nc] && !visited[nr][nc]) {
-                visited[nr][nc] = true
+            if (nr in 0 until grid.rows && nc in 0 until grid.cols && grid.active[nr][nc] && !grid.visited[nr][nc]) {
+                grid.visited[nr][nc] = true
                 queue.addLast(nr to nc)
             }
         }
