@@ -1,5 +1,6 @@
 package com.jefferyforbes.flowdebugger.cli
 
+import com.jefferyforbes.flowdebugger.cli.audit.VisualDiffEngine
 import com.jefferyforbes.flowdebugger.cli.codegen.JourneyTestExporter
 import com.jefferyforbes.flowdebugger.cli.crawl.LazyScrollDriver
 import com.jefferyforbes.flowdebugger.cli.parity.ParityCommand
@@ -100,6 +101,30 @@ internal object AutonomousCliCommands {
         return path to (status to delayMs)
     }
 
+    fun dispatchVisualDiff(args: List<String>): Int {
+        val positionals = mutableListOf<String>()
+        var idx = 0
+        while (idx < args.size) {
+            if (args[idx] == "--threshold" && idx + 1 < args.size) {
+                idx += 2
+            } else if (args[idx].startsWith("-")) {
+                idx++
+            } else {
+                positionals += args[idx]
+                idx++
+            }
+        }
+        if (positionals.size < 2) {
+            FlowDebuggerCli.printError("[-] Error: visual-diff requires <baseline-image> <candidate-image> [--threshold 0.985] [--assert].")
+            return 1
+        }
+        val threshold = flagValue(args, "--threshold")?.toDoubleOrNull()?.coerceIn(0.0, 1.0)
+            ?: VisualDiffEngine.DEFAULT_SSIM_THRESHOLD
+        val result = VisualDiffEngine.compareImages(positionals[0], positionals[1], threshold)
+        CliRuntime.writeStdoutLine(VisualDiffEngine.formatJson(result))
+        return if ((args.contains("--assert") && !result.passed) || result.error != null) 1 else 0
+    }
+
     fun dispatchParity(args: List<String>): Int {
         val portA = flagValue(args, "--port-a")?.toIntOrNull()
         val portB = flagValue(args, "--port-b")?.toIntOrNull()
@@ -109,10 +134,40 @@ internal object AutonomousCliCommands {
         }
         val epA = DevServerClient.EndpointConfig(portA, flagValue(args, "--token-a").orEmpty(), "endpoint_a")
         val epB = DevServerClient.EndpointConfig(portB, flagValue(args, "--token-b").orEmpty(), "endpoint_b")
+        val manifestPath = flagValue(args, "--manifest")
+        val stepsJsonRaw = flagValue(args, "--steps-json")
+        if (manifestPath != null || stepsJsonRaw != null) {
+            val steps = resolveLockstepSteps(manifestPath, stepsJsonRaw)
+                ?: return 1
+            val minTouchA = flagValue(args, "--min-touch-a")?.toIntOrNull()?.takeIf { it > 0 } ?: 48
+            val minTouchB = flagValue(args, "--min-touch-b")?.toIntOrNull()?.takeIf { it > 0 } ?: 44
+            val result = ParityCommand.compareJourneyLockstep(epA, epB, steps, minTouchA, minTouchB)
+            CliRuntime.writeStdoutLine(result.reportJson)
+            return if (args.contains("--assert") && !result.inSync) 1 else 0
+        }
         val minTouch = flagValue(args, "--min-touch-target")?.toIntOrNull()?.takeIf { it > 0 } ?: 48
         val diff = ParityCommand.compareEndpoints(epA, epB, minTouch)
         CliRuntime.writeStdoutLine(diff.reportJson)
         return if (args.contains("--assert") && !diff.inSync) 1 else 0
+    }
+
+    private fun resolveLockstepSteps(manifestPath: String?, stepsJsonRaw: String?): List<String>? {
+        val steps = if (manifestPath != null) {
+            val content = CompareFiles.read(manifestPath)
+            if (content == null) {
+                FlowDebuggerCli.printError("[-] Error: Unable to read manifest '$manifestPath'.")
+                return null
+            }
+            ParityCommand.extractStepJsonsFromManifest(content)
+        } else {
+            SafeJson.parseArrayOrNull(stepsJsonRaw.orEmpty()).orEmpty()
+                .mapNotNull { SafeJson.objOrNull(it)?.toString() }
+        }
+        if (steps.isEmpty()) {
+            FlowDebuggerCli.printError("[-] Error: No steps found for lockstep parity replay.")
+            return null
+        }
+        return steps
     }
 
     fun dispatchScrollTo(device: String?, targetPackage: String?, args: List<String>): Int {

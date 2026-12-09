@@ -4,8 +4,10 @@ import com.jefferyforbes.flowdebugger.cli.CLI_VERSION
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.FlowDebuggerCli
 import com.jefferyforbes.flowdebugger.cli.SafeJson
+import com.jefferyforbes.flowdebugger.cli.audit.VisualDiffEngine
 import com.jefferyforbes.flowdebugger.cli.codegen.AgentSessionRecorder
 import com.jefferyforbes.flowdebugger.cli.codegen.JourneyTestExporter
+import com.jefferyforbes.flowdebugger.cli.parity.ParityCommand
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.transport.CliDevServerBridge
 import com.jefferyforbes.flowdebugger.cli.transport.DevServerClient
@@ -226,9 +228,15 @@ internal object FlowDebuggerMcpServer {
                 )
                 add(
                     typedToolDef(
-                        "assert_invariants",
-                        "Assert touch-target, clipping, and overlap invariants in one call",
-                        strProps("driver", "device", "package") + listOf(PropSpec("min_touch_target", "integer"))
+                        "fd_parity",
+                        "Compare two DevServer endpoints (static screen or lockstep journey replay across Android/iOS/Desktop)",
+                        strProps("token_a", "token_b", "manifest_path", "steps_json") + listOf(
+                            PropSpec("port_a", "integer"),
+                            PropSpec("port_b", "integer"),
+                            PropSpec("min_touch_a", "integer"),
+                            PropSpec("min_touch_b", "integer"),
+                            PropSpec("assert", "boolean")
+                        )
                     )
                 )
                 add(
@@ -252,7 +260,7 @@ internal object FlowDebuggerMcpServer {
                         )
                     )
                 )
-                add(typedToolDef("fd_audit", "Run layout, touch-target, and accessibility audit (supports baseline diff & format)", strProps("driver", "device", "package", "min_touch_target", "baseline", "format")))
+                add(typedToolDef("fd_audit", "Run layout, touch-target, accessibility, and optional SSIM visual diff audit (supports baseline diff, baseline_image, & format)", strProps("driver", "device", "package", "min_touch_target", "baseline", "baseline_image", "candidate_image", "format") + listOf(PropSpec("visual_threshold", "number"))))
                 add(typedToolDef("fd_overlay", "Toggle layout bounds or touch-target overlays", strProps("driver", "device", "package", "state", "type")))
                 add(typedToolDef("fd_capture", "Capture annotated layout screenshot (set inline_image=true for MCP image content; supports scale & format=png|webp|jpeg)", strProps("driver", "device", "package", "output_path", "banner", "inline_image", "scale", "format", "quality")))
                 add(typedToolDef("fd_push_manifest", "Hot-reload FlowManifest JSON to running target", strProps("driver", "device", "package", "manifest_path")))
@@ -357,6 +365,7 @@ internal object FlowDebuggerMcpServer {
         "observe_screen" -> executeObserveScreenTool(driver, device, pkg, args)
         "assert_invariants" -> toResult(executeAssertInvariantsTool(driver, device, pkg, args, seq))
         "fd_audit" -> toResult(executeAuditTool(driver, device, pkg, args, seq))
+        "fd_parity" -> toResult(executeParityTool(args))
         "fd_capture" -> executeCaptureTool(driver, device, pkg, args, seq)
         else -> null
     }
@@ -668,6 +677,36 @@ internal object FlowDebuggerMcpServer {
         return extractReplyWithOptionalImage(reply.statusCode in 200..299, reply.error ?: reply.body)
     }
 
+    private fun executeParityTool(args: JsonObject): Pair<Boolean, String> {
+        val portA = intArg(args, "port_a")
+        val portB = intArg(args, "port_b")
+        if (portA == null || portB == null || portA <= 0 || portB <= 0) {
+            return false to "Missing required integer arguments 'port_a' and 'port_b'"
+        }
+        val epA = DevServerClient.EndpointConfig(portA, SafeJson.strOrNull(args["token_a"]).orEmpty(), "endpoint_a")
+        val epB = DevServerClient.EndpointConfig(portB, SafeJson.strOrNull(args["token_b"]).orEmpty(), "endpoint_b")
+        val manifestPath = SafeJson.strOrNull(args["manifest_path"])?.takeIf { it.isNotBlank() }
+        val stepsJson = SafeJson.strOrNull(args["steps_json"])?.takeIf { it.isNotBlank() }
+        val assertSync = isTruthyArg(args["assert"])
+        if (manifestPath != null || stepsJson != null) {
+            val steps = if (manifestPath != null) {
+                val raw = CompareFiles.read(manifestPath) ?: return false to "Unable to read manifest '$manifestPath'"
+                ParityCommand.extractStepJsonsFromManifest(raw)
+            } else {
+                SafeJson.parseArrayOrNull(stepsJson.orEmpty()).orEmpty().mapNotNull { SafeJson.objOrNull(it)?.toString() }
+            }
+            if (steps.isEmpty()) return false to "No steps provided for lockstep parity replay"
+            val result = ParityCommand.compareJourneyLockstep(
+                epA, epB, steps,
+                minTouchA = intArg(args, "min_touch_a") ?: 48,
+                minTouchB = intArg(args, "min_touch_b") ?: 44
+            )
+            return (!assertSync || result.inSync) to result.reportJson
+        }
+        val diff = ParityCommand.compareEndpoints(epA, epB, intArg(args, "min_touch_a") ?: 48)
+        return (!assertSync || diff.inSync) to diff.reportJson
+    }
+
     private fun executeEnvTool(
         driver: String,
         device: String?,
@@ -918,6 +957,13 @@ internal object FlowDebuggerMcpServer {
         args: JsonObject,
         seq: Int
     ): Pair<Boolean, String> {
+        val baselineImage = SafeJson.strOrNull(args["baseline_image"])?.takeIf { it.isNotBlank() }
+        val candidateImage = SafeJson.strOrNull(args["candidate_image"])?.takeIf { it.isNotBlank() }
+        if (baselineImage != null && candidateImage != null) {
+            val threshold = SafeJson.doubleOrNull(args["visual_threshold"]) ?: VisualDiffEngine.DEFAULT_SSIM_THRESHOLD
+            val diff = VisualDiffEngine.compareImages(baselineImage, candidateImage, threshold)
+            return diff.passed to VisualDiffEngine.formatJson(diff)
+        }
         val cmdArgs = mutableListOf("--format", SafeJson.strOrNull(args["format"]) ?: "json")
         SafeJson.strOrNull(args["min_touch_target"])?.let { cmdArgs.addAll(listOf("--min-touch-target", it)) }
         SafeJson.strOrNull(args["baseline"])?.let { cmdArgs.addAll(listOf("--baseline", it)) }

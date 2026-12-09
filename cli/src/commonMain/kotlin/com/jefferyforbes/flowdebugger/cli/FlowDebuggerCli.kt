@@ -1103,6 +1103,8 @@ internal object FlowDebuggerCli {
         "events" to "events",
         "env" to "env",
         "parity" to "parity",
+        "visual-diff" to "visual_diff",
+        "visual_diff" to "visual_diff",
         "scroll-to" to "scroll_to",
         "scroll_to" to "scroll_to",
         "export-test" to "export_test",
@@ -1376,6 +1378,7 @@ internal object FlowDebuggerCli {
         "events" to { d, p, args -> AutonomousCliCommands.dispatchEvents(d, p, args) },
         "env" to { d, p, args -> AutonomousCliCommands.dispatchEnv(d, p, args) },
         "parity" to { _, _, args -> AutonomousCliCommands.dispatchParity(args) },
+        "visual_diff" to { _, _, args -> AutonomousCliCommands.dispatchVisualDiff(args) },
         "scroll_to" to { d, p, args -> AutonomousCliCommands.dispatchScrollTo(d, p, args) },
         "export_test" to { _, _, args -> AutonomousCliCommands.dispatchExportTest(args) }
     )
