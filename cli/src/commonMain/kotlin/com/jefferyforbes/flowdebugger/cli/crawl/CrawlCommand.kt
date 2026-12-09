@@ -5,6 +5,8 @@ import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.adb.Adb
 import com.jefferyforbes.flowdebugger.cli.adb.AdbRunner
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
+import com.jefferyforbes.flowdebugger.cli.transport.CliDevServerBridge
+import com.jefferyforbes.flowdebugger.cli.transport.DevServerAdbRunner
 
 /**
  * CLI command dispatcher for autonomous UI crawling, combinatorial test variation, and state graph extraction.
@@ -41,10 +43,15 @@ object CrawlCommand {
         if (config.format.lowercase() == "text") {
             printCrawlHeader(pkg, config)
         }
-        val result = try {
+        val baseResult = try {
             AutonomousCrawlerEngine.crawl(pkg, config, adb)
         } catch (e: IllegalArgumentException) {
             printError("[-] Error: ${e.message}")
+            return 1
+        }
+        val (result, faultErr) = attachFaultMatrixResults(baseResult, config, device, pkg, adb)
+        if (faultErr != null) {
+            printError("[-] Error: $faultErr")
             return 1
         }
         val baselineDiff = baselineCrawl?.let { CrawlBaselineDiff.compare(it, result, config.minTouchTargetDp) }
@@ -52,6 +59,31 @@ object CrawlCommand {
             return 1
         }
         return evaluateExitCode(result, config, baselineDiff)
+    }
+
+    private fun attachFaultMatrixResults(
+        baseResult: CrawlResult,
+        config: CrawlCommandConfig,
+        device: String?,
+        pkg: String,
+        adb: AdbRunner
+    ): Pair<CrawlResult, String?> {
+        val spec = config.faultMatrixSpec ?: return baseResult to null
+        val (profiles, parseErr) = FaultMatrixProfile.resolveSpec(spec)
+        if (parseErr != null || profiles == null) return baseResult to (parseErr ?: "Invalid fault matrix spec.")
+        val endpoint = (adb as? DevServerAdbRunner)?.endpoint
+            ?: CliDevServerBridge.tryResolveForSimctlOrDevServer("auto", device, pkg)
+            ?: return baseResult to "Option '--fault-matrix' requires an active DevServer endpoint."
+        val outcomes = FaultMatrixRunner.runMatrix(endpoint, profiles, config.minTouchTargetDp, config.bundleDir)
+        val allPassed = outcomes.all { it.passed }
+        val updated = baseResult.copy(
+            isSuccess = baseResult.isSuccess && allPassed,
+            errorMessage = baseResult.errorMessage ?: outcomes.firstOrNull { !it.passed }?.let {
+                "Fault profile '${it.profile}' failed: ${it.failureReason}"
+            },
+            faultMatrixResults = outcomes
+        )
+        return updated to null
     }
 
     private fun loadBaselineIfConfigured(baselinePath: String?): Pair<CrawlResult?, Boolean> {
@@ -162,6 +194,15 @@ object CrawlCommand {
                 CliRuntime.writeStdoutLine("  - [${bundle.reason.wireName()}] ${bundle.bundleDir} (steps=${bundle.stepCount}, manifest=${bundle.manifestPath})")
             }
         }
+        if (result.faultMatrixResults.isNotEmpty()) {
+            val passedCount = result.faultMatrixResults.count { it.passed }
+            CliRuntime.writeStdoutLine("Fault Matrix Profiles:   $passedCount/${result.faultMatrixResults.size} passed")
+            for (outcome in result.faultMatrixResults) {
+                val mark = if (outcome.passed) "PASS" else "FAIL"
+                val detail = outcome.failureReason?.let { " ($it)" }.orEmpty()
+                CliRuntime.writeStdoutLine("  - [$mark] ${outcome.profile}$detail")
+            }
+        }
         CliRuntime.writeStdoutLine("--------------------------------------------------------------------------------")
         baselineDiff?.let { diff ->
             CrawlReportFormatter.formatBaselineDeltaLines(diff).forEach { CliRuntime.writeStdoutLine(it) }
@@ -269,6 +310,7 @@ object CrawlCommand {
         "--format" -> parseFormatOption(args, idx, arg, state)
         "--summary-out" -> parseSafePathOption(args, idx, arg, "Summary output path") { state.summaryOutPath = it }
         "--sarif-out" -> parseSafePathOption(args, idx, arg, "SARIF output path") { state.sarifOutPath = it }
+        "--fault-matrix" -> parseNonBlankStringOption(args, idx, arg, "Fault matrix spec") { state.faultMatrixSpec = it }
         else -> null
     }
 
@@ -395,6 +437,7 @@ object CrawlCommand {
         var transitionRetries: Int = CrawlCommandConfig.DEFAULT_TRANSITION_RETRIES
         var summaryOutPath: String? = null
         var sarifOutPath: String? = null
+        var faultMatrixSpec: String? = null
 
         fun toConfig(): CrawlCommandConfig = CrawlCommandConfig(
             maxDepth = maxDepth,
@@ -411,7 +454,8 @@ object CrawlCommand {
             assertRegressions = assertRegressions,
             transitionRetries = transitionRetries,
             summaryOutPath = summaryOutPath,
-            sarifOutPath = sarifOutPath
+            sarifOutPath = sarifOutPath,
+            faultMatrixSpec = faultMatrixSpec
         )
     }
 

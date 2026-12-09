@@ -273,7 +273,7 @@ internal object FlowDebuggerMcpServer {
                         )
                     )
                 )
-                add(typedToolDef("fd_crawl", "Run autonomous UI semantics crawler and return state graph & violations (supports baseline diff, transition retries, & format)", strProps("driver", "device", "package", "max_states", "max_depth", "strength", "min_touch_target", "assert_touch", "bundle_dir", "baseline", "format", "assert_regressions", "transition_retries", "summary_out", "sarif_out")))
+                add(typedToolDef("fd_crawl", "Run autonomous UI semantics crawler and return state graph & violations (supports baseline diff, fault matrix, transition retries, & format)", strProps("driver", "device", "package", "max_states", "max_depth", "strength", "min_touch_target", "assert_touch", "bundle_dir", "baseline", "format", "assert_regressions", "transition_retries", "summary_out", "sarif_out", "fault_matrix")))
             }
         )
     }
@@ -853,6 +853,7 @@ internal object FlowDebuggerMcpServer {
         transitionRetriesArg?.let { cmdArgs.addAll(listOf("--transition-retries", it)) }
         SafeJson.strOrNull(args["summary_out"])?.let { cmdArgs.addAll(listOf("--summary-out", it)) }
         SafeJson.strOrNull(args["sarif_out"])?.let { cmdArgs.addAll(listOf("--sarif-out", it)) }
+        SafeJson.strOrNull(args["fault_matrix"])?.let { cmdArgs.addAll(listOf("--fault-matrix", it)) }
         if (isTruthyArg(args["assert_touch"])) cmdArgs.add("--assert-touch")
         if (isTruthyArg(args["assert_regressions"])) cmdArgs.add("--assert-regressions")
         val (ok, msg) = executeCliTool("crawl", driver, device, pkg, cmdArgs)

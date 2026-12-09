@@ -16,5 +16,6 @@ data class CrawlResult(
     @SerialName("error_message") val errorMessage: String? = null,
     @SerialName("reproducer_bundles") val reproducerBundles: List<ReproducerBundleInfo> = emptyList(),
     @SerialName("quarantined_flakes") val quarantinedFlakes: List<CrawlFlakeRecord> = emptyList(),
-    @SerialName("retried_transitions_count") val retriedTransitionsCount: Int = 0
+    @SerialName("retried_transitions_count") val retriedTransitionsCount: Int = 0,
+    @SerialName("fault_matrix_results") val faultMatrixResults: List<FaultMatrixOutcome> = emptyList()
 )

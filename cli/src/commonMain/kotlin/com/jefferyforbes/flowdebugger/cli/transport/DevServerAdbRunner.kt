@@ -18,7 +18,7 @@ import kotlin.io.encoding.ExperimentalEncodingApi
  * so [AutonomousCrawlerEngine] and compare drivers run uniformly against Desktop JVM and iOS Simulator DevServers.
  */
 internal class DevServerAdbRunner(
-    private val endpoint: DevServerClient.EndpointConfig,
+    internal val endpoint: DevServerClient.EndpointConfig,
     private val simctlDevice: String? = null,
     private val useSimctlScreenshots: Boolean = false,
     private val hostAdbFallback: AdbRunner? = null
