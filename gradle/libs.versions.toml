@@ -11,6 +11,8 @@ json = "20240303"
 pitest = "1.17.4"
 kover = "0.9.11"
 orion-native-io = "0.1.0"
+okhttp = "4.12.0"
+ktor = "3.1.1"
 
 [libraries]
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
@@ -32,10 +34,14 @@ org-json = { module = "org.json:json", version.ref = "json" }
 pitest-command-line = { module = "org.pitest:pitest-command-line", version.ref = "pitest" }
 orion-native-io = { module = "com.orion:orion-native-io", version.ref = "orion-native-io" }
 orion-native-io-test-fixtures = { module = "com.orion:orion-native-io-test-fixtures", version.ref = "orion-native-io" }
+okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
+ktor-client-core = { module = "io.ktor:ktor-client-core", version.ref = "ktor" }
+ktor-client-mock = { module = "io.ktor:ktor-client-mock", version.ref = "ktor" }
 
 [plugins]
 androidLibrary = { id = "com.android.kotlin.multiplatform.library", version.ref = "agp" }
 kotlinMultiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
+kotlinJvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
 jetbrainsCompose = { id = "org.jetbrains.compose", version.ref = "compose-multiplatform" }
 composeCompiler = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
 kotlinSerialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }

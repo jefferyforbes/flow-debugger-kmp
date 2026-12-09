@@ -68,4 +68,23 @@ class FaultRegistryTest {
         assertFalse(FaultRegistry.offlineMode)
         assertNull(FaultRegistry.overrideFor("/api/x"))
     }
+
+    @Test
+    fun `wildcard and method scoped matching selects most specific route and applies clock offset`() {
+        FaultRegistry.configure(
+            clockOffsetMs = 60_000L,
+            overrides = mapOf(
+                "/*" to FaultRegistry.HttpFaultOverride(500),
+                "/api/cart/*" to FaultRegistry.HttpFaultOverride(502),
+                "POST /api/cart/*" to FaultRegistry.HttpFaultOverride(429),
+                "POST /api/cart/submit" to FaultRegistry.HttpFaultOverride(409)
+            )
+        )
+
+        assertEquals(409, FaultRegistry.overrideFor("/api/cart/submit?retry=1", "POST")?.statusCode)
+        assertEquals(429, FaultRegistry.overrideFor("/api/cart/items", "POST")?.statusCode)
+        assertEquals(502, FaultRegistry.overrideFor("/api/cart/items", "GET")?.statusCode)
+        assertEquals(500, FaultRegistry.overrideFor("/other", "GET")?.statusCode)
+        assertEquals(1_060_000L, FaultRegistry.currentTimeMillis(1_000_000L))
+    }
 }

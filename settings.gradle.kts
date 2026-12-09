@@ -48,4 +48,6 @@ dependencyResolutionManagement {
 }
 
 include(":flow-debugger")
+include(":flow-debugger-okhttp")
+include(":flow-debugger-ktor")
 include(":cli")

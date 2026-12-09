@@ -6,6 +6,7 @@ import javax.xml.parsers.DocumentBuilderFactory
 plugins {
     alias(libs.plugins.androidLibrary) apply false
     alias(libs.plugins.kotlinMultiplatform) apply false
+    alias(libs.plugins.kotlinJvm) apply false
     alias(libs.plugins.jetbrainsCompose) apply false
     alias(libs.plugins.composeCompiler) apply false
     alias(libs.plugins.kotlinSerialization) apply false
@@ -14,6 +15,8 @@ plugins {
 
 dependencies {
     kover(project(":flow-debugger"))
+    kover(project(":flow-debugger-okhttp"))
+    kover(project(":flow-debugger-ktor"))
     kover(project(":cli"))
 }
 
@@ -39,13 +42,13 @@ tasks.named("koverVerify") {
 tasks.register("check") {
     group = "verification"
     description = "Runs all verification tasks across all subprojects."
-    dependsOn(":flow-debugger:check", ":cli:check")
+    dependsOn(":flow-debugger:check", ":flow-debugger-okhttp:check", ":flow-debugger-ktor:check", ":cli:check")
 }
 
 tasks.register("test") {
     group = "verification"
     description = "Runs all unit tests across all subprojects."
-    dependsOn(":flow-debugger:allTests", ":cli:allTests")
+    dependsOn(":flow-debugger:allTests", ":flow-debugger-okhttp:test", ":flow-debugger-ktor:allTests", ":cli:allTests")
 }
 
 tasks.register("pitest") {
