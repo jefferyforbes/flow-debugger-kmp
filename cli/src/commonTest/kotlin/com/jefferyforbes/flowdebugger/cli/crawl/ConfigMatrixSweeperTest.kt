@@ -60,7 +60,8 @@ class ConfigMatrixSweeperTest {
         assertTrue(outcomes[0].passed)
         assertFalse(outcomes[1].passed)
         assertEquals(1, outcomes[1].errorDefectsCount)
-        assertTrue(calls.last().contains("POST /v1/env") && calls.last().contains("\"reset\":true"))
+        val envPosts = calls.filter { it.startsWith("POST /v1/env") }
+        assertTrue(envPosts.size == 3 && envPosts.all { it.contains("\"reset\":true") })
     }
 
     @Test

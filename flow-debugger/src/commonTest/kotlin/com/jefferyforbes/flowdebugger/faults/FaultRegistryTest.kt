@@ -87,4 +87,25 @@ class FaultRegistryTest {
         assertEquals(500, FaultRegistry.overrideFor("/other", "GET")?.statusCode)
         assertEquals(1_060_000L, FaultRegistry.currentTimeMillis(1_000_000L))
     }
+
+    @Test
+    fun `configure supports atomic reset with new overrides and normalizes lowercase HTTP methods`() {
+        FaultRegistry.configure(
+            clockOffsetMs = 10_000L,
+            offlineMode = true,
+            overrides = mapOf("POST /api/old" to FaultRegistry.HttpFaultOverride(503))
+        )
+
+        FaultRegistry.configure(
+            offlineMode = false,
+            overrides = mapOf("get /api/orders?page=1" to FaultRegistry.HttpFaultOverride(429, delayMs = 50L)),
+            reset = true
+        )
+
+        assertEquals(0L, FaultRegistry.clockOffsetMs)
+        assertFalse(FaultRegistry.offlineMode)
+        assertNull(FaultRegistry.overrideFor("/api/old", "POST"))
+        assertEquals(429, FaultRegistry.overrideFor("/api/orders", "GET")?.statusCode)
+        assertEquals(429, FaultRegistry.overrideFor("/api/orders?sort=asc", "get")?.statusCode)
+    }
 }

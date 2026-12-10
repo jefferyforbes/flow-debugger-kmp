@@ -28,17 +28,38 @@ object FaultRegistry {
     private val httpOverrides = mutableMapOf<String, HttpFaultOverride>()
 
     fun configure(
-        clockOffsetMs: Long = this.clockOffsetMs,
-        offlineMode: Boolean = this.offlineMode,
-        overrides: Map<String, HttpFaultOverride> = emptyMap()
+        clockOffsetMs: Long? = null,
+        offlineMode: Boolean? = null,
+        overrides: Map<String, HttpFaultOverride> = emptyMap(),
+        reset: Boolean = false
     ) {
         lock.withLock {
-            this.clockOffsetMs = clockOffsetMs
-            this.offlineMode = offlineMode
-            if (overrides.isNotEmpty()) {
-                httpOverrides.putAll(overrides)
+            if (reset) {
+                this.clockOffsetMs = 0L
+                this.offlineMode = false
+                httpOverrides.clear()
+            }
+            if (clockOffsetMs != null) {
+                this.clockOffsetMs = clockOffsetMs
+            }
+            if (offlineMode != null) {
+                this.offlineMode = offlineMode
+            }
+            for ((rawKey, spec) in overrides) {
+                httpOverrides[normalizeOverrideKey(rawKey)] = spec
             }
         }
+    }
+
+    private fun normalizeOverrideKey(rawKey: String): String {
+        val trimmed = rawKey.trim()
+        val spaceIdx = trimmed.indexOf(' ')
+        if (spaceIdx > 0) {
+            val method = trimmed.substring(0, spaceIdx).trim().uppercase()
+            val path = trimmed.substring(spaceIdx + 1).trim().substringBefore('?').ifBlank { "/" }
+            return "$method $path"
+        }
+        return trimmed.substringBefore('?').ifBlank { "/" }
     }
 
     fun overrideFor(path: String): HttpFaultOverride? = overrideFor(path, method = null)

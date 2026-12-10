@@ -2,6 +2,7 @@ package com.jefferyforbes.flowdebugger.dispatch
 
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -398,16 +399,34 @@ actual object PlatformDispatcher {
         }
     }
 
+    @Volatile
+    private var orientationOverrideApplied: Boolean = false
+
     actual fun applyEnvOverride(state: EnvOverrideState, recreate: Boolean): Boolean {
         FlowDebuggerEnvOverride.update(state)
-        if (!recreate) return true
-        val activity = currentActivityRef?.get() ?: return false
+        val sanitizedOrientation = FlowDebuggerEnvOverride.current().orientation
+        val needsOrientationUpdate = sanitizedOrientation != null || orientationOverrideApplied
+        if (!recreate && !needsOrientationUpdate) return true
+        val activity = currentActivityRef?.get() ?: return !recreate
         return runCatching {
+            val action = {
+                if (needsOrientationUpdate) {
+                    activity.requestedOrientation = when (sanitizedOrientation) {
+                        "portrait" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                        "landscape" -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                        else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    }
+                    orientationOverrideApplied = sanitizedOrientation != null
+                }
+                if (recreate) {
+                    activity.recreate()
+                }
+            }
             val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
             if (mainLooper == null || Looper.myLooper() == mainLooper) {
-                activity.recreate()
+                action()
             } else {
-                Handler(mainLooper).post { activity.recreate() }
+                Handler(mainLooper).post(action)
             }
             true
         }.getOrDefault(false)

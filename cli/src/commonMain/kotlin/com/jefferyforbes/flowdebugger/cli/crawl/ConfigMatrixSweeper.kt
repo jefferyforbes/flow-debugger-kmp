@@ -38,7 +38,7 @@ internal object ConfigMatrixSweeper {
                 rtl = cell.rtl,
                 orientation = cell.orientation,
                 recreate = cell.recreate,
-                reset = false
+                reset = true
             )
         )
         if (envReply.statusCode !in 200..299) {

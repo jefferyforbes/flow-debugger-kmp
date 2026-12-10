@@ -937,26 +937,40 @@ object DevServerRouter {
 
     private fun handleEnv(request: HttpFrameCodec.HttpRequest): HttpFrameCodec.HttpResponse {
         val bodyObj = parseBodyObject(request.body)
-        if (bodyBool(bodyObj, "reset") == true) {
-            FlowDebuggerEnvOverride.reset()
-            FlowDebuggerController.invalidateScreenSnapshotCache()
-            return okJson(json.encodeToString(EnvOverrideState.serializer(), FlowDebuggerEnvOverride.current()))
-        }
-        val current = FlowDebuggerEnvOverride.current()
+        val reset = bodyBool(bodyObj, "reset") ?: false
+        val base = if (reset) EnvOverrideState() else FlowDebuggerEnvOverride.current()
         val fontScale = (bodyObj?.get("font_scale") as? JsonPrimitive)?.contentOrNull?.toFloatOrNull()
         val darkMode = bodyBool(bodyObj, "dark_mode")
         val rtl = bodyBool(bodyObj, "rtl")
         val orientation = bodyStr(bodyObj, "orientation")
         val recreate = bodyBool(bodyObj, "recreate") ?: false
         val next = EnvOverrideState(
-            fontScale = fontScale ?: current.fontScale,
-            darkMode = darkMode ?: current.darkMode,
-            rtl = rtl ?: current.rtl,
-            orientation = orientation ?: current.orientation
+            fontScale = fontScale ?: base.fontScale,
+            darkMode = darkMode ?: base.darkMode,
+            rtl = rtl ?: base.rtl,
+            orientation = orientation ?: base.orientation
         )
         PlatformDispatcher.applyEnvOverride(next, recreate = recreate)
         FlowDebuggerController.invalidateScreenSnapshotCache()
-        return okJson(json.encodeToString(EnvOverrideState.serializer(), FlowDebuggerEnvOverride.current()))
+        return buildEnvResponse(FlowDebuggerEnvOverride.current(), recreate)
+    }
+
+    private fun buildEnvResponse(current: EnvOverrideState, recreate: Boolean): HttpFrameCodec.HttpResponse {
+        val platform = PlatformDispatcher.capabilities().platformName.lowercase()
+        val unsupported = buildList {
+            if (current.orientation != null && platform != "android") add("orientation")
+            if (recreate && platform != "android") add("recreate")
+        }
+        val payload = buildJsonObject {
+            current.fontScale?.let { put("font_scale", it) }
+            current.darkMode?.let { put("dark_mode", it) }
+            current.rtl?.let { put("rtl", it) }
+            current.orientation?.let { put("orientation", it) }
+            if (unsupported.isNotEmpty()) {
+                put("unsupported_fields", buildJsonArray { unsupported.forEach { add(JsonPrimitive(it)) } })
+            }
+        }.toString()
+        return okJson(payload)
     }
 
     private fun captureSnapshotOrEmpty(minTouch: Int): SemanticScreenSnapshot {
@@ -1257,23 +1271,18 @@ object DevServerRouter {
     private fun handleFaults(request: HttpFrameCodec.HttpRequest): HttpFrameCodec.HttpResponse {
         val bodyObj = parseBodyObject(request.body)
         val reset = bodyBool(bodyObj, "reset") ?: request.query["reset"]?.toBooleanStrictOrNull() ?: false
-        if (reset) {
-            FaultRegistry.clear()
-            return buildFaultsResponse()
-        }
         val clockOffset = (bodyObj?.get("clock_offset_ms") as? JsonPrimitive)?.longOrNull
             ?: request.query["clock_offset_ms"]?.toLongOrNull()
-            ?: FaultRegistry.clockOffsetMs
         val offline = bodyBool(bodyObj, "offline_mode")
             ?: bodyBool(bodyObj, "offline")
             ?: request.query["offline"]?.toBooleanStrictOrNull()
-            ?: FaultRegistry.offlineMode
         val overridesObj = bodyObj?.get("http_overrides") as? JsonObject
         val parsedOverrides = parseHttpFaultOverrides(overridesObj)
         FaultRegistry.configure(
             clockOffsetMs = clockOffset,
             offlineMode = offline,
-            overrides = parsedOverrides
+            overrides = parsedOverrides,
+            reset = reset
         )
         return buildFaultsResponse()
     }

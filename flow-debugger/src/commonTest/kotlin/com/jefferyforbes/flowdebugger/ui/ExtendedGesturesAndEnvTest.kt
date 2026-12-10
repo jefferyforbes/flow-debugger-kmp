@@ -1,6 +1,7 @@
 package com.jefferyforbes.flowdebugger.ui
 
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.faults.FaultRegistry
 import com.jefferyforbes.flowdebugger.model.EnvOverrideState
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.StepType
@@ -22,12 +23,14 @@ class ExtendedGesturesAndEnvTest {
     fun setUp() {
         FlowDebuggerController.resetForTesting()
         FlowDebuggerEnvOverride.reset()
+        FaultRegistry.clear()
     }
 
     @AfterTest
     fun tearDown() {
         FlowDebuggerController.resetForTesting()
         FlowDebuggerEnvOverride.reset()
+        FaultRegistry.clear()
     }
 
     @Test
@@ -76,5 +79,41 @@ class ExtendedGesturesAndEnvTest {
         assertEquals(200, resetResp.statusCode)
         assertNull(FlowDebuggerEnvOverride.current().fontScale)
         assertNull(FlowDebuggerEnvOverride.current().rtl)
+
+        // Atomic reset + apply isolates new cell without inheriting prior fields
+        DevServerRouter.handleRequest(
+            HttpFrameCodec.HttpRequest("POST", "/v1/env", emptyMap(), headers, """{"font_scale":2.0,"rtl":true}"""),
+            token
+        )
+        val atomicEnvResp = DevServerRouter.handleRequest(
+            HttpFrameCodec.HttpRequest("POST", "/v1/env", emptyMap(), headers, """{"reset":true,"dark_mode":true}"""),
+            token
+        )
+        assertEquals(200, atomicEnvResp.statusCode)
+        assertNull(FlowDebuggerEnvOverride.current().fontScale)
+        assertNull(FlowDebuggerEnvOverride.current().rtl)
+        assertEquals(true, FlowDebuggerEnvOverride.current().darkMode)
+
+        // Atomic reset + apply on /v1/faults clears prior overrides AND applies new chaos profile
+        val priorFaults = DevServerRouter.handleRequest(
+            HttpFrameCodec.HttpRequest("POST", "/v1/faults", emptyMap(), headers, """{"clock_offset_ms":60000,"http_overrides":{"/api/stale":{"status_code":503}}}"""),
+            token
+        )
+        assertEquals(200, priorFaults.statusCode)
+        val atomicFaults = DevServerRouter.handleRequest(
+            HttpFrameCodec.HttpRequest(
+                "POST",
+                "/v1/faults",
+                emptyMap(),
+                headers,
+                """{"reset":true,"offline_mode":true,"http_overrides":{"get /api/orders":{"status_code":500,"delay_ms":10}}}"""
+            ),
+            token
+        )
+        assertEquals(200, atomicFaults.statusCode)
+        assertTrue(atomicFaults.bodyJson.contains("\"offline_mode\":true"))
+        assertTrue(atomicFaults.bodyJson.contains("\"clock_offset_ms\":0"))
+        assertTrue(atomicFaults.bodyJson.contains("GET /api/orders"))
+        assertTrue(!atomicFaults.bodyJson.contains("/api/stale"))
     }
 }

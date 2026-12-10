@@ -32,7 +32,9 @@ fun FlowDebuggerRoot(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
-        content()
+        FlowDebuggerEnvOverride.ProvideOverrides {
+            content()
+        }
         if (overlayEnabled) {
             FlowDebuggerOverlay()
         }

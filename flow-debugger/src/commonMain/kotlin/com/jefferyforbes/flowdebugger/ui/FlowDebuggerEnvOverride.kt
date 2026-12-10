@@ -3,6 +3,7 @@ package com.jefferyforbes.flowdebugger.ui
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -18,6 +19,12 @@ import kotlinx.coroutines.flow.asStateFlow
  * shared across Android, iOS, and Desktop Compose runtimes.
  */
 object FlowDebuggerEnvOverride {
+
+    /**
+     * Optional dark-theme override (`true` = force dark, `false` = force light, `null` = follow system)
+     * provided automatically when hosted inside [FlowDebuggerRoot] or [ProvideOverrides].
+     */
+    val LocalDarkThemeOverride = compositionLocalOf<Boolean?> { null }
 
     private val _state = MutableStateFlow(EnvOverrideState())
     val state: StateFlow<EnvOverrideState> = _state.asStateFlow()
@@ -52,6 +59,7 @@ object FlowDebuggerEnvOverride {
         CompositionLocalProvider(
             LocalDensity provides effectiveDensity,
             LocalLayoutDirection provides effectiveDirection,
+            LocalDarkThemeOverride provides overrides.darkMode,
             content = content
         )
     }
