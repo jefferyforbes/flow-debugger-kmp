@@ -4,6 +4,7 @@ import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.FlowDebuggerCli
 import com.jefferyforbes.flowdebugger.cli.SafeJson
+import com.jefferyforbes.flowdebugger.cli.platform.CliArtifactPaths
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
 import com.jefferyforbes.flowdebugger.cli.adb.AdbRunner
@@ -1749,8 +1750,14 @@ internal object AutonomousCrawlerEngine {
         logWarn("${failure.reason.wireName()} detected: ${failure.errorMessage}")
     }
 
-    private fun effectiveBundleDir(config: CrawlCommandConfig): String =
-        config.bundleDir?.takeIf { it.isNotBlank() } ?: CrawlCommandConfig.DEFAULT_BUNDLE_DIR
+    private fun effectiveBundleDir(config: CrawlCommandConfig): String {
+        val explicit = config.bundleDir?.takeIf { it.isNotBlank() }
+        return if (explicit == null || explicit == CrawlCommandConfig.DEFAULT_BUNDLE_DIR) {
+            CliArtifactPaths.reproducersDir()
+        } else {
+            explicit
+        }
+    }
 
     private fun resolveDriverMode(adb: AdbRunner): String {
         if (adb !is SemanticCrawlActionRunner) return "adb"

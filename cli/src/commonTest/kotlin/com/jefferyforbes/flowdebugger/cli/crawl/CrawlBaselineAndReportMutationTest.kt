@@ -5,10 +5,13 @@ import com.jefferyforbes.flowdebugger.cli.FlowDebuggerCli
 import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
 import com.jefferyforbes.flowdebugger.cli.adb.AdbRunner
+import com.jefferyforbes.flowdebugger.cli.platform.CliArtifactPaths
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.orion.nativeio.fs.PlatformFileSystem
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -17,6 +20,22 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class CrawlBaselineAndReportMutationTest {
+
+    private var testArtifactDir: String? = null
+
+    @BeforeTest
+    fun setUpArtifactDir() {
+        val dir = PlatformFileSystem.createTempDir("crawl_baseline_artifacts_")
+        testArtifactDir = dir
+        CliArtifactPaths.baseDirOverrideForTesting = dir
+    }
+
+    @AfterTest
+    fun tearDownArtifactDir() {
+        CliArtifactPaths.baseDirOverrideForTesting = null
+        testArtifactDir?.let { PlatformFileSystem.deleteRecursively(it) }
+        testArtifactDir = null
+    }
 
     private fun node(
         id: String,

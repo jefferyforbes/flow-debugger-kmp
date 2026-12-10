@@ -5,6 +5,7 @@ import com.jefferyforbes.flowdebugger.cli.fixtures.FakeAdbRunner
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.compare.compose.StreamVerifier
 import com.jefferyforbes.flowdebugger.cli.platform.ArgvProcess
+import com.jefferyforbes.flowdebugger.cli.platform.CliArtifactPaths
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
 import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
@@ -42,7 +43,16 @@ import kotlin.test.assertTrue
 
 class CliOutputJvmTest {
 
+    private var testArtifactDir: String? = null
+
     @BeforeTest
+    fun setUpTest() {
+        resetOverrides()
+        val dir = PlatformFileSystem.createTempDir("cli_jvm_artifacts_")
+        testArtifactDir = dir
+        CliArtifactPaths.baseDirOverrideForTesting = dir
+    }
+
     @AfterTest
     fun resetOverrides() {
         FlowDebuggerCli.auditClientOverride = null
@@ -61,6 +71,9 @@ class CliOutputJvmTest {
         CliRuntime.stdoutWriterOverride = null
         FlowDebuggerCli.driverModeOverride = AdbAuditClient.DRIVER_AUTO
         DrawGraph.resetWarningForTest()
+        CliArtifactPaths.baseDirOverrideForTesting = null
+        testArtifactDir?.let { PlatformFileSystem.deleteRecursively(it) }
+        testArtifactDir = null
     }
 
     private fun captureStdio(block: () -> Unit): Pair<String, String> {

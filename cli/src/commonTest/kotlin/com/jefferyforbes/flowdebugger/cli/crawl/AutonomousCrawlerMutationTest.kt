@@ -6,6 +6,7 @@ import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
 import com.jefferyforbes.flowdebugger.cli.adb.AdbRunner
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeAdbRunner
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
+import com.jefferyforbes.flowdebugger.cli.platform.CliArtifactPaths
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
 import com.jefferyforbes.flowdebugger.cli.transport.DevServerAdbRunner
@@ -15,6 +16,7 @@ import com.orion.nativeio.fs.PlatformFileSystem
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -24,12 +26,24 @@ import kotlin.test.assertTrue
 
 class AutonomousCrawlerMutationTest {
 
+    private var testArtifactDir: String? = null
+
+    @BeforeTest
+    fun setUp() {
+        val dir = PlatformFileSystem.createTempDir("crawl_mut_artifacts_")
+        testArtifactDir = dir
+        CliArtifactPaths.baseDirOverrideForTesting = dir
+    }
+
     @AfterTest
     fun tearDown() {
         DevServerClient.requestOverride = null
         CliRuntime.processExecutorOverride = null
         CliRuntime.stdoutWriterOverride = null
         ToolLocator.ffmpegOverride = null
+        CliArtifactPaths.baseDirOverrideForTesting = null
+        testArtifactDir?.let { PlatformFileSystem.deleteRecursively(it) }
+        testArtifactDir = null
     }
 
     @Test

@@ -6,8 +6,11 @@ import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeAdbRunner
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
+import com.jefferyforbes.flowdebugger.cli.platform.CliArtifactPaths
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.orion.nativeio.fs.PlatformFileSystem
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -16,6 +19,22 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class CrawlCommandTest {
+
+    private var testArtifactDir: String? = null
+
+    @BeforeTest
+    fun setUpArtifactDir() {
+        val dir = PlatformFileSystem.createTempDir("crawl_cmd_artifacts_")
+        testArtifactDir = dir
+        CliArtifactPaths.baseDirOverrideForTesting = dir
+    }
+
+    @AfterTest
+    fun tearDownArtifactDir() {
+        CliArtifactPaths.baseDirOverrideForTesting = null
+        testArtifactDir?.let { PlatformFileSystem.deleteRecursively(it) }
+        testArtifactDir = null
+    }
 
     private fun sampleAuditJson(violations: Int): String = """
         {

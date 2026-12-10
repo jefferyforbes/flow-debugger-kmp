@@ -4,6 +4,7 @@ import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeAdbRunner
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
+import com.jefferyforbes.flowdebugger.cli.platform.CliArtifactPaths
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
 import com.jefferyforbes.flowdebugger.cli.adb.AdbResult
@@ -15,6 +16,8 @@ import com.orion.nativeio.fs.PlatformFileSystem
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -24,6 +27,22 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class AutonomousCrawlerEngineTest {
+
+    private var testArtifactDir: String? = null
+
+    @BeforeTest
+    fun setUpArtifactDir() {
+        val dir = PlatformFileSystem.createTempDir("crawl_engine_artifacts_")
+        testArtifactDir = dir
+        CliArtifactPaths.baseDirOverrideForTesting = dir
+    }
+
+    @AfterTest
+    fun tearDownArtifactDir() {
+        CliArtifactPaths.baseDirOverrideForTesting = null
+        testArtifactDir?.let { PlatformFileSystem.deleteRecursively(it) }
+        testArtifactDir = null
+    }
 
     private val sampleAuditJson = """
         {

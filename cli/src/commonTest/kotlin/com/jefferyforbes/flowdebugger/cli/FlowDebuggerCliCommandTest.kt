@@ -5,6 +5,7 @@ import com.jefferyforbes.flowdebugger.cli.fixtures.FakeAdbRunner
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.platform.ArgvProcess
 import com.jefferyforbes.flowdebugger.cli.compare.evidence.AtlasResolver
+import com.jefferyforbes.flowdebugger.cli.platform.CliArtifactPaths
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
 import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
@@ -22,9 +23,14 @@ import kotlin.test.assertTrue
 
 class FlowDebuggerCliCommandTest {
 
+    private var testArtifactDir: String? = null
+
     @BeforeTest
     fun setUp() {
         resetOverridesAndCaches()
+        val dir = PlatformFileSystem.createTempDir("cli_cmd_artifacts_")
+        testArtifactDir = dir
+        CliArtifactPaths.baseDirOverrideForTesting = dir
         CliRuntime.processExecutorOverride = FakeProcessExecutor(onCapture = { _, _ -> 1 to "" })
     }
 
@@ -41,6 +47,9 @@ class FlowDebuggerCliCommandTest {
         ToolLocator.drawtextOverride = null
         DrawGraph.fontResolverOverride = null
         AtlasResolver.runnerOverride = null
+        CliArtifactPaths.baseDirOverrideForTesting = null
+        testArtifactDir?.let { PlatformFileSystem.deleteRecursively(it) }
+        testArtifactDir = null
     }
 
     private fun runGlobal(vararg rawArgs: String): Int {

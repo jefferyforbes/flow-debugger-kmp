@@ -529,8 +529,11 @@ class CliTransportR3MutationTest {
             assertEquals(true, callTool("fd_capture", """{"driver":"devserver","package":"com.missing"}""", 226)["isError"]?.jsonPrimitive?.booleanOrNull)
         } finally {
             PlatformFileSystem.deleteRecursively(tmpDir)
+            CliRuntime.removeFile(".artifacts/flow-debugger/fd_screen_201.txt")
             CliRuntime.removeFile(".artifacts/flow-debugger/observe_screen_202.txt")
             CliRuntime.removeFile(".artifacts/flow-debugger/assert_invariants_206.txt")
+            CliRuntime.removeFile(".artifacts/flow-debugger/mcp_audit_206.json")
+            CliRuntime.removeFile(".artifacts/flow-debugger/mcp_audit_2061.json")
             CliRuntime.removeFile(".artifacts/flow-debugger/mcp_capture_219.png")
             CliRuntime.removeFile(".artifacts/flow-debugger/mcp_capture_220.png")
         }
