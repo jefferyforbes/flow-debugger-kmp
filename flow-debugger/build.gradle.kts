@@ -444,6 +444,14 @@ publishing {
                     .orNull
             }
         }
+        maven {
+            name = "PagesRepo"
+            url = uri(
+                providers.gradleProperty("pagesRepoDir")
+                    .map { rootProject.file(it) }
+                    .getOrElse(rootProject.layout.buildDirectory.dir("pages-maven").get().asFile)
+            )
+        }
     }
     publications.withType<MavenPublication> {
         pom {

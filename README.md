@@ -112,17 +112,16 @@ flow-debugger-kmp/
 
 ### 1. Add Repository & Dependency (Gradle)
 
-Artifacts are published to **GitHub Packages** (`com.jefferyforbes.flowdebugger:flow-debugger`). Add the repository to `settings.gradle.kts` (using a GitHub token with `read:packages` via `gpr.user`/`gpr.key` or `GITHUB_ACTOR`/`GITHUB_TOKEN`):
+Artifacts are published to a **public, zero-auth Maven repository on GitHub Pages** (`com.jefferyforbes.flowdebugger:flow-debugger`) with no GitHub token required (also mirrored to GitHub Packages):
 
 ```kotlin
 // settings.gradle.kts (Host App)
 dependencyResolutionManagement {
     repositories {
         maven {
-            url = uri("https://maven.pkg.github.com/jefferyforbes/flow-debugger-kmp")
-            credentials {
-                username = providers.gradleProperty("gpr.user").orNull ?: System.getenv("GITHUB_ACTOR")
-                password = providers.gradleProperty("gpr.key").orNull ?: System.getenv("GITHUB_TOKEN")
+            url = uri("https://jefferyforbes.github.io/flow-debugger-kmp/maven")
+            mavenContent {
+                includeGroup("com.jefferyforbes.flowdebugger")
             }
         }
         google()
@@ -544,15 +543,18 @@ atlas audit --project flow-debugger-kmp
 # Publish to Maven Local
 ./gradlew :flow-debugger:publishToMavenLocal
 
-# Publish to GitHub Packages (requires gpr.user/gpr.key or GITHUB_ACTOR/GITHUB_TOKEN)
-./gradlew :flow-debugger:publishAllPublicationsToGitHubPackagesRepository
+# Publish to a local GitHub Pages Maven staging directory
+./gradlew :flow-debugger:publishAllPublicationsToPagesRepoRepository :flow-debugger-okhttp:publishAllPublicationsToPagesRepoRepository :flow-debugger-ktor:publishAllPublicationsToPagesRepoRepository
+
+# Publish to GitHub Packages mirror (requires gpr.user/gpr.key or GITHUB_ACTOR/GITHUB_TOKEN)
+./gradlew :flow-debugger:publishAllPublicationsToGitHubPackagesRepository :flow-debugger-okhttp:publishAllPublicationsToGitHubPackagesRepository :flow-debugger-ktor:publishAllPublicationsToGitHubPackagesRepository
 ```
 
 ### Standard Release Flow
 
 1. Update `VERSION_NAME` in `gradle.properties` (single source of truth for `:flow-debugger`, `:cli`, and `flow_debugger --version`) and update the dependency snippet above, then merge to `main`.
-2. Tag `main` with `v<VERSION_NAME>` (for example `git tag -a v1.2.0 -m "Release 1.2.0" && git push origin v1.2.0`).
-3. [Release Workflow](.github/workflows/release.yml) verifies tag parity, runs `./gradlew check test :cli:assemble koverVerify pitestVerify --no-daemon`, publishes all KMP publications to GitHub Packages, and creates the GitHub Release with the macOS ARM64 `flow_debugger` tarball + SHA-256 checksum.
+2. Tag `main` with `v<VERSION_NAME>` (for example `git tag -a v1.2.1 -m "Release 1.2.1" && git push origin v1.2.1`).
+3. [Release Workflow](.github/workflows/release.yml) verifies tag parity, runs `./gradlew check test :cli:assemble koverVerify pitestVerify --no-daemon`, publishes all KMP publications to both GitHub Packages and the public GitHub Pages Maven repo (`gh-pages`), and creates the GitHub Release with the macOS ARM64 `flow_debugger` tarball + SHA-256 checksum.
 
 ---
 
