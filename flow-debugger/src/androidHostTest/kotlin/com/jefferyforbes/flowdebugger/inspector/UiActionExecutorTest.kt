@@ -1,10 +1,13 @@
 package com.jefferyforbes.flowdebugger.inspector
 
 import android.app.Activity
+import android.content.Context
 import android.content.res.Resources
+import android.os.IBinder
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.TextView
 import com.jefferyforbes.flowdebugger.fixtures.FakeComposeBaseView
@@ -612,5 +615,131 @@ class UiActionExecutorTest {
             FlowStep(name = "scroll_plain", type = StepType.SCROLL, selector = UiSelector(testTag = "plain_label"), direction = "down")
         )
         assertThat(nonScrollable).isInstanceOf(PlatformDispatchOutcome.Failed::class.java)
+    }
+
+    @Test
+    fun `execute handles LONG_PRESS SWIPE and DISMISS_KEYBOARD across enabled disabled scrollable and IME paths`() {
+        val clickableView = mockk<TextView>(relaxed = true).apply {
+            every { isShown } returns true
+            every { isEnabled } returns true
+            every { tag } returns "long_btn"
+            every { id } returns 301
+            every { performLongClick() } returns true
+        }
+        val unconsumedLongView = mockk<TextView>(relaxed = true).apply {
+            every { isShown } returns true
+            every { isEnabled } returns true
+            every { tag } returns "no_long_btn"
+            every { id } returns 302
+            every { performLongClick() } returns false
+        }
+        val disabledLongView = mockk<TextView>(relaxed = true).apply {
+            every { isShown } returns true
+            every { isEnabled } returns false
+            every { tag } returns "disabled_long"
+            every { id } returns 303
+        }
+        val swipeableView = mockk<View>(relaxed = true).apply {
+            every { isShown } returns true
+            every { isEnabled } returns true
+            every { tag } returns "swipe_box"
+            every { id } returns 304
+            every { canScrollVertically(any()) } returns true
+            every { canScrollHorizontally(any()) } returns true
+        }
+        val staticView = mockk<View>(relaxed = true).apply {
+            every { isShown } returns true
+            every { isEnabled } returns true
+            every { tag } returns "static_box"
+            every { id } returns 305
+            every { canScrollVertically(any()) } returns false
+            every { canScrollHorizontally(any()) } returns false
+        }
+        val decor = mockk<ViewGroup>(relaxed = true).apply {
+            every { isShown } returns true
+            every { tag } returns null
+            every { id } returns View.NO_ID
+            every { childCount } returns 5
+            every { getChildAt(0) } returns clickableView
+            every { getChildAt(1) } returns unconsumedLongView
+            every { getChildAt(2) } returns disabledLongView
+            every { getChildAt(3) } returns swipeableView
+            every { getChildAt(4) } returns staticView
+        }
+        val imm = mockk<InputMethodManager>(relaxed = true)
+        val focusToken = mockk<IBinder>(relaxed = true)
+        val decorToken = mockk<IBinder>(relaxed = true)
+        val focusedView = mockk<View>(relaxed = true).apply {
+            every { windowToken } returns focusToken
+        }
+        every { decor.windowToken } returns decorToken
+        val win = mockk<Window>(relaxed = true).apply {
+            every { decorView } returns decor
+        }
+        val activity = mockk<Activity>(relaxed = true).apply {
+            every { getSystemService(Context.INPUT_METHOD_SERVICE) } returns imm
+            every { currentFocus } returns focusedView
+            every { window } returns win
+        }
+        LayoutAuditor.activeRootViewsProvider = { listOf(decor) }
+
+        // LONG_PRESS: success, unconsumed failure, disabled failure, missing target failure
+        assertThat(
+            UiActionExecutor.execute(activity, FlowStep(name = "lp_ok", type = StepType.LONG_PRESS, selector = UiSelector(testTag = "long_btn")))
+        ).isEqualTo(PlatformDispatchOutcome.Dispatched)
+        verify(exactly = 1) { clickableView.performLongClick() }
+
+        assertThat(
+            UiActionExecutor.execute(activity, FlowStep(name = "lp_no", type = StepType.LONG_PRESS, selector = UiSelector(testTag = "no_long_btn")))
+        ).isInstanceOf(PlatformDispatchOutcome.Failed::class.java)
+        assertThat(
+            UiActionExecutor.execute(activity, FlowStep(name = "lp_dis", type = StepType.LONG_PRESS, selector = UiSelector(testTag = "disabled_long")))
+        ).isInstanceOf(PlatformDispatchOutcome.Failed::class.java)
+        assertThat(
+            UiActionExecutor.execute(activity, FlowStep(name = "lp_miss", type = StepType.LONG_PRESS, selector = UiSelector(testTag = "ghost")))
+        ).isInstanceOf(PlatformDispatchOutcome.Failed::class.java)
+
+        // SWIPE: scrollable with explicit fraction, non-scrollable failure, missing target failure
+        assertThat(
+            UiActionExecutor.execute(
+                activity,
+                FlowStep(name = "sw_ok", type = StepType.SWIPE, selector = UiSelector(testTag = "swipe_box"), direction = "down", swipeDistanceFraction = 0.5f)
+            )
+        ).isEqualTo(PlatformDispatchOutcome.Dispatched)
+        verify(exactly = 1) { swipeableView.scrollBy(0, 400) }
+
+        assertThat(
+            UiActionExecutor.execute(
+                activity,
+                FlowStep(name = "sw_left", type = StepType.SWIPE, selector = UiSelector(testTag = "swipe_box"), direction = "left", swipeDistanceFraction = 0.25f)
+            )
+        ).isEqualTo(PlatformDispatchOutcome.Dispatched)
+        verify(exactly = 1) { swipeableView.scrollBy(-200, 0) }
+
+        assertThat(
+            UiActionExecutor.execute(
+                activity,
+                FlowStep(name = "sw_fail", type = StepType.SWIPE, selector = UiSelector(testTag = "static_box"), direction = "down")
+            )
+        ).isInstanceOf(PlatformDispatchOutcome.Failed::class.java)
+        assertThat(
+            UiActionExecutor.execute(
+                activity,
+                FlowStep(name = "sw_miss", type = StepType.SWIPE, selector = UiSelector(testTag = "ghost"), direction = "down")
+            )
+        ).isInstanceOf(PlatformDispatchOutcome.Failed::class.java)
+
+        // DISMISS_KEYBOARD: focused view token + clearFocus, and decorView token fallback when currentFocus is null
+        assertThat(
+            UiActionExecutor.execute(activity, FlowStep(name = "dismiss_1", type = StepType.DISMISS_KEYBOARD))
+        ).isEqualTo(PlatformDispatchOutcome.Dispatched)
+        verify(exactly = 1) { imm.hideSoftInputFromWindow(focusToken, 0) }
+        verify(exactly = 1) { focusedView.clearFocus() }
+
+        every { activity.currentFocus } returns null
+        assertThat(
+            UiActionExecutor.execute(activity, FlowStep(name = "dismiss_2", type = StepType.DISMISS_KEYBOARD))
+        ).isEqualTo(PlatformDispatchOutcome.Dispatched)
+        verify(exactly = 1) { imm.hideSoftInputFromWindow(decorToken, 0) }
     }
 }
