@@ -507,9 +507,10 @@ class CliTransportR3MutationTest {
             assertEquals(true, callTool("fd_status", """{"driver":"devserver","package":"com.mcp"}""", 219)["isError"]?.jsonPrimitive?.booleanOrNull)
             devStatusCode = 200
 
-            // fd_capture with driver="devserver" + banner hits explicit devserver error; simctl + banner + inline_image=true exercises CLI capture + inline encode
+            // fd_capture with driver="devserver" + banner routes cleanly through CLI DevServer capture + inline encode
             val capDevBanner = callTool("fd_capture", """{"driver":"devserver","package":"com.mcp","banner":"Hdr","inline_image":"true"}""", 219)
-            assertEquals(true, capDevBanner["isError"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(false, capDevBanner["isError"]?.jsonPrimitive?.booleanOrNull, capDevBanner.toString())
+            assertEquals("image", capDevBanner["content"]!!.jsonArray[1].jsonObject["type"]?.jsonPrimitive?.content)
             val capBanner = callTool("fd_capture", """{"driver":"simctl","package":"com.mcp","banner":"Hdr","inline_image":"true"}""", 220)
             assertEquals(false, capBanner["isError"]?.jsonPrimitive?.booleanOrNull, capBanner.toString())
             assertEquals("image", capBanner["content"]!!.jsonArray[1].jsonObject["type"]?.jsonPrimitive?.content)
@@ -525,10 +526,12 @@ class CliTransportR3MutationTest {
             assertEquals(true, callTool("fd_wait_for_idle", """{"driver":"devserver","package":"com.missing"}""", 223)["isError"]?.jsonPrimitive?.booleanOrNull)
             assertEquals(true, callTool("fd_run_journey", """{"driver":"devserver","package":"com.missing","steps":[]}""", 224)["isError"]?.jsonPrimitive?.booleanOrNull)
             assertEquals(true, callTool("fd_act", """{"driver":"devserver","package":"com.missing","step_json":"{}"}""", 225)["isError"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(true, callTool("fd_capture", """{"driver":"devserver","package":"com.missing"}""", 226)["isError"]?.jsonPrimitive?.booleanOrNull)
         } finally {
             PlatformFileSystem.deleteRecursively(tmpDir)
             CliRuntime.removeFile(".artifacts/flow-debugger/observe_screen_202.txt")
             CliRuntime.removeFile(".artifacts/flow-debugger/assert_invariants_206.txt")
+            CliRuntime.removeFile(".artifacts/flow-debugger/mcp_capture_219.png")
             CliRuntime.removeFile(".artifacts/flow-debugger/mcp_capture_220.png")
         }
     }

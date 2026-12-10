@@ -920,10 +920,12 @@ internal object FlowDebuggerMcpServer {
     ): ToolExecutionResult {
         val capArgs = parseCaptureToolArgs(args)
         val endpoint = CliDevServerBridge.tryResolveForSimctlOrDevServer(driver, device, pkg)
-        if (endpoint != null && capArgs.banner == null && endpoint.platform != "ios") {
-            tryCaptureViaDevServer(endpoint, capArgs, seq)?.let { return it }
+        if (endpoint != null && capArgs.banner == null) {
+            tryCaptureViaDevServer(endpoint, capArgs, seq, propagateErrors = driver == "devserver")?.let { return it }
         }
-        if (driver == "devserver") return ToolExecutionResult(false, "No active DevServer endpoint found")
+        if (driver == "devserver" && endpoint == null) {
+            return ToolExecutionResult(false, "No active DevServer endpoint found")
+        }
         return captureViaCliFallback(driver, device, pkg, capArgs, seq)
     }
 
@@ -931,7 +933,8 @@ internal object FlowDebuggerMcpServer {
     private fun tryCaptureViaDevServer(
         endpoint: DevServerClient.EndpointConfig,
         capArgs: CaptureToolArgs,
-        seq: Int
+        seq: Int,
+        propagateErrors: Boolean = false
     ): ToolExecutionResult? {
         val reply = DevServerClient.capturePng(
             endpoint = endpoint,
@@ -946,9 +949,21 @@ internal object FlowDebuggerMcpServer {
                 quality = capArgs.quality
             )
         )
-        if (reply.statusCode !in 200..299) return null
-        val obj = SafeJson.parseObjectOrNull(reply.body) ?: return null
-        val base64 = SafeJson.strOrNull(obj["data"])?.takeIf { it.isNotBlank() } ?: return null
+        if (reply.statusCode !in 200..299) {
+            if (!propagateErrors) return null
+            val detail = (reply.error ?: reply.body).ifBlank { "no response body" }
+            return ToolExecutionResult(false, "DevServer /v1/capture failed (HTTP ${reply.statusCode}): $detail")
+        }
+        val obj = SafeJson.parseObjectOrNull(reply.body) ?: return if (propagateErrors) {
+            ToolExecutionResult(false, "DevServer /v1/capture returned invalid JSON")
+        } else {
+            null
+        }
+        val base64 = SafeJson.strOrNull(obj["data"])?.takeIf { it.isNotBlank() } ?: return if (propagateErrors) {
+            ToolExecutionResult(false, "DevServer /v1/capture response missing image data")
+        } else {
+            null
+        }
         return buildCaptureSuccessResult(obj, base64, capArgs, seq)
     }
 

@@ -1,6 +1,8 @@
 package com.jefferyforbes.flowdebugger.inspector
 
 import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
+import platform.Foundation.NSBundle
+import platform.Foundation.NSThread
 
 actual object PlatformSettlementMonitor {
 
@@ -15,10 +17,17 @@ actual object PlatformSettlementMonitor {
 
     actual fun captureLayoutSignature(): Long? {
         val owners = ComposeSemanticsRegistry.snapshotOwners()
-        val root = PlatformDispatcher.currentRootViewOrNull() ?: IosLayoutAuditor.findKeyWindow()
-        if (root == null && owners.isEmpty()) return null
+        val canInspectUiKit = NSThread.isMainThread || NSBundle.mainBundle.bundleIdentifier != null
+        val (hasRoot, viewCount) = if (canInspectUiKit) {
+            PlatformDispatcher.runOnMainSyncIfAppBundle {
+                val root = PlatformDispatcher.currentRootViewOrNull() ?: IosLayoutAuditor.findKeyWindow()
+                (root != null) to (root?.subviews?.size?.toLong() ?: 0L)
+            }
+        } else {
+            false to 0L
+        }
+        if (!hasRoot && owners.isEmpty()) return null
         val composeHash = CommonSettlementPoller.computeComposeOwnersSignature(owners)
-        val viewCount = root?.subviews?.size?.toLong() ?: 0L
         return composeHash xor (viewCount * 1099511628211L)
     }
 }

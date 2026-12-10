@@ -9,6 +9,7 @@ import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.useContents
 import kotlinx.cinterop.usePinned
+import platform.Foundation.NSBundle
 import platform.Foundation.NSData
 import platform.Foundation.NSThread
 import platform.UIKit.UIGraphicsImageRenderer
@@ -16,8 +17,6 @@ import platform.UIKit.UIGraphicsImageRendererFormat
 import platform.UIKit.UIImageJPEGRepresentation
 import platform.UIKit.UIImagePNGRepresentation
 import platform.UIKit.UIView
-import platform.darwin.dispatch_get_main_queue
-import platform.darwin.dispatch_sync
 import platform.posix.memcpy
 
 actual object PlatformScreenCapture {
@@ -29,17 +28,17 @@ actual object PlatformScreenCapture {
 
     actual fun capturePng(options: ScreenCaptureOptions): ScreenCaptureOutcome {
         captureOverride?.let { return it() }
-        val view = PlatformDispatcher.currentRootViewOrNull() ?: IosLayoutAuditor.findKeyWindow()
-            ?: return ScreenCaptureOutcome.Unsupported("No active iOS UIView or UIWindow available for capture.")
-
-        return if (NSThread.isMainThread) {
+        if (!NSThread.isMainThread && NSBundle.mainBundle.bundleIdentifier == null) {
+            return ScreenCaptureOutcome.Unsupported(
+                "iOS screenshot capture requires the main thread or an active UIKit app bundle."
+            )
+        }
+        return PlatformDispatcher.runOnMainSyncIfAppBundle {
+            val view = PlatformDispatcher.currentRootViewOrNull() ?: IosLayoutAuditor.findKeyWindow()
+                ?: return@runOnMainSyncIfAppBundle ScreenCaptureOutcome.Unsupported(
+                    "No active iOS UIView or UIWindow available for capture."
+                )
             captureViewOnMain(view, options)
-        } else {
-            var outcome: ScreenCaptureOutcome = ScreenCaptureOutcome.Error("iOS main-queue capture did not complete.")
-            dispatch_sync(dispatch_get_main_queue()) {
-                outcome = captureViewOnMain(view, options)
-            }
-            outcome
         }
     }
 

@@ -356,7 +356,7 @@ actual object PlatformDispatcher {
         }
     }
 
-    private fun <T> runOnMainSyncIfAppBundle(block: () -> T): T {
+    internal fun <T> runOnMainSyncIfAppBundle(block: () -> T): T {
         if (NSBundle.mainBundle.bundleIdentifier == null || NSThread.isMainThread) {
             return block()
         }

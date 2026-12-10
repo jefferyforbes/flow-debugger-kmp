@@ -1155,4 +1155,69 @@ class DevServerCliAndMcpTest {
             PlatformFileSystem.deleteRecursively(tmpDir)
         }
     }
+
+    @Test
+    fun `MCP fd_capture supports iOS DevServer endpoints propagates HTTP errors and supports banners`() {
+        val tmpDir = PlatformFileSystem.createTempDir("fd_mcp_ios_cap_")
+        val prevProc = CliRuntime.processExecutorOverride
+        val prevReq = DevServerClient.requestOverride
+        try {
+            val docsDir = "$tmpDir/Documents"
+            assertTrue(PlatformFileSystem.mkdirs(docsDir))
+            assertTrue(
+                PlatformFileSystem.writeText(
+                    "$docsDir/flow_debugger_devserver.json",
+                    """{"port":49201,"token":"tok-ios","platform":"ios"}"""
+                )
+            )
+            CliRuntime.processExecutorOverride = FakeProcessExecutor(
+                onCapture = { argv, _ ->
+                    if (argv.contains("get_app_container")) 0 to tmpDir else 0 to ""
+                }
+            )
+
+            // 1. iOS DevServer endpoint succeeds through /v1/capture
+            val outIos = "$tmpDir/ios_cap.png"
+            DevServerClient.requestOverride = { _, method, path, _, _ ->
+                if (method == "GET" && path.startsWith("/v1/capture")) {
+                    LoopbackHttpReply(200, """{"format":"png","mime_type":"image/png","data":"iVBORw0KGgo="}""")
+                } else {
+                    LoopbackHttpReply(200, "{}")
+                }
+            }
+            val iosReq = SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":70,"method":"tools/call","params":{"name":"fd_capture","arguments":{"driver":"devserver","package":"com.example.IosApp","output_path":"$outIos"}}}"""
+            )!!
+            val iosResp = FlowDebuggerMcpServer.handleJsonRpcRequest(iosReq, seq = 70)!!
+            assertFalse(iosResp.contains("\"isError\":true"), "iOS DevServer capture should succeed: $iosResp")
+            assertTrue(iosResp.contains("Captured png screenshot"))
+
+            // 2. DevServer HTTP 501 propagates real server error instead of "No active DevServer endpoint found"
+            DevServerClient.requestOverride = { _, method, path, _, _ ->
+                if (method == "GET" && path.startsWith("/v1/capture")) {
+                    LoopbackHttpReply(501, """{"error":"No active iOS UIView"}""")
+                } else {
+                    LoopbackHttpReply(200, "{}")
+                }
+            }
+            val errReq = SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"fd_capture","arguments":{"driver":"devserver","package":"com.example.IosApp","output_path":"$tmpDir/err.png"}}}"""
+            )!!
+            val errResp = FlowDebuggerMcpServer.handleJsonRpcRequest(errReq, seq = 71)!!
+            assertTrue(errResp.contains("\"isError\":true"))
+            assertTrue(errResp.contains("HTTP 501"), "Expected real HTTP 501 error in: $errResp")
+            assertFalse(errResp.contains("No active DevServer endpoint found"))
+
+            // 3. Banner with driver="devserver" routes to CLI DevServer capture path instead of failing with missing endpoint
+            val bannerReq = SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":72,"method":"tools/call","params":{"name":"fd_capture","arguments":{"driver":"devserver","package":"com.example.IosApp","banner":"Title|Sub","output_path":"$tmpDir/banner.png"}}}"""
+            )!!
+            val bannerResp = FlowDebuggerMcpServer.handleJsonRpcRequest(bannerReq, seq = 72)!!
+            assertFalse(bannerResp.contains("No active DevServer endpoint found"), "Banner capture should not report missing endpoint: $bannerResp")
+        } finally {
+            CliRuntime.processExecutorOverride = prevProc
+            DevServerClient.requestOverride = prevReq
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
 }
