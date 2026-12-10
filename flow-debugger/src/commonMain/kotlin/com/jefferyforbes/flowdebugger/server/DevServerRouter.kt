@@ -93,19 +93,22 @@ object DevServerRouter {
 
     internal suspend fun handleRequestSuspend(
         request: HttpFrameCodec.HttpRequest,
-        expectedToken: String
+        expectedToken: String,
+        awaitSettlement: Boolean = true,
+        awaitOverlayRedraw: Boolean = true,
+        allowWaitPolling: Boolean = true
     ): HttpFrameCodec.HttpResponse {
         val authError = authorizeRequest(request, expectedToken)
         if (authError != null) return authError
         if (request.method == "GET" && request.path == "/v1/health") return handleHealth()
         return try {
             when ("${request.method} ${request.path}") {
-                "GET /v1/screen" -> DevServerActHandler.handleScreen(request.query, awaitOverlayRedraw = true)
+                "GET /v1/screen" -> DevServerActHandler.handleScreen(request.query, awaitOverlayRedraw = awaitOverlayRedraw)
                 "GET /v1/waitForIdle" -> DevServerWaitHandler.handleWaitForIdle(request.query)
-                "POST /v1/wait" -> DevServerWaitHandler.handleWait(request, allowPolling = true)
-                "POST /v1/act" -> DevServerActHandler.handleAct(request, awaitSettlement = true)
-                "POST /v1/act/batch" -> DevServerActHandler.handleActBatch(request, awaitSettlement = true)
-                "GET /v1/capture" -> DevServerCaptureHandler.handleCapture(request.query, awaitOverlayRedraw = true)
+                "POST /v1/wait" -> DevServerWaitHandler.handleWait(request, allowPolling = allowWaitPolling)
+                "POST /v1/act" -> DevServerActHandler.handleAct(request, awaitSettlement = awaitSettlement, awaitOverlayRedraw = awaitOverlayRedraw)
+                "POST /v1/act/batch" -> DevServerActHandler.handleActBatch(request, awaitSettlement = awaitSettlement, awaitOverlayRedraw = awaitOverlayRedraw)
+                "GET /v1/capture" -> DevServerCaptureHandler.handleCapture(request.query, awaitOverlayRedraw = awaitOverlayRedraw)
                 else -> dispatchAuthenticatedRoute(request)
             }
         } catch (e: CancellationException) {
@@ -123,18 +126,6 @@ object DevServerRouter {
                 }.toString()
             )
         }
-    }
-
-    internal fun handleRequest(
-        request: HttpFrameCodec.HttpRequest,
-        expectedToken: String
-    ): HttpFrameCodec.HttpResponse {
-        if (request.method == "GET" && request.path == "/v1/health") {
-            return handleHealth()
-        }
-        val authError = authorizeRequest(request, expectedToken)
-        if (authError != null) return authError
-        return dispatchAuthenticatedRoute(request)
     }
 
     internal fun buildStatusJson(): String {
@@ -240,7 +231,6 @@ object DevServerRouter {
         return when (key) {
             "GET /v1/status" -> okJson(buildStatusJson())
             "GET /v1/audit" -> DevServerActHandler.handleAudit(request.query)
-            "GET /v1/screen" -> DevServerActHandler.handleScreenSync(request.query)
             "POST /v1/manifest" -> DevServerConfigHandler.handleManifest(request.body)
             "POST /v1/step" -> DevServerConfigHandler.handleStep(request.body)
             "POST /v1/clear-toggles" -> okCommand("clear_toggles") { FlowDebuggerController.clearScenarioState() }
@@ -264,10 +254,6 @@ object DevServerRouter {
             "POST /v1/overlay" -> DevServerConfigHandler.handleOverlay(request)
             "POST /v1/scenario" -> DevServerConfigHandler.handleScenario(request)
             "POST /v1/state-toggle" -> DevServerConfigHandler.handleStateToggle(request)
-            "POST /v1/act" -> DevServerActHandler.handleActSync(request)
-            "POST /v1/act/batch" -> DevServerActHandler.handleActBatchSync(request)
-            "POST /v1/wait" -> DevServerWaitHandler.handleWaitSync(request)
-            "GET /v1/capture" -> DevServerCaptureHandler.handleCaptureSync(request.query)
             else -> dispatchObservabilityRoute(key, request)
         }
 

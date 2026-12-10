@@ -11,7 +11,6 @@ import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -38,32 +37,6 @@ internal object DevServerCaptureHandler {
     }
 
     @OptIn(ExperimentalEncodingApi::class)
-    fun captureInlineScreenshotIfRequested(
-        query: Map<String, String>,
-        bodyObj: JsonObject?
-    ): Pair<String, String>? {
-        val include = DevServerRouter.bodyBool(bodyObj, "include_screenshot")
-            ?: query["include_screenshot"]?.toBooleanStrictOrNull()
-            ?: false
-        if (!include) return null
-        return captureInlineScreenshotSync(DevServerWaitAndSelectorHelper.parseCaptureOptionsFromObj(bodyObj, query))
-    }
-
-    @OptIn(ExperimentalEncodingApi::class)
-    fun captureInlineScreenshotSync(options: ScreenCaptureOptions): Pair<String, String>? {
-        val cleanQuery = mapOf("bounds" to "false", "touch" to "false", "keep_overlays" to "false")
-        val (prior, _) = applyCaptureQueryOverlays(cleanQuery)
-        return try {
-            when (val outcome = PlatformScreenCapture.capturePng(options)) {
-                is ScreenCaptureOutcome.Captured -> Base64.encode(outcome.pngBytes) to outcome.format.mimeType
-                else -> null
-            }
-        } finally {
-            restoreOverlayState(prior, restoreOverlays = true)
-        }
-    }
-
-    @OptIn(ExperimentalEncodingApi::class)
     suspend fun captureInlineScreenshot(
         options: ScreenCaptureOptions,
         awaitOverlayRedraw: Boolean
@@ -80,16 +53,6 @@ internal object DevServerCaptureHandler {
             }
         } finally {
             restoreOverlayState(prior, restoreOverlays = true)
-        }
-    }
-
-    fun handleCaptureSync(query: Map<String, String>): HttpFrameCodec.HttpResponse {
-        val (prior, _) = applyCaptureQueryOverlays(query)
-        val keepOverlays = query["keep_overlays"]?.toBooleanStrictOrNull() ?: false
-        return try {
-            encodeCaptureOutcome(PlatformScreenCapture.capturePng(parseCaptureOptions(query)))
-        } finally {
-            restoreOverlayState(prior, restoreOverlays = !keepOverlays)
         }
     }
 

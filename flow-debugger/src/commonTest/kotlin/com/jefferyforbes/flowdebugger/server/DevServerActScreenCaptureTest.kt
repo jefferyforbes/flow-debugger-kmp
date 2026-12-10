@@ -12,6 +12,8 @@ import com.jefferyforbes.flowdebugger.model.LayoutDefect
 import com.jefferyforbes.flowdebugger.model.LayoutDefectType
 import com.jefferyforbes.flowdebugger.model.StepType
 import com.jefferyforbes.flowdebugger.model.TouchTargetViolation
+import com.jefferyforbes.flowdebugger.telemetry.TelemetryEventKind
+import com.jefferyforbes.flowdebugger.telemetry.TelemetryRingBuffer
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -266,5 +268,46 @@ class DevServerActScreenCaptureTest {
         assertTrue(FlowDebuggerController.isTouchTargetOverlayEnabled.value)
         assertEquals(44, FlowDebuggerController.minTouchTargetDp.value)
         assertFalse(FlowDebuggerController.isPullTabSuppressed.value)
+    }
+
+    @Test
+    fun `v1 act records FrameMetrics when awaitSettlement is false and validates missing ref cleanly`() = runTest {
+        TelemetryRingBuffer.resetForTesting()
+        val token = "tok-parity"
+        val headers = mapOf("x-flowdebugger-token" to token)
+        FlowDebuggerController.setOnStepDispatchedListener { }
+
+        val actResp = DevServerRouter.handleRequestSuspend(
+            request = HttpFrameCodec.HttpRequest(
+                method = "POST",
+                path = "/v1/act",
+                query = emptyMap(),
+                headers = headers,
+                body = """{"name":"GoHome","type":"broadcast","target":""}"""
+            ),
+            expectedToken = token,
+            awaitSettlement = false,
+            awaitOverlayRedraw = false
+        )
+        assertTrue(actResp.statusCode in setOf(200, 500), "Expected 200 or 500 without UI root, got: ${actResp.statusCode}")
+        val frameEvents = TelemetryRingBuffer.query(kind = TelemetryEventKind.FrameMetrics)
+        assertTrue(
+            frameEvents.any { it.name == "act:GoHome" && it.attributes["settled"] == "true" },
+            "Expected FrameMetrics telemetry for act:GoHome even when awaitSettlement=false"
+        )
+
+        val missingRefAct = DevServerRouter.handleRequestSuspend(
+            request = HttpFrameCodec.HttpRequest(
+                method = "POST",
+                path = "/v1/act",
+                query = emptyMap(),
+                headers = headers,
+                body = """{"action":"tap","ref":"e999"}"""
+            ),
+            expectedToken = token,
+            awaitSettlement = false,
+            awaitOverlayRedraw = false
+        )
+        assertEquals(422, missingRefAct.statusCode)
     }
 }

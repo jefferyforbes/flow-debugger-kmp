@@ -37,19 +37,6 @@ internal object DevServerWaitHandler {
         )
     }
 
-    fun handleWaitSync(request: HttpFrameCodec.HttpRequest): HttpFrameCodec.HttpResponse {
-        val bodyObj = DevServerRouter.parseBodyObject(request.body)
-            ?: return DevServerRouter.errorResponse(400, "Bad Request", "Invalid wait payload")
-        val spec = DevServerWaitAndSelectorHelper.parseWaitConditionSpec(
-            bodyObj,
-            FlowDebuggerController.minTouchTargetDp.value
-        )
-        if (!DevServerWaitAndSelectorHelper.hasPredicate(spec)) {
-            return DevServerRouter.errorResponse(400, "Bad Request", "Wait request requires at least one condition")
-        }
-        return evaluateWaitProbeOnce(spec, baselineFingerprint = null, elapsedMs = 0L, awaitRedraw = false)
-    }
-
     suspend fun handleWait(
         request: HttpFrameCodec.HttpRequest,
         allowPolling: Boolean
@@ -115,7 +102,7 @@ internal object DevServerWaitHandler {
         }
     }
 
-    private fun evaluateWaitProbeOnce(
+    private suspend fun evaluateWaitProbeOnce(
         spec: DevServerWaitAndSelectorHelper.WaitConditionSpec,
         baselineFingerprint: String?,
         elapsedMs: Long,
@@ -124,12 +111,7 @@ internal object DevServerWaitHandler {
         is PlatformAuditOutcome.Supported -> {
             val snap = SemanticScreenSnapshotBuilder.fromReport(outcome.report, spec.interactiveOnly)
             val matched = DevServerWaitAndSelectorHelper.matchesCondition(snap, spec, baselineFingerprint)
-            val screenshot = if (matched && spec.includeScreenshot && !awaitRedraw) {
-                DevServerCaptureHandler.captureInlineScreenshotSync(spec.captureOptions)
-            } else {
-                null
-            }
-            formatWaitResponse(matched, elapsedMs, snap, screenshot)
+            buildWaitResponse(matched, elapsedMs, snap, spec, awaitRedraw = awaitRedraw)
         }
         is PlatformAuditOutcome.Unsupported -> DevServerRouter.errorResponse(501, "Not Implemented", outcome.reason)
         is PlatformAuditOutcome.Error -> DevServerRouter.errorResponse(500, "Internal Server Error", outcome.reason)

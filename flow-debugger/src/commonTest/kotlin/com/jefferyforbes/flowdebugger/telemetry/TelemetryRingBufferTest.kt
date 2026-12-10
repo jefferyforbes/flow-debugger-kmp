@@ -3,6 +3,7 @@ package com.jefferyforbes.flowdebugger.telemetry
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.server.DevServerRouter
 import com.jefferyforbes.flowdebugger.server.HttpFrameCodec
+import kotlinx.coroutines.test.runTest
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -83,13 +84,13 @@ class TelemetryRingBufferTest {
     }
 
     @Test
-    fun `DevServer events endpoint filters by kind and since_seq and clears cleanly`() {
+    fun `DevServer events endpoint filters by kind and since_seq and clears cleanly`() = runTest {
         val token = "tok-events"
         val headers = mapOf("x-flowdebugger-token" to token)
         val e1 = TelemetryRingBuffer.record(TelemetryEventKind.Http, "GET /v1/cart", statusCode = 500, durationMs = 42L, faultInjected = true)
         TelemetryRingBuffer.record(TelemetryEventKind.Breadcrumb, "retrying")
 
-        val filtered = DevServerRouter.handleRequest(
+        val filtered = DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest("GET", "/v1/events", mapOf("kind" to "http", "limit" to "10"), headers, ""),
             token
         )
@@ -98,7 +99,7 @@ class TelemetryRingBufferTest {
         assertTrue(filtered.bodyJson.contains("\"fault_injected\":true"))
         assertFalse(filtered.bodyJson.contains("retrying"))
 
-        val cursor = DevServerRouter.handleRequest(
+        val cursor = DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest("GET", "/v1/events", mapOf("since_seq" to e1.seq.toString()), headers, ""),
             token
         )
@@ -106,13 +107,13 @@ class TelemetryRingBufferTest {
         assertTrue(cursor.bodyJson.contains("retrying"))
         assertFalse(cursor.bodyJson.contains("GET /v1/cart"))
 
-        val badKind = DevServerRouter.handleRequest(
+        val badKind = DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest("GET", "/v1/events", mapOf("kind" to "bogus"), headers, ""),
             token
         )
         assertEquals(400, badKind.statusCode)
 
-        val cleared = DevServerRouter.handleRequest(
+        val cleared = DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest("POST", "/v1/events/clear", emptyMap(), headers, ""),
             token
         )

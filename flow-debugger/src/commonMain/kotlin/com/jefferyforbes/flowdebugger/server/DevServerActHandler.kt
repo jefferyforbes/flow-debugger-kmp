@@ -102,9 +102,6 @@ internal object DevServerActHandler {
         }
     }
 
-    fun handleScreenSync(query: Map<String, String>): HttpFrameCodec.HttpResponse =
-        buildScreenResponse(query, screenshot = DevServerCaptureHandler.captureInlineScreenshotIfRequested(query, bodyObj = null))
-
     suspend fun handleScreen(
         query: Map<String, String>,
         awaitOverlayRedraw: Boolean
@@ -121,16 +118,10 @@ internal object DevServerActHandler {
         return buildScreenResponse(query, screenshot)
     }
 
-    fun handleActSync(request: HttpFrameCodec.HttpRequest): HttpFrameCodec.HttpResponse =
-        when (val outcome = parseActPayload(request)) {
-            is ActParseOutcome.Valid -> executeAct(outcome.payload, settled = true)
-            is ActParseOutcome.MissingElement -> DevServerRouter.errorResponse(422, "Unprocessable Entity", outcome.reason)
-            ActParseOutcome.Invalid -> DevServerRouter.errorResponse(400, "Bad Request", "Invalid FlowStep or act payload")
-        }
-
     suspend fun handleAct(
         request: HttpFrameCodec.HttpRequest,
-        awaitSettlement: Boolean
+        awaitSettlement: Boolean,
+        awaitOverlayRedraw: Boolean = true
     ): HttpFrameCodec.HttpResponse {
         val parsed = when (val outcome = parseActPayload(request)) {
             is ActParseOutcome.Valid -> outcome.payload
@@ -142,36 +133,16 @@ internal object DevServerActHandler {
         val actMark = TimeSource.Monotonic.markNow()
         return when (val outcome = PlatformDispatcher.dispatchStepOutcome(parsed.step)) {
             PlatformDispatchOutcome.Dispatched ->
-                completeDispatchedAct(parsed, awaitSettlement, preSnapshot, beforeSeq, actMark)
+                completeDispatchedAct(parsed, awaitSettlement, awaitOverlayRedraw, preSnapshot, beforeSeq, actMark)
             is PlatformDispatchOutcome.Unsupported -> DevServerRouter.errorResponse(501, "Not Implemented", outcome.reason)
             is PlatformDispatchOutcome.Failed -> DevServerRouter.errorResponse(422, "Unprocessable Entity", outcome.reason)
         }
     }
 
-    fun handleActBatchSync(request: HttpFrameCodec.HttpRequest): HttpFrameCodec.HttpResponse {
-        val parsed = parseBatchPayload(request)
-            ?: return DevServerRouter.errorResponse(400, "Bad Request", "Invalid batch payload (expected 1..20 steps)")
-        val preSnapshot = captureSnapshotOrEmpty(parsed.minTouch)
-        val beforeSeq = TelemetryRingBuffer.latestSeq()
-        val batchMark = TimeSource.Monotonic.markNow()
-        val summary = runBatchStepsSync(parsed)
-        summary.invalidIndex?.let {
-            return DevServerRouter.errorResponse(400, "Bad Request", "Invalid step object at index $it")
-        }
-        val screenshot = if (parsed.includeScreenshot) {
-            DevServerCaptureHandler.captureInlineScreenshotSync(parsed.captureOptions)
-        } else {
-            null
-        }
-        val events = if (parsed.includeEvents) TelemetryRingBuffer.query(sinceSeq = beforeSeq) else emptyList()
-        return buildBatchActResponse(
-            BatchResponseContext(summary, preSnapshot, parsed, screenshot, batchMark.elapsedNow().inWholeMilliseconds, events)
-        )
-    }
-
     suspend fun handleActBatch(
         request: HttpFrameCodec.HttpRequest,
-        awaitSettlement: Boolean
+        awaitSettlement: Boolean,
+        awaitOverlayRedraw: Boolean = true
     ): HttpFrameCodec.HttpResponse {
         val parsed = parseBatchPayload(request)
             ?: return DevServerRouter.errorResponse(400, "Bad Request", "Invalid batch payload (expected 1..20 steps)")
@@ -183,7 +154,7 @@ internal object DevServerActHandler {
             return DevServerRouter.errorResponse(400, "Bad Request", "Invalid step object at index $it")
         }
         val screenshot = if (parsed.includeScreenshot) {
-            DevServerCaptureHandler.captureInlineScreenshot(parsed.captureOptions, awaitOverlayRedraw = true)
+            DevServerCaptureHandler.captureInlineScreenshot(parsed.captureOptions, awaitOverlayRedraw = awaitOverlayRedraw)
         } else {
             null
         }
@@ -257,6 +228,7 @@ internal object DevServerActHandler {
     private suspend fun completeDispatchedAct(
         parsed: ParsedActPayload,
         awaitSettlement: Boolean,
+        awaitOverlayRedraw: Boolean,
         preSnapshot: SemanticScreenSnapshot,
         beforeSeq: Long,
         actMark: TimeSource.Monotonic.ValueTimeMark
@@ -275,7 +247,7 @@ internal object DevServerActHandler {
             attributes = mapOf("settled" to settled.toString())
         )
         val postOutcome = PlatformDispatcher.auditLayoutOutcome(parsed.minTouch)
-        val screenshot = captureOptionalActScreenshot(parsed)
+        val screenshot = captureOptionalActScreenshot(parsed, awaitOverlayRedraw)
         val actEvents = TelemetryRingBuffer.query(sinceSeq = beforeSeq)
         val meta = ActResponseMeta(
             diffOnly = parsed.diffOnly,
@@ -288,42 +260,15 @@ internal object DevServerActHandler {
         return buildActResponse(parsed.step.name, settled, preSnapshot, postOutcome, meta)
     }
 
-    private suspend fun captureOptionalActScreenshot(parsed: ParsedActPayload): Pair<String, String>? =
+    private suspend fun captureOptionalActScreenshot(
+        parsed: ParsedActPayload,
+        awaitOverlayRedraw: Boolean
+    ): Pair<String, String>? =
         if (parsed.includeScreenshot) {
-            DevServerCaptureHandler.captureInlineScreenshot(parsed.captureOptions, awaitOverlayRedraw = true)
+            DevServerCaptureHandler.captureInlineScreenshot(parsed.captureOptions, awaitOverlayRedraw = awaitOverlayRedraw)
         } else {
             null
         }
-
-    private fun executeAct(parsed: ParsedActPayload, settled: Boolean): HttpFrameCodec.HttpResponse {
-        val preSnapshot = captureSnapshotOrEmpty(parsed.minTouch)
-        val beforeSeq = TelemetryRingBuffer.latestSeq()
-        val actMark = TimeSource.Monotonic.markNow()
-        return when (val outcome = PlatformDispatcher.dispatchStepOutcome(parsed.step)) {
-            PlatformDispatchOutcome.Dispatched -> {
-                FlowDebuggerController.invalidateScreenSnapshotCache()
-                val settleDurationMs = actMark.elapsedNow().inWholeMilliseconds
-                val postOutcome = PlatformDispatcher.auditLayoutOutcome(parsed.minTouch)
-                val screenshot = if (parsed.includeScreenshot) {
-                    DevServerCaptureHandler.captureInlineScreenshotSync(parsed.captureOptions)
-                } else {
-                    null
-                }
-                val actEvents = TelemetryRingBuffer.query(sinceSeq = beforeSeq)
-                val meta = ActResponseMeta(
-                    diffOnly = parsed.diffOnly,
-                    screenshot = screenshot,
-                    settleDurationMs = settleDurationMs,
-                    events = if (parsed.includeEvents) actEvents else emptyList(),
-                    step = parsed.step,
-                    oracleEvents = actEvents
-                )
-                buildActResponse(parsed.step.name, settled, preSnapshot, postOutcome, meta)
-            }
-            is PlatformDispatchOutcome.Unsupported -> DevServerRouter.errorResponse(501, "Not Implemented", outcome.reason)
-            is PlatformDispatchOutcome.Failed -> DevServerRouter.errorResponse(422, "Unprocessable Entity", outcome.reason)
-        }
-    }
 
     private fun parseBatchPayload(request: HttpFrameCodec.HttpRequest): ParsedBatchPayload? {
         val bodyObj = DevServerRouter.parseBodyObject(request.body) ?: return null
@@ -343,23 +288,6 @@ internal object DevServerActHandler {
             captureOptions = DevServerWaitAndSelectorHelper.parseCaptureOptionsFromObj(bodyObj, request.query),
             includeEvents = resolveBoolOption(bodyObj, request.query, "include_events", false)
         )
-    }
-
-    private fun runBatchStepsSync(parsed: ParsedBatchPayload): BatchRunSummary {
-        val stepResults = mutableListOf<JsonObject>()
-        var allDispatched = true
-        var lastStepName = "batch"
-        for ((index, stepObj) in parsed.stepObjects.withIndex()) {
-            val stepOutcome = executeSingleBatchStepSync(index, stepObj, parsed.minTouch)
-                ?: return BatchRunSummary(lastStepName, false, true, stepResults, invalidIndex = index)
-            lastStepName = stepOutcome.stepName
-            stepResults += stepOutcome.entry
-            if (!stepOutcome.dispatched) {
-                allDispatched = false
-                if (parsed.stopOnFailure) break
-            }
-        }
-        return BatchRunSummary(lastStepName, allDispatched, true, stepResults)
     }
 
     private suspend fun runBatchStepsSuspend(
@@ -382,29 +310,6 @@ internal object DevServerActHandler {
             }
         }
         return BatchRunSummary(lastStepName, allDispatched, lastSettled, stepResults)
-    }
-
-    private fun executeSingleBatchStepSync(
-        index: Int,
-        stepObj: JsonObject,
-        minTouch: Int
-    ): BatchStepOutcome? {
-        val step = when (val res = DevServerWaitAndSelectorHelper.resolveStepFromObject(stepObj, minTouch, DevServerRouter.json)) {
-            is DevServerWaitAndSelectorHelper.StepResolution.Resolved -> res.step
-            is DevServerWaitAndSelectorHelper.StepResolution.MissingElement ->
-                return BatchStepOutcome("step_$index", false, true, batchErrorEntry(index, "step_$index", res.reason))
-            DevServerWaitAndSelectorHelper.StepResolution.InvalidPayload -> return null
-        }
-        return when (val outcome = PlatformDispatcher.dispatchStepOutcome(step)) {
-            PlatformDispatchOutcome.Dispatched -> {
-                FlowDebuggerController.invalidateScreenSnapshotCache()
-                BatchStepOutcome(step.name, true, true, batchSuccessEntry(index, step.name, settled = true))
-            }
-            is PlatformDispatchOutcome.Unsupported ->
-                BatchStepOutcome(step.name, false, false, batchErrorEntry(index, step.name, outcome.reason))
-            is PlatformDispatchOutcome.Failed ->
-                BatchStepOutcome(step.name, false, false, batchErrorEntry(index, step.name, outcome.reason))
-        }
     }
 
     private suspend fun executeSingleBatchStepSuspend(

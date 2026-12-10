@@ -18,6 +18,8 @@ import com.jefferyforbes.flowdebugger.DesktopFlowDebugger
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.inspector.PlatformScreenCapture
 import com.jefferyforbes.flowdebugger.inspector.ScreenCaptureOutcome
+import com.jefferyforbes.flowdebugger.telemetry.TelemetryEventKind
+import com.jefferyforbes.flowdebugger.telemetry.TelemetryRingBuffer
 import java.awt.Dimension
 import java.io.File
 import java.net.Socket
@@ -337,6 +339,21 @@ class DesktopDevServerIntegrationTest {
                 """{"ref":"e999","action":"tap"}"""
             )
             assertEquals(422, actMissCode)
+
+            val (batchMissCode, batchMissResp) = awaitHttpCall(
+                handle.port,
+                "POST",
+                "/v1/act/batch",
+                handle.token,
+                """{"steps":[{"ref":"e999","action":"tap"}]}"""
+            )
+            assertEquals(200, batchMissCode)
+            assertTrue(batchMissResp.contains("\"allDispatched\":false"))
+            assertTrue(batchMissResp.contains("\"settled\":false"))
+            assertTrue(
+                TelemetryRingBuffer.query(kind = TelemetryEventKind.FrameMetrics).any { it.name.startsWith("act:") },
+                "Expected FrameMetrics telemetry recorded by /v1/act"
+            )
         } finally {
             handle.stop()
         }

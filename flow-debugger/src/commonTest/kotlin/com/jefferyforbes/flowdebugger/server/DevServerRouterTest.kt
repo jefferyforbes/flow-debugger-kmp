@@ -25,21 +25,21 @@ class DevServerRouterTest {
     }
 
     @Test
-    fun `health endpoint is unauthenticated while protected routes require token`() {
-        val health = DevServerRouter.handleRequest(
+    fun `health endpoint is unauthenticated while protected routes require token`() = runTest {
+        val health = DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest("GET", "/v1/health", emptyMap(), emptyMap(), ""),
             expectedToken = "secret-token"
         )
         assertEquals(200, health.statusCode)
         assertTrue(health.bodyJson.contains("\"status\":\"ok\""))
 
-        val unauth = DevServerRouter.handleRequest(
+        val unauth = DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest("GET", "/v1/status", emptyMap(), emptyMap(), ""),
             expectedToken = "secret-token"
         )
         assertEquals(401, unauth.statusCode)
 
-        val wrong = DevServerRouter.handleRequest(
+        val wrong = DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest(
                 method = "GET",
                 path = "/v1/status",
@@ -53,7 +53,7 @@ class DevServerRouterTest {
     }
 
     @Test
-    fun `manifest upload preset playback scenario state toggles and overlay routes update controller`() {
+    fun `manifest upload preset playback scenario state toggles and overlay routes update controller`() = runTest {
         val token = "tok-123"
         val headers = mapOf("x-flowdebugger-token" to token)
         val manifest = """
@@ -72,7 +72,7 @@ class DevServerRouterTest {
             }
         """.trimIndent()
 
-        val upload = DevServerRouter.handleRequest(
+        val upload = DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest("POST", "/v1/manifest", emptyMap(), headers, manifest),
             token
         )
@@ -81,7 +81,7 @@ class DevServerRouterTest {
 
         assertEquals(
             200,
-            DevServerRouter.handleRequest(
+            DevServerRouter.handleRequestSuspend(
                 HttpFrameCodec.HttpRequest("POST", "/v1/delay", emptyMap(), headers, """{"seconds":7}"""),
                 token
             ).statusCode
@@ -90,7 +90,7 @@ class DevServerRouterTest {
 
         assertEquals(
             200,
-            DevServerRouter.handleRequest(
+            DevServerRouter.handleRequestSuspend(
                 HttpFrameCodec.HttpRequest("POST", "/v1/overlay", emptyMap(), headers, """{"bounds":true,"touch":true,"min_touch":44}"""),
                 token
             ).statusCode
@@ -101,7 +101,7 @@ class DevServerRouterTest {
 
         assertEquals(
             200,
-            DevServerRouter.handleRequest(
+            DevServerRouter.handleRequestSuspend(
                 HttpFrameCodec.HttpRequest("POST", "/v1/scenario", emptyMap(), headers, """{"scenario":"vip_user"}"""),
                 token
             ).statusCode
@@ -110,7 +110,7 @@ class DevServerRouterTest {
 
         assertEquals(
             200,
-            DevServerRouter.handleRequest(
+            DevServerRouter.handleRequestSuspend(
                 HttpFrameCodec.HttpRequest("POST", "/v1/state-toggle", emptyMap(), headers, """{"key":"promo_banner","value":"true"}"""),
                 token
             ).statusCode
@@ -119,7 +119,7 @@ class DevServerRouterTest {
 
         assertEquals(
             200,
-            DevServerRouter.handleRequest(
+            DevServerRouter.handleRequestSuspend(
                 HttpFrameCodec.HttpRequest("POST", "/v1/playback/next", emptyMap(), headers, ""),
                 token
             ).statusCode
@@ -129,7 +129,7 @@ class DevServerRouterTest {
 
         assertEquals(
             200,
-            DevServerRouter.handleRequest(
+            DevServerRouter.handleRequestSuspend(
                 HttpFrameCodec.HttpRequest("POST", "/v1/playback/next", emptyMap(), headers, ""),
                 token
             ).statusCode
@@ -138,7 +138,7 @@ class DevServerRouterTest {
 
         assertEquals(
             200,
-            DevServerRouter.handleRequest(
+            DevServerRouter.handleRequestSuspend(
                 HttpFrameCodec.HttpRequest("POST", "/v1/clear-toggles", emptyMap(), headers, ""),
                 token
             ).statusCode
@@ -147,7 +147,7 @@ class DevServerRouterTest {
 
         assertEquals(
             200,
-            DevServerRouter.handleRequest(
+            DevServerRouter.handleRequestSuspend(
                 HttpFrameCodec.HttpRequest("POST", "/v1/playback/stop", emptyMap(), headers, ""),
                 token
             ).statusCode
@@ -205,14 +205,14 @@ class DevServerRouterTest {
     }
 
     @Test
-    fun `HttpFrameCodec emits keep-alive connection header when requested and batch act validates bounds`() {
+    fun `HttpFrameCodec emits keep-alive connection header when requested and batch act validates bounds`() = runTest {
         val resp = HttpFrameCodec.HttpResponse(200, "OK", """{"status":"ok"}""")
         val keepAliveBytes = HttpFrameCodec.formatResponse(resp, keepAlive = true).decodeToString()
         val closeBytes = HttpFrameCodec.formatResponse(resp, keepAlive = false).decodeToString()
         assertTrue(keepAliveBytes.contains("Connection: keep-alive\r\n\r\n"))
         assertTrue(closeBytes.contains("Connection: close\r\n\r\n"))
 
-        val emptyBatch = DevServerRouter.handleRequest(
+        val emptyBatch = DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest(
                 method = "POST",
                 path = "/v1/act/batch",
@@ -226,10 +226,10 @@ class DevServerRouterTest {
     }
 
     @Test
-    fun `DevServerRouter exposes GET and POST v1 faults backed by FaultRegistry`() {
+    fun `DevServerRouter exposes GET and POST v1 faults backed by FaultRegistry`() = runTest {
         FaultRegistry.clear()
         val headers = mapOf("x-flowdebugger-token" to "secret-token")
-        val setResp = DevServerRouter.handleRequest(
+        val setResp = DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest(
                 method = "POST",
                 path = "/v1/faults",
@@ -244,14 +244,14 @@ class DevServerRouterTest {
         assertTrue(setResp.bodyJson.contains("\"offline_mode\":true"))
         assertEquals(503, FaultRegistry.overrideFor("/api/pay")?.statusCode)
 
-        val getResp = DevServerRouter.handleRequest(
+        val getResp = DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest("GET", "/v1/faults", emptyMap(), headers, ""),
             expectedToken = "secret-token"
         )
         assertEquals(200, getResp.statusCode)
         assertTrue(getResp.bodyJson.contains("\"/api/pay\""))
 
-        val resetResp = DevServerRouter.handleRequest(
+        val resetResp = DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest("POST", "/v1/faults", emptyMap(), headers, """{"reset":true}"""),
             expectedToken = "secret-token"
         )
@@ -299,13 +299,13 @@ class DevServerRouterTest {
     }
 
     @Test
-    fun `DevServerRouter rejects out of range HTTP fault status codes with 400 without mutating FaultRegistry`() {
+    fun `DevServerRouter rejects out of range HTTP fault status codes with 400 without mutating FaultRegistry`() = runTest {
         FaultRegistry.clear()
         val headers = mapOf("x-flowdebugger-token" to "secret-token")
         FaultRegistry.configure(overrides = mapOf("/api/keep" to FaultRegistry.HttpFaultOverride(statusCode = 503)))
 
         for (badCode in listOf(-1, 0, 99, 600, 999)) {
-            val resp = DevServerRouter.handleRequest(
+            val resp = DevServerRouter.handleRequestSuspend(
                 HttpFrameCodec.HttpRequest(
                     method = "POST",
                     path = "/v1/faults",

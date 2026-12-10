@@ -7,6 +7,7 @@ import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.StepType
 import com.jefferyforbes.flowdebugger.server.DevServerRouter
 import com.jefferyforbes.flowdebugger.server.HttpFrameCodec
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -48,7 +49,7 @@ class ExtendedGesturesAndEnvTest {
     }
 
     @Test
-    fun `FlowDebuggerEnvOverride clamps font scale validates orientation and responds to DevServer env route`() {
+    fun `FlowDebuggerEnvOverride clamps font scale validates orientation and responds to DevServer env route`() = runTest {
         FlowDebuggerEnvOverride.update(EnvOverrideState(fontScale = 5.0f, darkMode = true, rtl = true, orientation = "LANDSCAPE"))
         assertEquals(3.0f, FlowDebuggerEnvOverride.current().fontScale)
         assertEquals(true, FlowDebuggerEnvOverride.current().darkMode)
@@ -57,7 +58,7 @@ class ExtendedGesturesAndEnvTest {
 
         val token = "tok-env"
         val headers = mapOf("x-flowdebugger-token" to token)
-        val postResp = DevServerRouter.handleRequest(
+        val postResp = DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest("POST", "/v1/env", emptyMap(), headers, """{"font_scale":2.0,"rtl":true,"orientation":"portrait"}"""),
             token
         )
@@ -65,14 +66,14 @@ class ExtendedGesturesAndEnvTest {
         assertTrue(postResp.bodyJson.contains("\"font_scale\":2.0"))
         assertTrue(postResp.bodyJson.contains("\"rtl\":true"))
 
-        val getResp = DevServerRouter.handleRequest(
+        val getResp = DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest("GET", "/v1/env", emptyMap(), headers, ""),
             token
         )
         assertEquals(200, getResp.statusCode)
         assertEquals(2.0f, FlowDebuggerEnvOverride.current().fontScale)
 
-        val resetResp = DevServerRouter.handleRequest(
+        val resetResp = DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest("POST", "/v1/env", emptyMap(), headers, """{"reset":true}"""),
             token
         )
@@ -81,11 +82,11 @@ class ExtendedGesturesAndEnvTest {
         assertNull(FlowDebuggerEnvOverride.current().rtl)
 
         // Atomic reset + apply isolates new cell without inheriting prior fields
-        DevServerRouter.handleRequest(
+        DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest("POST", "/v1/env", emptyMap(), headers, """{"font_scale":2.0,"rtl":true}"""),
             token
         )
-        val atomicEnvResp = DevServerRouter.handleRequest(
+        val atomicEnvResp = DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest("POST", "/v1/env", emptyMap(), headers, """{"reset":true,"dark_mode":true}"""),
             token
         )
@@ -95,12 +96,12 @@ class ExtendedGesturesAndEnvTest {
         assertEquals(true, FlowDebuggerEnvOverride.current().darkMode)
 
         // Atomic reset + apply on /v1/faults clears prior overrides AND applies new chaos profile
-        val priorFaults = DevServerRouter.handleRequest(
+        val priorFaults = DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest("POST", "/v1/faults", emptyMap(), headers, """{"clock_offset_ms":60000,"http_overrides":{"/api/stale":{"status_code":503}}}"""),
             token
         )
         assertEquals(200, priorFaults.statusCode)
-        val atomicFaults = DevServerRouter.handleRequest(
+        val atomicFaults = DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest(
                 "POST",
                 "/v1/faults",
