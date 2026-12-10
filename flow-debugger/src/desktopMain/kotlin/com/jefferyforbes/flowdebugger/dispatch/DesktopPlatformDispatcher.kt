@@ -57,6 +57,9 @@ actual object PlatformDispatcher {
     internal var urlLauncher: (URI) -> Boolean = ::defaultBrowseUri
 
     @Volatile
+    internal var waitSleepFn: (Long) -> Unit = { ms -> Thread.sleep(ms) }
+
+    @Volatile
     var isKeepScreenOn: Boolean = false
         private set
 
@@ -115,6 +118,24 @@ actual object PlatformDispatcher {
                 PlatformDispatchOutcome.Dispatched
             }
         }
+        val outcome = if (step.type == StepType.WAIT_FOR) {
+            ComposeUiActionExecutor.pollWaitFor(
+                step = step,
+                platformName = "Desktop",
+                isOnUiThread = { SwingUtilities.isEventDispatchThread() },
+                probeOnce = { executeComposeActionOnce(step) },
+                sleepMs = waitSleepFn
+            )
+        } else {
+            executeComposeActionOnce(step)
+        }
+        if (outcome is PlatformDispatchOutcome.Failed) {
+            controllerBridge?.reportError(outcome.reason)
+        }
+        return outcome
+    }
+
+    private fun executeComposeActionOnce(step: FlowStep): PlatformDispatchOutcome {
         val activeRoot = rootComponent ?: DesktopLayoutAuditor.findActiveWindow()
         val outcome = try {
             runOnEdtSync {
@@ -128,19 +149,12 @@ actual object PlatformDispatcher {
         } catch (t: CancellationException) {
             throw t
         } catch (t: Throwable) {
-            val formatted = formatActionThrowable(t)
-            controllerBridge?.reportError(formatted)
-            return PlatformDispatchOutcome.Failed(step.type, formatted)
+            return PlatformDispatchOutcome.Failed(step.type, formatActionThrowable(t))
         }
-        if (outcome != null) {
-            if (outcome is PlatformDispatchOutcome.Failed) {
-                controllerBridge?.reportError(outcome.reason)
-            }
-            return outcome
-        }
-        val reason = "Action step '${step.type}' failed: no active Compose semantics tree or registered step handler on desktop"
-        controllerBridge?.reportError(reason)
-        return PlatformDispatchOutcome.Failed(step.type, reason)
+        return outcome ?: PlatformDispatchOutcome.Failed(
+            step.type,
+            "Action step '${step.type}' failed: no active Compose semantics tree or registered step handler on desktop"
+        )
     }
 
     private fun formatActionThrowable(t: Throwable): String {
@@ -292,6 +306,7 @@ actual object PlatformDispatcher {
         stepHandler = null
         broadcastHandler = null
         urlLauncher = ::defaultBrowseUri
+        waitSleepFn = { ms -> Thread.sleep(ms) }
         controllerAuditDepth.remove()
         ComposeSemanticsRegistry.clear()
     }

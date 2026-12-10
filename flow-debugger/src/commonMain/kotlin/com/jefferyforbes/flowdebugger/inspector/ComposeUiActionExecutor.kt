@@ -11,6 +11,7 @@ import com.jefferyforbes.flowdebugger.model.PlatformCapabilities
 import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.model.StepType
 import com.jefferyforbes.flowdebugger.model.UiSelector
+import kotlin.time.TimeSource
 
 /**
  * Pure Compose Multiplatform UI action executor supporting [StepType.TAP], [StepType.INPUT],
@@ -20,6 +21,9 @@ internal object ComposeUiActionExecutor {
 
     private const val DEFAULT_SCROLL_PX = 400f
     private const val MAX_COLLECTED_NODES = 2048
+    internal const val DEFAULT_WAIT_TIMEOUT_MS = 5_000L
+    internal const val MAX_WAIT_TIMEOUT_MS = 30_000L
+    internal const val WAIT_POLL_MS = 50L
 
     private data class IndexedComposeNode(
         val node: SemanticsNode,
@@ -43,13 +47,43 @@ internal object ComposeUiActionExecutor {
             StepType.SCROLL -> executeScroll(nodes, step)
             StepType.SWIPE -> executeSwipe(nodes, step)
             StepType.BACK -> executeBack(nodes)
-            StepType.DISMISS_KEYBOARD -> PlatformDispatchOutcome.Dispatched
+            StepType.DISMISS_KEYBOARD -> PlatformDispatchOutcome.Unsupported(
+                stepType = StepType.DISMISS_KEYBOARD,
+                capabilities = capabilities,
+                reason = "ComposeUiActionExecutor cannot dismiss a system soft keyboard on ${capabilities.platformName}"
+            )
             StepType.WAIT_FOR, StepType.ASSERT -> evaluateAssertion(nodes, step, step.type)
             else -> PlatformDispatchOutcome.Unsupported(
                 stepType = step.type,
                 capabilities = capabilities,
                 reason = "ComposeUiActionExecutor does not handle ${step.type}"
             )
+        }
+    }
+
+    internal fun pollWaitFor(
+        step: FlowStep,
+        platformName: String,
+        isOnUiThread: () -> Boolean,
+        probeOnce: () -> PlatformDispatchOutcome,
+        sleepMs: (Long) -> Unit
+    ): PlatformDispatchOutcome {
+        if (isOnUiThread()) {
+            val singleProbe = probeOnce()
+            if (singleProbe == PlatformDispatchOutcome.Dispatched) return singleProbe
+            return PlatformDispatchOutcome.Failed(
+                StepType.WAIT_FOR,
+                "WAIT_FOR polling cannot block the $platformName UI thread for '${describeSelector(step)}'"
+            )
+        }
+        val timeout = (step.timeoutMs ?: DEFAULT_WAIT_TIMEOUT_MS).coerceIn(WAIT_POLL_MS, MAX_WAIT_TIMEOUT_MS)
+        val mark = TimeSource.Monotonic.markNow()
+        while (true) {
+            val outcome = probeOnce()
+            if (outcome == PlatformDispatchOutcome.Dispatched || mark.elapsedNow().inWholeMilliseconds >= timeout) {
+                return outcome
+            }
+            sleepMs(WAIT_POLL_MS)
         }
     }
 
@@ -189,8 +223,20 @@ internal object ComposeUiActionExecutor {
 
     private fun executeBack(nodes: List<IndexedComposeNode>): PlatformDispatchOutcome {
         val dismissible = nodes.lastOrNull { SemanticsActions.Dismiss in it.node.config }
-        dismissible?.node?.config?.getOrNull(SemanticsActions.Dismiss)?.action?.invoke()
-        return PlatformDispatchOutcome.Dispatched
+            ?: return PlatformDispatchOutcome.Failed(
+                StepType.BACK,
+                "BACK failed: no dismissible Compose semantics node found"
+            )
+        val dismiss = dismissible.node.config.getOrNull(SemanticsActions.Dismiss)?.action
+            ?: return PlatformDispatchOutcome.Failed(
+                StepType.BACK,
+                "BACK failed: target '${dismissible.id}' does not expose Dismiss action"
+            )
+        return if (dismiss.invoke()) {
+            PlatformDispatchOutcome.Dispatched
+        } else {
+            PlatformDispatchOutcome.Failed(StepType.BACK, "Dismiss on '${dismissible.id}' returned false")
+        }
     }
 
     private fun resolveScrollDelta(direction: String?): Pair<Float, Float> = when (direction?.trim()?.lowercase()) {
@@ -270,7 +316,12 @@ internal object ComposeUiActionExecutor {
         val text = ComposeSemanticsTreeAuditor.extractText(config)
             ?: ComposeSemanticsTreeAuditor.resolveDescendantLabel(node)
         val role = config.getOrNull(SemanticsProperties.Role)?.toString()?.takeIf { it.isNotBlank() }
-        if (tag == null && desc == null && text == null && role == null) return null
+        val hasAction = SemanticsActions.ScrollBy in config ||
+            SemanticsActions.Dismiss in config ||
+            SemanticsActions.OnClick in config ||
+            SemanticsActions.OnLongClick in config ||
+            SemanticsActions.SetText in config
+        if (tag == null && desc == null && text == null && role == null && !hasAction) return null
         return IndexedComposeNode(
             node = node,
             id = tag ?: desc ?: text ?: "compose_node_${node.id}",

@@ -6,8 +6,10 @@ import com.jefferyforbes.flowdebugger.IosFlowDebugger
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
+import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.model.PlaybackState
 import com.jefferyforbes.flowdebugger.model.StepType
+import com.jefferyforbes.flowdebugger.model.UiSelector
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -19,9 +21,11 @@ import kotlin.test.assertTrue
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.serialization.json.Json
 import platform.CoreGraphics.CGRectMake
+import platform.Foundation.NSURL
 import platform.Foundation.setValue
 import platform.UIKit.UIButton
 import platform.UIKit.UIView
+import platform.posix.usleep
 
 class IosPlatformDispatcherTest {
 
@@ -168,5 +172,65 @@ class IosPlatformDispatcherTest {
 
         assertFalse(IosFlowDebugger.handleIncomingUrl("https://example.com/not-debugger"))
         assertFalse(IosFlowDebugger.handleIncomingUrl("flowdebugger://unknown-cmd"))
+    }
+
+    @Test
+    fun `openNsUrlOnMainQueue marshals off-main calls and DISMISS_KEYBOARD and WAIT_FOR behave truthfully`() {
+        val nsUrl = NSURL.URLWithString("myapp://checkout/pay")!!
+        var dispatchedToMainQueue = 0
+        var receivedCompletionHandler = false
+        var openedUrls = mutableListOf<String>()
+
+        PlatformDispatcher.mainQueueAsyncDispatcher = { block ->
+            dispatchedToMainQueue++
+            block()
+        }
+        PlatformDispatcher.nativeUrlOpener = { url, completion ->
+            openedUrls += url.absoluteString.orEmpty()
+            receivedCompletionHandler = completion != null
+            completion?.invoke(true)
+        }
+
+        assertTrue(PlatformDispatcher.openNsUrlOnMainQueue(nsUrl, isMainThread = false))
+        assertEquals(1, dispatchedToMainQueue)
+        assertTrue(receivedCompletionHandler)
+        assertEquals(listOf("myapp://checkout/pay"), openedUrls)
+
+        PlatformDispatcher.nativeUrlOpener = { _, completion -> completion?.invoke(false) }
+        assertFalse(PlatformDispatcher.openNsUrlOnMainQueue(nsUrl, isMainThread = false))
+        assertEquals(2, dispatchedToMainQueue)
+
+        receivedCompletionHandler = true
+        PlatformDispatcher.nativeUrlOpener = { _, completion -> receivedCompletionHandler = completion != null }
+        assertTrue(PlatformDispatcher.openNsUrlOnMainQueue(nsUrl, isMainThread = true))
+        assertEquals(2, dispatchedToMainQueue)
+        assertFalse(receivedCompletionHandler)
+
+        val noRootDismiss = PlatformDispatcher.dispatchStepOutcome(
+            FlowStep(name = "DismissNoRoot", type = StepType.DISMISS_KEYBOARD)
+        )
+        assertTrue(noRootDismiss is PlatformDispatchOutcome.Unsupported)
+
+        PlatformDispatcher.setRootView(UIView(frame = CGRectMake(0.0, 0.0, 375.0, 667.0)))
+        val withRootDismiss = PlatformDispatcher.dispatchStepOutcome(
+            FlowStep(name = "DismissWithRoot", type = StepType.DISMISS_KEYBOARD)
+        )
+        assertEquals(PlatformDispatchOutcome.Dispatched, withRootDismiss)
+
+        var sleeps = 0
+        PlatformDispatcher.waitSleepFn = {
+            sleeps++
+            usleep(15_000u)
+        }
+        val waitTimeout = PlatformDispatcher.dispatchStepOutcome(
+            FlowStep(
+                name = "WaitMissing",
+                type = StepType.WAIT_FOR,
+                selector = UiSelector(testTag = "never_mounted"),
+                timeoutMs = 60L
+            )
+        )
+        assertTrue(waitTimeout is PlatformDispatchOutcome.Failed)
+        assertTrue(sleeps >= 1, "Expected WAIT_FOR to poll at least once before timeout")
     }
 }

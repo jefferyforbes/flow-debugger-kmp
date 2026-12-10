@@ -21,6 +21,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.dismiss
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.onRoot
@@ -35,6 +36,7 @@ import com.jefferyforbes.flowdebugger.model.PlatformAuditOutcome
 import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.model.StepType
 import com.jefferyforbes.flowdebugger.model.UiSelector
+import javax.swing.SwingUtilities
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -205,5 +207,113 @@ class DesktopComposeInspectionTest {
 
         val auditOutcome = PlatformDispatcher.auditLayoutOutcome(24)
         assertTrue(auditOutcome is PlatformAuditOutcome.Supported)
+    }
+
+    @Test
+    fun `ComposeUiActionExecutor retains unlabeled scrollables handles truthful BACK and DISMISS_KEYBOARD and polls WAIT_FOR`() = runComposeUiTest {
+        var allowDismiss by mutableStateOf(false)
+        var dismissed = 0
+        var showDelayedBanner by mutableStateOf(false)
+        setContent {
+            val scrollState = rememberScrollState()
+            Column(
+                modifier = Modifier
+                    .size(width = 320.dp, height = 160.dp)
+                    .verticalScroll(scrollState)
+            ) {
+                Box(modifier = Modifier.size(width = 300.dp, height = 400.dp))
+                if (allowDismiss) {
+                    Box(
+                        modifier = Modifier
+                            .size(width = 200.dp, height = 60.dp)
+                            .semantics {
+                                dismiss {
+                                    dismissed++
+                                    true
+                                }
+                            }
+                    )
+                }
+                if (showDelayedBanner) {
+                    Text("Ready", modifier = Modifier.testTag("delayed_ready"))
+                }
+            }
+        }
+
+        val rootNode = onRoot().fetchSemanticsNode()
+        val owner = rootNode.root?.semanticsOwner ?: error("Expected RootForTest.semanticsOwner")
+        FlowDebuggerAuditAssertions.registerSemanticsOwner("parity_root", owner)
+
+        val unlabeledScroll = PlatformDispatcher.dispatchStepOutcome(
+            FlowStep(name = "ScrollUnlabeled", type = StepType.SCROLL, direction = "down")
+        )
+        assertEquals(PlatformDispatchOutcome.Dispatched, unlabeledScroll)
+
+        val unlabeledSwipe = PlatformDispatcher.dispatchStepOutcome(
+            FlowStep(name = "SwipeUnlabeled", type = StepType.SWIPE, direction = "up")
+        )
+        assertEquals(PlatformDispatchOutcome.Dispatched, unlabeledSwipe)
+
+        val backWithoutDismiss = PlatformDispatcher.dispatchStepOutcome(
+            FlowStep(name = "BackMissing", type = StepType.BACK)
+        )
+        assertTrue(backWithoutDismiss is PlatformDispatchOutcome.Failed)
+
+        val dismissKeyboard = PlatformDispatcher.dispatchStepOutcome(
+            FlowStep(name = "DismissKb", type = StepType.DISMISS_KEYBOARD)
+        )
+        assertTrue(dismissKeyboard is PlatformDispatchOutcome.Unsupported)
+
+        allowDismiss = true
+        waitForIdle()
+        val backWithDismiss = PlatformDispatcher.dispatchStepOutcome(
+            FlowStep(name = "BackOk", type = StepType.BACK)
+        )
+        assertEquals(PlatformDispatchOutcome.Dispatched, backWithDismiss)
+        assertEquals(1, dismissed)
+
+        // EDT guard: WAIT_FOR on Swing EDT does not block when absent
+        var edtWaitOutcome: PlatformDispatchOutcome? = null
+        SwingUtilities.invokeAndWait {
+            edtWaitOutcome = PlatformDispatcher.dispatchStepOutcome(
+                FlowStep(
+                    name = "WaitOnEdt",
+                    type = StepType.WAIT_FOR,
+                    selector = UiSelector(testTag = "delayed_ready"),
+                    timeoutMs = 200L
+                )
+            )
+        }
+        assertTrue(edtWaitOutcome is PlatformDispatchOutcome.Failed)
+        assertTrue((edtWaitOutcome as PlatformDispatchOutcome.Failed).reason.contains("cannot block"))
+
+        // Off-EDT polling: succeeds when element appears on a later poll tick
+        var pollTicks = 0
+        val polledOutcome = ComposeUiActionExecutor.pollWaitFor(
+            step = FlowStep(
+                name = "WaitDelayed",
+                type = StepType.WAIT_FOR,
+                selector = UiSelector(testTag = "delayed_ready"),
+                timeoutMs = 500L
+            ),
+            platformName = "Desktop",
+            isOnUiThread = { false },
+            probeOnce = {
+                pollTicks++
+                if (pollTicks == 2) {
+                    showDelayedBanner = true
+                    waitForIdle()
+                }
+                ComposeUiActionExecutor.execute(listOf(owner), FlowStep(
+                    name = "WaitDelayed",
+                    type = StepType.WAIT_FOR,
+                    selector = UiSelector(testTag = "delayed_ready"),
+                    timeoutMs = 500L
+                ), PlatformDispatcher.capabilities())
+            },
+            sleepMs = { }
+        )
+        assertEquals(PlatformDispatchOutcome.Dispatched, polledOutcome)
+        assertEquals(2, pollTicks)
     }
 }

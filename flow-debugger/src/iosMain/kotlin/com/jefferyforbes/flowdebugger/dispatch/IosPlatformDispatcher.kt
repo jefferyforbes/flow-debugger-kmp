@@ -12,6 +12,7 @@ import com.jefferyforbes.flowdebugger.model.PlatformCapabilities
 import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.model.StepType
 import kotlin.concurrent.AtomicInt
+import kotlin.concurrent.AtomicReference
 import kotlin.concurrent.Volatile
 import kotlinx.cinterop.BetaInteropApi
 import kotlinx.cinterop.ExperimentalForeignApi
@@ -30,8 +31,16 @@ import platform.Foundation.create
 import platform.Foundation.writeToFile
 import platform.UIKit.UIApplication
 import platform.UIKit.UIView
+import platform.UIKit.endEditing
+import platform.darwin.DISPATCH_TIME_NOW
+import platform.darwin.dispatch_async
 import platform.darwin.dispatch_get_main_queue
+import platform.darwin.dispatch_semaphore_create
+import platform.darwin.dispatch_semaphore_signal
+import platform.darwin.dispatch_semaphore_wait
 import platform.darwin.dispatch_sync
+import platform.darwin.dispatch_time
+import platform.posix.usleep
 
 /**
  * iOS implementation of [PlatformDispatcher].
@@ -73,6 +82,17 @@ actual object PlatformDispatcher {
 
     @Volatile
     internal var idleTimerSetter: (Boolean) -> Unit = ::defaultSetIdleTimer
+
+    @Volatile
+    internal var waitSleepFn: (Long) -> Unit = { ms -> usleep((ms.coerceAtLeast(1L) * 1_000L).toUInt()) }
+
+    @Volatile
+    internal var nativeUrlOpener: (NSURL, ((Boolean) -> Unit)?) -> Unit = ::defaultNativeOpenUrl
+
+    @Volatile
+    internal var mainQueueAsyncDispatcher: (() -> Unit) -> Unit = { block ->
+        dispatch_async(dispatch_get_main_queue(), block)
+    }
 
     @Volatile
     var isKeepScreenOn: Boolean = false
@@ -132,19 +152,50 @@ actual object PlatformDispatcher {
                 PlatformDispatchOutcome.Dispatched
             }
         }
+        if (step.type == StepType.DISMISS_KEYBOARD) {
+            return dispatchDismissKeyboard()
+        }
+        val outcome = if (step.type == StepType.WAIT_FOR) {
+            ComposeUiActionExecutor.pollWaitFor(
+                step = step,
+                platformName = "iOS",
+                isOnUiThread = { NSBundle.mainBundle.bundleIdentifier != null && NSThread.isMainThread },
+                probeOnce = { executeComposeActionOnce(step) },
+                sleepMs = waitSleepFn
+            )
+        } else {
+            executeComposeActionOnce(step)
+        }
+        if (outcome is PlatformDispatchOutcome.Failed) {
+            controllerBridge?.reportError(outcome.reason)
+        }
+        return outcome
+    }
+
+    private fun dispatchDismissKeyboard(): PlatformDispatchOutcome {
+        val view = rootView
+            ?: return PlatformDispatchOutcome.Unsupported(
+                stepType = StepType.DISMISS_KEYBOARD,
+                capabilities = IOS_CAPABILITIES,
+                reason = "DISMISS_KEYBOARD requires an attached iOS root UIView"
+            )
+        runOnMainSyncIfAppBundle {
+            view.endEditing(true)
+        }
+        return PlatformDispatchOutcome.Dispatched
+    }
+
+    private fun executeComposeActionOnce(step: FlowStep): PlatformDispatchOutcome {
         val owners = ComposeSemanticsRegistry.snapshotOwners()
         if (owners.isNotEmpty()) {
-            val outcome = runOnMainSyncIfAppBundle {
+            return runOnMainSyncIfAppBundle {
                 ComposeUiActionExecutor.execute(owners, step, IOS_CAPABILITIES)
             }
-            if (outcome is PlatformDispatchOutcome.Failed) {
-                controllerBridge?.reportError(outcome.reason)
-            }
-            return outcome
         }
-        val reason = "Action step '${step.type}' failed: no active SemanticsOwner or registered step handler on iOS"
-        controllerBridge?.reportError(reason)
-        return PlatformDispatchOutcome.Failed(step.type, reason)
+        return PlatformDispatchOutcome.Failed(
+            step.type,
+            "Action step '${step.type}' failed: no active SemanticsOwner or registered step handler on iOS"
+        )
     }
 
     private fun dispatchDeeplink(step: FlowStep): PlatformDispatchOutcome {
@@ -328,6 +379,9 @@ actual object PlatformDispatcher {
         urlOpener = ::defaultOpenUrl
         notificationPoster = ::defaultPostNotification
         idleTimerSetter = ::defaultSetIdleTimer
+        waitSleepFn = { ms -> usleep((ms.coerceAtLeast(1L) * 1_000L).toUInt()) }
+        nativeUrlOpener = ::defaultNativeOpenUrl
+        mainQueueAsyncDispatcher = { block -> dispatch_async(dispatch_get_main_queue(), block) }
         controllerAuditDepth.value = 0
         ComposeSemanticsRegistry.clear()
     }
@@ -339,8 +393,38 @@ actual object PlatformDispatcher {
 
     private fun defaultOpenUrl(urlString: String): Boolean {
         val nsUrl = NSURL.URLWithString(urlString) ?: return false
-        return UIApplication.sharedApplication.openURL(nsUrl)
+        if (NSBundle.mainBundle.bundleIdentifier == null) {
+            return false
+        }
+        return openNsUrlOnMainQueue(nsUrl, isMainThread = NSThread.isMainThread)
     }
+
+    internal fun openNsUrlOnMainQueue(nsUrl: NSURL, isMainThread: Boolean = NSThread.isMainThread): Boolean {
+        if (isMainThread) {
+            nativeUrlOpener(nsUrl, null)
+            return true
+        }
+        val sem = dispatch_semaphore_create(0)
+        val opened = AtomicReference<Boolean?>(null)
+        mainQueueAsyncDispatcher {
+            nativeUrlOpener(nsUrl) { success ->
+                opened.value = success
+                dispatch_semaphore_signal(sem)
+            }
+        }
+        val waitResult = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, OPEN_URL_TIMEOUT_NS))
+        return if (waitResult == 0L) (opened.value ?: false) else true
+    }
+
+    private fun defaultNativeOpenUrl(nsUrl: NSURL, completionHandler: ((Boolean) -> Unit)?) {
+        UIApplication.sharedApplication.openURL(
+            url = nsUrl,
+            options = emptyMap<Any?, Any>(),
+            completionHandler = completionHandler
+        )
+    }
+
+    private const val OPEN_URL_TIMEOUT_NS = 2_000_000_000L
 
     private fun defaultPostNotification(name: String, userInfo: Map<Any?, *>) {
         NSNotificationCenter.defaultCenter.postNotificationName(
