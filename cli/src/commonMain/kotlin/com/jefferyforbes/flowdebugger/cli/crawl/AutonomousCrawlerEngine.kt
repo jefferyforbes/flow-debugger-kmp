@@ -5,13 +5,10 @@ import com.jefferyforbes.flowdebugger.cli.CliRuntime
 import com.jefferyforbes.flowdebugger.cli.FlowDebuggerCli
 import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.platform.CliArtifactPaths
-import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.adb.AdbAuditClient
 import com.jefferyforbes.flowdebugger.cli.adb.AdbRunner
 import com.jefferyforbes.flowdebugger.cli.transport.DevServerAdbRunner
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
-import kotlin.math.roundToInt
 
 /**
  * Autonomous UI Semantics Crawler driving state exploration, 3-way combinatorial test permutations,
@@ -19,15 +16,9 @@ import kotlin.math.roundToInt
  */
 internal object AutonomousCrawlerEngine {
 
-    private val VALID_NIGHT_MODES = setOf("yes", "no", "auto", "custom_schedule", "custom_bedtime")
     private const val MAX_STEPS_MULTIPLIER = 4
     private const val MAX_BACKTRACK_NO_OPS = 2
     internal const val MAX_RECOVERY_ATTEMPTS = 3
-    private const val DEFAULT_ELEMENT_SIZE_DP = 48
-    private const val DEFAULT_SCREEN_WIDTH_DP = 412
-    private const val DEFAULT_SCREEN_HEIGHT_DP = 892
-    private const val ENVIRONMENT_SETTLE_DELAY_MS = 150L
-    private const val INPUT_FOCUS_DELAY_MS = 50L
     private const val FAST_AUDIT_MAX_ATTEMPTS = 3
     private const val DEVICE_AUDIT_MAX_ATTEMPTS = 10
     private const val DEVICE_AUDIT_INTERVAL_MS = 200L
@@ -56,18 +47,7 @@ internal object AutonomousCrawlerEngine {
         val snapshot: ParsedAuditSnapshot
     )
 
-    private data class ViewBoundsEntry(
-        val id: String,
-        val className: String?,
-        val left: Int,
-        val top: Int,
-        val width: Int?,
-        val height: Int?
-    )
-
-    private data class ElementBounds(val left: Int, val top: Int, val width: Int, val height: Int)
-
-    private data class ExplorationContext(
+    internal data class ExplorationContext(
         val pkg: String,
         val config: CrawlCommandConfig,
         val adb: AdbRunner,
@@ -78,7 +58,7 @@ internal object AutonomousCrawlerEngine {
         val initialLastError: String? = null
     )
 
-    private data class PendingAction(
+    internal data class PendingAction(
         val fromHash: String,
         val targetStateHash: String?,
         val actionType: String,
@@ -98,13 +78,13 @@ internal object AutonomousCrawlerEngine {
         )
     }
 
-    private data class RetryActionOptions(
+    internal data class RetryActionOptions(
         val fixedSampleInput: String? = null,
         val countScrollAttempt: Boolean = true,
         val initialFailureReason: String = ""
     )
 
-    private data class DispatchAttempt(
+    internal data class DispatchAttempt(
         val pending: PendingAction,
         val sampleInput: String? = null,
         val isFailure: Boolean = false,
@@ -113,7 +93,7 @@ internal object AutonomousCrawlerEngine {
         val previousText: String? = null
     )
 
-    private class CrawlSessionState(
+    internal class CrawlSessionState(
         var graph: CrawlStateGraph,
         var stepCount: Int,
         var inputAttemptIndex: Int,
@@ -313,82 +293,14 @@ internal object AutonomousCrawlerEngine {
         return baseContext.copy(config = baseContext.config.copy(maxStates = envMaxStates), environment = env)
     }
 
-    private fun resolveTestEnvironments(config: CrawlCommandConfig): List<Map<String, String>> {
-        val matrixPath = config.matrixPath?.takeIf { it.isNotBlank() } ?: return listOf(emptyMap())
-        val content = CompareFiles.read(matrixPath)
-            ?: throw IllegalArgumentException("Matrix file not found or unreadable: '$matrixPath'")
-        val parsedParams = parseParameterMatrixJson(content)
-        require(parsedParams.isNotEmpty()) { "Matrix file '$matrixPath' contains no valid parameters" }
-        return CombinatorialCoverageEngine.generateCoveringArray(parsedParams, strength = config.strength)
-    }
+    private fun resolveTestEnvironments(config: CrawlCommandConfig): List<Map<String, String>> =
+        CrawlEnvironmentApplicator.resolveTestEnvironments(config)
 
-    internal fun parseParameterMatrixJson(rawJson: String): List<ParameterDefinition> {
-        val element = parseJsonObjectOrNull(rawJson) ?: return emptyList()
-        val paramsArray = SafeJson.arrayOrNull(element["parameters"]) ?: return emptyList()
-        return paramsArray.mapNotNull { item ->
-            val obj = SafeJson.objOrNull(item) ?: return@mapNotNull null
-            val name = obj.str("name") ?: return@mapNotNull null
-            val values = SafeJson.arrayOrNull(obj["values"])?.mapNotNull { SafeJson.primitiveTextOrNull(it) }.orEmpty()
-            if (values.isNotEmpty()) ParameterDefinition(name, values) else null
-        }
-    }
+    internal fun parseParameterMatrixJson(rawJson: String): List<ParameterDefinition> =
+        CrawlEnvironmentApplicator.parseParameterMatrixJson(rawJson)
 
-    private fun applyEnvironment(ctx: ExplorationContext, env: Map<String, String>) {
-        if (env.isEmpty()) return
-        env.forEach { (key, value) -> applyEnvironmentEntry(ctx, key, value) }
-        ctx.adbClient.invalidateDisplayCache()
-        ctx.sleepFn(ENVIRONMENT_SETTLE_DELAY_MS)
-    }
-
-    private fun applyEnvironmentEntry(ctx: ExplorationContext, key: String, value: String) {
-        when (key.lowercase()) {
-            "font_scale" -> applyFontScaleEntry(ctx, value)
-            "night_mode", "ui_mode", "dark_mode", "theme" -> applyNightModeEntry(ctx, value)
-            "scenario", "active_scenario" -> sendEnvironmentBroadcast(
-                ctx,
-                action = "SCENARIO",
-                extras = listOf("--es", "scenario", value),
-                failureMessage = "Scenario broadcast failed ($value)"
-            )
-            else -> sendEnvironmentBroadcast(
-                ctx,
-                action = "ACTION",
-                extras = listOf("--es", "action", "state_toggle", "--es", "scenario", "$key=$value"),
-                failureMessage = "State toggle broadcast failed ($key=$value)"
-            )
-        }
-    }
-
-    private fun applyFontScaleEntry(ctx: ExplorationContext, value: String) {
-        val scale = value.trim().toFloatOrNull()?.takeIf { it.isFinite() && it in 0.5f..2.0f }
-        if (scale == null || !ctx.adbClient.applyFontScale(scale)) {
-            logWarn("Invalid/failed font_scale=$value")
-        }
-    }
-
-    private fun applyNightModeEntry(ctx: ExplorationContext, value: String) {
-        val night = normalizeNightModeValue(value).takeIf { it in VALID_NIGHT_MODES }
-        if (night == null || !ctx.adbClient.applyNightMode(night)) {
-            logWarn("Invalid/failed night_mode=$value")
-        }
-    }
-
-    private fun sendEnvironmentBroadcast(
-        ctx: ExplorationContext,
-        action: String,
-        extras: List<String>,
-        failureMessage: String
-    ) {
-        if (ctx.adbClient.sendActionBroadcast(ctx.pkg, action, extras).exitCode != 0) {
-            logWarn(failureMessage)
-        }
-    }
-
-    private fun normalizeNightModeValue(raw: String): String = when (raw.trim().lowercase()) {
-        "dark", "yes", "true" -> "yes"
-        "light", "no", "false" -> "no"
-        else -> raw.trim().lowercase()
-    }
+    private fun applyEnvironment(ctx: ExplorationContext, env: Map<String, String>) =
+        CrawlEnvironmentApplicator.applyEnvironment(ctx.pkg, ctx.adbClient, env, ctx.sleepFn, ::logWarn)
 
     private fun exploreStateSpace(ctx: ExplorationContext, session: CrawlSessionState): CrawlResult {
         if (ctx.config.maxDepth <= 0 || ctx.config.maxStates <= 0) {
@@ -1346,32 +1258,14 @@ internal object AutonomousCrawlerEngine {
         else -> failureActionType
     }
 
-    private fun findMatchingElement(elements: List<CrawlElement>, target: CrawlElement): CrawlElement? {
-        val key = target.uniqueKey()
-        return elements.firstOrNull { it.uniqueKey() == key }
-            ?: elements.firstOrNull {
-                it.id == target.id && it.className == target.className && it.testTag == target.testTag
-            }
-            ?: elements.firstOrNull { it.id == target.id && it.className == target.className }
-    }
+    private fun findMatchingElement(elements: List<CrawlElement>, target: CrawlElement): CrawlElement? =
+        CrawlActionDispatcher.findMatchingElement(elements, target)
 
     private fun executeBacktrackAttempt(
         ctx: ExplorationContext,
         stateHash: String,
         targetStateHash: String
-    ): DispatchAttempt {
-        val backRes = if (ctx.adb is SemanticCrawlActionRunner) {
-            ctx.adb.executeCrawlBacktrack()
-        } else {
-            ctx.adb.run(listOf("shell", "input", "keyevent", "4"))
-        }
-        if (backRes.exitCode != 0) logWarn("KEYCODE_BACK failed (exit=${backRes.exitCode}) from ${stateHash.take(8)}")
-        return DispatchAttempt(
-            pending = PendingAction(stateHash, targetStateHash, ACTION_BACKTRACK, KEYCODE_BACK_ID),
-            isFailure = backRes.exitCode != 0,
-            initialFailureReason = ACTION_BACKTRACK_FAILED
-        )
-    }
+    ): DispatchAttempt = CrawlActionDispatcher.executeBacktrackAttempt(ctx, stateHash, targetStateHash, ::logWarn)
 
     private fun executeElementActionWithMeta(
         ctx: ExplorationContext,
@@ -1379,216 +1273,7 @@ internal object AutonomousCrawlerEngine {
         snapshot: ParsedAuditSnapshot,
         element: CrawlElement,
         options: RetryActionOptions
-    ): DispatchAttempt {
-        if (ctx.adb is SemanticCrawlActionRunner) {
-            return executeSemanticElementAction(ctx, session, element, options)
-        }
-        if (element.hasScrollBy) {
-            return executeScrollAction(ctx, session, snapshot, element, options)
-        }
-        return executeAdbTapOrInput(ctx, session, snapshot, element, options)
-    }
-
-    private fun executeAdbTapOrInput(
-        ctx: ExplorationContext,
-        session: CrawlSessionState,
-        snapshot: ParsedAuditSnapshot,
-        element: CrawlElement,
-        options: RetryActionOptions
-    ): DispatchAttempt {
-        val sampleInput = resolveEditableSampleInput(session, element, options.fixedSampleInput)
-        val safeDensity = normalizeDensity(snapshot.density)
-        val cx = element.centerX(safeDensity, screenPx(snapshot.screenWidthDp, safeDensity))
-        val cy = element.centerY(safeDensity, screenPx(snapshot.screenHeightDp, safeDensity))
-        val tapRes = ctx.adb.run(listOf("shell", "input", "tap", cx.toString(), cy.toString()))
-        if (tapRes.exitCode != 0) {
-            logWarn("Tap failed (exit=${tapRes.exitCode}) on '${element.id}' at ($cx,$cy)")
-            return DispatchAttempt(
-                pending = PendingAction(session.currentStateHash, null, ACTION_TAP_FAILED, element.id, elementKey = element.uniqueKey()),
-                sampleInput = sampleInput,
-                isFailure = true,
-                initialFailureReason = options.initialFailureReason.ifEmpty { ACTION_TAP_FAILED }
-            )
-        }
-        if (sampleInput != null) {
-            return executeAdbInputAfterTap(ctx, session, element, sampleInput, options.initialFailureReason)
-        }
-        return DispatchAttempt(
-            pending = PendingAction(session.currentStateHash, null, ACTION_TAP, element.id, elementKey = element.uniqueKey()),
-            isFailure = false,
-            initialFailureReason = options.initialFailureReason
-        )
-    }
-
-    private fun resolveEditableSampleInput(
-        session: CrawlSessionState,
-        element: CrawlElement,
-        fixedSampleInput: String?
-    ): String? {
-        if (!element.isEditable && !element.isInputField) return null
-        return fixedSampleInput ?: InputMutationGenerator.sampleValue(selectInputPartition(session.inputAttemptIndex++))
-    }
-
-    private fun executeAdbInputAfterTap(
-        ctx: ExplorationContext,
-        session: CrawlSessionState,
-        element: CrawlElement,
-        sampleInput: String,
-        initialFailureReason: String
-    ): DispatchAttempt {
-        ctx.sleepFn(INPUT_FOCUS_DELAY_MS)
-        val applied = ctx.adbClient.sendInputText(sampleInput, clearFirst = true)
-        val retryableSkip = !applied && !ctx.adbClient.lastInputSkippedByCapability
-        return DispatchAttempt(
-            pending = PendingAction(
-                fromHash = session.currentStateHash, targetStateHash = null,
-                actionType = if (applied) ACTION_INPUT else ACTION_INPUT_SKIPPED,
-                elementId = element.id, inputValue = sampleInput,
-                elementKey = element.uniqueKey()
-            ),
-            sampleInput = sampleInput,
-            isFailure = retryableSkip,
-            initialFailureReason = initialFailureReason.ifEmpty { ACTION_INPUT_SKIPPED },
-            inputSent = true,
-            previousText = element.text
-        )
-    }
-
-    private fun executeSemanticElementAction(
-        ctx: ExplorationContext,
-        session: CrawlSessionState,
-        element: CrawlElement,
-        options: RetryActionOptions
-    ): DispatchAttempt = if (element.hasScrollBy) {
-        executeSemanticScroll(ctx, session, element, options)
-    } else {
-        executeSemanticTapOrInput(ctx, session, element, options)
-    }
-
-    private fun executeSemanticScroll(
-        ctx: ExplorationContext,
-        session: CrawlSessionState,
-        element: CrawlElement,
-        options: RetryActionOptions
-    ): DispatchAttempt {
-        val runner = ctx.adb as SemanticCrawlActionRunner
-        if (options.countScrollAttempt) {
-            val attempts = (session.scrollAttemptsPerState[session.currentStateHash] ?: 0) + 1
-            session.scrollAttemptsPerState[session.currentStateHash] = attempts
-        }
-        val res = runner.executeCrawlAction(element, minTouchTargetDp = ctx.config.minTouchTargetDp)
-        val ok = res.exitCode == 0
-        val actionType = if (ok) ACTION_SCROLL else ACTION_SCROLL_FAILED
-        return DispatchAttempt(
-            pending = PendingAction(session.currentStateHash, null, actionType, element.id, elementKey = element.uniqueKey()),
-            isFailure = !ok,
-            initialFailureReason = options.initialFailureReason.ifEmpty { ACTION_SCROLL_FAILED }
-        )
-    }
-
-    private fun executeSemanticTapOrInput(
-        ctx: ExplorationContext,
-        session: CrawlSessionState,
-        element: CrawlElement,
-        options: RetryActionOptions
-    ): DispatchAttempt {
-        val runner = ctx.adb as SemanticCrawlActionRunner
-        val sampleInput = resolveEditableSampleInput(session, element, options.fixedSampleInput)
-        val res = runner.executeCrawlAction(element, sampleInput, ctx.config.minTouchTargetDp)
-        val ok = res.exitCode == 0
-        val actionType = when {
-            !ok -> ACTION_TAP_FAILED
-            sampleInput != null -> ACTION_INPUT
-            else -> ACTION_TAP
-        }
-        return DispatchAttempt(
-            pending = PendingAction(
-                fromHash = session.currentStateHash,
-                targetStateHash = null,
-                actionType = actionType,
-                elementId = element.id,
-                inputValue = sampleInput,
-                elementKey = element.uniqueKey()
-            ),
-            sampleInput = sampleInput,
-            isFailure = !ok,
-            initialFailureReason = options.initialFailureReason.ifEmpty { ACTION_TAP_FAILED },
-            inputSent = sampleInput != null,
-            previousText = element.text
-        )
-    }
-
-    private data class ScrollSwipeEndpoints(val cx: Int, val startY: Int, val endY: Int)
-
-    private fun executeScrollAction(
-        ctx: ExplorationContext,
-        session: CrawlSessionState,
-        snapshot: ParsedAuditSnapshot,
-        element: CrawlElement,
-        options: RetryActionOptions
-    ): DispatchAttempt {
-        val swipe = computeScrollSwipeEndpoints(snapshot, element)
-        if (options.countScrollAttempt) {
-            val attempts = (session.scrollAttemptsPerState[session.currentStateHash] ?: 0) + 1
-            session.scrollAttemptsPerState[session.currentStateHash] = attempts
-        }
-
-        val res = ctx.adb.run(
-            listOf("shell", "input", "swipe", swipe.cx.toString(), swipe.startY.toString(), swipe.cx.toString(), swipe.endY.toString(), "300")
-        )
-        if (res.exitCode != 0) {
-            logWarn("Scroll swipe failed (exit=${res.exitCode}) on '${element.id}' at (${swipe.cx},${swipe.startY})->(${swipe.cx},${swipe.endY})")
-            return DispatchAttempt(
-                pending = PendingAction(session.currentStateHash, null, ACTION_SCROLL_FAILED, element.id, elementKey = element.uniqueKey()),
-                isFailure = true,
-                initialFailureReason = options.initialFailureReason.ifEmpty { ACTION_SCROLL_FAILED }
-            )
-        }
-        return DispatchAttempt(
-            pending = PendingAction(session.currentStateHash, null, ACTION_SCROLL, element.id, elementKey = element.uniqueKey()),
-            isFailure = false,
-            initialFailureReason = options.initialFailureReason
-        )
-    }
-
-    private fun computeScrollSwipeEndpoints(snapshot: ParsedAuditSnapshot, element: CrawlElement): ScrollSwipeEndpoints {
-        val safeDensity = normalizeDensity(snapshot.density)
-        val maxWidthPx = screenPx(snapshot.screenWidthDp, safeDensity)
-        val maxHeightPx = screenPx(snapshot.screenHeightDp, safeDensity)
-        val cx = element.centerX(safeDensity, maxWidthPx)
-        val (containerTopPx, containerBottomPx) = clampVerticalBounds(element, safeDensity, maxHeightPx)
-        val containerHeightPx = (containerBottomPx - containerTopPx).coerceAtLeast(1)
-        var startY = (containerTopPx + (containerHeightPx * 0.8f)).roundToInt()
-        var endY = (containerTopPx + (containerHeightPx * 0.2f)).roundToInt()
-        if (startY == endY) {
-            startY = if (maxHeightPx != null && maxHeightPx > 0) minOf(containerBottomPx, maxHeightPx - 1) else containerBottomPx
-            endY = containerTopPx
-        }
-        if (maxHeightPx != null && maxHeightPx > 0) {
-            startY = startY.coerceIn(0, maxHeightPx - 1)
-            endY = endY.coerceIn(0, maxHeightPx - 1)
-        }
-        return ScrollSwipeEndpoints(cx, startY, endY)
-    }
-
-    private fun clampVerticalBounds(element: CrawlElement, safeDensity: Float, maxHeightPx: Int?): Pair<Int, Int> {
-        val rawTopPx = (element.topDp * safeDensity).roundToInt()
-        val rawBottomPx = ((element.topDp + element.heightDp) * safeDensity).roundToInt()
-        val topPx = if (maxHeightPx != null && maxHeightPx > 0) {
-            rawTopPx.coerceIn(0, (maxHeightPx - 1).coerceAtLeast(0))
-        } else {
-            rawTopPx.coerceAtLeast(0)
-        }
-        val bottomPx = if (maxHeightPx != null && maxHeightPx > 0) {
-            rawBottomPx.coerceIn(topPx + 1, maxHeightPx)
-        } else {
-            rawBottomPx.coerceAtLeast(topPx + 1)
-        }
-        return topPx to bottomPx
-    }
-
-    private fun screenPx(dp: Int, density: Float): Int? =
-        if (dp > 0) (dp * density).roundToInt().takeIf { it > 0 } else null
+    ): DispatchAttempt = CrawlActionDispatcher.executeElementActionWithMeta(ctx, session, snapshot, element, options, ::logWarn)
 
     private fun captureAuditWithRaw(ctx: ExplorationContext): CapturedAudit? {
         val raw = fetchRawAuditJson(ctx) ?: return null
@@ -1767,140 +1452,8 @@ internal object AutonomousCrawlerEngine {
         }
     }
 
-    internal fun parseAuditSnapshotFromJson(rawJson: String): ParsedAuditSnapshot? {
-        val root = parseJsonObjectOrNull(rawJson) ?: return null
-        if ("error" in root) return null
-        val viewPool = extractViewBoundsPool(root)
-        val rawDensity = SafeJson.doubleOrNull(root["density"])?.toFloat() ?: 1.0f
-        return ParsedAuditSnapshot(
-            activity = root.str("activity") ?: "UnknownActivity",
-            density = normalizeDensity(rawDensity),
-            screenWidthDp = root.intField("screen_width_dp") ?: DEFAULT_SCREEN_WIDTH_DP,
-            screenHeightDp = root.intField("screen_height_dp") ?: DEFAULT_SCREEN_HEIGHT_DP,
-            violationsCount = root.intField("touch_target_violations_count") ?: 0,
-            elements = extractInteractiveElements(root, viewPool),
-            layoutDefectsCount = root.intField("layout_issues_count") ?: 0
-        )
-    }
-
-    private fun parseJsonObjectOrNull(rawJson: String): JsonObject? = SafeJson.parseObjectOrNull(rawJson)
-
-    private fun normalizeDensity(rawDensity: Float): Float = if (rawDensity.isFinite() && rawDensity > 0f) rawDensity else 1.0f
-    private fun JsonObject.str(key: String): String? = SafeJson.strOrNull(this[key])
-    private fun JsonObject.intField(key: String): Int? = SafeJson.intOrNull(this[key])
-
-    private fun parseDirectBounds(b: JsonObject, fallbackWidth: Int?, fallbackHeight: Int?): ElementBounds {
-        val left = b.intField("left") ?: 0
-        val top = b.intField("top") ?: 0
-        val width = b.intField("width") ?: b.intField("right")?.let { it - left } ?: fallbackWidth ?: DEFAULT_ELEMENT_SIZE_DP
-        val height = b.intField("height") ?: b.intField("bottom")?.let { it - top } ?: fallbackHeight ?: DEFAULT_ELEMENT_SIZE_DP
-        return ElementBounds(left, top, width, height)
-    }
-
-    private fun extractViewBoundsPool(root: JsonObject): MutableList<ViewBoundsEntry> {
-        val viewsArray = SafeJson.arrayOrNull(root["views"]) ?: return mutableListOf()
-        return viewsArray.mapNotNullTo(mutableListOf()) { v ->
-            val vObj = SafeJson.objOrNull(v) ?: return@mapNotNullTo null
-            val id = vObj.str("id") ?: return@mapNotNullTo null
-            val b = SafeJson.objOrNull(vObj["bounds_dp"]) ?: return@mapNotNullTo null
-            val left = b.intField("left") ?: 0
-            val top = b.intField("top") ?: 0
-            ViewBoundsEntry(
-                id = id, className = vObj.str("class"), left = left, top = top,
-                width = b.intField("width") ?: b.intField("right")?.let { it - left },
-                height = b.intField("height") ?: b.intField("bottom")?.let { it - top }
-            )
-        }
-    }
-
-    private fun extractInteractiveElements(root: JsonObject, viewPool: MutableList<ViewBoundsEntry>): List<CrawlElement> {
-        val arr = SafeJson.arrayOrNull(root["interactive_elements"])
-            ?: SafeJson.arrayOrNull(root["elements"])
-            ?: return emptyList()
-        return arr.mapNotNull { SafeJson.objOrNull(it)?.let { obj -> parseElementFromJson(obj, viewPool) } }
-    }
-
-    private fun parseElementFromJson(obj: JsonObject, viewPool: MutableList<ViewBoundsEntry>): CrawlElement? {
-        val id = obj.str("id") ?: "unknown"
-        val className = obj.str("class") ?: "View"
-        val bounds = resolveElementBounds(obj, viewPool, id, className)
-        if (bounds.width <= 0 || bounds.height <= 0) return null
-        val passes = SafeJson.boolOrNull(obj["passes_48dp"]) ?: SafeJson.boolOrNull(obj["passes_touch_target"]) ?: true
-        val editable = resolveEditableFlag(obj, id, className)
-        val actions = SafeJson.arrayOrNull(obj["actions"])?.mapNotNull { SafeJson.strOrNull(it) } ?: emptyList()
-        return CrawlElement(
-            id = id,
-            className = className,
-            leftDp = bounds.left,
-            topDp = bounds.top,
-            widthDp = bounds.width,
-            heightDp = bounds.height,
-            passes48dp = passes,
-            isInputField = editable,
-            isEditable = editable,
-            actions = actions,
-            text = obj.str("text"),
-            contentDesc = obj.str("content_desc"),
-            testTag = obj.str("test_tag")
-        )
-    }
-
-    private fun resolveElementBounds(
-        obj: JsonObject,
-        viewPool: MutableList<ViewBoundsEntry>,
-        id: String,
-        className: String
-    ): ElementBounds {
-        val elemW = obj.intField("width_dp")
-        val elemH = obj.intField("height_dp")
-        SafeJson.objOrNull(obj["bounds_dp"])?.let { direct ->
-            val parsed = parseDirectBounds(direct, elemW, elemH)
-            removeMatchedViewEntry(viewPool, id, className, parsed)
-            return parsed
-        }
-        val preferredSize = if (elemW != null && elemH != null) elemW to elemH else null
-        val pooled = consumeMatchingViewEntry(viewPool, id, className, preferredSize)
-        return ElementBounds(
-            left = pooled?.left ?: 0, top = pooled?.top ?: 0,
-            width = elemW ?: pooled?.width ?: DEFAULT_ELEMENT_SIZE_DP,
-            height = elemH ?: pooled?.height ?: DEFAULT_ELEMENT_SIZE_DP
-        )
-    }
-
-    private fun removeMatchedViewEntry(
-        viewPool: MutableList<ViewBoundsEntry>,
-        id: String,
-        className: String,
-        parsed: ElementBounds
-    ) {
-        val matchedIdx = viewPool.indexOfFirst {
-            it.id == id && (it.className == null || it.className == className) &&
-                it.left == parsed.left && it.top == parsed.top
-        }
-        if (matchedIdx >= 0) viewPool.removeAt(matchedIdx)
-    }
-
-    private fun consumeMatchingViewEntry(
-        pool: MutableList<ViewBoundsEntry>,
-        id: String,
-        className: String,
-        preferredSize: Pair<Int, Int>?
-    ): ViewBoundsEntry? {
-        val idx = listOfNotNull(
-            preferredSize?.let { (w, h) -> pool.indexOfFirst { it.id == id && it.className == className && it.width == w && it.height == h }.takeIf { it >= 0 } },
-            preferredSize?.let { (w, h) -> pool.indexOfFirst { it.id == id && it.width == w && it.height == h }.takeIf { it >= 0 } },
-            pool.indexOfFirst { it.id == id && it.className == className }.takeIf { it >= 0 },
-            pool.indexOfFirst { it.id == id }.takeIf { it >= 0 }
-        ).firstOrNull() ?: return null
-        return pool.removeAt(idx)
-    }
-
-    private fun resolveEditableFlag(obj: JsonObject, id: String, className: String): Boolean {
-        SafeJson.boolOrNull(obj["is_editable"])?.let { return it }
-        return className.contains("Edit", ignoreCase = true) ||
-            className.contains("TextField", ignoreCase = true) ||
-            id.contains("input", ignoreCase = true)
-    }
+    internal fun parseAuditSnapshotFromJson(rawJson: String): ParsedAuditSnapshot? =
+        CrawlSnapshotParser.parseAuditSnapshotFromJson(rawJson)
 
     private fun buildCrawlResult(session: CrawlSessionState) = CrawlResult(
         graph = session.graph,
@@ -1929,5 +1482,5 @@ internal object AutonomousCrawlerEngine {
     internal const val FAILURE_TRANSIENT_NULL_SNAPSHOT = "transient_null_snapshot"
     internal const val FAILURE_TRANSIENT_UNSETTLED = "transient_settlement_unsettled"
     internal const val MAX_SCROLLS_PER_STATE = 2
-    private const val KEYCODE_BACK_ID = "KEYCODE_BACK"
+    internal const val KEYCODE_BACK_ID = "KEYCODE_BACK"
 }
