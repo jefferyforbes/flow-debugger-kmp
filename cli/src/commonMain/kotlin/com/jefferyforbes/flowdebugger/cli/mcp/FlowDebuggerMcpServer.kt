@@ -678,10 +678,25 @@ internal object FlowDebuggerMcpServer {
     @OptIn(ExperimentalEncodingApi::class)
     private fun extractReplyWithOptionalImage(ok: Boolean, body: String): ToolExecutionResult {
         val obj = SafeJson.parseObjectOrNull(body) ?: return ToolExecutionResult(ok, body)
-        val b64 = SafeJson.strOrNull(obj["screenshot_base64"])?.takeIf { it.isNotBlank() }
+        val topB64 = SafeJson.strOrNull(obj["screenshot_base64"])?.takeIf { it.isNotBlank() }
+        if (topB64 != null) {
+            val mime = SafeJson.strOrNull(obj["screenshot_mime_type"]) ?: "image/png"
+            val stripped = stripInlineScreenshotField(obj).toString()
+            return buildInlineImageResult(ok, stripped, topB64, mime)
+        }
+        val nestedResult = SafeJson.objOrNull(obj["result"]) ?: return ToolExecutionResult(ok, body)
+        val nestedB64 = SafeJson.strOrNull(nestedResult["screenshot_base64"])?.takeIf { it.isNotBlank() }
             ?: return ToolExecutionResult(ok, body)
-        val mime = SafeJson.strOrNull(obj["screenshot_mime_type"]) ?: "image/png"
-        val stripped = JsonObject(obj.filterKeys { it != "screenshot_base64" } + ("screenshot_attached" to JsonPrimitive(true))).toString()
+        val mime = SafeJson.strOrNull(nestedResult["screenshot_mime_type"]) ?: "image/png"
+        val updated = JsonObject(obj + ("result" to stripInlineScreenshotField(nestedResult))).toString()
+        return buildInlineImageResult(ok, updated, nestedB64, mime)
+    }
+
+    private fun stripInlineScreenshotField(obj: JsonObject): JsonObject =
+        JsonObject(obj.filterKeys { it != "screenshot_base64" } + ("screenshot_attached" to JsonPrimitive(true)))
+
+    @OptIn(ExperimentalEncodingApi::class)
+    private fun buildInlineImageResult(ok: Boolean, stripped: String, b64: String, mime: String): ToolExecutionResult {
         val decodedLen = runCatching { Base64.decode(b64).size }.getOrDefault(0)
         val validB64 = if (decodedLen in 1..MAX_INLINE_IMAGE_BYTES) b64 else null
         return ToolExecutionResult(ok, stripped, validB64, mime)

@@ -1220,4 +1220,58 @@ class DevServerCliAndMcpTest {
             PlatformFileSystem.deleteRecursively(tmpDir)
         }
     }
+
+    @Test
+    fun `MCP batch fd_act and run_journey extract nested result screenshot_base64 as inline image`() {
+        val tmpDir = PlatformFileSystem.createTempDir("fd_mcp_batch_img_")
+        val prevProc = CliRuntime.processExecutorOverride
+        val prevReq = DevServerClient.requestOverride
+        try {
+            val docsDir = "$tmpDir/Documents"
+            assertTrue(PlatformFileSystem.mkdirs(docsDir))
+            assertTrue(
+                PlatformFileSystem.writeText(
+                    "$docsDir/flow_debugger_devserver.json",
+                    """{"port":49202,"token":"tok-batch","platform":"desktop"}"""
+                )
+            )
+            CliRuntime.processExecutorOverride = FakeProcessExecutor(
+                onCapture = { argv, _ ->
+                    if (argv.contains("get_app_container")) 0 to tmpDir else 0 to ""
+                }
+            )
+            val b64 = "iVBORw0KGgo="
+            DevServerClient.requestOverride = { _, method, path, _, _ ->
+                if (method == "POST" && path == "/v1/act/batch") {
+                    LoopbackHttpReply(
+                        200,
+                        """{"stepsExecuted":2,"allDispatched":true,"settled":true,"result":{"step_name":"TapNext","dispatched":true,"settled":true,"screenshot_base64":"$b64","screenshot_mime_type":"image/webp"}}"""
+                    )
+                } else {
+                    LoopbackHttpReply(200, "{}")
+                }
+            }
+
+            val actBatchReq = SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":73,"method":"tools/call","params":{"name":"fd_act","arguments":{"driver":"devserver","package":"com.example.App","steps_json":"[{\"type\":\"tap\",\"target\":\"next\"}]","include_screenshot":true}}}"""
+            )!!
+            val actBatchResp = FlowDebuggerMcpServer.handleJsonRpcRequest(actBatchReq, seq = 73)!!
+            assertTrue(actBatchResp.contains("\"type\":\"image\""), "Expected MCP image block in batch fd_act reply: $actBatchResp")
+            assertTrue(actBatchResp.contains("\"mimeType\":\"image/webp\""))
+            assertTrue(actBatchResp.contains("\"data\":\"$b64\""))
+            assertTrue(actBatchResp.contains("screenshot_attached"))
+            assertFalse(actBatchResp.contains("screenshot_base64"), "Base64 blob must be stripped from text payload")
+
+            val journeyReq = SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":74,"method":"tools/call","params":{"name":"run_journey","arguments":{"driver":"devserver","package":"com.example.App","steps":[{"type":"tap","target":"next"}],"include_screenshot":true}}}"""
+            )!!
+            val journeyResp = FlowDebuggerMcpServer.handleJsonRpcRequest(journeyReq, seq = 74)!!
+            assertTrue(journeyResp.contains("\"type\":\"image\""), "Expected MCP image block in run_journey reply: $journeyResp")
+            assertFalse(journeyResp.contains("screenshot_base64"))
+        } finally {
+            CliRuntime.processExecutorOverride = prevProc
+            DevServerClient.requestOverride = prevReq
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
 }

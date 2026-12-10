@@ -335,8 +335,49 @@ class DevServerTransportGapTest {
         assertEquals(8_000, DevServerClient.computeWaitForIdleSocketTimeoutMs(5_000L))
         assertEquals(18_000, DevServerClient.computeWaitForIdleSocketTimeoutMs(15_000L))
         assertEquals(33_000, DevServerClient.computeWaitForIdleSocketTimeoutMs(30_000L))
-        assertEquals(10_000, DevServerClient.computeBatchSocketTimeoutMs("""{"steps":[{},{},{},{},{}]}""", 2_000L))
-        assertEquals(6_000, DevServerClient.computeBatchSocketTimeoutMs("""[{},{},{}]""", 2_000L))
+        assertEquals(13_000, DevServerClient.computeBatchSocketTimeoutMs("""{"steps":[{},{},{},{},{}]}""", 2_000L))
+        assertEquals(9_000, DevServerClient.computeBatchSocketTimeoutMs("""[{},{},{}]""", 2_000L))
+        val twentySteps = (1..20).joinToString(",", "[", "]") { "{}" }
+        assertEquals(73_000, DevServerClient.computeBatchSocketTimeoutMs(twentySteps, 3_500L))
+        assertEquals(75_000, DevServerClient.computeBatchSocketTimeoutMs(twentySteps, 5_000L))
+        assertEquals(5_000, DevServerClient.computeActSocketTimeoutMs("""{"type":"tap"}""", DevServerClient.ActOptions(timeoutMs = 1_500L)))
+        assertEquals(6_500, DevServerClient.computeActSocketTimeoutMs("""{"type":"tap"}""", DevServerClient.ActOptions(timeoutMs = 3_500L)))
+        assertEquals(13_000, DevServerClient.computeActSocketTimeoutMs("""{"step":{"type":"wait_for","timeout_ms":10000}}"""))
+    }
+
+    @Test
+    fun `dispatchActBatchJson merges ActBatchOptions into object-wrapped steps payloads without clobbering explicit keys`() {
+        val ep = DevServerClient.EndpointConfig(port = 49154, token = "tok", platform = "android")
+        var sentBody: String? = null
+        DevServerClient.requestOverride = { _, method, path, _, body ->
+            if (method == "POST" && path == "/v1/act/batch") {
+                sentBody = body
+            }
+            LoopbackHttpReply(200, """{"stepsExecuted":1,"allDispatched":true,"settled":true}""")
+        }
+
+        val reply = DevServerClient.dispatchActBatchJson(
+            endpoint = ep,
+            stepsJson = """{"steps":[{"type":"tap","target":"save"}],"stop_on_failure":false}""",
+            options = DevServerClient.ActBatchOptions(
+                stopOnFailure = true,
+                settleBetweenSteps = false,
+                act = DevServerClient.ActOptions(
+                    minTouchTargetDp = 44,
+                    includeScreenshot = true,
+                    includeEvents = true,
+                    diffOnly = true
+                )
+            )
+        )
+        assertEquals(200, reply.statusCode)
+        val obj = SafeJson.parseObjectOrNull(sentBody!!)!!
+        assertEquals(false, SafeJson.boolOrNull(obj["stop_on_failure"]), "Explicit JSON key must be preserved")
+        assertEquals(false, SafeJson.boolOrNull(obj["settle_between_steps"]))
+        assertEquals(44, SafeJson.intOrNull(obj["min_touch"]))
+        assertEquals(true, SafeJson.boolOrNull(obj["include_screenshot"]))
+        assertEquals(true, SafeJson.boolOrNull(obj["include_events"]))
+        assertEquals(true, SafeJson.boolOrNull(obj["diff_only"]))
     }
 
     @Test

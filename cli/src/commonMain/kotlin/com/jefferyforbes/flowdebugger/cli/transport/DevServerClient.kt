@@ -373,6 +373,17 @@ internal object DevServerClient {
         return execute(endpoint.port, "GET", "/v1/capture?$params", endpoint.token, null)
     }
 
+    internal fun computeActSocketTimeoutMs(stepJson: String, options: ActOptions = ActOptions()): Int {
+        val parsed = SafeJson.parseObjectOrNull(stepJson)
+        val payloadTimeoutMs = parsed?.let { obj ->
+            val topTimeout = SafeJson.longOrNull(obj["timeout_ms"]) ?: 0L
+            val stepTimeout = SafeJson.objOrNull(obj["step"])?.let { SafeJson.longOrNull(it["timeout_ms"]) } ?: 0L
+            maxOf(topTimeout, stepTimeout)
+        } ?: 0L
+        val effectiveMs = maxOf(options.timeoutMs, payloadTimeoutMs)
+        return (effectiveMs + 3_000L).coerceIn(5_000L, 45_000L).toInt()
+    }
+
     fun dispatchActJson(
         endpoint: EndpointConfig,
         stepJson: String,
@@ -390,13 +401,15 @@ internal object DevServerClient {
                 appendCommonActOptions(emptySet(), options)
             }.toString()
         }
-        return execute(endpoint.port, "POST", "/v1/act", endpoint.token, payload)
+        val socketTimeout = computeActSocketTimeoutMs(stepJson, options)
+        return execute(endpoint.port, "POST", "/v1/act", endpoint.token, payload, socketTimeoutMs = socketTimeout)
     }
 
     internal fun computeBatchSocketTimeoutMs(stepsJson: String, stepTimeoutMs: Long): Int {
         val count = SafeJson.parseArrayOrNull(stepsJson)?.size
             ?: SafeJson.arrayOrNull(SafeJson.parseObjectOrNull(stepsJson)?.get("steps"))?.size
-        return (count?.times(stepTimeoutMs) ?: 5_000L).coerceIn(5_000L, 35_000L).toInt()
+        val baseMs = count?.times(stepTimeoutMs) ?: 5_000L
+        return (baseMs + 3_000L).coerceIn(5_000L, 75_000L).toInt()
     }
 
     fun dispatchActBatchJson(
@@ -405,15 +418,21 @@ internal object DevServerClient {
         options: ActBatchOptions = ActBatchOptions()
     ): LoopbackHttpReply {
         val parsedArray = SafeJson.parseArrayOrNull(stepsJson)
-        val payload = if (parsedArray != null) {
-            buildJsonObject {
+        val parsedObj = if (parsedArray == null) SafeJson.parseObjectOrNull(stepsJson) else null
+        val payload = when {
+            parsedArray != null -> buildJsonObject {
                 put("steps", parsedArray)
                 put("stop_on_failure", options.stopOnFailure)
                 put("settle_between_steps", options.settleBetweenSteps)
                 appendCommonActOptions(emptySet(), options.act)
             }.toString()
-        } else {
-            stepsJson
+            parsedObj != null -> buildJsonObject {
+                for ((k, v) in parsedObj) put(k, v)
+                putIfMissingBool(parsedObj.keys, "stop_on_failure", options.stopOnFailure)
+                putIfMissingBool(parsedObj.keys, "settle_between_steps", options.settleBetweenSteps)
+                appendCommonActOptions(parsedObj.keys, options.act)
+            }.toString()
+            else -> stepsJson
         }
         val socketTimeout = computeBatchSocketTimeoutMs(stepsJson, options.act.timeoutMs)
         return execute(endpoint.port, "POST", "/v1/act/batch", endpoint.token, payload, socketTimeoutMs = socketTimeout)
