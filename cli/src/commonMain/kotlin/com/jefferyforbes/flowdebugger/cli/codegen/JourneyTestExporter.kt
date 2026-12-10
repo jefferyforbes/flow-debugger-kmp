@@ -162,6 +162,11 @@ object JourneyTestExporter {
         return if (cleaned.isEmpty() || cleaned.first().isDigit()) "Journey$cleaned" else cleaned
     }
 
-    private fun escapeKotlinString(raw: String): String =
-        raw.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$")
+    private fun escapeKotlinString(raw: String): String = raw
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("$", "\\$")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
 }

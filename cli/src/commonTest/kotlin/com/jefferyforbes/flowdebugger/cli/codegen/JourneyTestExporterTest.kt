@@ -57,4 +57,19 @@ class JourneyTestExporterTest {
         assertTrue(code.contains("""onNodeWithTag("btn_buy").performClick()"""))
         assertTrue(code.contains("""onNodeWithText("Order \"Confirmed\"").assertIsDisplayed()"""))
     }
+
+    @Test
+    fun `escapes newlines carriage returns and tabs in exported Kotlin string literals`() {
+        val code = JourneyTestExporter.exportComposeUiTest(
+            testName = "MultilineInput",
+            steps = listOf(
+                JourneyTestExporter.RecordedStep(
+                    action = "input",
+                    targetTag = "notes_field",
+                    inputText = "Line 1\nLine 2\r\tTabbed"
+                )
+            )
+        )
+        assertTrue(code.contains("""performTextInput("Line 1\nLine 2\r\tTabbed")"""))
+    }
 }

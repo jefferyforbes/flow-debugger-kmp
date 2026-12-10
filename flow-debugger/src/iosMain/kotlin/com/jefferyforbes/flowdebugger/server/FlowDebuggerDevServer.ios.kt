@@ -224,21 +224,24 @@ actual object FlowDebuggerDevServer {
             if (requestsServed > 0 && !pollReadable(clientFd, (CLIENT_TIMEOUT_SEC * 1000).toInt())) {
                 break
             }
-            var sawAnyByte = false
-            val (responseBytes, keepAlive) = DevServerRouter.handleConnectionFrameSuspend(
-                readChunk = { buf ->
-                    val n = readFromFd(clientFd, buf)
-                    if (n > 0) sawAnyByte = true
-                    n
-                },
-                expectedToken = expectedToken,
-                allowKeepAlive = true
-            )
-            if (!sawAnyByte) break
-            if (!writeAllToFd(clientFd, responseBytes)) break
+            if (!serveClientFrame(clientFd, expectedToken)) break
             requestsServed++
-            if (!keepAlive) break
         }
+    }
+
+    private suspend fun serveClientFrame(clientFd: Int, expectedToken: String): Boolean {
+        var sawAnyByte = false
+        val (responseBytes, keepAlive) = DevServerRouter.handleConnectionFrameSuspend(
+            readChunk = { buf ->
+                val n = readFromFd(clientFd, buf)
+                if (n > 0) sawAnyByte = true
+                n
+            },
+            expectedToken = expectedToken,
+            allowKeepAlive = true
+        )
+        if (!sawAnyByte) return false
+        return writeAllToFd(clientFd, responseBytes) && keepAlive
     }
 
     private fun readFromFd(fd: Int, buffer: ByteArray): Int {

@@ -144,7 +144,7 @@ internal object FlowDebuggerMcpServer {
             "initialize" -> successResponse(idElement, buildInitializeResult())
             "notifications/initialized", "notifications/cancelled" -> null
             "ping" -> successResponse(idElement, buildJsonObject {})
-            "tools/list" -> successResponse(idElement, buildToolsListResult())
+            "tools/list" -> successResponse(idElement, McpToolCatalog.buildToolsListResult())
             "tools/call" -> successResponse(idElement, handleToolCall(params, seq))
             else -> if (idElement == null) null else errorResponse(idElement, -32601, "Method not found: $method")
         }
@@ -154,161 +154,6 @@ internal object FlowDebuggerMcpServer {
         put("protocolVersion", PROTOCOL_VERSION)
         put("capabilities", buildJsonObject { put("tools", buildJsonObject { put("listChanged", false) }) })
         put("serverInfo", buildJsonObject { put("name", "flow_debugger"); put("version", CLI_VERSION) })
-    }
-
-    private data class PropSpec(
-        val name: String,
-        val type: String = "string",
-        val itemType: String? = null
-    )
-
-    private fun buildToolsListResult(): JsonObject = buildJsonObject {
-        put(
-            "tools",
-            buildJsonArray {
-                add(typedToolDef("fd_status", "Query active screen, preset, overlays, and scenario state", strProps("driver", "device", "package")))
-                add(
-                    typedToolDef(
-                        "fd_screen",
-                        "Fetch compact semantic screen snapshot with actionable UiSelectors",
-                        strProps("driver", "device", "package", "format") + listOf(
-                            PropSpec("min_touch_target", "integer"),
-                            PropSpec("interactive_only", "boolean"),
-                            PropSpec("include_screenshot", "boolean"),
-                            PropSpec("scale", "number"),
-                            PropSpec("quality", "integer")
-                        )
-                    )
-                )
-                add(
-                    typedToolDef(
-                        "fd_wait_for_idle",
-                        "Wait deterministically for Compose settlement or screen/element conditions",
-                        strProps(
-                            "driver", "device", "package", "text", "gone_text", "test_tag",
-                            "resource_id", "content_desc", "activity", "since_fingerprint", "format"
-                        ) + listOf(
-                            PropSpec("timeout_ms", "integer"),
-                            PropSpec("min_quiet_frames", "integer"),
-                            PropSpec("poll_interval_ms", "integer"),
-                            PropSpec("min_touch_target", "integer"),
-                            PropSpec("exact_text", "boolean"),
-                            PropSpec("screen_changed", "boolean"),
-                            PropSpec("settled", "boolean"),
-                            PropSpec("interactive_only", "boolean"),
-                            PropSpec("include_screenshot", "boolean"),
-                            PropSpec("scale", "number"),
-                            PropSpec("quality", "integer")
-                        )
-                    )
-                )
-                add(
-                    typedToolDef(
-                        "fd_events",
-                        "Query or clear in-process causal telemetry events (http, exception, navigation, frame_metrics, breadcrumb)",
-                        strProps("driver", "device", "package", "kind") + listOf(
-                            PropSpec("since_seq", "integer"),
-                            PropSpec("limit", "integer"),
-                            PropSpec("clear", "boolean")
-                        )
-                    )
-                )
-                add(
-                    typedToolDef(
-                        "fd_env",
-                        "Query or mutate runtime environment overrides (font_scale, dark_mode, rtl, orientation, recreate, reset)",
-                        strProps("driver", "device", "package", "orientation") + listOf(
-                            PropSpec("font_scale", "number"),
-                            PropSpec("dark_mode", "boolean"),
-                            PropSpec("rtl", "boolean"),
-                            PropSpec("recreate", "boolean"),
-                            PropSpec("reset", "boolean")
-                        )
-                    )
-                )
-                add(
-                    typedToolDef(
-                        "fd_parity",
-                        "Compare two DevServer endpoints (static screen or lockstep journey replay across Android/iOS/Desktop)",
-                        strProps("token_a", "token_b", "manifest_path", "steps_json") + listOf(
-                            PropSpec("port_a", "integer"),
-                            PropSpec("port_b", "integer"),
-                            PropSpec("min_touch_a", "integer"),
-                            PropSpec("min_touch_b", "integer"),
-                            PropSpec("assert", "boolean")
-                        )
-                    )
-                )
-                add(
-                    typedToolDef(
-                        "fd_act",
-                        "Execute a UI action step (step_json, steps_json, or ref/element_id), await frame settlement, and return screen diff",
-                        strProps(
-                            "driver", "device", "package", "step_json", "steps_json",
-                            "ref", "element_id", "action", "input_text", "direction", "format"
-                        ) + listOf(
-                            PropSpec("timeout_ms", "integer"),
-                            PropSpec("min_quiet_frames", "integer"),
-                            PropSpec("min_touch_target", "integer"),
-                            PropSpec("stop_on_failure", "boolean"),
-                            PropSpec("settle_between_steps", "boolean"),
-                            PropSpec("diff_only", "boolean"),
-                            PropSpec("include_screenshot", "boolean"),
-                            PropSpec("include_events", "boolean"),
-                            PropSpec("scale", "number"),
-                            PropSpec("quality", "integer")
-                        )
-                    )
-                )
-                add(typedToolDef("fd_audit", "Run layout, touch-target, accessibility, and optional SSIM visual diff audit (supports baseline diff, baseline_image, & format)", strProps("driver", "device", "package", "min_touch_target", "baseline", "baseline_image", "candidate_image", "format") + listOf(PropSpec("visual_threshold", "number"))))
-                add(typedToolDef("fd_overlay", "Toggle layout bounds or touch-target overlays", strProps("driver", "device", "package", "state", "type")))
-                add(typedToolDef("fd_capture", "Capture annotated layout screenshot (set inline_image=true for MCP image content; supports scale & format=png|webp|jpeg)", strProps("driver", "device", "package", "output_path", "banner", "inline_image", "scale", "format", "quality")))
-                add(typedToolDef("fd_push_manifest", "Hot-reload FlowManifest JSON to running target", strProps("driver", "device", "package", "manifest_path")))
-                add(typedToolDef("fd_dispatch_step", "Execute a FlowStep JSON action (tap, input, scroll, assert)", strProps("driver", "device", "package", "step_json")))
-                add(typedToolDef("fd_playback", "Control journey playback and session recording/test graduation (play, pause, stop, next, prev, toggle, preset, delay, record_start, record_stop, export_test)", strProps("driver", "device", "package", "action", "preset_id", "delay_seconds", "test_name", "format", "output_path")))
-                add(
-                    typedToolDef(
-                        "fd_scenario",
-                        "Set or clear active scenario, state toggles, and DevServer fault injection (offline, clock_offset_ms, http_overrides_json)",
-                        strProps("driver", "device", "package", "scenario", "key", "value", "http_overrides_json") + listOf(
-                            PropSpec("reset", "boolean"),
-                            PropSpec("offline", "boolean"),
-                            PropSpec("clock_offset_ms", "integer")
-                        )
-                    )
-                )
-                add(typedToolDef("fd_crawl", "Run autonomous UI semantics crawler and return state graph & violations (supports baseline diff, fault/config matrix, transition retries, & format)", strProps("driver", "device", "package", "max_states", "max_depth", "strength", "min_touch_target", "assert_touch", "bundle_dir", "baseline", "format", "assert_regressions", "transition_retries", "summary_out", "sarif_out", "fault_matrix", "config_matrix")))
-            }
-        )
-    }
-
-    private fun strProps(vararg names: String): List<PropSpec> = names.map { PropSpec(it, "string") }
-
-    private fun typedToolDef(name: String, description: String, props: List<PropSpec>): JsonObject = buildJsonObject {
-        put("name", name)
-        put("description", description)
-        put(
-            "inputSchema",
-            buildJsonObject {
-                put("type", "object")
-                put(
-                    "properties",
-                    buildJsonObject {
-                        for (prop in props) {
-                            put(
-                                prop.name,
-                                buildJsonObject {
-                                    put("type", prop.type)
-                                    if (prop.itemType != null) {
-                                        put("items", buildJsonObject { put("type", prop.itemType) })
-                                    }
-                                }
-                            )
-                        }
-                    }
-                )
-            }
-        )
     }
 
     private fun handleToolCall(params: JsonObject?, seq: Int): JsonObject {
@@ -420,10 +265,14 @@ internal object FlowDebuggerMcpServer {
                     quality = quality
                 )
             )
-            return extractReplyWithOptionalImage(reply.statusCode in 200..299, reply.error ?: reply.body)
+            val result = extractReplyWithOptionalImage(reply.statusCode in 200..299, reply.error ?: reply.body)
+            if (result.ok) AgentSessionRecorder.indexScreenRefs(result.text)
+            return result
         }
         if (driver == "devserver") return ToolExecutionResult(false, "No active DevServer endpoint found")
-        return toResult(executeCliTool("screen", driver, device, pkg, cmdArgs))
+        val cliResult = toResult(executeCliTool("screen", driver, device, pkg, cmdArgs))
+        if (cliResult.ok) AgentSessionRecorder.indexScreenRefs(cliResult.text)
+        return cliResult
     }
 
     private fun executeWaitForIdleTool(
@@ -513,31 +362,42 @@ internal object FlowDebuggerMcpServer {
         val quality = intArg(args, "quality")
 
         val endpoint = CliDevServerBridge.tryResolveForSimctlOrDevServer(driver, device, pkg)
-        if (endpoint != null) {
-            val reply = DevServerClient.dispatchActBatchJson(
-                endpoint = endpoint,
-                stepsJson = stepsArray.toString(),
-                options = DevServerClient.ActBatchOptions(
-                    stopOnFailure = stopOnFailure,
-                    settleBetweenSteps = settleBetween,
-                    act = DevServerClient.ActOptions(
-                        timeoutMs = timeoutMs,
-                        minQuietFrames = quietFrames,
-                        minTouchTargetDp = minTouch,
-                        diffOnly = diffOnly,
-                        includeScreenshot = includeScreenshot,
-                        scale = scale,
-                        format = format,
-                        quality = quality
+        val result = when {
+            endpoint != null -> {
+                val reply = DevServerClient.dispatchActBatchJson(
+                    endpoint = endpoint,
+                    stepsJson = stepsArray.toString(),
+                    options = DevServerClient.ActBatchOptions(
+                        stopOnFailure = stopOnFailure,
+                        settleBetweenSteps = settleBetween,
+                        act = DevServerClient.ActOptions(
+                            timeoutMs = timeoutMs,
+                            minQuietFrames = quietFrames,
+                            minTouchTargetDp = minTouch,
+                            diffOnly = diffOnly,
+                            includeScreenshot = includeScreenshot,
+                            scale = scale,
+                            format = format,
+                            quality = quality
+                        )
                     )
                 )
+                extractReplyWithOptionalImage(reply.statusCode in 200..299, reply.error ?: reply.body)
+            }
+            driver == "devserver" -> ToolExecutionResult(false, "No active DevServer endpoint found")
+            else -> executeCliStepBatch(
+                CliStepBatchRequest(driver, device, pkg, stepsArray, timeoutMs, quietFrames, minTouch, stopOnFailure)
             )
-            return extractReplyWithOptionalImage(reply.statusCode in 200..299, reply.error ?: reply.body)
         }
-        if (driver == "devserver") return ToolExecutionResult(false, "No active DevServer endpoint found")
-        return executeCliStepBatch(
-            CliStepBatchRequest(driver, device, pkg, stepsArray, timeoutMs, quietFrames, minTouch, stopOnFailure)
-        )
+        return recordJourneyResult(stepsArray, result)
+    }
+
+    private fun recordJourneyResult(stepsArray: JsonArray, result: ToolExecutionResult): ToolExecutionResult {
+        if (result.ok) {
+            AgentSessionRecorder.recordBatchJson(stepsArray.toString())
+            AgentSessionRecorder.indexScreenRefs(result.text)
+        }
+        return result
     }
 
     private data class CliStepBatchRequest(
@@ -621,23 +481,33 @@ internal object FlowDebuggerMcpServer {
         if (stepsJson == null && stepJson == null) {
             return ToolExecutionResult(false, "Missing required argument 'step_json', 'steps_json', 'ref', or 'element_id'")
         }
-        stepJson?.let { AgentSessionRecorder.recordStepJson(it) }
         val opts = parseActOptions(args)
         val endpoint = CliDevServerBridge.tryResolveForSimctlOrDevServer(driver, device, pkg)
-        if (endpoint != null) {
-            return executeDevServerAct(endpoint, stepJson, stepsJson, opts)
+        val result = when {
+            endpoint != null -> executeDevServerAct(endpoint, stepJson, stepsJson, opts)
+            driver == "devserver" -> ToolExecutionResult(false, "No active DevServer endpoint found")
+            stepsJson != null -> {
+                val arr = SafeJson.parseArrayOrNull(stepsJson)
+                    ?: return ToolExecutionResult(false, "Invalid JSON array in 'steps_json'")
+                executeCliStepBatch(
+                    CliStepBatchRequest(driver, device, pkg, arr, opts.timeoutMs, opts.quietFrames, opts.minTouch, stopOnFailure = true)
+                )
+            }
+            else -> {
+                val cmdArgs = mutableListOf(stepJson!!, "--timeout-ms", opts.timeoutMs.toString(), "--min-quiet-frames", opts.quietFrames.toString())
+                opts.minTouch?.let { cmdArgs.addAll(listOf("--min-touch-target", it.toString())) }
+                toResult(executeCliTool("act", driver, device, pkg, cmdArgs))
+            }
         }
-        if (driver == "devserver") return ToolExecutionResult(false, "No active DevServer endpoint found")
-        if (stepsJson != null) {
-            val arr = SafeJson.parseArrayOrNull(stepsJson)
-                ?: return ToolExecutionResult(false, "Invalid JSON array in 'steps_json'")
-            return executeCliStepBatch(
-                CliStepBatchRequest(driver, device, pkg, arr, opts.timeoutMs, opts.quietFrames, opts.minTouch, stopOnFailure = true)
-            )
+        if (result.ok) {
+            if (stepsJson != null) {
+                AgentSessionRecorder.recordBatchJson(stepsJson)
+            } else if (stepJson != null) {
+                AgentSessionRecorder.recordStepJson(stepJson)
+            }
+            AgentSessionRecorder.indexScreenRefs(result.text)
         }
-        val cmdArgs = mutableListOf(stepJson!!, "--timeout-ms", opts.timeoutMs.toString(), "--min-quiet-frames", opts.quietFrames.toString())
-        opts.minTouch?.let { cmdArgs.addAll(listOf("--min-touch-target", it.toString())) }
-        return toResult(executeCliTool("act", driver, device, pkg, cmdArgs))
+        return result
     }
 
     private data class ActCallOptions(
@@ -817,14 +687,11 @@ internal object FlowDebuggerMcpServer {
         return ToolExecutionResult(ok, stripped, validB64, mime)
     }
 
-    private fun intArg(args: JsonObject, key: String): Int? =
-        SafeJson.intOrNull(args[key]) ?: SafeJson.strOrNull(args[key])?.toIntOrNull()
+    private fun intArg(args: JsonObject, key: String): Int? = McpArgs.int(args, key)
 
-    private fun longArg(args: JsonObject, key: String): Long? =
-        SafeJson.longOrNull(args[key]) ?: SafeJson.strOrNull(args[key])?.toLongOrNull()
+    private fun longArg(args: JsonObject, key: String): Long? = McpArgs.long(args, key)
 
-    private fun floatArg(args: JsonObject, key: String): Float? =
-        SafeJson.doubleOrNull(args[key])?.toFloat() ?: SafeJson.strOrNull(args[key])?.toFloatOrNull()
+    private fun floatArg(args: JsonObject, key: String): Float? = McpArgs.float(args, key)
 
     private fun executePlaybackTool(
         driver: String,
@@ -843,7 +710,7 @@ internal object FlowDebuggerMcpServer {
                 executeCliTool("preset", driver, device, pkg, listOf(presetId, "--play"))
             }
             "delay" -> {
-                val seconds = SafeJson.strOrNull(args["delay_seconds"])
+                val seconds = McpArgs.int(args, "delay_seconds")?.toString()
                     ?: return false to "Missing required argument 'delay_seconds' for delay action"
                 executeCliTool("delay", driver, device, pkg, listOf(seconds))
             }
@@ -872,7 +739,8 @@ internal object FlowDebuggerMcpServer {
         }
         val outPath = SafeJson.strOrNull(args["output_path"])?.takeIf { it.isNotBlank() }
         if (outPath != null) {
-            CompareFiles.write(outPath, rendered)
+            val (wrote, writeErr) = McpFileWriter.writeText(outPath, rendered)
+            if (!wrote) return false to (writeErr ?: "Failed to export test to '$outPath'")
         }
         return true to rendered
     }
@@ -967,16 +835,14 @@ internal object FlowDebuggerMcpServer {
         CompareFiles.mkdirs(".artifacts/flow-debugger")
         CliRuntime.removeFile(outPath)
         val cmdArgs = mutableListOf("-o", outPath)
-        SafeJson.strOrNull(args["max_states"])?.let { cmdArgs.addAll(listOf("--max-states", it)) }
-        SafeJson.strOrNull(args["max_depth"])?.let { cmdArgs.addAll(listOf("--max-depth", it)) }
-        SafeJson.strOrNull(args["strength"])?.let { cmdArgs.addAll(listOf("--strength", it)) }
-        SafeJson.strOrNull(args["min_touch_target"])?.let { cmdArgs.addAll(listOf("--min-touch-target", it)) }
+        McpArgs.int(args, "max_states")?.let { cmdArgs.addAll(listOf("--max-states", it.toString())) }
+        McpArgs.int(args, "max_depth")?.let { cmdArgs.addAll(listOf("--max-depth", it.toString())) }
+        McpArgs.int(args, "strength")?.let { cmdArgs.addAll(listOf("--strength", it.toString())) }
+        McpArgs.int(args, "min_touch_target")?.let { cmdArgs.addAll(listOf("--min-touch-target", it.toString())) }
         SafeJson.strOrNull(args["bundle_dir"])?.let { cmdArgs.addAll(listOf("--bundle-dir", it)) }
         SafeJson.strOrNull(args["baseline"])?.let { cmdArgs.addAll(listOf("--baseline", it)) }
         SafeJson.strOrNull(args["format"])?.let { cmdArgs.addAll(listOf("--format", it)) }
-        val transitionRetriesArg = SafeJson.strOrNull(args["transition_retries"])
-            ?: SafeJson.intOrNull(args["transition_retries"])?.toString()
-        transitionRetriesArg?.let { cmdArgs.addAll(listOf("--transition-retries", it)) }
+        McpArgs.int(args, "transition_retries")?.let { cmdArgs.addAll(listOf("--transition-retries", it.toString())) }
         SafeJson.strOrNull(args["summary_out"])?.let { cmdArgs.addAll(listOf("--summary-out", it)) }
         SafeJson.strOrNull(args["sarif_out"])?.let { cmdArgs.addAll(listOf("--sarif-out", it)) }
         SafeJson.strOrNull(args["fault_matrix"])?.let { cmdArgs.addAll(listOf("--fault-matrix", it)) }
@@ -988,8 +854,7 @@ internal object FlowDebuggerMcpServer {
         return ok to graphPreview
     }
 
-    private fun isTruthyArg(element: JsonElement?): Boolean =
-        SafeJson.boolOrNull(element) == true || SafeJson.strOrNull(element)?.trim()?.lowercase() == "true"
+    private fun isTruthyArg(element: JsonElement?): Boolean = McpArgs.isTruthy(element)
 
     private fun executeAuditTool(
         driver: String,
@@ -1001,12 +866,12 @@ internal object FlowDebuggerMcpServer {
         val baselineImage = SafeJson.strOrNull(args["baseline_image"])?.takeIf { it.isNotBlank() }
         val candidateImage = SafeJson.strOrNull(args["candidate_image"])?.takeIf { it.isNotBlank() }
         if (baselineImage != null && candidateImage != null) {
-            val threshold = SafeJson.doubleOrNull(args["visual_threshold"]) ?: VisualDiffEngine.DEFAULT_SSIM_THRESHOLD
+            val threshold = McpArgs.double(args, "visual_threshold") ?: VisualDiffEngine.DEFAULT_SSIM_THRESHOLD
             val diff = VisualDiffEngine.compareImages(baselineImage, candidateImage, threshold)
             return diff.passed to VisualDiffEngine.formatJson(diff)
         }
         val cmdArgs = mutableListOf("--format", SafeJson.strOrNull(args["format"]) ?: "json")
-        SafeJson.strOrNull(args["min_touch_target"])?.let { cmdArgs.addAll(listOf("--min-touch-target", it)) }
+        McpArgs.int(args, "min_touch_target")?.let { cmdArgs.addAll(listOf("--min-touch-target", it.toString())) }
         SafeJson.strOrNull(args["baseline"])?.let { cmdArgs.addAll(listOf("--baseline", it)) }
         val outPath = ".artifacts/flow-debugger/mcp_audit_$seq.json"
         CompareFiles.mkdirs(".artifacts/flow-debugger")
@@ -1098,7 +963,10 @@ internal object FlowDebuggerMcpServer {
         val ext = SafeJson.strOrNull(obj["format"]) ?: "png"
         val outPath = resolveCaptureOutPath(capArgs, seq, ext)
         val decoded = runCatching { Base64.decode(base64) }.getOrNull()
-        writeDecodedCaptureIfNeeded(outPath, decoded)
+        val writeErr = writeDecodedCaptureIfNeeded(outPath, decoded)
+        if (writeErr != null) {
+            return ToolExecutionResult(false, writeErr)
+        }
         val inlineData = selectInlineCaptureData(capArgs.wantInline, decoded, base64)
         val location = outPath?.let { " at $it" }.orEmpty()
         return ToolExecutionResult(true, "Captured $ext screenshot$location (${decoded?.size ?: 0} bytes)", inlineData, mimeType)
@@ -1107,10 +975,10 @@ internal object FlowDebuggerMcpServer {
     private fun resolveCaptureOutPath(capArgs: CaptureToolArgs, seq: Int, ext: String): String? =
         capArgs.explicitOutPath ?: ".artifacts/flow-debugger/mcp_capture_$seq.$ext".takeIf { !capArgs.wantInline }
 
-    private fun writeDecodedCaptureIfNeeded(outPath: String?, decoded: ByteArray?) {
-        if (outPath == null || decoded == null) return
-        CompareFiles.mkdirs(".artifacts/flow-debugger")
-        CliRuntime.writeFileBytes(outPath, decoded)
+    private fun writeDecodedCaptureIfNeeded(outPath: String?, decoded: ByteArray?): String? {
+        if (outPath == null || decoded == null) return null
+        val (wrote, err) = McpFileWriter.writeBytes(outPath, decoded)
+        return if (wrote) null else (err ?: "Failed to write screenshot to '$outPath'")
     }
 
     private fun selectInlineCaptureData(wantInline: Boolean, decoded: ByteArray?, base64: String): String? =
@@ -1159,12 +1027,17 @@ internal object FlowDebuggerMcpServer {
         val stepJson = SafeJson.strOrNull(args["step_json"])
             ?: return false to "Missing required argument 'step_json'"
         val endpoint = CliDevServerBridge.tryResolveForSimctlOrDevServer(driver, device, pkg)
-        if (driver != "devserver" && (driver != "auto" || endpoint == null)) {
-            return executeCliTool("dispatch-step", driver, device, pkg, listOf(stepJson))
+        val result = if (driver != "devserver" && (driver != "auto" || endpoint == null)) {
+            executeCliTool("dispatch-step", driver, device, pkg, listOf(stepJson))
+        } else {
+            val targetEndpoint = endpoint ?: return false to "No active DevServer endpoint found"
+            val reply = DevServerClient.dispatchStepJson(targetEndpoint, stepJson)
+            (reply.statusCode in 200..299) to (reply.error ?: reply.body)
         }
-        val targetEndpoint = endpoint ?: return false to "No active DevServer endpoint found"
-        val reply = DevServerClient.dispatchStepJson(targetEndpoint, stepJson)
-        return (reply.statusCode in 200..299) to (reply.error ?: reply.body)
+        if (result.first) {
+            AgentSessionRecorder.recordStepJson(stepJson)
+        }
+        return result
     }
 
     private fun executeViaDevServerOrCli(
