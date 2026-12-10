@@ -1380,7 +1380,7 @@ internal object AutonomousCrawlerEngine {
         options: RetryActionOptions
     ): DispatchAttempt {
         if (ctx.adb is SemanticCrawlActionRunner) {
-            return executeSemanticElementAction(ctx.adb, session, element, options)
+            return executeSemanticElementAction(ctx, session, element, options)
         }
         if (element.hasScrollBy) {
             return executeScrollAction(ctx, session, snapshot, element, options)
@@ -1454,27 +1454,28 @@ internal object AutonomousCrawlerEngine {
     }
 
     private fun executeSemanticElementAction(
-        runner: SemanticCrawlActionRunner,
+        ctx: ExplorationContext,
         session: CrawlSessionState,
         element: CrawlElement,
         options: RetryActionOptions
     ): DispatchAttempt = if (element.hasScrollBy) {
-        executeSemanticScroll(runner, session, element, options)
+        executeSemanticScroll(ctx, session, element, options)
     } else {
-        executeSemanticTapOrInput(runner, session, element, options)
+        executeSemanticTapOrInput(ctx, session, element, options)
     }
 
     private fun executeSemanticScroll(
-        runner: SemanticCrawlActionRunner,
+        ctx: ExplorationContext,
         session: CrawlSessionState,
         element: CrawlElement,
         options: RetryActionOptions
     ): DispatchAttempt {
+        val runner = ctx.adb as SemanticCrawlActionRunner
         if (options.countScrollAttempt) {
             val attempts = (session.scrollAttemptsPerState[session.currentStateHash] ?: 0) + 1
             session.scrollAttemptsPerState[session.currentStateHash] = attempts
         }
-        val res = runner.executeCrawlAction(element)
+        val res = runner.executeCrawlAction(element, minTouchTargetDp = ctx.config.minTouchTargetDp)
         val ok = res.exitCode == 0
         val actionType = if (ok) ACTION_SCROLL else ACTION_SCROLL_FAILED
         return DispatchAttempt(
@@ -1485,13 +1486,14 @@ internal object AutonomousCrawlerEngine {
     }
 
     private fun executeSemanticTapOrInput(
-        runner: SemanticCrawlActionRunner,
+        ctx: ExplorationContext,
         session: CrawlSessionState,
         element: CrawlElement,
         options: RetryActionOptions
     ): DispatchAttempt {
+        val runner = ctx.adb as SemanticCrawlActionRunner
         val sampleInput = resolveEditableSampleInput(session, element, options.fixedSampleInput)
-        val res = runner.executeCrawlAction(element, sampleInput)
+        val res = runner.executeCrawlAction(element, sampleInput, ctx.config.minTouchTargetDp)
         val ok = res.exitCode == 0
         val actionType = when {
             !ok -> ACTION_TAP_FAILED
@@ -1596,8 +1598,11 @@ internal object AutonomousCrawlerEngine {
     private fun fetchRawAuditJson(ctx: ExplorationContext): String? {
         val semanticRunner = ctx.adb as? SemanticCrawlActionRunner
         if (semanticRunner != null) {
-            return semanticRunner.consumePostActionSnapshotJson()
-                ?: semanticRunner.fetchAuditJson(ctx.config.minTouchTargetDp)
+            val cached = semanticRunner.consumePostActionSnapshotJson()
+            if (cached != null && isCachedSnapshotThresholdCompatible(cached, ctx.config.minTouchTargetDp)) {
+                return cached
+            }
+            return semanticRunner.fetchAuditJson(ctx.config.minTouchTargetDp)
         }
         val fast = ctx.config.delayMs == 0L
         return ctx.adbClient.captureAuditJson(
@@ -1606,6 +1611,16 @@ internal object AutonomousCrawlerEngine {
             maxAttempts = if (fast) FAST_AUDIT_MAX_ATTEMPTS else DEVICE_AUDIT_MAX_ATTEMPTS,
             intervalMs = if (fast) 0L else DEVICE_AUDIT_INTERVAL_MS
         )
+    }
+
+    private fun isCachedSnapshotThresholdCompatible(rawJson: String, expectedMinTouchTargetDp: Int): Boolean {
+        val obj = SafeJson.parseObjectOrNull(rawJson) ?: return false
+        val actualThreshold = SafeJson.intOrNull(obj["target_threshold_dp"])
+        return if (actualThreshold != null) {
+            actualThreshold == expectedMinTouchTargetDp
+        } else {
+            expectedMinTouchTargetDp == 48
+        }
     }
 
     private fun cachePreStepDesktopFrame(

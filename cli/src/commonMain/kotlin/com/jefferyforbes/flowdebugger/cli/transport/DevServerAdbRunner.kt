@@ -157,7 +157,20 @@ internal class DevServerAdbRunner(
         return if (reply.statusCode in 200..299) reply.body else null
     }
 
-    override fun executeCrawlAction(element: CrawlElement, inputValue: String?): AdbResult {
+    override fun executeCrawlAction(element: CrawlElement, inputValue: String?): AdbResult =
+        executeCrawlActionInternal(element, inputValue, minTouchTargetDp = null)
+
+    override fun executeCrawlAction(
+        element: CrawlElement,
+        inputValue: String?,
+        minTouchTargetDp: Int
+    ): AdbResult = executeCrawlActionInternal(element, inputValue, minTouchTargetDp)
+
+    private fun executeCrawlActionInternal(
+        element: CrawlElement,
+        inputValue: String?,
+        minTouchTargetDp: Int?
+    ): AdbResult {
         lastPostActScreenJson = null
         val selector = buildSelectorForElement(element)
         val step = buildJsonObject {
@@ -176,19 +189,34 @@ internal class DevServerAdbRunner(
             put("target", element.testTag ?: element.id)
             put("selector", selector)
         }.toString()
-        val reply = DevServerClient.dispatchActJson(endpoint, step)
+        val reply = DevServerClient.dispatchActJson(
+            endpoint = endpoint,
+            stepJson = step,
+            options = DevServerClient.ActOptions(minTouchTargetDp = minTouchTargetDp)
+        )
         lastReply = reply
         if (reply.statusCode in 200..299) {
-            cachePostActionScreenIfSettled(reply.body)
+            cachePostActionScreenIfSettled(reply.body, minTouchTargetDp)
         }
         return toSimpleResult(reply)
     }
 
-    private fun cachePostActionScreenIfSettled(replyBody: String) {
+    private fun cachePostActionScreenIfSettled(replyBody: String, expectedMinTouchTargetDp: Int?) {
         val obj = SafeJson.parseObjectOrNull(replyBody) ?: return
         if (SafeJson.boolOrNull(obj["dispatched"]) != true || SafeJson.boolOrNull(obj["settled"]) != true) return
         val screenObj = SafeJson.objOrNull(obj["screen"]) ?: return
+        if (!matchesExpectedMinTouchTarget(screenObj, expectedMinTouchTargetDp)) return
         lastPostActScreenJson = screenObj.toString()
+    }
+
+    private fun matchesExpectedMinTouchTarget(screenObj: JsonObject, expectedMinTouchTargetDp: Int?): Boolean {
+        if (expectedMinTouchTargetDp == null) return true
+        val actualThreshold = SafeJson.intOrNull(screenObj["target_threshold_dp"])
+        return if (actualThreshold != null) {
+            actualThreshold == expectedMinTouchTargetDp
+        } else {
+            expectedMinTouchTargetDp == 48
+        }
     }
 
     override fun consumePostActionSnapshotJson(): String? {

@@ -9,6 +9,8 @@ import com.jefferyforbes.flowdebugger.cli.capture.CaptureAnnotationSpec
 import com.jefferyforbes.flowdebugger.cli.capture.CaptureBanner
 import com.jefferyforbes.flowdebugger.cli.capture.CaptureCommandOptions
 import com.jefferyforbes.flowdebugger.cli.capture.CaptureHighlight
+import com.jefferyforbes.flowdebugger.cli.crawl.AutonomousCrawlerEngine
+import com.jefferyforbes.flowdebugger.cli.crawl.CrawlCommandConfig
 import com.jefferyforbes.flowdebugger.cli.crawl.CrawlElement
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.mcp.FlowDebuggerMcpServer
@@ -335,5 +337,76 @@ class DevServerTransportGapTest {
         assertEquals(33_000, DevServerClient.computeWaitForIdleSocketTimeoutMs(30_000L))
         assertEquals(10_000, DevServerClient.computeBatchSocketTimeoutMs("""{"steps":[{},{},{},{},{}]}""", 2_000L))
         assertEquals(6_000, DevServerClient.computeBatchSocketTimeoutMs("""[{},{},{}]""", 2_000L))
+    }
+
+    @Test
+    fun `DevServerAdbRunner propagates minTouchTargetDp into act payload and guards cached threshold`() {
+        val ep = DevServerClient.EndpointConfig(port = 49152, token = "tok", platform = "desktop")
+        val runner = DevServerAdbRunner(ep, simctlDevice = null, useSimctlScreenshots = false)
+        val actBodies = mutableListOf<String>()
+        var screenThreshold = 24
+        DevServerClient.requestOverride = { _, method, path, _, body ->
+            if (method == "POST" && path == "/v1/act") {
+                actBodies += body.orEmpty()
+                LoopbackHttpReply(
+                    200,
+                    """{"dispatched":true,"settled":true,"screen":{"activity_name":"Next","target_threshold_dp":$screenThreshold,"elements":[]}}"""
+                )
+            } else {
+                LoopbackHttpReply(200, """{"activity_name":"Fresh","target_threshold_dp":24,"elements":[]}""")
+            }
+        }
+
+        val elem = CrawlElement("btn", "Button", 0, 0, 30, 30, true, text = "Next")
+        assertEquals(0, runner.executeCrawlAction(elem, null, 24).exitCode)
+        val sentObj = SafeJson.parseObjectOrNull(actBodies.single())!!
+        assertEquals(24, SafeJson.intOrNull(sentObj["min_touch"]))
+        val cached = runner.consumePostActionSnapshotJson()
+        assertNotNull(cached)
+        assertTrue(cached.contains("\"target_threshold_dp\":24"))
+
+        // Mismatched threshold returned by server must not be cached
+        screenThreshold = 48
+        assertEquals(0, runner.executeCrawlAction(elem, null, 24).exitCode)
+        assertNull(runner.consumePostActionSnapshotJson())
+    }
+
+    @Test
+    fun `AutonomousCrawlerEngine propagates minTouchTargetDp on DevServer actions and rejects mismatched cache`() {
+        val ep = DevServerClient.EndpointConfig(port = 49153, token = "tok", platform = "desktop")
+        val runner = DevServerAdbRunner(ep, simctlDevice = null, useSimctlScreenshots = false)
+        val seenMinTouchOnAct = mutableListOf<Int?>()
+        var auditFetchCount = 0
+        DevServerClient.requestOverride = { _, method, path, _, body ->
+            when {
+                method == "GET" && path.startsWith("/v1/audit") -> {
+                    auditFetchCount++
+                    val payload = if (auditFetchCount == 1) {
+                        """{"activity_name":"Home","target_threshold_dp":24,"density":1.0,"elements":[{"id":"go","class":"Button","width_dp":30,"height_dp":30,"passes_48dp":true,"clickable":true,"text":"Go","bounds":{"left":0,"top":0,"right":30,"bottom":30}}]}"""
+                    } else {
+                        """{"activity_name":"Detail","target_threshold_dp":24,"density":1.0,"elements":[]}"""
+                    }
+                    LoopbackHttpReply(200, payload)
+                }
+                method == "POST" && path == "/v1/act" -> {
+                    val obj = SafeJson.parseObjectOrNull(body.orEmpty())
+                    seenMinTouchOnAct += SafeJson.intOrNull(obj?.get("min_touch"))
+                    LoopbackHttpReply(
+                        200,
+                        """{"dispatched":true,"settled":true,"screen":{"activity_name":"Detail","target_threshold_dp":24,"density":1.0,"elements":[]}}"""
+                    )
+                }
+                else -> LoopbackHttpReply(200, "{}")
+            }
+        }
+
+        val result = AutonomousCrawlerEngine.crawl(
+            pkg = "devserver.desktop",
+            config = CrawlCommandConfig(maxStates = 2, maxDepth = 2, minTouchTargetDp = 24, delayMs = 0L),
+            adb = runner
+        )
+        assertTrue(result.isSuccess)
+        assertEquals(listOf<Int?>(24), seenMinTouchOnAct)
+        assertEquals(1, auditFetchCount, "Settled matching-threshold post-action snapshot should avoid redundant /v1/audit fetch")
     }
 }

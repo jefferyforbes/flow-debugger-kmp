@@ -10,6 +10,11 @@ import com.jefferyforbes.flowdebugger.cli.transport.LoopbackHttpReply
 internal interface SemanticCrawlActionRunner {
     fun fetchAuditJson(minTouchTargetDp: Int): String?
     fun executeCrawlAction(element: CrawlElement, inputValue: String? = null): AdbResult
+    fun executeCrawlAction(
+        element: CrawlElement,
+        inputValue: String? = null,
+        minTouchTargetDp: Int
+    ): AdbResult = executeCrawlAction(element, inputValue)
     fun executeCrawlBacktrack(): AdbResult
     fun lastHttpReply(): LoopbackHttpReply? = null
     fun fetchStatusJson(): String? = null
