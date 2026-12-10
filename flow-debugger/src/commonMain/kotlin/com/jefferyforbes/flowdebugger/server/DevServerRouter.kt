@@ -93,17 +93,18 @@ object DevServerRouter {
     )
 
     internal suspend fun handleRawBytesSuspend(readChunk: (ByteArray) -> Int, expectedToken: String): ByteArray =
-        handleConnectionFrameSuspend(readChunk, expectedToken).first
+        handleConnectionFrameSuspend(readChunk, expectedToken, allowKeepAlive = false).first
 
     internal suspend fun handleConnectionFrameSuspend(
         readChunk: (ByteArray) -> Int,
-        expectedToken: String
+        expectedToken: String,
+        allowKeepAlive: Boolean = true
     ): Pair<ByteArray, Boolean> {
         var keepAlive = false
         val response = when (val parsed = HttpFrameCodec.readRequest(readChunk)) {
             is HttpFrameCodec.ParseOutcome.Error -> errorResponse(parsed.statusCode, statusTextFor(parsed.statusCode), parsed.message)
             is HttpFrameCodec.ParseOutcome.Parsed -> {
-                keepAlive = parsed.request.headers["connection"]?.lowercase() == "keep-alive"
+                keepAlive = allowKeepAlive && parsed.request.headers["connection"]?.lowercase() == "keep-alive"
                 handleRequestSuspend(parsed.request, expectedToken)
             }
         }

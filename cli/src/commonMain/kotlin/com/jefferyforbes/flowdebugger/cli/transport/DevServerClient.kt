@@ -174,7 +174,7 @@ internal object DevServerClient {
         if (bundleId.isNullOrBlank()) return null
         val container = IosSimctlClient.resolveDataContainer(device, bundleId) ?: return null
         val discoveryPath = "${container.trimEnd('/')}/Documents/flow_debugger_devserver.json"
-        return parseEndpointFile(discoveryPath)
+        return parseEndpointFile(discoveryPath)?.takeIf { isHealthy(it) }
     }
 
     private fun resolveFromDesktopInstances(): EndpointConfig? {
@@ -220,6 +220,9 @@ internal object DevServerClient {
     fun fetchAuditJson(endpoint: EndpointConfig, minTouchTargetDp: Int): LoopbackHttpReply =
         execute(endpoint.port, "GET", "/v1/audit?min_touch=${minTouchTargetDp.coerceAtLeast(1)}", endpoint.token, null)
 
+    internal fun computeWaitForIdleSocketTimeoutMs(timeoutMs: Long): Int =
+        (timeoutMs.coerceIn(50L, 30_000L) + 3_000L).coerceIn(5_000L, 35_000L).toInt()
+
     fun waitForIdle(
         endpoint: EndpointConfig,
         timeoutMs: Long = 5_000L,
@@ -232,7 +235,8 @@ internal object DevServerClient {
             "GET",
             "/v1/waitForIdle?timeoutMs=$clampedTimeout&minQuietFrames=$clampedQuiet",
             endpoint.token,
-            null
+            null,
+            socketTimeoutMs = computeWaitForIdleSocketTimeoutMs(clampedTimeout)
         )
     }
 
@@ -389,6 +393,12 @@ internal object DevServerClient {
         return execute(endpoint.port, "POST", "/v1/act", endpoint.token, payload)
     }
 
+    internal fun computeBatchSocketTimeoutMs(stepsJson: String, stepTimeoutMs: Long): Int {
+        val count = SafeJson.parseArrayOrNull(stepsJson)?.size
+            ?: SafeJson.arrayOrNull(SafeJson.parseObjectOrNull(stepsJson)?.get("steps"))?.size
+        return (count?.times(stepTimeoutMs) ?: 5_000L).coerceIn(5_000L, 35_000L).toInt()
+    }
+
     fun dispatchActBatchJson(
         endpoint: EndpointConfig,
         stepsJson: String,
@@ -405,7 +415,7 @@ internal object DevServerClient {
         } else {
             stepsJson
         }
-        val socketTimeout = (parsedArray?.size?.times(options.act.timeoutMs) ?: 5_000L).coerceIn(5_000L, 35_000L).toInt()
+        val socketTimeout = computeBatchSocketTimeoutMs(stepsJson, options.act.timeoutMs)
         return execute(endpoint.port, "POST", "/v1/act/batch", endpoint.token, payload, socketTimeoutMs = socketTimeout)
     }
 

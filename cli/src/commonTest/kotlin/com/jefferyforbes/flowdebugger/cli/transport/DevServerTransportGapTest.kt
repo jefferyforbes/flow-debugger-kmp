@@ -327,4 +327,13 @@ class DevServerTransportGapTest {
         assertFalse(isHttpKeepAliveResponse("HTTP/1.1 200 OK", listOf("Connection: close"), hasContentLength = true))
         assertFalse(isHttpKeepAliveResponse("HTTP/1.1 200 OK", emptyList(), hasContentLength = false))
     }
+
+    @Test
+    fun `waitForIdle and object-form act batch compute sufficient socket timeouts`() {
+        assertEquals(8_000, DevServerClient.computeWaitForIdleSocketTimeoutMs(5_000L))
+        assertEquals(18_000, DevServerClient.computeWaitForIdleSocketTimeoutMs(15_000L))
+        assertEquals(33_000, DevServerClient.computeWaitForIdleSocketTimeoutMs(30_000L))
+        assertEquals(10_000, DevServerClient.computeBatchSocketTimeoutMs("""{"steps":[{},{},{},{},{}]}""", 2_000L))
+        assertEquals(6_000, DevServerClient.computeBatchSocketTimeoutMs("""[{},{},{}]""", 2_000L))
+    }
 }

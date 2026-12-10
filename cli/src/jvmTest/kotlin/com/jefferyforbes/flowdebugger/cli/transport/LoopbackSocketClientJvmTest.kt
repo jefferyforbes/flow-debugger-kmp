@@ -250,4 +250,70 @@ class LoopbackSocketClientJvmTest {
 
         worker.join(5000)
     }
+
+    @Test
+    fun `idle TTL evicts stale keep-alive socket before non-idempotent POST and bounds EOF reads`() {
+        val server = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+        val worker = thread(start = true) {
+            server.use { srv ->
+                // Conn 1: serves GET keep-alive, then closes after client idles
+                srv.accept().use { sock ->
+                    val reader = sock.getInputStream().bufferedReader(StandardCharsets.UTF_8)
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val body = """{"ok":true}"""
+                    val resp = "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: keep-alive\r\n\r\n$body"
+                    sock.getOutputStream().write(resp.toByteArray(StandardCharsets.UTF_8))
+                    sock.getOutputStream().flush()
+                }
+                // Conn 2: fresh socket dialed for POST after idle eviction
+                srv.accept().use { sock ->
+                    val reader = sock.getInputStream().bufferedReader(StandardCharsets.UTF_8)
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val body = """{"posted":true}"""
+                    val resp = "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                    sock.getOutputStream().write(resp.toByteArray(StandardCharsets.UTF_8))
+                    sock.getOutputStream().flush()
+                }
+                // Conn 3: response without Content-Length exceeding 16 MiB limit
+                srv.accept().use { sock ->
+                    val reader = sock.getInputStream().bufferedReader(StandardCharsets.UTF_8)
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val out = sock.getOutputStream()
+                    out.write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+                    val block = ByteArray(64 * 1024) { 'x'.code.toByte() }
+                    runCatching {
+                        repeat(260) { out.write(block) }
+                        out.flush()
+                    }
+                }
+            }
+        }
+
+        val prevEvict = LoopbackSocketClient.idleEvictMs
+        try {
+            LoopbackSocketClient.idleEvictMs = 25L
+            val r1 = LoopbackSocketClient.request(server.localPort, "GET", "/status")
+            assertEquals(200, r1.statusCode)
+            Thread.sleep(60L)
+            val r2 = LoopbackSocketClient.request(server.localPort, "POST", "/v1/act", body = "{}")
+            assertEquals(200, r2.statusCode)
+            assertEquals("""{"posted":true}""", r2.body)
+
+            val rOversized = LoopbackSocketClient.request(server.localPort, "GET", "/oversized-eof")
+            assertEquals(-1, rOversized.statusCode)
+            assertTrue(rOversized.error?.contains("exceeds limit") == true)
+        } finally {
+            LoopbackSocketClient.idleEvictMs = prevEvict
+            worker.join(5000)
+        }
+    }
 }

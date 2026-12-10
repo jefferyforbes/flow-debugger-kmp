@@ -8,6 +8,7 @@ import com.jefferyforbes.flowdebugger.cli.platform.cinterop.fd_socket_send_flags
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.experimental.ExperimentalNativeApi
+import kotlin.time.TimeSource
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
@@ -34,11 +35,15 @@ internal actual object LoopbackSocketClient {
     private const val MAX_REQUESTS_PER_CONN = 90
     private const val MAX_HEADER_BYTES = 16 * 1024
     private const val MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+    internal const val DEFAULT_IDLE_EVICT_MS = 3_500L
+
+    internal var idleEvictMs: Long = DEFAULT_IDLE_EVICT_MS
 
     private class PooledConn(
         val port: Int,
         val fd: Int,
-        var requestsUsed: Int = 0
+        var requestsUsed: Int = 0,
+        var lastUsedMark: TimeSource.Monotonic.ValueTimeMark = TimeSource.Monotonic.markNow()
     )
 
     private data class SocketOutcome(val reply: LoopbackHttpReply, val keepAlive: Boolean)
@@ -118,7 +123,8 @@ internal actual object LoopbackSocketClient {
 
     private fun takePooledConn(port: Int): PooledConn? {
         val conn = cachedConn.exchange(null) ?: return null
-        if (conn.port != port || conn.requestsUsed >= MAX_REQUESTS_PER_CONN) {
+        val idleMs = conn.lastUsedMark.elapsedNow().inWholeMilliseconds
+        if (conn.port != port || conn.requestsUsed >= MAX_REQUESTS_PER_CONN || idleMs >= idleEvictMs) {
             close(conn.fd)
             return null
         }
@@ -130,6 +136,7 @@ internal actual object LoopbackSocketClient {
             close(conn.fd)
             return
         }
+        conn.lastUsedMark = TimeSource.Monotonic.markNow()
         if (!cachedConn.compareAndSet(null, conn)) {
             val previous = cachedConn.exchange(conn)
             if (previous != null && previous !== conn) {
@@ -165,7 +172,8 @@ internal actual object LoopbackSocketClient {
             ?.toIntOrNull()
         if (contentLength == null) {
             val (rest, eofErr) = recvRemainingToEof(fd, initialBody)
-            return SocketOutcome(LoopbackHttpReply(statusCode, rest.decodeToString(), eofErr), keepAlive = false)
+            val finalStatus = if (eofErr == "Response body exceeds limit") -1 else statusCode
+            return SocketOutcome(LoopbackHttpReply(finalStatus, rest.decodeToString(), eofErr), keepAlive = false)
         }
         if (contentLength < 0 || contentLength > MAX_RESPONSE_BYTES) {
             return SocketOutcome(LoopbackHttpReply(-1, "", "Response body exceeds limit"), keepAlive = false)
@@ -224,6 +232,9 @@ internal actual object LoopbackSocketClient {
     }
 
     private fun recvRemainingToEof(fd: Int, initialBody: ByteArray): Pair<ByteArray, String?> {
+        if (initialBody.size > MAX_RESPONSE_BYTES) {
+            return ByteArray(0) to "Response body exceeds limit"
+        }
         val out = ArrayList<Byte>(initialBody.size + 1024)
         appendBytes(out, initialBody, initialBody.size)
         val buf = ByteArray(4096)
@@ -235,6 +246,9 @@ internal actual object LoopbackSocketClient {
                 break
             }
             if (n == 0) break
+            if (out.size + n > MAX_RESPONSE_BYTES) {
+                return ByteArray(0) to "Response body exceeds limit"
+            }
             appendBytes(out, buf, n)
         }
         return out.toByteArray() to recvError

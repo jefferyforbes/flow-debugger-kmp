@@ -216,12 +216,29 @@ actual object FlowDebuggerDevServer {
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, tv.ptr, sizeOf<timeval>().convert())
     }
 
+    private const val MAX_REQUESTS_PER_CONN = 100
+
     private suspend fun handleClientFd(clientFd: Int, expectedToken: String) {
-        val responseBytes = DevServerRouter.handleRawBytesSuspend(
-            readChunk = { buf -> readFromFd(clientFd, buf) },
-            expectedToken = expectedToken
-        )
-        writeAllToFd(clientFd, responseBytes)
+        var requestsServed = 0
+        while (requestsServed < MAX_REQUESTS_PER_CONN) {
+            if (requestsServed > 0 && !pollReadable(clientFd, (CLIENT_TIMEOUT_SEC * 1000).toInt())) {
+                break
+            }
+            var sawAnyByte = false
+            val (responseBytes, keepAlive) = DevServerRouter.handleConnectionFrameSuspend(
+                readChunk = { buf ->
+                    val n = readFromFd(clientFd, buf)
+                    if (n > 0) sawAnyByte = true
+                    n
+                },
+                expectedToken = expectedToken,
+                allowKeepAlive = true
+            )
+            if (!sawAnyByte) break
+            if (!writeAllToFd(clientFd, responseBytes)) break
+            requestsServed++
+            if (!keepAlive) break
+        }
     }
 
     private fun readFromFd(fd: Int, buffer: ByteArray): Int {
@@ -236,7 +253,7 @@ actual object FlowDebuggerDevServer {
         }
     }
 
-    private fun writeAllToFd(fd: Int, bytes: ByteArray) {
+    private fun writeAllToFd(fd: Int, bytes: ByteArray): Boolean {
         var offset = 0
         bytes.usePinned { pinned ->
             while (offset < bytes.size) {
@@ -249,6 +266,7 @@ actual object FlowDebuggerDevServer {
                 offset += sent
             }
         }
+        return offset == bytes.size
     }
 
     private fun toNetworkUShort(value: Int): UShort {

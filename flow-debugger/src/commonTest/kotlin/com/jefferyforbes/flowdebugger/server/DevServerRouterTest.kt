@@ -9,6 +9,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlinx.coroutines.test.runTest
 
 class DevServerRouterTest {
 
@@ -256,5 +257,43 @@ class DevServerRouterTest {
         assertEquals(200, resetResp.statusCode)
         assertTrue(resetResp.bodyJson.contains("\"offline_mode\":false"))
         assertEquals(0L, FaultRegistry.clockOffsetMs)
+    }
+
+    @Test
+    fun `handleRawBytesSuspend emits Connection close while handleConnectionFrameSuspend supports keep-alive`() = runTest {
+        val rawReq = ("GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n").encodeToByteArray()
+
+        var pos1 = 0
+        val singleShotBytes = DevServerRouter.handleRawBytesSuspend(
+            readChunk = { buf ->
+                val rem = rawReq.size - pos1
+                if (rem <= 0) 0 else {
+                    val count = minOf(rem, buf.size)
+                    rawReq.copyInto(buf, 0, pos1, pos1 + count)
+                    pos1 += count
+                    count
+                }
+            },
+            expectedToken = "tok"
+        )
+        val singleShotText = singleShotBytes.decodeToString()
+        assertTrue(singleShotText.contains("Connection: close"))
+
+        var pos2 = 0
+        val (frameBytes, keepAlive) = DevServerRouter.handleConnectionFrameSuspend(
+            readChunk = { buf ->
+                val rem = rawReq.size - pos2
+                if (rem <= 0) 0 else {
+                    val count = minOf(rem, buf.size)
+                    rawReq.copyInto(buf, 0, pos2, pos2 + count)
+                    pos2 += count
+                    count
+                }
+            },
+            expectedToken = "tok",
+            allowKeepAlive = true
+        )
+        assertTrue(keepAlive)
+        assertTrue(frameBytes.decodeToString().contains("Connection: keep-alive"))
     }
 }
