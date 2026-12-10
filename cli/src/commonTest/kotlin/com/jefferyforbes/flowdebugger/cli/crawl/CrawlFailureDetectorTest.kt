@@ -199,13 +199,36 @@ class CrawlFailureDetectorTest {
         assertEquals("snake_err", CrawlFailureDetector.extractStatusLastError("""{"last_error":"snake_err"}"""))
         assertNull(CrawlFailureDetector.extractStatusLastError("   "))
         assertEquals(
-            listOf("logcat", "-d", "-T", "01-01 00:00:00.000", "-b", "crash", "-b", "main", "-t", "50"),
+            listOf("logcat", "-d", "-b", "crash", "-b", "main", "-T", "01-01 00:00:00.000"),
             CrawlFailureDetector.buildLogcatArgs("01-01 00:00:00.000", 50, includeBuffers = true)
+        )
+        assertEquals(
+            listOf("logcat", "-d", "-T", "01-01 00:00:00.000"),
+            CrawlFailureDetector.buildLogcatArgs("01-01 00:00:00.000", 50, includeBuffers = false)
         )
         assertEquals(
             listOf("logcat", "-d", "-t", "50"),
             CrawlFailureDetector.buildLogcatArgs(null, 50, includeBuffers = false)
         )
+        val cursorCappedAdb = FakeAdbRunner { args ->
+            if (args.contains("logcat")) {
+                assertTrue(args.contains("-T") && !args.contains("-t"), "Expected -T without -t: $args")
+                val noise = (1..500).joinToString("\n") { "I Noise: filler line $it" }
+                AdbResult(0, "$noise\nFATAL EXCEPTION: main\nProcess: com.example.app, PID: 10")
+            } else {
+                AdbResult(0, "")
+            }
+        }
+        val cursorCrash = CrawlFailureDetector.detectAndroidFailure(
+            adb = cursorCappedAdb,
+            pkg = "com.example.app",
+            startLogcatCursor = "01-01 00:00:00.000",
+            stateHash = "h0",
+            hasPriorActivity = false
+        )
+        assertNotNull(cursorCrash)
+        assertTrue(cursorCrash.logsExcerpt.contains("FATAL EXCEPTION: main"))
+        assertTrue(!cursorCrash.logsExcerpt.contains("filler line 1\n"))
 
         val nativeTombstoneAdb = FakeAdbRunner { args ->
             if (args.joinToString(" ").contains("logcat")) {

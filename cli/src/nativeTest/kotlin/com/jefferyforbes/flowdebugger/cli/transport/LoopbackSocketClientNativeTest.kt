@@ -28,11 +28,13 @@ import platform.posix.sockaddr
 import platform.posix.sockaddr_in
 import platform.posix.socket
 import platform.posix.socklen_tVar
+import platform.posix.usleep
 import kotlin.native.concurrent.ObsoleteWorkersApi
 import kotlin.native.concurrent.TransferMode
 import kotlin.native.concurrent.Worker
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class LoopbackSocketClientNativeTest {
@@ -97,6 +99,63 @@ class LoopbackSocketClientNativeTest {
         assertEquals(200, actReply.statusCode)
         assertEquals("""{"ok":true}""", actReply.body)
         assertEquals(listOf("GET /v1/status HTTP/1.1", "POST /v1/act HTTP/1.1"), recorded)
+    }
+
+    @Test
+    fun `no Content-Length response that times out mid-stream fails closed with status -1 and empty body`() {
+        val serverFd = socket(AF_INET, SOCK_STREAM, 0)
+        assertTrue(serverFd >= 0, "Failed to create loopback server socket")
+
+        val port = memScoped {
+            val addr = alloc<sockaddr_in>()
+            memset(addr.ptr, 0, sizeOf<sockaddr_in>().convert())
+            addr.sin_family = AF_INET.convert()
+            addr.sin_port = 0u
+            addr.sin_addr.s_addr = if (Platform.isLittleEndian) 0x0100007Fu else 0x7F000001u
+            assertEquals(0, bind(serverFd, addr.ptr.reinterpret<sockaddr>(), sizeOf<sockaddr_in>().convert()))
+            assertEquals(0, listen(serverFd, 4))
+
+            val bound = alloc<sockaddr_in>()
+            val len = alloc<socklen_tVar>()
+            len.value = sizeOf<sockaddr_in>().convert()
+            assertEquals(0, getsockname(serverFd, bound.ptr.reinterpret<sockaddr>(), len.ptr))
+            fromNetworkUShort(bound.sin_port)
+        }
+
+        val worker = Worker.start()
+        val future = worker.execute(TransferMode.SAFE, { serverFd }) { listenFd ->
+            try {
+                val clientFd = accept(listenFd, null, null)
+                if (clientFd >= 0) {
+                    try {
+                        readHeaders(clientFd)
+                        val partial = "HTTP/1.1 200 OK\r\n\r\n{\"partial\":".encodeToByteArray()
+                        sendBytes(clientFd, partial)
+                        usleep(1_300_000u)
+                    } finally {
+                        close(clientFd)
+                    }
+                }
+            } finally {
+                close(listenFd)
+            }
+            Unit
+        }
+
+        val reply = LoopbackSocketClient.request(
+            port = port,
+            method = "POST",
+            path = "/v1/act",
+            body = """{"action":"tap"}""",
+            socketTimeoutMs = 1_000
+        )
+        future.result
+        worker.requestTermination().result
+
+        assertEquals(-1, reply.statusCode)
+        assertEquals("", reply.body)
+        assertNotNull(reply.error)
+        assertTrue(reply.error.contains("Socket recv failed"), "Expected recv failure error, got: ${reply.error}")
     }
 
     private fun fromNetworkUShort(value: UShort): Int {

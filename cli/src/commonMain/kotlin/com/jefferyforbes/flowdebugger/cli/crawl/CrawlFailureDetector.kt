@@ -282,25 +282,36 @@ internal object CrawlFailureDetector {
     internal fun buildLogcatArgs(startCursor: String?, limitLines: Int, includeBuffers: Boolean): List<String> = buildList {
         add("logcat")
         add("-d")
-        if (!startCursor.isNullOrBlank()) {
-            add("-T")
-            add(startCursor)
-        }
         if (includeBuffers) {
             add("-b")
             add("crash")
             add("-b")
             add("main")
         }
-        add("-t")
-        add(limitLines.toString())
+        if (!startCursor.isNullOrBlank()) {
+            add("-T")
+            add(startCursor)
+        } else {
+            add("-t")
+            add(limitLines.toString())
+        }
     }
 
     private fun readBoundedLogcat(adb: AdbRunner, startCursor: String?, limitLines: Int): String {
         val primary = adb.run(buildLogcatArgs(startCursor, limitLines, includeBuffers = true))
-        if (primary.exitCode == 0) return primary.stdout
-        val fallback = adb.run(buildLogcatArgs(startCursor, limitLines, includeBuffers = false))
-        return if (fallback.exitCode == 0) fallback.stdout else ""
+        val raw = if (primary.exitCode == 0) {
+            primary.stdout
+        } else {
+            val fallback = adb.run(buildLogcatArgs(startCursor, limitLines, includeBuffers = false))
+            if (fallback.exitCode == 0) fallback.stdout else ""
+        }
+        return boundLogcatLines(raw, limitLines)
+    }
+
+    private fun boundLogcatLines(raw: String, limitLines: Int): String {
+        if (raw.isEmpty() || limitLines <= 0) return ""
+        val lines = raw.lineSequence().toList()
+        return if (lines.size <= limitLines) raw else lines.takeLast(limitLines).joinToString("\n")
     }
 
     private fun findFirstMarkerLine(text: String, markers: List<String>): String? {

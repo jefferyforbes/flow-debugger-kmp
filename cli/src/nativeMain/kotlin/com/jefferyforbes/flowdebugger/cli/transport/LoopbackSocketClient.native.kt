@@ -172,8 +172,10 @@ internal actual object LoopbackSocketClient {
             ?.toIntOrNull()
         if (contentLength == null) {
             val (rest, eofErr) = recvRemainingToEof(fd, initialBody)
-            val finalStatus = if (eofErr == "Response body exceeds limit") -1 else statusCode
-            return SocketOutcome(LoopbackHttpReply(finalStatus, rest.decodeToString(), eofErr), keepAlive = false)
+            if (eofErr != null) {
+                return SocketOutcome(LoopbackHttpReply(-1, "", eofErr), keepAlive = false)
+            }
+            return SocketOutcome(LoopbackHttpReply(statusCode, rest.decodeToString()), keepAlive = false)
         }
         if (contentLength < 0 || contentLength > MAX_RESPONSE_BYTES) {
             return SocketOutcome(LoopbackHttpReply(-1, "", "Response body exceeds limit"), keepAlive = false)
