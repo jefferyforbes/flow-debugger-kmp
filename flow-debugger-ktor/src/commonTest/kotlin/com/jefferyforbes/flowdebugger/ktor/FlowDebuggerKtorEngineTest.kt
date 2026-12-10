@@ -6,6 +6,8 @@ import com.jefferyforbes.flowdebugger.telemetry.TelemetryRingBuffer
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.HttpTimeoutCapability
 import io.ktor.client.request.get
 import io.ktor.client.request.post
 import io.ktor.client.statement.bodyAsText
@@ -85,6 +87,25 @@ class FlowDebuggerKtorEngineTest {
         assertTrue(events[0].faultInjected)
         assertFalse(events[1].faultInjected)
         assertEquals(200, events[1].statusCode)
+        client.close()
+        mock.close()
+    }
+
+    @Test
+    fun `Ktor engine delegates supportedCapabilities so HttpTimeout installs and executes`() = runTest {
+        val mock = MockEngine { respond("ok") }
+        val wrapped = FlowDebuggerKtorEngine(mock)
+        assertEquals(mock.supportedCapabilities, wrapped.supportedCapabilities)
+        assertTrue(HttpTimeoutCapability in wrapped.supportedCapabilities)
+
+        val client = HttpClient(wrapped) {
+            install(HttpTimeout) {
+                requestTimeoutMillis = 5_000L
+            }
+        }
+        val resp = client.get("https://api.example.com/v1/health")
+        assertEquals(200, resp.status.value)
+        assertEquals("ok", resp.bodyAsText())
         client.close()
         mock.close()
     }

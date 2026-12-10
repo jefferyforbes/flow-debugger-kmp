@@ -5,6 +5,7 @@ import com.jefferyforbes.flowdebugger.telemetry.TelemetryEventKind
 import com.jefferyforbes.flowdebugger.telemetry.TelemetryRingBuffer
 import io.ktor.client.engine.HttpClientEngine
 import io.ktor.client.engine.HttpClientEngineBase
+import io.ktor.client.engine.HttpClientEngineCapability
 import io.ktor.client.engine.HttpClientEngineConfig
 import io.ktor.client.engine.callContext
 import io.ktor.client.request.HttpRequestData
@@ -37,6 +38,9 @@ class FlowDebuggerKtorEngine(
 
     override val dispatcher: CoroutineDispatcher
         get() = delegate.dispatcher
+
+    override val supportedCapabilities: Set<HttpClientEngineCapability<*>>
+        get() = delegate.supportedCapabilities
 
     @OptIn(InternalAPI::class)
     override suspend fun execute(data: HttpRequestData): HttpResponseData {

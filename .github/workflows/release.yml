@@ -53,7 +53,7 @@ jobs:
         env:
           GITHUB_ACTOR: ${{ github.actor }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./gradlew :flow-debugger:publishAllPublicationsToGitHubPackagesRepository --no-daemon
+        run: ./gradlew :flow-debugger:publishAllPublicationsToGitHubPackagesRepository :flow-debugger-okhttp:publishAllPublicationsToGitHubPackagesRepository :flow-debugger-ktor:publishAllPublicationsToGitHubPackagesRepository --no-daemon
 
       - name: Package macOS ARM64 CLI binary
         run: |

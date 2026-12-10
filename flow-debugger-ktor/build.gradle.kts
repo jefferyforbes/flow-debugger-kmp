@@ -45,3 +45,45 @@ kover {
         }
     }
 }
+
+publishing {
+    repositories {
+        maven {
+            name = "GitHubPackages"
+            url = uri("https://maven.pkg.github.com/jefferyforbes/flow-debugger-kmp")
+            credentials {
+                username = providers.gradleProperty("gpr.user")
+                    .orElse(providers.environmentVariable("GITHUB_ACTOR"))
+                    .orNull
+                password = providers.gradleProperty("gpr.key")
+                    .orElse(providers.environmentVariable("GITHUB_TOKEN"))
+                    .orNull
+            }
+        }
+    }
+    publications.withType<MavenPublication> {
+        pom {
+            name.set("Flow Debugger Ktor")
+            description.set("Kotlin Multiplatform Ktor HttpClientEngine adapter for Flow Debugger fault injection and HTTP telemetry.")
+            url.set("https://github.com/jefferyforbes/flow-debugger-kmp")
+            licenses {
+                license {
+                    name.set("The Apache License, Version 2.0")
+                    url.set("http://www.apache.org/licenses/LICENSE-2.0.txt")
+                }
+            }
+            developers {
+                developer {
+                    id.set("jefferyforbes")
+                    name.set("Jeffery Forbes")
+                    email.set("jefferyforbes.1@outlook.com")
+                }
+            }
+            scm {
+                connection.set("scm:git:git://github.com/jefferyforbes/flow-debugger-kmp.git")
+                developerConnection.set("scm:git:ssh://github.com:jefferyforbes/flow-debugger-kmp.git")
+                url.set("https://github.com/jefferyforbes/flow-debugger-kmp")
+            }
+        }
+    }
+}
