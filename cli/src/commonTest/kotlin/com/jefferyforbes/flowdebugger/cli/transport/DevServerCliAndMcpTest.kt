@@ -1274,4 +1274,78 @@ class DevServerCliAndMcpTest {
             PlatformFileSystem.deleteRecursively(tmpDir)
         }
     }
+
+    @Test
+    fun `MCP fd_capture fails on invalid base64 and fd_env parses stringified booleans and fd_status uses simctl devserver directly`() {
+        val tmpDir = PlatformFileSystem.createTempDir("fd_mcp_wave1_")
+        val prevProc = CliRuntime.processExecutorOverride
+        val prevReq = DevServerClient.requestOverride
+        try {
+            val docsDir = "$tmpDir/Documents"
+            assertTrue(PlatformFileSystem.mkdirs(docsDir))
+            assertTrue(
+                PlatformFileSystem.writeText(
+                    "$docsDir/flow_debugger_devserver.json",
+                    """{"port":49203,"token":"tok-wave1","platform":"ios"}"""
+                )
+            )
+            var simctlContainerCalls = 0
+            CliRuntime.processExecutorOverride = FakeProcessExecutor(
+                onCapture = { argv, _ ->
+                    if (argv.contains("get_app_container")) {
+                        simctlContainerCalls++
+                        0 to tmpDir
+                    } else {
+                        0 to ""
+                    }
+                }
+            )
+            val seenCalls = mutableListOf<Triple<String, String, String?>>()
+            DevServerClient.requestOverride = { _, method, path, _, body ->
+                seenCalls += Triple(method, path, body)
+                when {
+                    path.startsWith("/v1/capture") -> LoopbackHttpReply(200, """{"format":"png","mime_type":"image/png","data":"!!!not-valid-base64!!!"}""")
+                    method == "POST" && path == "/v1/env" -> LoopbackHttpReply(200, """{"dark_mode":true,"rtl":false}""")
+                    method == "GET" && path == "/v1/status" -> LoopbackHttpReply(200, """{"activeScreen":"IosHome"}""")
+                    else -> LoopbackHttpReply(200, "{}")
+                }
+            }
+
+            // 1. Corrupted base64 in fd_capture must fail with isError=true and write no file
+            val badCaptureOut = "$tmpDir/should_not_exist.png"
+            val capReq = SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":80,"method":"tools/call","params":{"name":"fd_capture","arguments":{"driver":"devserver","package":"com.example.IosApp","output_path":"$badCaptureOut"}}}"""
+            )!!
+            val capResp = FlowDebuggerMcpServer.handleJsonRpcRequest(capReq, seq = 80)!!
+            assertTrue(capResp.contains("\"isError\":true"), "Corrupted base64 must return isError=true: $capResp")
+            assertTrue(capResp.contains("invalid or empty base64"), "Expected explicit decode error: $capResp")
+            assertFalse(PlatformFileSystem.exists(badCaptureOut), "Corrupted base64 must not create an output file")
+
+            // 2. Stringified booleans in fd_env must trigger POST /v1/env with typed booleans
+            val envReq = SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":81,"method":"tools/call","params":{"name":"fd_env","arguments":{"driver":"devserver","package":"com.example.IosApp","dark_mode":"true","rtl":"false"}}}"""
+            )!!
+            val envResp = FlowDebuggerMcpServer.handleJsonRpcRequest(envReq, seq = 81)!!
+            assertTrue(envResp.contains("\"isError\":false"), "Expected fd_env success: $envResp")
+            val envCall = seenCalls.lastOrNull { it.second == "/v1/env" }
+            assertNotNull(envCall, "Expected /v1/env request")
+            assertEquals("POST", envCall.first, "Stringified dark_mode/rtl must invoke POST /v1/env, not GET")
+            assertTrue(envCall.third.orEmpty().contains("\"dark_mode\":true"))
+            assertTrue(envCall.third.orEmpty().contains("\"rtl\":false"))
+
+            // 3. fd_status with driver="simctl" must call DevServer directly (single simctl container lookup, no CLI wrapper)
+            simctlContainerCalls = 0
+            val statusReq = SafeJson.parseObjectOrNull(
+                """{"jsonrpc":"2.0","id":82,"method":"tools/call","params":{"name":"fd_status","arguments":{"driver":"simctl","package":"com.example.IosApp"}}}"""
+            )!!
+            val statusResp = FlowDebuggerMcpServer.handleJsonRpcRequest(statusReq, seq = 82)!!
+            assertTrue(statusResp.contains("\"isError\":false"), "Expected simctl fd_status success: $statusResp")
+            assertTrue(statusResp.contains("IosHome"))
+            assertEquals(1, simctlContainerCalls, "fd_status with driver=simctl should use resolved DevServer endpoint directly without a second CLI fallback resolution")
+        } finally {
+            CliRuntime.processExecutorOverride = prevProc
+            DevServerClient.requestOverride = prevReq
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
 }

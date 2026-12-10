@@ -239,7 +239,7 @@ internal object FlowDebuggerMcpServer {
         cmdArgs: List<String>
     ): Pair<Boolean, String> {
         val endpoint = CliDevServerBridge.tryResolveForSimctlOrDevServer(driver, device, pkg)
-        if ((driver == "devserver" || driver == "auto") && endpoint != null && command == "status") {
+        if ((driver == "devserver" || driver == "auto" || driver == "simctl") && endpoint != null && command == "status") {
             val reply = DevServerClient.fetchStatusJson(endpoint)
             return (reply.statusCode in 200..299) to (reply.error ?: reply.body)
         }

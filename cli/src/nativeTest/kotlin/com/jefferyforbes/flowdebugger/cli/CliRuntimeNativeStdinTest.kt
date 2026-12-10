@@ -2,6 +2,7 @@
 
 package com.jefferyforbes.flowdebugger.cli
 
+import com.orion.nativeio.fs.PlatformFileSystem
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.addressOf
@@ -20,6 +21,7 @@ import platform.posix.stdin
 import platform.posix.write
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -45,6 +47,25 @@ class CliRuntimeNativeStdinTest {
             assertNotNull(readBody)
             assertTrue(readBody.contentEquals(expectedBodyBytes))
             assertNull(CliRuntime.readStdinLine())
+        }
+    }
+
+    @Test
+    fun `writeFileBytes creates missing nested parent directories and fails cleanly when parent is a file`() {
+        val baseDir = PlatformFileSystem.createTempDir("fd_native_write_bytes_")
+        try {
+            val nestedFile = "$baseDir/deep/nested/dir/capture.png"
+            val payload = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A)
+            assertTrue(CliRuntime.writeFileBytes(nestedFile, payload))
+            val readBack = CliRuntime.readFileBytes(nestedFile)
+            assertNotNull(readBack)
+            assertTrue(readBack.contentEquals(payload))
+
+            val blockingFile = "$baseDir/not_a_dir"
+            assertTrue(CliRuntime.writeFileBytes(blockingFile, byteArrayOf(1, 2, 3)))
+            assertFalse(CliRuntime.writeFileBytes("$blockingFile/child/out.png", payload))
+        } finally {
+            PlatformFileSystem.deleteRecursively(baseDir)
         }
     }
 

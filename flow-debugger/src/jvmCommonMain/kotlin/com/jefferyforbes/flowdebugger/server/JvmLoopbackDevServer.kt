@@ -1,5 +1,7 @@
 package com.jefferyforbes.flowdebugger.server
 
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -165,14 +167,8 @@ internal object JvmLoopbackDevServer {
                 val out = client.getOutputStream()
                 var requestsServed = 0
                 while (requestsServed < MAX_REQUESTS_PER_CONN) {
-                    val (responseBytes, keepAlive) = DevServerRouter.handleConnectionFrameSuspend(
-                        readChunk = { buf -> input.read(buf) },
-                        expectedToken = expectedToken
-                    )
-                    out.write(responseBytes)
-                    out.flush()
+                    if (!serveClientFrame(input, out, expectedToken)) break
                     requestsServed++
-                    if (!keepAlive) break
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -180,6 +176,26 @@ internal object JvmLoopbackDevServer {
                 // Client socket error or timeout; connection closes cleanly
             }
         }
+    }
+
+    private suspend fun serveClientFrame(
+        input: InputStream,
+        out: OutputStream,
+        expectedToken: String
+    ): Boolean {
+        var sawAnyByte = false
+        val (responseBytes, keepAlive) = DevServerRouter.handleConnectionFrameSuspend(
+            readChunk = { buf ->
+                val n = input.read(buf)
+                if (n > 0) sawAnyByte = true
+                n
+            },
+            expectedToken = expectedToken
+        )
+        if (!sawAnyByte) return false
+        out.write(responseBytes)
+        out.flush()
+        return keepAlive
     }
 
     private fun generateTokenHex(byteCount: Int = 24): String {

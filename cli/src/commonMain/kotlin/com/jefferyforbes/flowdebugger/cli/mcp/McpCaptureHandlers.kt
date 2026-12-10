@@ -122,6 +122,12 @@ internal object McpCaptureHandlers {
         val ext = SafeJson.strOrNull(obj["format"]) ?: "png"
         val outPath = resolveCaptureOutPath(capArgs, seq, ext)
         val decoded = runCatching { Base64.decode(base64) }.getOrNull()
+        if (decoded == null || decoded.isEmpty()) {
+            return FlowDebuggerMcpServer.ToolExecutionResult(
+                false,
+                "DevServer /v1/capture returned invalid or empty base64 image payload"
+            )
+        }
         val writeErr = writeDecodedCaptureIfNeeded(outPath, decoded)
         if (writeErr != null) {
             return FlowDebuggerMcpServer.ToolExecutionResult(false, writeErr)
@@ -130,7 +136,7 @@ internal object McpCaptureHandlers {
         val location = outPath?.let { " at $it" }.orEmpty()
         return FlowDebuggerMcpServer.ToolExecutionResult(
             true,
-            "Captured $ext screenshot$location (${decoded?.size ?: 0} bytes)",
+            "Captured $ext screenshot$location (${decoded.size} bytes)",
             inlineData,
             mimeType
         )
@@ -139,14 +145,14 @@ internal object McpCaptureHandlers {
     private fun resolveCaptureOutPath(capArgs: CaptureToolArgs, seq: Int, ext: String): String? =
         capArgs.explicitOutPath ?: CliArtifactPaths.mcpFile("mcp_capture_$seq.$ext").takeIf { !capArgs.wantInline }
 
-    private fun writeDecodedCaptureIfNeeded(outPath: String?, decoded: ByteArray?): String? {
-        if (outPath == null || decoded == null) return null
+    private fun writeDecodedCaptureIfNeeded(outPath: String?, decoded: ByteArray): String? {
+        if (outPath == null) return null
         val (wrote, err) = McpFileWriter.writeBytes(outPath, decoded)
         return if (wrote) null else (err ?: "Failed to write screenshot to '$outPath'")
     }
 
-    private fun selectInlineCaptureData(wantInline: Boolean, decoded: ByteArray?, base64: String): String? =
-        if (wantInline && decoded != null && decoded.size <= MAX_INLINE_IMAGE_BYTES) base64 else null
+    private fun selectInlineCaptureData(wantInline: Boolean, decoded: ByteArray, base64: String): String? =
+        if (wantInline && decoded.size <= MAX_INLINE_IMAGE_BYTES) base64 else null
 
     @OptIn(ExperimentalEncodingApi::class)
     private fun captureViaCliFallback(

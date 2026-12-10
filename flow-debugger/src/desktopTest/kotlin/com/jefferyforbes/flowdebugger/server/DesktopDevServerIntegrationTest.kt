@@ -342,6 +342,39 @@ class DesktopDevServerIntegrationTest {
         }
     }
 
+    @Test
+    fun `DesktopDevServer closes cleanly without spurious HTTP 400 when keep-alive client sends clean EOF`() {
+        val handle = DesktopFlowDebugger.startDevServer(port = 0, discoveryId = "desktop_keepalive_eof")
+        try {
+            val req = buildString {
+                append("GET /v1/health HTTP/1.1\r\n")
+                append("Host: 127.0.0.1:${handle.port}\r\n")
+                append("Connection: keep-alive\r\n\r\n")
+            }.toByteArray(StandardCharsets.UTF_8)
+
+            Socket("127.0.0.1", handle.port).use { sock ->
+                sock.soTimeout = 3000
+                val out = sock.getOutputStream()
+                val input = sock.getInputStream()
+                out.write(req)
+                out.flush()
+
+                // Signal clean client EOF after first keep-alive request (simulates pooled socket close)
+                sock.shutdownOutput()
+
+                val raw = input.readAllBytes().toString(StandardCharsets.UTF_8)
+                assertTrue(raw.startsWith("HTTP/1.1 200 OK"), "Expected 200 OK for /v1/health, got: $raw")
+                assertEquals(
+                    1,
+                    Regex("HTTP/1\\.1 ").findAll(raw).count(),
+                    "Server must not emit a second HTTP 400 response after clean EOF: $raw"
+                )
+            }
+        } finally {
+            handle.stop()
+        }
+    }
+
     private fun ComposeUiTest.awaitHttpCall(
         port: Int,
         method: String,

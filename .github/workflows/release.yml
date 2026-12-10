@@ -47,6 +47,9 @@ jobs:
         run: chmod +x gradlew
 
       - name: Verify, test, enforce coverage/mutation gates, and assemble CLI binary
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./gradlew check test :cli:assemble koverVerify pitestVerify --no-daemon
 
       - name: Publish Flow Debugger KMP publications to GitHub Packages

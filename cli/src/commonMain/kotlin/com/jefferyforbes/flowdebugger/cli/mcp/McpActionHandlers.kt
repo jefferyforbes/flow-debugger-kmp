@@ -165,8 +165,8 @@ internal object McpActionHandlers {
         val reset = McpArgs.isTruthy(args["reset"])
         val recreate = McpArgs.isTruthy(args["recreate"])
         val fontScale = McpArgs.float(args, "font_scale")
-        val darkMode = SafeJson.boolOrNull(args["dark_mode"])
-        val rtl = SafeJson.boolOrNull(args["rtl"])
+        val darkMode = McpArgs.bool(args, "dark_mode")
+        val rtl = McpArgs.bool(args, "rtl")
         val orientation = SafeJson.strOrNull(args["orientation"])
         val reply = if (!reset && !recreate && fontScale == null && darkMode == null && rtl == null && orientation == null) {
             DevServerClient.fetchEnvJson(endpoint)
@@ -413,8 +413,7 @@ internal object McpActionHandlers {
     }
 
     private fun parseScenarioFaultParams(args: JsonObject): ScenarioFaultParams {
-        val offline = SafeJson.boolOrNull(args["offline"])
-            ?: SafeJson.strOrNull(args["offline"])?.trim()?.lowercase()?.toBooleanStrictOrNull()
+        val offline = McpArgs.bool(args, "offline")
         val clockOffsetMs = McpArgs.long(args, "clock_offset_ms")
         val overridesObj = SafeJson.objOrNull(args["http_overrides_json"])
             ?: SafeJson.strOrNull(args["http_overrides_json"])?.let { SafeJson.parseObjectOrNull(it) }

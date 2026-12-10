@@ -203,6 +203,10 @@ internal actual object CliRuntime {
         if (PlatformFileSystem.isRegularFile(path)) Proc.readBytes(path) else null
 
     actual fun writeFileBytes(path: String, bytes: ByteArray): Boolean {
+        val parent = parentDirOf(path)
+        if (parent != null && !PlatformFileSystem.exists(parent) && !PlatformFileSystem.mkdirs(parent)) {
+            return false
+        }
         val file = fopen(path, "wb") ?: return false
         return try {
             if (bytes.isEmpty()) return true
@@ -223,6 +227,12 @@ internal actual object CliRuntime {
         } finally {
             fclose(file)
         }
+    }
+
+    private fun parentDirOf(path: String): String? {
+        val normalized = path.replace('\\', '/')
+        val idx = normalized.lastIndexOf('/')
+        return if (idx > 0) normalized.substring(0, idx) else null
     }
 
     actual fun renameFile(sourcePath: String, targetPath: String): Boolean {
