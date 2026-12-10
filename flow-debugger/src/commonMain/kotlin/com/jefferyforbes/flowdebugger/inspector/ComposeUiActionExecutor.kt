@@ -1,9 +1,11 @@
 package com.jefferyforbes.flowdebugger.inspector
 
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsConfiguration
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsOwner
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.SemanticsPropertyKey
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.AnnotatedString
 import com.jefferyforbes.flowdebugger.model.FlowStep
@@ -24,6 +26,13 @@ internal object ComposeUiActionExecutor {
     internal const val DEFAULT_WAIT_TIMEOUT_MS = 5_000L
     internal const val MAX_WAIT_TIMEOUT_MS = 30_000L
     internal const val WAIT_POLL_MS = 50L
+    private val SUPPORTED_ACTIONS: List<SemanticsPropertyKey<*>> = listOf(
+        SemanticsActions.ScrollBy,
+        SemanticsActions.Dismiss,
+        SemanticsActions.OnClick,
+        SemanticsActions.OnLongClick,
+        SemanticsActions.SetText
+    )
 
     private data class IndexedComposeNode(
         val node: SemanticsNode,
@@ -316,12 +325,7 @@ internal object ComposeUiActionExecutor {
         val text = ComposeSemanticsTreeAuditor.extractText(config)
             ?: ComposeSemanticsTreeAuditor.resolveDescendantLabel(node)
         val role = config.getOrNull(SemanticsProperties.Role)?.toString()?.takeIf { it.isNotBlank() }
-        val hasAction = SemanticsActions.ScrollBy in config ||
-            SemanticsActions.Dismiss in config ||
-            SemanticsActions.OnClick in config ||
-            SemanticsActions.OnLongClick in config ||
-            SemanticsActions.SetText in config
-        if (tag == null && desc == null && text == null && role == null && !hasAction) return null
+        if (tag == null && desc == null && text == null && role == null && !hasSupportedAction(config)) return null
         return IndexedComposeNode(
             node = node,
             id = tag ?: desc ?: text ?: "compose_node_${node.id}",
@@ -331,6 +335,9 @@ internal object ComposeUiActionExecutor {
             text = text
         )
     }
+
+    private fun hasSupportedAction(config: SemanticsConfiguration): Boolean =
+        SUPPORTED_ACTIONS.any { it in config }
 
     private fun describeSelector(step: FlowStep): String {
         val s = step.selector ?: return step.target.ifBlank { step.name }
