@@ -174,17 +174,17 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up JDK 21 (Zulu)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: 'zulu'
           java-version: '21'
 
       - name: Set up Android SDK for KMP configuration
         if: runner.os == 'Linux'
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: platform-tools platforms;android-35
 
@@ -199,7 +199,7 @@ jobs:
 
       - name: Restore main Desktop baseline crawl report
         id: restore-desktop-baseline
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .artifacts/flow-debugger/baseline/desktop/crawl-report.json
           key: crawl-baseline-desktop-${{ github.base_ref || github.ref_name }}-${{ github.sha }}
@@ -315,7 +315,7 @@ jobs:
 
       - name: Upload Desktop crawl reports & reproducer bundles
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: flow-debugger-crawl-desktop
           path: |
@@ -338,7 +338,7 @@ jobs:
 
       - name: Cache main Desktop baseline crawl report
         if: success() && github.ref == 'refs/heads/main' && github.event_name == 'push'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .artifacts/flow-debugger/baseline/desktop/crawl-report.json
           key: crawl-baseline-desktop-main-${{ github.sha }}
@@ -350,10 +350,10 @@ jobs:
     timeout-minutes: 35
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up JDK 21 (Zulu)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: 'zulu'
           java-version: '21'
@@ -376,7 +376,7 @@ jobs:
         run: ./gradlew :cli:assemble --no-daemon
 
       - name: Restore main Android baseline crawl report
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .artifacts/flow-debugger/baseline/android/crawl-report.json
           key: crawl-baseline-android-${{ github.base_ref || github.ref_name }}-${{ github.sha }}
@@ -462,7 +462,7 @@ jobs:
 
       - name: Upload Android crawl reports & reproducer bundles
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: flow-debugger-crawl-android
           path: |
@@ -485,7 +485,7 @@ jobs:
 
       - name: Cache main Android baseline crawl report
         if: success() && github.ref == 'refs/heads/main' && github.event_name == 'push'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .artifacts/flow-debugger/baseline/android/crawl-report.json
           key: crawl-baseline-android-main-${{ github.sha }}
