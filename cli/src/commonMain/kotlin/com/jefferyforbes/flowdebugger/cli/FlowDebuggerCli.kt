@@ -706,6 +706,13 @@ internal object FlowDebuggerCli {
               status                 Query flow debugger status and active journey state
               compare                Side-by-side visual comparison pipeline (record, render, compose)
               crawl                  Autonomous UI semantics crawler and 3-way combinatorial explorer
+              faults                 Configure or reset DevServer network/clock fault injection rules
+              events                 Query or clear in-process causal telemetry events
+              env                    Query or mutate runtime environment overrides (font/dark/rtl)
+              parity                 Compare two DevServer endpoints (static or lockstep journey)
+              visual-diff            Compute SSIM visual similarity between two PNG screenshots
+              scroll-to              Iteratively scroll until target semantic node is visible
+              export-test            Export recorded session/manifest to Compose UI test or FlowManifest
               mcp                    Run native MCP (Model Context Protocol) JSON-RPC stdio server
     
             Journey Playback Commands:
@@ -769,6 +776,8 @@ internal object FlowDebuggerCli {
               --max-states <n>        Maximum unique states to discover (default: 30)
               --t-way <2|3>           Combinatorial interaction testing strength (default: 3)
               --matrix <path>         JSON file specifying combinatorial parameter matrix
+              --fault-matrix <spec>   Run post-crawl fault profiles (e.g. offline,500,slow)
+              --config-matrix <spec>  Run post-crawl env matrix cells (e.g. dark,rtl,font=1.5)
               --assert-touch          Exit with code 1 if <48dp violations found (or new violations with --baseline)
               --assert-regressions    Exit with code 1 if baseline diff finds unreachable screens, dead ends, or new violations
               --baseline <path>       Compare crawl graph against a previous CrawlResult JSON (or {"crawl":...} envelope)
@@ -1356,6 +1365,9 @@ internal object FlowDebuggerCli {
         val handler: ((String?, String?, List<String>) -> Int) = ROUTED_HANDLERS[route] ?: return 1
         return handler(device, targetPackage, commandArgs)
     }
+
+    internal val routedCommandNames: Set<String>
+        get() = ROUTED_HANDLERS.keys
 
     private val ROUTED_HANDLERS: Map<String, (String?, String?, List<String>) -> Int> = mapOf(
         "audit" to { d, p, args -> dispatchAuditCommand(d, p, args) },

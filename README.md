@@ -136,7 +136,20 @@ dependencyResolutionManagement {
 dependencies {
     // Include in debug builds only
     debugImplementation("com.jefferyforbes.flowdebugger:flow-debugger:1.2.0")
+
+    // Optional HTTP fault injection & telemetry adapters
+    debugImplementation("com.jefferyforbes.flowdebugger:flow-debugger-okhttp:1.2.0")
+    debugImplementation("com.jefferyforbes.flowdebugger:flow-debugger-ktor:1.2.0")
 }
+```
+
+```kotlin
+// Optional: Wire HTTP fault injection & telemetry into OkHttp or Ktor
+val okHttpClient = OkHttpClient.Builder()
+    .addInterceptor(FlowDebuggerOkHttpInterceptor())
+    .build()
+
+val ktorClient = HttpClient(FlowDebuggerKtorEngine(baseKtorEngine))
 ```
 
 > **Note**: Consumer ProGuard/R8 rules (`consumer-rules.pro`) are automatically packaged with the library.
@@ -280,8 +293,37 @@ The repository builds a compiled Kotlin/Native CLI binary (`tools/flow_debugger`
 | **Dispatch Step** | `dispatch-step <json>` *(or `--step <json>`, `--type`, `--target`, `--name`)* | Dispatch a single step action directly to the runtime |
 | **Clear Toggles** | `clear-toggles` | Clear active scenario and all state toggles |
 | **Visual Comparison** | `compare <stage> -c, --config <spec.json> [--skip-record] [-s, --serial <serial>] [--assert-touch] [--min-touch-target <dp>\|--target-dp <dp>] [-P, --platform <name>]` | Side-by-side UI video comparison pipeline (`record`, `render`, `compose`, `all`) |
-| **UI Crawler** | `crawl\|explore [--max-depth <n>] [--max-states <n>] [--t-way\|--strength <1\|2\|3>] [--delay\|--delay-ms <ms>] [--matrix <path>] [--baseline <path>] [--format <text\|json\|sarif\|junit\|markdown>] [--assert-touch] [--assert-regressions] [--transition-retries <n>] [--min-touch-target <dp>\|--target-dp <dp>] [-P, --platform <name>] [-o, --output <path>] [--summary-out <path>] [--sarif-out <path>] [--bundle-dir <path>]` | Autonomous UI semantics crawler, baseline state-graph differ, flake retry/quarantine runner, and reproducer bundle generator |
+| **UI Crawler** | `crawl\|explore [--max-depth <n>] [--max-states <n>] [--t-way\|--strength <1\|2\|3>] [--delay\|--delay-ms <ms>] [--matrix <path>] [--fault-matrix <spec>] [--config-matrix <spec>] [--baseline <path>] [--format <text\|json\|sarif\|junit\|markdown>] [--assert-touch] [--assert-regressions] [--transition-retries <n>] [--min-touch-target <dp>\|--target-dp <dp>] [-P, --platform <name>] [-o, --output <path>] [--summary-out <path>] [--sarif-out <path>] [--bundle-dir <path>]` | Autonomous UI semantics crawler, baseline state-graph differ, chaos/config matrix runner, flake retry/quarantine runner, and reproducer bundle generator |
+| **Fault Injection** | `faults [--offline <true\|false>] [--clock-offset-ms <ms>] [--override <path=status[:delay[:body]]>] [--reset]` | Mutate or reset DevServer runtime network/clock fault injection rules (`FaultRegistry`) |
+| **Telemetry Events** | `events [--kind <http\|exception\|navigation\|frame_metrics\|breadcrumb>] [--since-seq <n>] [--limit <n>] [--clear]` | Query or clear in-process causal telemetry ring buffer events from DevServer |
+| **Runtime Env** | `env [--font-scale <f>] [--dark-mode <true\|false>] [--rtl <true\|false>] [--orientation <portrait\|landscape>] [--recreate] [--reset]` | Query or mutate live runtime environment overrides (`FlowDebuggerEnvOverride`) |
+| **Platform Parity** | `parity --port-a <p> --port-b <p> [--token-a <t>] [--token-b <t>] [--manifest <path>] [--min-touch-a <dp>] [--min-touch-b <dp>] [--assert]` | Compare two live DevServer endpoints statically or via lockstep journey replay across Android, iOS, and Desktop |
+| **Visual Diff** | `visual-diff <baseline.png> <candidate.png> [--threshold <0..1>] [--diff-out <path>]` | Compute structural SSIM visual similarity between two PNG captures and emit optional diff heatmap |
+| **Scroll To Target** | `scroll-to [--text <t>\|--test-tag <id>\|--content-desc <d>] [--max-scrolls <n>]` | Iteratively scroll a container via DevServer until the target semantic node becomes visible |
+| **Export Test** | `export-test --manifest <flows.json> --format <compose\|flow_manifest> [-o, --output <path>]` | Graduate a recorded session or manifest into an executable Compose UI test or `FlowManifest` |
 | **MCP Server** | `mcp` | Run native MCP (Model Context Protocol) JSON-RPC 2.0 stdio server |
+
+### MCP Tool Catalog (15 Tools)
+
+`flow_debugger mcp` exposes a bounded 15-tool JSON-RPC 2.0 catalog (`McpToolCatalog`):
+
+| Tool | Purpose |
+|---|---|
+| `fd_status` | Query active screen, preset, overlays, and scenario state |
+| `fd_screen` | Fetch compact semantic screen snapshot with actionable `UiSelector` refs |
+| `fd_wait_for_idle` | Deterministically wait for frame settlement or element/screen conditions |
+| `fd_events` | Query or clear in-process causal telemetry (`http`, `exception`, `navigation`, `frame_metrics`, `breadcrumb`) |
+| `fd_env` | Query or mutate runtime environment overrides (`font_scale`, `dark_mode`, `rtl`, `orientation`, `recreate`, `reset`) |
+| `fd_parity` | Compare two DevServer endpoints (static screen or lockstep journey replay) |
+| `fd_act` | Execute single (`step_json` / `ref`) or batch (`steps_json`) UI actions with settlement & screen diff |
+| `fd_audit` | Run layout, touch-target, accessibility, baseline diff, and optional SSIM visual diff audit |
+| `fd_overlay` | Toggle layout bounds or touch-target visual overlays |
+| `fd_capture` | Capture annotated screenshot (`inline_image`, `scale`, `format=png\|webp\|jpeg`, `banner`) |
+| `fd_push_manifest` | Hot-reload `FlowManifest` JSON onto a running target |
+| `fd_dispatch_step` | Dispatch a single `FlowStep` JSON action (`tap`, `input`, `scroll`, `assert`) |
+| `fd_playback` | Control journey playback and session recording/export (`play`, `pause`, `stop`, `next`, `prev`, `toggle`, `preset`, `delay`, `record_start`, `record_stop`, `export_test`) |
+| `fd_scenario` | Set/clear scenario, state toggles, and DevServer faults (`offline`, `clock_offset_ms`, `http_overrides_json`) |
+| `fd_crawl` | Run autonomous crawler with baseline diff, `--fault-matrix`, `--config-matrix`, and transition retries |
 
 ### CLI Usage Examples
 
