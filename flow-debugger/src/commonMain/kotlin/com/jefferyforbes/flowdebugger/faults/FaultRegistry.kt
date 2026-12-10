@@ -13,7 +13,13 @@ object FaultRegistry {
         val statusCode: Int,
         val delayMs: Long = 0L,
         val body: String? = null
-    )
+    ) {
+        init {
+            require(statusCode in 100..599) {
+                "HTTP fault statusCode must be in 100..599, got $statusCode"
+            }
+        }
+    }
 
     private val lock = PlatformLock()
 

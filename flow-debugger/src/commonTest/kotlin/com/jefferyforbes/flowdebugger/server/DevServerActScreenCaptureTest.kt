@@ -21,6 +21,8 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.test.runTest
 
 class DevServerActScreenCaptureTest {
@@ -222,5 +224,47 @@ class DevServerActScreenCaptureTest {
                 FlowDebuggerController.getCachedScreenSnapshot(48, "ScreenA", layoutSignature = 101L)
             )
         }
+    }
+
+    @Test
+    fun `concurrent v1 capture requests serialize overlay mutations and restore prior state cleanly`() = runTest {
+        val token = "tok-cap"
+        val headers = mapOf("x-flowdebugger-token" to token)
+        FlowDebuggerController.setLayoutBoundsEnabled(false)
+        FlowDebuggerController.setTouchTargetOverlayEnabled(true)
+        FlowDebuggerController.setMinTouchTargetDp(44)
+
+        val jobs = listOf(
+            async {
+                DevServerRouter.handleRequestSuspend(
+                    HttpFrameCodec.HttpRequest(
+                        method = "GET",
+                        path = "/v1/capture",
+                        query = mapOf("bounds" to "true", "touch" to "false", "min_touch" to "52", "keep_overlays" to "false"),
+                        headers = headers,
+                        body = ""
+                    ),
+                    expectedToken = token
+                )
+            },
+            async {
+                DevServerRouter.handleRequestSuspend(
+                    HttpFrameCodec.HttpRequest(
+                        method = "GET",
+                        path = "/v1/capture",
+                        query = mapOf("bounds" to "false", "touch" to "true", "min_touch" to "40", "keep_overlays" to "false"),
+                        headers = headers,
+                        body = ""
+                    ),
+                    expectedToken = token
+                )
+            }
+        )
+        jobs.awaitAll()
+
+        assertFalse(FlowDebuggerController.isLayoutBoundsEnabled.value)
+        assertTrue(FlowDebuggerController.isTouchTargetOverlayEnabled.value)
+        assertEquals(44, FlowDebuggerController.minTouchTargetDp.value)
+        assertFalse(FlowDebuggerController.isPullTabSuppressed.value)
     }
 }

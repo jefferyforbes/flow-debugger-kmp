@@ -7,6 +7,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
@@ -295,5 +296,34 @@ class DevServerRouterTest {
         )
         assertTrue(keepAlive)
         assertTrue(frameBytes.decodeToString().contains("Connection: keep-alive"))
+    }
+
+    @Test
+    fun `DevServerRouter rejects out of range HTTP fault status codes with 400 without mutating FaultRegistry`() {
+        FaultRegistry.clear()
+        val headers = mapOf("x-flowdebugger-token" to "secret-token")
+        FaultRegistry.configure(overrides = mapOf("/api/keep" to FaultRegistry.HttpFaultOverride(statusCode = 503)))
+
+        for (badCode in listOf(-1, 0, 99, 600, 999)) {
+            val resp = DevServerRouter.handleRequest(
+                HttpFrameCodec.HttpRequest(
+                    method = "POST",
+                    path = "/v1/faults",
+                    query = emptyMap(),
+                    headers = headers,
+                    body = """{"offline_mode":true,"http_overrides":{"/api/bad":{"status_code":$badCode}}}"""
+                ),
+                expectedToken = "secret-token"
+            )
+            assertEquals(400, resp.statusCode, "Expected 400 for status_code=$badCode")
+            assertTrue(resp.bodyJson.contains("100..599"), "Expected range message in ${resp.bodyJson}")
+            assertFailsWith<IllegalArgumentException> {
+                FaultRegistry.HttpFaultOverride(statusCode = badCode)
+            }
+        }
+
+        assertFalse(FaultRegistry.offlineMode, "Invalid /v1/faults request must not partially apply offline_mode")
+        assertEquals(503, FaultRegistry.overrideFor("/api/keep")?.statusCode)
+        assertEquals(null, FaultRegistry.overrideFor("/api/bad"))
     }
 }
