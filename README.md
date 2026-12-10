@@ -134,11 +134,11 @@ dependencyResolutionManagement {
 // build.gradle.kts (Host App)
 dependencies {
     // Include in debug builds only
-    debugImplementation("com.jefferyforbes.flowdebugger:flow-debugger:1.2.0")
+    debugImplementation("com.jefferyforbes.flowdebugger:flow-debugger:1.2.1")
 
     // Optional HTTP fault injection & telemetry adapters
-    debugImplementation("com.jefferyforbes.flowdebugger:flow-debugger-okhttp:1.2.0")
-    debugImplementation("com.jefferyforbes.flowdebugger:flow-debugger-ktor:1.2.0")
+    debugImplementation("com.jefferyforbes.flowdebugger:flow-debugger-okhttp:1.2.1")
+    debugImplementation("com.jefferyforbes.flowdebugger:flow-debugger-ktor:1.2.1")
 }
 ```
 
@@ -377,7 +377,7 @@ Pass global flags **before** `<command>`:
 * `--driver <mode>`: Transport/driver mode (`auto`, `sdk`, `uiautomator`, `simctl`, `devserver`).
 * `--allow-logcat-fallback`: Enable cursor-bounded logcat fallback (default).
 * `--no-logcat-fallback`: Disable logcat fallback for strict isolated polling.
-* `-v, --version`: Print CLI version (`flow_debugger 1.2.0`) and exit.
+* `-v, --version`: Print CLI version (`flow_debugger 1.2.1`) and exit.
 * `-h, --help`: Print CLI usage summary and exit.
 
 ### GitHub Actions CI Accessibility Gate
