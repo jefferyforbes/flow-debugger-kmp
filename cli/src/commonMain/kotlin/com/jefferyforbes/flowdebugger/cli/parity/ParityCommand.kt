@@ -2,6 +2,7 @@ package com.jefferyforbes.flowdebugger.cli.parity
 
 import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.transport.DevServerClient
+import com.jefferyforbes.flowdebugger.cli.transport.LoopbackHttpReply
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -53,15 +54,27 @@ internal object ParityCommand {
         val screenA = DevServerClient.fetchScreenJson(endpointA, minTouchTargetDp)
         val screenB = DevServerClient.fetchScreenJson(endpointB, minTouchTargetDp)
 
-        val keysA = extractNodeKeys(screenA.body)
-        val keysB = extractNodeKeys(screenB.body)
+        val okA = screenA.statusCode in 200..299
+        val okB = screenB.statusCode in 200..299
+        val errors = listOfNotNull(
+            formatEndpointFailure("endpoint_a", screenA, okA),
+            formatEndpointFailure("endpoint_b", screenB, okB)
+        )
+
+        val keysA = if (okA) extractNodeKeys(screenA.body) else emptySet()
+        val keysB = if (okB) extractNodeKeys(screenB.body) else emptySet()
 
         val missingInB = (keysA - keysB).sorted()
         val missingInA = (keysB - keysA).sorted()
-        val inSync = missingInB.isEmpty() && missingInA.isEmpty()
+        val inSync = errors.isEmpty() && missingInB.isEmpty() && missingInA.isEmpty()
 
         val report = buildJsonObject {
             put("in_sync", inSync)
+            put("status_a", screenA.statusCode)
+            put("status_b", screenB.statusCode)
+            if (errors.isNotEmpty()) {
+                put("error", errors.joinToString("; "))
+            }
             put("missing_in_b", buildJsonArray { missingInB.forEach { add(JsonPrimitive(it)) } })
             put("missing_in_a", buildJsonArray { missingInA.forEach { add(JsonPrimitive(it)) } })
         }.toString()
@@ -72,6 +85,16 @@ internal object ParityCommand {
             missingInA = missingInA,
             reportJson = report
         )
+    }
+
+    private fun formatEndpointFailure(
+        label: String,
+        reply: LoopbackHttpReply,
+        ok: Boolean
+    ): String? {
+        if (ok) return null
+        val detail = reply.error?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
+        return "$label failed (HTTP ${reply.statusCode}$detail)"
     }
 
     fun compareJourneyLockstep(

@@ -125,4 +125,41 @@ class VisualDiffAndLockstepParityTest {
         assertTrue(parityRpc.contains("in_sync"))
         assertTrue(parityRpc.contains("\"isError\":false"))
     }
+
+    @Test
+    fun `ParityCommand compareEndpoints fails when endpoints return transport or HTTP errors`() {
+        val epA = DevServerClient.EndpointConfig(41001, "tokA", "android")
+        val epB = DevServerClient.EndpointConfig(41002, "tokB", "ios")
+
+        DevServerClient.requestOverride = { _, _, _, _, _ ->
+            LoopbackHttpReply(0, "", "Connection refused")
+        }
+        val deadResult = ParityCommand.compareEndpoints(epA, epB)
+        assertFalse(deadResult.inSync)
+        assertTrue(deadResult.reportJson.contains("\"in_sync\":false"))
+        assertTrue(deadResult.reportJson.contains("\"status_a\":0"))
+        assertTrue(deadResult.reportJson.contains("\"status_b\":0"))
+        assertTrue(deadResult.reportJson.contains("Connection refused"))
+
+        DevServerClient.requestOverride = { _, _, _, _, _ ->
+            LoopbackHttpReply(401, """{"error":"Unauthorized"}""")
+        }
+        val unauthResult = ParityCommand.compareEndpoints(epA, epB)
+        assertFalse(unauthResult.inSync)
+        assertTrue(unauthResult.reportJson.contains("\"status_a\":401"))
+        assertTrue(unauthResult.reportJson.contains("\"status_b\":401"))
+
+        DevServerClient.requestOverride = { port, _, _, _, _ ->
+            if (port == 41001) {
+                LoopbackHttpReply(200, """{"elements":[{"test_tag":"home","class":"Box"}]}""")
+            } else {
+                LoopbackHttpReply(500, """{"error":"boom"}""")
+            }
+        }
+        val partialFail = ParityCommand.compareEndpoints(epA, epB)
+        assertFalse(partialFail.inSync)
+        assertTrue(partialFail.reportJson.contains("\"status_a\":200"))
+        assertTrue(partialFail.reportJson.contains("\"status_b\":500"))
+        assertEquals(listOf("home|Box"), partialFail.missingInB)
+    }
 }
