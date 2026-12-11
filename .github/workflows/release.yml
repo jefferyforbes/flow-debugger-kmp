@@ -85,7 +85,7 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add .nojekyll maven
             if ! git diff --cached --quiet; then
-              git commit -m "chore(maven): publish ${GITHUB_REF_NAME}"
+              git commit --no-verify -m "chore(maven): publish ${GITHUB_REF_NAME}"
               git push origin gh-pages
             fi
           )
