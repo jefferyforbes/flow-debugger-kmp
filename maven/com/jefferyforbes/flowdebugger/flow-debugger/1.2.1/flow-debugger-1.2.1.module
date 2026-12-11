@@ -1,0 +1,415 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "com.jefferyforbes.flowdebugger",
+    "module": "flow-debugger",
+    "version": "1.2.1",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.8.1"
+    }
+  },
+  "variants": [
+    {
+      "name": "metadataApiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-metadata",
+        "org.jetbrains.kotlin.platform.type": "common"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.3.21"
+          }
+        },
+        {
+          "group": "org.jetbrains.compose.runtime",
+          "module": "runtime",
+          "version": {
+            "requires": "1.10.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.compose.foundation",
+          "module": "foundation",
+          "version": {
+            "requires": "1.10.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.compose.material",
+          "module": "material",
+          "version": {
+            "requires": "1.10.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.androidx.lifecycle",
+          "module": "lifecycle-runtime-compose",
+          "version": {
+            "requires": "2.9.6"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-core",
+          "version": {
+            "requires": "1.10.2"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-serialization-json",
+          "version": {
+            "requires": "1.9.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "flow-debugger-metadata-1.2.1.jar",
+          "url": "flow-debugger-1.2.1.jar",
+          "size": 85852,
+          "sha512": "01e2007e004bf0b49cb4d1f3fa3fd6e99198fb0dfd210e815ffe985fff44e612f1c5c34f2a7007de4cdfaaa327117485c0d0304759c16500d84134f8633085b4",
+          "sha256": "c58559557e8368818514675034ccfecdb99aaa523263d1e07a063078eb945163",
+          "sha1": "c1c02977cc56e124c876bc91434dae409628295a",
+          "md5": "806776781a6b09b38c8d39f981e3cd65"
+        }
+      ]
+    },
+    {
+      "name": "metadataSourcesElements",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-runtime",
+        "org.jetbrains.kotlin.platform.type": "common"
+      },
+      "files": [
+        {
+          "name": "flow-debugger-kotlin-1.2.1-sources.jar",
+          "url": "flow-debugger-1.2.1-sources.jar",
+          "size": 125713,
+          "sha512": "cf1c2544896d9288666b56b89fc4c2dbc32c26da3329d601ba331c7d15895e1e93691a5f89ebfb021d1741025641b0e6ae99c36234cdb7b9483e9557dee6e675",
+          "sha256": "62c97517a1b2f38e4fb267b8380eda2eecbb959475b85fca42af43f0693954d3",
+          "sha1": "723b70f9d7498ad8c9da5d2a132e32af4b668ba4",
+          "md5": "bc63f1566d665c911032be28868d8974"
+        }
+      ]
+    },
+    {
+      "name": "androidApiElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "android",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-api",
+        "org.jetbrains.kotlin.platform.type": "androidJvm"
+      },
+      "available-at": {
+        "url": "../../flow-debugger-android/1.2.1/flow-debugger-android-1.2.1.module",
+        "group": "com.jefferyforbes.flowdebugger",
+        "module": "flow-debugger-android",
+        "version": "1.2.1"
+      }
+    },
+    {
+      "name": "androidRuntimeElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "android",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "androidJvm"
+      },
+      "available-at": {
+        "url": "../../flow-debugger-android/1.2.1/flow-debugger-android-1.2.1.module",
+        "group": "com.jefferyforbes.flowdebugger",
+        "module": "flow-debugger-android",
+        "version": "1.2.1"
+      }
+    },
+    {
+      "name": "androidSourcesElements-published",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.jvm.environment": "android",
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "androidJvm"
+      },
+      "available-at": {
+        "url": "../../flow-debugger-android/1.2.1/flow-debugger-android-1.2.1.module",
+        "group": "com.jefferyforbes.flowdebugger",
+        "module": "flow-debugger-android",
+        "version": "1.2.1"
+      }
+    },
+    {
+      "name": "desktopApiElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-api",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "available-at": {
+        "url": "../../flow-debugger-desktop/1.2.1/flow-debugger-desktop-1.2.1.module",
+        "group": "com.jefferyforbes.flowdebugger",
+        "module": "flow-debugger-desktop",
+        "version": "1.2.1"
+      }
+    },
+    {
+      "name": "desktopRuntimeElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "available-at": {
+        "url": "../../flow-debugger-desktop/1.2.1/flow-debugger-desktop-1.2.1.module",
+        "group": "com.jefferyforbes.flowdebugger",
+        "module": "flow-debugger-desktop",
+        "version": "1.2.1"
+      }
+    },
+    {
+      "name": "desktopSourcesElements-published",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "available-at": {
+        "url": "../../flow-debugger-desktop/1.2.1/flow-debugger-desktop-1.2.1.module",
+        "group": "com.jefferyforbes.flowdebugger",
+        "module": "flow-debugger-desktop",
+        "version": "1.2.1"
+      }
+    },
+    {
+      "name": "iosArm64ApiElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-api",
+        "org.jetbrains.kotlin.native.target": "ios_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../flow-debugger-iosarm64/1.2.1/flow-debugger-iosarm64-1.2.1.module",
+        "group": "com.jefferyforbes.flowdebugger",
+        "module": "flow-debugger-iosarm64",
+        "version": "1.2.1"
+      }
+    },
+    {
+      "name": "iosArm64SourcesElements-published",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-runtime",
+        "org.jetbrains.kotlin.native.target": "ios_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../flow-debugger-iosarm64/1.2.1/flow-debugger-iosarm64-1.2.1.module",
+        "group": "com.jefferyforbes.flowdebugger",
+        "module": "flow-debugger-iosarm64",
+        "version": "1.2.1"
+      }
+    },
+    {
+      "name": "iosArm64ResourcesElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.libraryelements": "kotlin-multiplatformresources",
+        "org.gradle.usage": "kotlin-multiplatformresources",
+        "org.jetbrains.kotlin.native.target": "ios_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../flow-debugger-iosarm64/1.2.1/flow-debugger-iosarm64-1.2.1.module",
+        "group": "com.jefferyforbes.flowdebugger",
+        "module": "flow-debugger-iosarm64",
+        "version": "1.2.1"
+      }
+    },
+    {
+      "name": "iosArm64MetadataElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-metadata",
+        "org.jetbrains.kotlin.native.target": "ios_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../flow-debugger-iosarm64/1.2.1/flow-debugger-iosarm64-1.2.1.module",
+        "group": "com.jefferyforbes.flowdebugger",
+        "module": "flow-debugger-iosarm64",
+        "version": "1.2.1"
+      }
+    },
+    {
+      "name": "iosSimulatorArm64ApiElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-api",
+        "org.jetbrains.kotlin.native.target": "ios_simulator_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../flow-debugger-iossimulatorarm64/1.2.1/flow-debugger-iossimulatorarm64-1.2.1.module",
+        "group": "com.jefferyforbes.flowdebugger",
+        "module": "flow-debugger-iossimulatorarm64",
+        "version": "1.2.1"
+      }
+    },
+    {
+      "name": "iosSimulatorArm64SourcesElements-published",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-runtime",
+        "org.jetbrains.kotlin.native.target": "ios_simulator_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../flow-debugger-iossimulatorarm64/1.2.1/flow-debugger-iossimulatorarm64-1.2.1.module",
+        "group": "com.jefferyforbes.flowdebugger",
+        "module": "flow-debugger-iossimulatorarm64",
+        "version": "1.2.1"
+      }
+    },
+    {
+      "name": "iosSimulatorArm64ResourcesElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.libraryelements": "kotlin-multiplatformresources",
+        "org.gradle.usage": "kotlin-multiplatformresources",
+        "org.jetbrains.kotlin.native.target": "ios_simulator_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../flow-debugger-iossimulatorarm64/1.2.1/flow-debugger-iossimulatorarm64-1.2.1.module",
+        "group": "com.jefferyforbes.flowdebugger",
+        "module": "flow-debugger-iossimulatorarm64",
+        "version": "1.2.1"
+      }
+    },
+    {
+      "name": "iosSimulatorArm64MetadataElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-metadata",
+        "org.jetbrains.kotlin.native.target": "ios_simulator_arm64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../flow-debugger-iossimulatorarm64/1.2.1/flow-debugger-iossimulatorarm64-1.2.1.module",
+        "group": "com.jefferyforbes.flowdebugger",
+        "module": "flow-debugger-iossimulatorarm64",
+        "version": "1.2.1"
+      }
+    },
+    {
+      "name": "iosX64ApiElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-api",
+        "org.jetbrains.kotlin.native.target": "ios_x64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../flow-debugger-iosx64/1.2.1/flow-debugger-iosx64-1.2.1.module",
+        "group": "com.jefferyforbes.flowdebugger",
+        "module": "flow-debugger-iosx64",
+        "version": "1.2.1"
+      }
+    },
+    {
+      "name": "iosX64SourcesElements-published",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-runtime",
+        "org.jetbrains.kotlin.native.target": "ios_x64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../flow-debugger-iosx64/1.2.1/flow-debugger-iosx64-1.2.1.module",
+        "group": "com.jefferyforbes.flowdebugger",
+        "module": "flow-debugger-iosx64",
+        "version": "1.2.1"
+      }
+    },
+    {
+      "name": "iosX64ResourcesElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.libraryelements": "kotlin-multiplatformresources",
+        "org.gradle.usage": "kotlin-multiplatformresources",
+        "org.jetbrains.kotlin.native.target": "ios_x64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../flow-debugger-iosx64/1.2.1/flow-debugger-iosx64-1.2.1.module",
+        "group": "com.jefferyforbes.flowdebugger",
+        "module": "flow-debugger-iosx64",
+        "version": "1.2.1"
+      }
+    },
+    {
+      "name": "iosX64MetadataElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-metadata",
+        "org.jetbrains.kotlin.native.target": "ios_x64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "available-at": {
+        "url": "../../flow-debugger-iosx64/1.2.1/flow-debugger-iosx64-1.2.1.module",
+        "group": "com.jefferyforbes.flowdebugger",
+        "module": "flow-debugger-iosx64",
+        "version": "1.2.1"
+      }
+    }
+  ]
+}

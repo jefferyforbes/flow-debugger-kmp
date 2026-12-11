@@ -1,0 +1,260 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "url": "../../flow-debugger/1.2.1/flow-debugger-1.2.1.module",
+    "group": "com.jefferyforbes.flowdebugger",
+    "module": "flow-debugger",
+    "version": "1.2.1",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.8.1"
+    }
+  },
+  "variants": [
+    {
+      "name": "iosX64ApiElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-api",
+        "org.jetbrains.kotlin.native.target": "ios_x64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.3.21"
+          }
+        },
+        {
+          "group": "org.jetbrains.compose.runtime",
+          "module": "runtime",
+          "version": {
+            "requires": "1.10.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.compose.foundation",
+          "module": "foundation",
+          "version": {
+            "requires": "1.10.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.compose.material",
+          "module": "material",
+          "version": {
+            "requires": "1.10.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.androidx.lifecycle",
+          "module": "lifecycle-runtime-compose",
+          "version": {
+            "requires": "2.9.6"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-core",
+          "version": {
+            "requires": "1.10.2"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-serialization-json",
+          "version": {
+            "requires": "1.9.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "flow-debugger-iosX64Main-1.2.1.klib",
+          "url": "flow-debugger-iosx64-1.2.1.klib",
+          "size": 970550,
+          "sha512": "a712ca5c3bab5f7ad01985cd3062bfe50c5f26d9772f305fb3a81e9a36d4a81298f5726d118c9e369aad4622395752a6aef9517c8842ca1f9644fca4735c5c19",
+          "sha256": "e4ccf2a2863ffe281c67e46ba3f6e2c7e1678730824d8971cafebafe0bb1167d",
+          "sha1": "1c1a81ec0ba91ce316d1853636b51735f9202672",
+          "md5": "aeabc7dd6c9b2e07148fa3a148d91836"
+        }
+      ]
+    },
+    {
+      "name": "iosX64SourcesElements-published",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-runtime",
+        "org.jetbrains.kotlin.native.target": "ios_x64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "files": [
+        {
+          "name": "flow-debugger-iosx64-1.2.1-sources.jar",
+          "url": "flow-debugger-iosx64-1.2.1-sources.jar",
+          "size": 122876,
+          "sha512": "3c7ee55ac0ef545917a98d440d39ee1618c006fbaef2b4b7e8df4c98b39bbecfa1a50f12cfc7c277ec9435cd8450d24139b71b18d166d707fe8dd8cb35c3acf6",
+          "sha256": "77bec8c330cd4ee79b8938ac16e270266919ce332ac8a66be31607da5def6927",
+          "sha1": "2f8a7afa720b5d1a4e91edd05ae4754ae3dc75e8",
+          "md5": "289069a8251a88a15345bb1ac56bbc91"
+        }
+      ]
+    },
+    {
+      "name": "iosX64ResourcesElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.libraryelements": "kotlin-multiplatformresources",
+        "org.gradle.usage": "kotlin-multiplatformresources",
+        "org.jetbrains.kotlin.native.target": "ios_x64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.3.21"
+          }
+        },
+        {
+          "group": "org.jetbrains.compose.runtime",
+          "module": "runtime",
+          "version": {
+            "requires": "1.10.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.compose.foundation",
+          "module": "foundation",
+          "version": {
+            "requires": "1.10.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.compose.material",
+          "module": "material",
+          "version": {
+            "requires": "1.10.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.androidx.lifecycle",
+          "module": "lifecycle-runtime-compose",
+          "version": {
+            "requires": "2.9.6"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-core",
+          "version": {
+            "requires": "1.10.2"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-serialization-json",
+          "version": {
+            "requires": "1.9.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "flow-debugger-1.2.1.kotlin_resources.zip",
+          "url": "flow-debugger-iosx64-1.2.1-kotlin_resources.kotlin_resources.zip",
+          "size": 376,
+          "sha512": "767e6848a03c8b44ab2b8e11cd6529291289c4d8edad6767248d6c0ca8e36bde2cc1dd2f207af6c2c1f869d7295f88b00e9b1655541f27d4d92e40a3ea1944b3",
+          "sha256": "34b57bdb6220471ef2b24152191b456b499327da33c9a9c955a76305481f392a",
+          "sha1": "24012e5bd4825148bf1bf59717ae097ed4c0f593",
+          "md5": "3020646bb1418136bb9feb12271aa316"
+        }
+      ]
+    },
+    {
+      "name": "iosX64MetadataElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "non-jvm",
+        "org.gradle.usage": "kotlin-metadata",
+        "org.jetbrains.kotlin.native.target": "ios_x64",
+        "org.jetbrains.kotlin.platform.type": "native"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.3.21"
+          }
+        },
+        {
+          "group": "org.jetbrains.compose.runtime",
+          "module": "runtime",
+          "version": {
+            "requires": "1.10.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.compose.foundation",
+          "module": "foundation",
+          "version": {
+            "requires": "1.10.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.compose.material",
+          "module": "material",
+          "version": {
+            "requires": "1.10.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.androidx.lifecycle",
+          "module": "lifecycle-runtime-compose",
+          "version": {
+            "requires": "2.9.6"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-core",
+          "version": {
+            "requires": "1.10.2"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-serialization-json",
+          "version": {
+            "requires": "1.9.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "flow-debugger-iosx64-1.2.1-metadata.jar",
+          "url": "flow-debugger-iosx64-1.2.1-metadata.jar",
+          "size": 11680,
+          "sha512": "095a2b22f416a102b18ea3dadcc06386b45b5517e756b3fd8c802d9c43da54231cb2727bead97245332484c02bc62ee78897321a57094a0ad17803aecd726d7f",
+          "sha256": "08def1787ab4b172052ce9789b6ee00bb9f0c2f4917ab5cd35df17ed830c0057",
+          "sha1": "feaf890b0f5df2036ae1c10901abcdcf10e2c37d",
+          "md5": "47e1c0707e30f20cee6c75ad6bb1ac54"
+        }
+      ]
+    }
+  ]
+}

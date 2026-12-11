@@ -1,0 +1,144 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "url": "../../flow-debugger/1.2.1/flow-debugger-1.2.1.module",
+    "group": "com.jefferyforbes.flowdebugger",
+    "module": "flow-debugger",
+    "version": "1.2.1",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.8.1"
+    }
+  },
+  "variants": [
+    {
+      "name": "androidApiElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "android",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-api",
+        "org.jetbrains.kotlin.platform.type": "androidJvm"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.3.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "flow-debugger.aar",
+          "url": "flow-debugger-android-1.2.1.aar",
+          "size": 1110021,
+          "sha512": "3d383d84af2a6735f8683a8fff6a5e6a8630435456f284f8370619658da6c02656b955134a9a4e4ba68897e756f5986ba9cc9b2aefcdad224814c7db45032f7b",
+          "sha256": "2dfd79f578ead58b2b0ae647d7c50da299d4033fcab531cfe25f10055b0753b7",
+          "sha1": "ca952ab52ddc6c44f8ce87556e3e8d3d74891b9a",
+          "md5": "2eda3dbe7e818d893b162f789301e96c"
+        }
+      ]
+    },
+    {
+      "name": "androidRuntimeElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "android",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "androidJvm"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.3.21"
+          }
+        },
+        {
+          "group": "org.jetbrains.compose.runtime",
+          "module": "runtime",
+          "version": {
+            "requires": "1.10.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.compose.foundation",
+          "module": "foundation",
+          "version": {
+            "requires": "1.10.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.compose.material",
+          "module": "material",
+          "version": {
+            "requires": "1.10.3"
+          }
+        },
+        {
+          "group": "org.jetbrains.androidx.lifecycle",
+          "module": "lifecycle-runtime-compose",
+          "version": {
+            "requires": "2.9.6"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-core",
+          "version": {
+            "requires": "1.10.2"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-serialization-json",
+          "version": {
+            "requires": "1.9.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "flow-debugger.aar",
+          "url": "flow-debugger-android-1.2.1.aar",
+          "size": 1110021,
+          "sha512": "3d383d84af2a6735f8683a8fff6a5e6a8630435456f284f8370619658da6c02656b955134a9a4e4ba68897e756f5986ba9cc9b2aefcdad224814c7db45032f7b",
+          "sha256": "2dfd79f578ead58b2b0ae647d7c50da299d4033fcab531cfe25f10055b0753b7",
+          "sha1": "ca952ab52ddc6c44f8ce87556e3e8d3d74891b9a",
+          "md5": "2eda3dbe7e818d893b162f789301e96c"
+        }
+      ]
+    },
+    {
+      "name": "androidSourcesElements-published",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.jvm.environment": "android",
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "androidJvm"
+      },
+      "files": [
+        {
+          "name": "flow-debugger-android-1.2.1-sources.jar",
+          "url": "flow-debugger-android-1.2.1-sources.jar",
+          "size": 186635,
+          "sha512": "3f91d2a1de5dc25ee44fa8831e172fe210332b757e96c1ab8bd1dbc80894862b701441ef5c26e8083cb37cfab0742ad737ad3e46fe01be7acfa31f2b69e2d5ce",
+          "sha256": "17193f373cd4766392f40ee68a0c8c2af6e38a5e35c5a9fe42521d2e7244a8b6",
+          "sha1": "ae92a7c2e585dc0867f7102b26532fa4083e8695",
+          "md5": "08793b0b69a48fe0b29c4dffc4e3597f"
+        }
+      ]
+    }
+  ]
+}

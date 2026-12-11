@@ -1,0 +1,103 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "com.jefferyforbes.flowdebugger",
+    "module": "flow-debugger-okhttp",
+    "version": "1.2.1",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.8.1"
+    }
+  },
+  "variants": [
+    {
+      "name": "apiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.jvm.version": 21,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-api",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "dependencies": [
+        {
+          "group": "com.jefferyforbes.flowdebugger",
+          "module": "flow-debugger",
+          "version": {
+            "requires": "1.2.1"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.3.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "flow-debugger-okhttp-1.2.1.jar",
+          "url": "flow-debugger-okhttp-1.2.1.jar",
+          "size": 7418,
+          "sha512": "fa51441bf9ec2a769b84d598556c767edc84086201d1e28d2cf8d758a2b8de8a01064199a4a05c1e808403ae5d5a5ca60206b6a2dbf013eb06c17d1721354e12",
+          "sha256": "df1fa41f81728362ac3cf33cdb4587dc37046caf2053fc8ab3d241f88430d75a",
+          "sha1": "336b96d323ea4a02256064092e4e7cb38f518a07",
+          "md5": "c4537a5167c5a00625743b12687f9678"
+        }
+      ]
+    },
+    {
+      "name": "runtimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.jvm.version": 21,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "dependencies": [
+        {
+          "group": "com.squareup.okhttp3",
+          "module": "okhttp",
+          "version": {
+            "requires": "4.12.0"
+          }
+        },
+        {
+          "group": "com.jefferyforbes.flowdebugger",
+          "module": "flow-debugger",
+          "version": {
+            "requires": "1.2.1"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.3.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "flow-debugger-okhttp-1.2.1.jar",
+          "url": "flow-debugger-okhttp-1.2.1.jar",
+          "size": 7418,
+          "sha512": "fa51441bf9ec2a769b84d598556c767edc84086201d1e28d2cf8d758a2b8de8a01064199a4a05c1e808403ae5d5a5ca60206b6a2dbf013eb06c17d1721354e12",
+          "sha256": "df1fa41f81728362ac3cf33cdb4587dc37046caf2053fc8ab3d241f88430d75a",
+          "sha1": "336b96d323ea4a02256064092e4e7cb38f518a07",
+          "md5": "c4537a5167c5a00625743b12687f9678"
+        }
+      ]
+    }
+  ]
+}

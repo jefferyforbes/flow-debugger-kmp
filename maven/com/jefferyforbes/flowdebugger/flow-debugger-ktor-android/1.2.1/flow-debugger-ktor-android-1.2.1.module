@@ -1,0 +1,130 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "url": "../../flow-debugger-ktor/1.2.1/flow-debugger-ktor-1.2.1.module",
+    "group": "com.jefferyforbes.flowdebugger",
+    "module": "flow-debugger-ktor",
+    "version": "1.2.1",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.8.1"
+    }
+  },
+  "variants": [
+    {
+      "name": "androidApiElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "android",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-api",
+        "org.jetbrains.kotlin.platform.type": "androidJvm"
+      },
+      "dependencies": [
+        {
+          "group": "com.jefferyforbes.flowdebugger",
+          "module": "flow-debugger",
+          "version": {
+            "requires": "1.2.1"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.3.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "flow-debugger-ktor.aar",
+          "url": "flow-debugger-ktor-android-1.2.1.aar",
+          "size": 11244,
+          "sha512": "dcc7df3643695a7a9574985c3f08413988f23cd700bf02ff4f03db5a785cd4e830f427625e87afc61f880cbc16849c3ba1a1e063ff1162bc3b009c2f7cc82fa1",
+          "sha256": "ef19fb4ae237f1f539b3fba0c36e5536e45ece9db38e95bd7e3a6ab48e53d76e",
+          "sha1": "db72003c146b7416fd16bb7c0c401312f356275b",
+          "md5": "7ad70d425306f4fb97eb6316e416c0b3"
+        }
+      ]
+    },
+    {
+      "name": "androidRuntimeElements-published",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.jvm.environment": "android",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "androidJvm"
+      },
+      "dependencies": [
+        {
+          "group": "com.jefferyforbes.flowdebugger",
+          "module": "flow-debugger",
+          "version": {
+            "requires": "1.2.1"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.3.21"
+          }
+        },
+        {
+          "group": "io.ktor",
+          "module": "ktor-client-core",
+          "version": {
+            "requires": "3.1.1"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-core",
+          "version": {
+            "requires": "1.10.2"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "flow-debugger-ktor.aar",
+          "url": "flow-debugger-ktor-android-1.2.1.aar",
+          "size": 11244,
+          "sha512": "dcc7df3643695a7a9574985c3f08413988f23cd700bf02ff4f03db5a785cd4e830f427625e87afc61f880cbc16849c3ba1a1e063ff1162bc3b009c2f7cc82fa1",
+          "sha256": "ef19fb4ae237f1f539b3fba0c36e5536e45ece9db38e95bd7e3a6ab48e53d76e",
+          "sha1": "db72003c146b7416fd16bb7c0c401312f356275b",
+          "md5": "7ad70d425306f4fb97eb6316e416c0b3"
+        }
+      ]
+    },
+    {
+      "name": "androidSourcesElements-published",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.jvm.environment": "android",
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "androidJvm"
+      },
+      "files": [
+        {
+          "name": "flow-debugger-ktor-android-1.2.1-sources.jar",
+          "url": "flow-debugger-ktor-android-1.2.1-sources.jar",
+          "size": 2733,
+          "sha512": "6cf2b2950677be87d848e62d02c9282b86bd6a60dc02e512eec0e17a2f20608c36dc490097579de46e238f57086e56b883c163b64f702be9fe7ff82be2c038c6",
+          "sha256": "0453b3ac02ce568a1cd34ac59db9eee33c80d4a99ae9add590da75c202a02d38",
+          "sha1": "0dcb500b1d0ac5bfd718f9ff7cb64b89d76be5b1",
+          "md5": "de4dadf31ecaf444029298743d903f3f"
+        }
+      ]
+    }
+  ]
+}
