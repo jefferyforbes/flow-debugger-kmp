@@ -2,6 +2,7 @@
 
 package com.jefferyforbes.flowdebugger.inspector
 
+import androidx.compose.ui.semantics.SemanticsOwner
 import com.jefferyforbes.flowdebugger.model.ComponentBounds
 import com.jefferyforbes.flowdebugger.model.DeficitDp
 import com.jefferyforbes.flowdebugger.model.HierarchyCapability
@@ -86,23 +87,23 @@ object IosLayoutAuditor {
         val state = TraversalState(root = resolvedRoot, threshold = threshold)
         traverse(resolvedRoot, depth = 0, parentKey = -1, state = state)
 
-        var nextWindowId = 1
-        for (owner in registryOwners) {
-            ComposeSemanticsTreeAuditor.collectInto(
-                rootNode = owner.unmergedRootSemanticsNode,
-                density = scale,
-                minTouchTargetDp = threshold,
-                windowId = nextWindowId++,
-                windowLayer = WindowLayerInfo.WindowLayer.PRIMARY,
-                collector = state.collector
-            )
-        }
+        val rootName = resolveRootName(resolvedRoot)
+        val windowLayers = collectIosWindowLayers(
+            owners = registryOwners,
+            scale = scale,
+            rootBounds = rootBounds,
+            rootName = rootName,
+            state = state
+        )
 
         val capabilities = buildSet {
             add(HierarchyCapability.PADDING_INSETS)
             if (registryOwners.isNotEmpty()) {
                 add(HierarchyCapability.COMPOSE_SEMANTICS)
                 add(HierarchyCapability.CLIP_BOUNDS)
+            }
+            if (windowLayers.size > 1) {
+                add(HierarchyCapability.MULTI_WINDOW)
             }
         }
         val defects = LayoutDefectDetector.detect(
@@ -118,7 +119,7 @@ object IosLayoutAuditor {
         }
 
         return LayoutAuditReport(
-            activityName = resolveRootName(resolvedRoot),
+            activityName = rootName,
             density = scale,
             screenWidthDp = rootBounds.first,
             screenHeightDp = rootBounds.second,
@@ -132,8 +133,54 @@ object IosLayoutAuditor {
             auditSource = auditSource,
             capabilities = capabilities,
             defects = defects,
-            layoutIssuesCount = defects.size
+            layoutIssuesCount = defects.size,
+            windows = windowLayers
         )
+    }
+
+    private fun collectIosWindowLayers(
+        owners: List<SemanticsOwner>,
+        scale: Float,
+        rootBounds: Pair<Int, Int>,
+        rootName: String,
+        state: TraversalState
+    ): List<WindowLayerInfo> {
+        val (screenWidthDp, screenHeightDp) = rootBounds
+        val layers = ArrayList<WindowLayerInfo>(owners.size + 1)
+        layers.add(
+            WindowLayerInfo(
+                windowId = 0,
+                layer = WindowLayerInfo.WindowLayer.PRIMARY,
+                boundsDp = ComponentBounds(0, 0, screenWidthDp, screenHeightDp, screenWidthDp, screenHeightDp),
+                title = rootName
+            )
+        )
+        var hasPrimaryComposeOwner = false
+        var nextWindowId = 1
+        for (owner in owners) {
+            val rootNode = owner.unmergedRootSemanticsNode
+            val resolvedLayer = ComposeSemanticsTreeAuditor.classifySemanticsRootLayer(
+                rootNode = rootNode,
+                isAdditionalOwner = hasPrimaryComposeOwner
+            )
+            val isFirstPrimaryCompose = !hasPrimaryComposeOwner && resolvedLayer == WindowLayerInfo.WindowLayer.PRIMARY
+            if (isFirstPrimaryCompose) {
+                hasPrimaryComposeOwner = true
+            }
+            val winId = nextWindowId++
+            ComposeSemanticsTreeAuditor.collectInto(
+                rootNode = rootNode,
+                density = scale,
+                minTouchTargetDp = state.threshold,
+                windowId = winId,
+                windowLayer = resolvedLayer,
+                collector = state.collector
+            )
+            if (!isFirstPrimaryCompose) {
+                layers.add(ComposeSemanticsTreeAuditor.buildSemanticsWindowLayerInfo(rootNode, winId, resolvedLayer, scale))
+            }
+        }
+        return layers
     }
 
     internal fun findKeyWindow(): UIWindow? {
@@ -194,7 +241,15 @@ object IosLayoutAuditor {
         val className = view::class.simpleName ?: "UIView"
         val entryOrder = state.orderCounter++
 
-        state.collector.views.add(ViewInspection(id = id, className = className, boundsDp = bounds, paddingDp = extractLayoutMargins(view)))
+        state.collector.views.add(
+            ViewInspection(
+                id = id,
+                className = className,
+                boundsDp = bounds,
+                paddingDp = extractLayoutMargins(view),
+                windowLayer = "primary"
+            )
+        )
         val isInteractive = isInteractiveView(view)
         if (isInteractive) {
             recordInteractiveView(view, id, className, bounds, state)
@@ -347,7 +402,15 @@ object IosLayoutAuditor {
         state: TraversalState
     ) {
         if (bounds.width <= 0 || bounds.height <= 0) return
-        state.collector.views.add(ViewInspection(id = id, className = className, boundsDp = bounds, paddingDp = SpacingInsets()))
+        state.collector.views.add(
+            ViewInspection(
+                id = id,
+                className = className,
+                boundsDp = bounds,
+                paddingDp = SpacingInsets(),
+                windowLayer = "primary"
+            )
+        )
         if (isInteractive) {
             recordTouchTarget(
                 TouchTargetInput(id = id, className = className, bounds = bounds, isEditable = false, actions = listOf("tap")),
@@ -417,7 +480,8 @@ object IosLayoutAuditor {
                 threshold = state.threshold,
                 remediation = "frame(minWidth: ${state.threshold}, minHeight: ${state.threshold})",
                 isEditable = input.isEditable,
-                actions = input.actions
+                actions = input.actions,
+                windowLayer = "primary"
             )
         )
     }

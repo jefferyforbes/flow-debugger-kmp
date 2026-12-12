@@ -100,6 +100,10 @@ class IosLayoutAuditorTest {
         val cardInspection = report.interactiveElements.first { it.id == "promo_card" }
         assertTrue(cardInspection.passes48dp)
         assertEquals(listOf("gesture"), cardInspection.actions)
+        assertEquals("primary", cardInspection.windowLayer)
+        assertEquals("primary", rootInspection.windowLayer)
+        assertEquals(1, report.windows.size)
+        assertEquals("CheckoutScreen", report.windows.single().title)
     }
 
     @Test

@@ -24,18 +24,25 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.dismiss
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.Popup
 import com.jefferyforbes.flowdebugger.DesktopFlowDebugger
 import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.model.FlowStep
+import com.jefferyforbes.flowdebugger.model.HierarchyCapability
 import com.jefferyforbes.flowdebugger.model.LayoutDefect
 import com.jefferyforbes.flowdebugger.model.LayoutDefectType
 import com.jefferyforbes.flowdebugger.model.PlatformAuditOutcome
 import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.model.StepType
 import com.jefferyforbes.flowdebugger.model.UiSelector
+import com.jefferyforbes.flowdebugger.model.WindowLayerInfo
+import javax.swing.JPanel
 import javax.swing.SwingUtilities
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -315,5 +322,116 @@ class DesktopComposeInspectionTest {
         )
         assertEquals(PlatformDispatchOutcome.Dispatched, polledOutcome)
         assertEquals(2, pollTicks)
+    }
+
+    @Test
+    fun `auditRootNodes classifies Popup and Dialog layers derives viewport from PRIMARY root and populates windows`() = runComposeUiTest {
+        setContent {
+            Box(modifier = Modifier.size(400.dp, 300.dp)) {
+                Button(
+                    onClick = {},
+                    modifier = Modifier
+                        .offset(x = 260.dp, y = 200.dp)
+                        .size(96.dp, 48.dp)
+                        .testTag("primary_cta")
+                ) {
+                    Text("Checkout")
+                }
+                Popup(offset = IntOffset(40, 60)) {
+                    Box(modifier = Modifier.size(100.dp, 64.dp)) {
+                        Button(
+                            onClick = {},
+                            modifier = Modifier.size(88.dp, 48.dp).testTag("popup_action")
+                        ) {
+                            Text("Filter")
+                        }
+                    }
+                }
+                Dialog(onDismissRequest = {}) {
+                    Box(modifier = Modifier.size(160.dp, 96.dp)) {
+                        Button(
+                            onClick = {},
+                            modifier = Modifier.size(96.dp, 48.dp).testTag("dialog_confirm")
+                        ) {
+                            Text("Confirm")
+                        }
+                    }
+                }
+            }
+        }
+
+        val primaryOwner = onNodeWithTag("primary_cta", useUnmergedTree = true)
+            .fetchSemanticsNode().root?.semanticsOwner ?: error("Missing primary SemanticsOwner")
+        val popupOwner = onNodeWithTag("popup_action", useUnmergedTree = true)
+            .fetchSemanticsNode().root?.semanticsOwner ?: error("Missing popup SemanticsOwner")
+        val dialogOwner = onNodeWithTag("dialog_confirm", useUnmergedTree = true)
+            .fetchSemanticsNode().root?.semanticsOwner ?: error("Missing dialog SemanticsOwner")
+        val primaryRoot = primaryOwner.unmergedRootSemanticsNode
+
+        // Deliberately pass the small Popup owner FIRST to verify viewport derives from PRIMARY root, not owners.first()
+        val report = ComposeSemanticsTreeAuditor.auditOwners(
+            owners = listOf(popupOwner, dialogOwner, primaryOwner),
+            minTouchTargetDp = 48,
+            activityName = "MultiLayerScreen"
+        )
+
+        val expectedPrimaryWidthDp = (primaryRoot.boundsInRoot.width / report.density).toInt()
+        val expectedPrimaryHeightDp = (primaryRoot.boundsInRoot.height / report.density).toInt()
+        assertTrue(
+            report.screenWidthDp > 160,
+            "Viewport (${report.screenWidthDp}dp) must derive from PRIMARY root, windows=${report.windows}"
+        )
+        assertEquals(expectedPrimaryWidthDp, report.screenWidthDp, "windows=${report.windows}")
+        assertEquals(expectedPrimaryHeightDp, report.screenHeightDp, "windows=${report.windows}")
+        assertTrue(HierarchyCapability.MULTI_WINDOW in report.capabilities)
+        assertEquals(3, report.windows.size)
+        assertEquals(WindowLayerInfo.WindowLayer.POPUP, report.windows[0].layer)
+        assertEquals(WindowLayerInfo.WindowLayer.DIALOG, report.windows[1].layer)
+        assertEquals(WindowLayerInfo.WindowLayer.PRIMARY, report.windows[2].layer)
+        assertTrue(
+            report.windows[0].boundsDp.width < report.screenWidthDp,
+            "Popup WindowLayerInfo should report popup overlay bounds, not full scene bounds: ${report.windows[0]}"
+        )
+
+        val primaryBtn = report.interactiveElements.first { it.testTag == "primary_cta" }
+        val popupBtn = report.interactiveElements.first { it.testTag == "popup_action" }
+        val dialogBtn = report.interactiveElements.first { it.testTag == "dialog_confirm" }
+        assertEquals("primary", primaryBtn.windowLayer)
+        assertEquals("popup", popupBtn.windowLayer)
+        assertEquals("dialog", dialogBtn.windowLayer)
+        val primaryBounds = requireNotNull(primaryBtn.boundsDp)
+        val primaryCenterX = (primaryBounds.left + primaryBounds.right) / 2
+        val primaryCenterY = (primaryBounds.top + primaryBounds.bottom) / 2
+        val popupOccludingPrimary = report.views.filter { view ->
+            view.windowLayer == "popup" &&
+                primaryCenterX in view.boundsDp.left until view.boundsDp.right &&
+                primaryCenterY in view.boundsDp.top until view.boundsDp.bottom
+        }
+        assertTrue(
+            popupOccludingPrimary.isEmpty(),
+            "Non-overlapping Popup at (40,60) must not emit full-scene popup ViewInspection occluding primary CTA: $popupOccludingPrimary"
+        )
+        assertTrue(
+            report.defects.none { it.type == LayoutDefectType.OFF_SCREEN && it.elementId == primaryBtn.id },
+            "Primary CTA inside 400x300 screen must not be flagged OFF_SCREEN when popup registers first: ${report.defects}"
+        )
+
+        FlowDebuggerAuditAssertions.registerSemanticsOwner("popup_layer", popupOwner)
+        FlowDebuggerAuditAssertions.registerSemanticsOwner("dialog_layer", dialogOwner)
+        FlowDebuggerAuditAssertions.registerSemanticsOwner("primary_layer", primaryOwner)
+        val hostPanel = JPanel().apply {
+            name = "HostPanel"
+            setBounds(0, 0, 400, 300)
+        }
+        val desktopReport = DesktopLayoutAuditor.audit(hostPanel)
+        assertTrue(HierarchyCapability.MULTI_WINDOW in desktopReport.capabilities)
+        assertEquals(3, desktopReport.windows.size)
+        assertEquals(WindowLayerInfo.WindowLayer.PRIMARY, desktopReport.windows[0].layer)
+        assertEquals("HostPanel", desktopReport.windows[0].title)
+        assertEquals(WindowLayerInfo.WindowLayer.POPUP, desktopReport.windows[1].layer)
+        assertEquals(WindowLayerInfo.WindowLayer.DIALOG, desktopReport.windows[2].layer)
+        assertEquals("primary", desktopReport.interactiveElements.first { it.testTag == "primary_cta" }.windowLayer)
+        assertEquals("popup", desktopReport.interactiveElements.first { it.testTag == "popup_action" }.windowLayer)
+        assertEquals("dialog", desktopReport.interactiveElements.first { it.testTag == "dialog_confirm" }.windowLayer)
     }
 }

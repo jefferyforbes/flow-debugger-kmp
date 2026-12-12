@@ -86,6 +86,8 @@ class IosDefectAndAccessibilityTest {
         assertEquals(1, report.touchTargetViolationsCount)
         assertEquals("cmp_small_btn", report.interactiveElements.first().id)
         assertEquals(28, report.interactiveElements.first().widthDp)
+        assertEquals("primary", report.interactiveElements.first().windowLayer)
+        assertEquals("primary", report.views.first { it.id == "cmp_small_btn" }.windowLayer)
 
         val caps = PlatformDispatcher.capabilities()
         assertEquals("ios", caps.platformName)

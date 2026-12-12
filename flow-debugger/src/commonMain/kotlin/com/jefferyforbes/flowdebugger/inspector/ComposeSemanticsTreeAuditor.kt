@@ -51,7 +51,8 @@ internal object ComposeSemanticsTreeAuditor {
         val nodePath: String? = null,
         val contentDesc: String? = null,
         val text: String? = null,
-        val testTag: String? = null
+        val testTag: String? = null,
+        val windowLayer: String? = null
     )
 
     internal class AuditCollector(
@@ -84,7 +85,8 @@ internal object ComposeSemanticsTreeAuditor {
                     nodePath = entry.nodePath,
                     contentDesc = entry.contentDesc,
                     text = entry.text,
-                    testTag = entry.testTag
+                    testTag = entry.testTag,
+                    windowLayer = entry.windowLayer
                 )
             )
         }
@@ -110,6 +112,8 @@ internal object ComposeSemanticsTreeAuditor {
         val windowId: Int,
         val windowLayer: WindowLayerInfo.WindowLayer,
         val collector: AuditCollector,
+        val windowOffsetX: Float = 0f,
+        val windowOffsetY: Float = 0f,
         val visitedIds: MutableSet<Int> = mutableSetOf(),
         val breadcrumbs: ArrayDeque<String> = ArrayDeque(),
         var orderCounter: Int = 0
@@ -156,27 +160,32 @@ internal object ComposeSemanticsTreeAuditor {
         windowLayer: WindowLayerInfo.WindowLayer = WindowLayerInfo.WindowLayer.PRIMARY
     ): LayoutAuditReport {
         val threshold = minTouchTargetDp.coerceAtLeast(1)
-        val firstRoot = roots.firstOrNull()
-        val density = resolveDensity(firstRoot, densityOverride)
-        val rootBoundsPx = firstRoot?.boundsInRoot ?: Rect.Zero
-        val screenWidthDp = (rootBoundsPx.width / density).roundToInt().coerceAtLeast(0)
-        val screenHeightDp = (rootBoundsPx.height / density).roundToInt().coerceAtLeast(0)
+        val classifiedRoots = classifyRoots(roots, windowLayer)
+        val primaryOrFirstRoot = classifiedRoots
+            .firstOrNull { it.second == WindowLayerInfo.WindowLayer.PRIMARY }
+            ?.first ?: roots.firstOrNull()
+        val density = resolveDensity(primaryOrFirstRoot, densityOverride)
+        val (screenWidthDp, screenHeightDp) = resolveScreenDimensionsDp(classifiedRoots, density)
 
         val collector = AuditCollector()
-        for ((index, root) in roots.withIndex()) {
+        val windows = ArrayList<WindowLayerInfo>(classifiedRoots.size)
+        for ((index, pair) in classifiedRoots.withIndex()) {
+            val (root, resolvedLayer) = pair
             collectInto(
                 rootNode = root,
                 density = density,
                 minTouchTargetDp = threshold,
                 windowId = index,
-                windowLayer = windowLayer,
+                windowLayer = resolvedLayer,
                 collector = collector
             )
+            windows.add(buildSemanticsWindowLayerInfo(root, index, resolvedLayer, density))
         }
-        val capabilities = setOf(
-            HierarchyCapability.COMPOSE_SEMANTICS,
-            HierarchyCapability.CLIP_BOUNDS
-        )
+        val capabilities = buildSet {
+            add(HierarchyCapability.COMPOSE_SEMANTICS)
+            add(HierarchyCapability.CLIP_BOUNDS)
+            if (windows.size > 1) add(HierarchyCapability.MULTI_WINDOW)
+        }
         val defects = LayoutDefectDetector.detect(
             nodes = collector.defectNodes,
             screenWidthDp = screenWidthDp,
@@ -198,8 +207,143 @@ internal object ComposeSemanticsTreeAuditor {
             auditSource = "flow-debugger-compose-kmp",
             capabilities = capabilities,
             defects = defects,
-            layoutIssuesCount = defects.size
+            layoutIssuesCount = defects.size,
+            windows = windows
         )
+    }
+
+    private const val MAX_LAYER_PROBE_DEPTH = 4
+    private const val MAX_LAYER_PROBE_NODES = 24
+
+    private fun classifyRoots(
+        roots: List<SemanticsNode>,
+        explicitDefault: WindowLayerInfo.WindowLayer
+    ): List<Pair<SemanticsNode, WindowLayerInfo.WindowLayer>> {
+        var hasPrimaryRoot = false
+        return roots.map { root ->
+            val layer = classifySemanticsRootLayer(
+                rootNode = root,
+                isAdditionalOwner = hasPrimaryRoot,
+                explicitDefault = explicitDefault
+            )
+            if (layer == WindowLayerInfo.WindowLayer.PRIMARY) {
+                hasPrimaryRoot = true
+            }
+            root to layer
+        }
+    }
+
+    internal fun classifySemanticsRootLayer(
+        rootNode: SemanticsNode,
+        isAdditionalOwner: Boolean,
+        explicitDefault: WindowLayerInfo.WindowLayer = WindowLayerInfo.WindowLayer.PRIMARY
+    ): WindowLayerInfo.WindowLayer {
+        findOverlayNode(rootNode, depth = 0, remainingBudget = intArrayOf(MAX_LAYER_PROBE_NODES))?.let { return it.second }
+        if (explicitDefault != WindowLayerInfo.WindowLayer.PRIMARY) return explicitDefault
+        return if (isAdditionalOwner) WindowLayerInfo.WindowLayer.POPUP else WindowLayerInfo.WindowLayer.PRIMARY
+    }
+
+    private fun findOverlayNode(
+        node: SemanticsNode,
+        depth: Int,
+        remainingBudget: IntArray
+    ): Pair<SemanticsNode, WindowLayerInfo.WindowLayer>? {
+        if (depth > MAX_LAYER_PROBE_DEPTH || remainingBudget[0] <= 0) return null
+        remainingBudget[0]--
+        classifyConfigLayer(node.config)?.let { return node to it }
+        for (child in node.children) {
+            findOverlayNode(child, depth + 1, remainingBudget)?.let { return it }
+        }
+        return null
+    }
+
+    private fun classifyConfigLayer(config: SemanticsConfiguration): WindowLayerInfo.WindowLayer? = when {
+        SemanticsProperties.IsDialog in config -> WindowLayerInfo.WindowLayer.DIALOG
+        SemanticsProperties.IsPopup in config -> WindowLayerInfo.WindowLayer.POPUP
+        else -> null
+    }
+
+    internal fun buildSemanticsWindowLayerInfo(
+        rootNode: SemanticsNode,
+        windowId: Int,
+        layer: WindowLayerInfo.WindowLayer,
+        density: Float
+    ): WindowLayerInfo {
+        val safeDensity = density.takeIf { it.isFinite() && it > 0f } ?: 1f
+        val (offX, offY) = resolveRootWindowOffsetPx(rootNode)
+        val rawRect = resolveWindowLayerRectPx(rootNode, layer)
+        val boundsDp = rectPxToDp(rawRect.translate(offX, offY), safeDensity)
+        return WindowLayerInfo(windowId = windowId, layer = layer, boundsDp = boundsDp)
+    }
+
+    private fun resolveWindowLayerRectPx(
+        rootNode: SemanticsNode,
+        layer: WindowLayerInfo.WindowLayer
+    ): Rect {
+        val rootRect = safeRect(rootNode.boundsInRoot) ?: Rect.Zero
+        if (layer == WindowLayerInfo.WindowLayer.PRIMARY) return rootRect
+        val overlayNode = findOverlayNode(rootNode, depth = 0, remainingBudget = intArrayOf(MAX_LAYER_PROBE_NODES))?.first
+            ?: rootNode
+        return resolveTightOverlayRectPx(overlayNode, rootRect, depth = 0) ?: rootRect
+    }
+
+    private fun resolveTightOverlayRectPx(
+        node: SemanticsNode,
+        rootRect: Rect,
+        depth: Int
+    ): Rect? {
+        val nodeRect = nonEmptyRect(node.boundsInRoot) ?: return null
+        if (nodeRect != rootRect || depth >= MAX_LAYER_PROBE_DEPTH || node.children.isEmpty()) {
+            return nodeRect
+        }
+        var union: Rect? = null
+        for (child in node.children) {
+            val childRect = resolveTightOverlayRectPx(child, rootRect, depth + 1) ?: continue
+            union = unionRects(union, childRect)
+        }
+        return union ?: nodeRect
+    }
+
+    private fun nonEmptyRect(rect: Rect): Rect? =
+        safeRect(rect)?.takeIf { it.width > 0f && it.height > 0f }
+
+    private fun unionRects(a: Rect?, b: Rect): Rect =
+        if (a == null) {
+            b
+        } else {
+            Rect(
+                left = minOf(a.left, b.left),
+                top = minOf(a.top, b.top),
+                right = maxOf(a.right, b.right),
+                bottom = maxOf(a.bottom, b.bottom)
+            )
+        }
+
+    internal fun resolveRootWindowOffsetPx(rootNode: SemanticsNode): Pair<Float, Float> {
+        val pos = rootNode.positionInWindow
+        val x = if (pos.x.isFinite()) pos.x else 0f
+        val y = if (pos.y.isFinite()) pos.y else 0f
+        return x to y
+    }
+
+    private fun resolveScreenDimensionsDp(
+        classifiedRoots: List<Pair<SemanticsNode, WindowLayerInfo.WindowLayer>>,
+        density: Float
+    ): Pair<Int, Int> {
+        if (classifiedRoots.isEmpty()) return 0 to 0
+        val candidates = classifiedRoots
+            .filter { it.second == WindowLayerInfo.WindowLayer.PRIMARY }
+            .ifEmpty { classifiedRoots }
+        var maxWidthPx = 0f
+        var maxHeightPx = 0f
+        for ((root, _) in candidates) {
+            val rect = safeRect(root.boundsInRoot) ?: Rect.Zero
+            if (rect.width > maxWidthPx) maxWidthPx = rect.width
+            if (rect.height > maxHeightPx) maxHeightPx = rect.height
+        }
+        val widthDp = (maxWidthPx / density).roundToInt().coerceAtLeast(0)
+        val heightDp = (maxHeightPx / density).roundToInt().coerceAtLeast(0)
+        return widthDp to heightDp
     }
 
     fun collectInto(
@@ -211,12 +355,15 @@ internal object ComposeSemanticsTreeAuditor {
         collector: AuditCollector
     ) {
         val safeDensity = density.takeIf { it.isFinite() && it > 0f } ?: resolveDensity(rootNode, null)
+        val (offX, offY) = resolveRootWindowOffsetPx(rootNode)
         val state = TraversalState(
             density = safeDensity,
             threshold = minTouchTargetDp.coerceAtLeast(1),
             windowId = windowId,
             windowLayer = windowLayer,
-            collector = collector
+            collector = collector,
+            windowOffsetX = offX,
+            windowOffsetY = offY
         )
         val rootScope = TraversalScope(
             parentKey = -1,
@@ -301,12 +448,14 @@ internal object ComposeSemanticsTreeAuditor {
         val isPassword = isSensitiveConfig(config)
         val nodeId = resolveNodeId(node, config, isInteractive, isPassword) ?: return -1
         val className = formatRoleClassName(config.getOrNull(SemanticsProperties.Role)?.toString())
-        val visualBoundsDp = rectPxToDp(visualBox, state.density)
+        val translatedBox = visualBox.translate(state.windowOffsetX, state.windowOffsetY)
+        val visualBoundsDp = rectPxToDp(translatedBox, state.density)
         val text = resolveEffectiveNodeText(node, config, isInteractive, isPassword)
         val contentDesc = if (isPassword) null else extractContentDesc(config)
         val testTag = config.getOrNull(SemanticsProperties.TestTag)?.trim()?.takeIf { it.isNotEmpty() }
         val nodePath = formatBreadcrumbPath(state.breadcrumbs, buildBreadcrumbLabel(node, config))
         val isClipped = !scope.insideScrollable && isClippedNode(node, visualBox, scope.clipBoundsPx)
+        val layerName = state.windowLayer.name.lowercase()
 
         state.collector.views.add(
             ViewInspection(
@@ -319,7 +468,8 @@ internal object ComposeSemanticsTreeAuditor {
                 contentDesc = contentDesc,
                 testTag = testTag,
                 isClickable = isInteractive,
-                isClipped = isClipped
+                isClipped = isClipped,
+                windowLayer = layerName
             )
         )
         if (isInteractive) {
@@ -335,7 +485,8 @@ internal object ComposeSemanticsTreeAuditor {
                     nodePath = nodePath,
                     contentDesc = contentDesc,
                     text = text,
-                    testTag = testTag
+                    testTag = testTag,
+                    windowLayer = layerName
                 )
             )
         }
@@ -516,13 +667,21 @@ internal object ComposeSemanticsTreeAuditor {
     ): String? {
         val testTag = config.getOrNull(SemanticsProperties.TestTag)?.trim()?.takeIf { it.isNotEmpty() }
         if (isPassword) return testTag ?: "password_field_${node.id}"
-        if (testTag == null && !isInteractive && config.none()) return null
+        if (testTag == null && !isInteractive && (config.none() || isStructuralOverlayContainer(config))) return null
         val direct = testTag ?: extractContentDesc(config) ?: extractText(config)
         if (direct != null) return direct
         if (isInteractive) {
             resolveDescendantLabel(node)?.let { return it }
         }
         return "compose_node_${node.id}"
+    }
+
+    private fun isStructuralOverlayContainer(config: SemanticsConfiguration): Boolean {
+        val isOverlayMarker = SemanticsProperties.IsPopup in config || SemanticsProperties.IsDialog in config
+        if (!isOverlayMarker) return false
+        return config.getOrNull(SemanticsProperties.Role) == null &&
+            extractContentDesc(config) == null &&
+            extractText(config) == null
     }
 
     internal fun resolveDescendantLabel(root: SemanticsNode): String? {

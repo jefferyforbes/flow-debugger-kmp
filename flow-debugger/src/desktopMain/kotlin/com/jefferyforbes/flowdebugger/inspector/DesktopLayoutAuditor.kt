@@ -73,21 +73,19 @@ object DesktopLayoutAuditor {
         state.discoveredOwners.addAll(registryOwners)
 
         val composeCollector = state.collector
-        var nextWindowId = 1
-        for (owner in state.discoveredOwners) {
-            ComposeSemanticsTreeAuditor.collectInto(
-                rootNode = owner.unmergedRootSemanticsNode,
-                density = scale,
-                minTouchTargetDp = threshold,
-                windowId = nextWindowId++,
-                windowLayer = WindowLayerInfo.WindowLayer.PRIMARY,
-                collector = composeCollector
-            )
-        }
-
         val screenWidthDp = toDp(resolvedRoot.width, scale)
         val screenHeightDp = toDp(resolvedRoot.height, scale)
-        val capabilities = buildCapabilities(state.discoveredOwners.isNotEmpty())
+        val screenTitle = resolveScreenTitle(resolvedRoot)
+        val windowLayers = collectDesktopWindowLayers(
+            state = state,
+            screenWidthDp = screenWidthDp,
+            screenHeightDp = screenHeightDp,
+            screenTitle = screenTitle
+        )
+        val capabilities = buildCapabilities(
+            hasCompose = state.discoveredOwners.isNotEmpty(),
+            hasMultipleWindows = windowLayers.size > 1
+        )
         val defects = LayoutDefectDetector.detect(
             nodes = composeCollector.defectNodes,
             screenWidthDp = screenWidthDp,
@@ -101,7 +99,7 @@ object DesktopLayoutAuditor {
         }
 
         return LayoutAuditReport(
-            activityName = resolveScreenTitle(resolvedRoot),
+            activityName = screenTitle,
             density = scale,
             screenWidthDp = screenWidthDp,
             screenHeightDp = screenHeightDp,
@@ -115,8 +113,53 @@ object DesktopLayoutAuditor {
             auditSource = auditSource,
             capabilities = capabilities,
             defects = defects,
-            layoutIssuesCount = defects.size
+            layoutIssuesCount = defects.size,
+            windows = windowLayers
         )
+    }
+
+    private fun collectDesktopWindowLayers(
+        state: TraversalState,
+        screenWidthDp: Int,
+        screenHeightDp: Int,
+        screenTitle: String
+    ): List<WindowLayerInfo> {
+        val owners = state.discoveredOwners
+        val layers = ArrayList<WindowLayerInfo>(owners.size + 1)
+        layers.add(
+            WindowLayerInfo(
+                windowId = 0,
+                layer = WindowLayerInfo.WindowLayer.PRIMARY,
+                boundsDp = ComponentBounds(0, 0, screenWidthDp, screenHeightDp, screenWidthDp, screenHeightDp),
+                title = screenTitle
+            )
+        )
+        var hasPrimaryComposeOwner = false
+        var nextWindowId = 1
+        for (owner in owners) {
+            val rootNode = owner.unmergedRootSemanticsNode
+            val resolvedLayer = ComposeSemanticsTreeAuditor.classifySemanticsRootLayer(
+                rootNode = rootNode,
+                isAdditionalOwner = hasPrimaryComposeOwner
+            )
+            val isFirstPrimaryCompose = !hasPrimaryComposeOwner && resolvedLayer == WindowLayerInfo.WindowLayer.PRIMARY
+            if (isFirstPrimaryCompose) {
+                hasPrimaryComposeOwner = true
+            }
+            val winId = nextWindowId++
+            ComposeSemanticsTreeAuditor.collectInto(
+                rootNode = rootNode,
+                density = state.scale,
+                minTouchTargetDp = state.threshold,
+                windowId = winId,
+                windowLayer = resolvedLayer,
+                collector = state.collector
+            )
+            if (!isFirstPrimaryCompose) {
+                layers.add(ComposeSemanticsTreeAuditor.buildSemanticsWindowLayerInfo(rootNode, winId, resolvedLayer, state.scale))
+            }
+        }
+        return layers
     }
 
     @OptIn(ExperimentalComposeUiApi::class)
@@ -143,10 +186,11 @@ object DesktopLayoutAuditor {
         }
     }
 
-    private fun buildCapabilities(hasCompose: Boolean): Set<HierarchyCapability> = buildSet {
+    private fun buildCapabilities(hasCompose: Boolean, hasMultipleWindows: Boolean): Set<HierarchyCapability> = buildSet {
         add(HierarchyCapability.CLIP_BOUNDS)
         add(HierarchyCapability.PADDING_INSETS)
         if (hasCompose) add(HierarchyCapability.COMPOSE_SEMANTICS)
+        if (hasMultipleWindows) add(HierarchyCapability.MULTI_WINDOW)
     }
 
     private fun emptyHeadlessReport(threshold: Int): LayoutAuditReport = LayoutAuditReport(
@@ -193,7 +237,15 @@ object DesktopLayoutAuditor {
         val padding = extractPadding(component, state.scale)
 
         val entryOrder = state.orderCounter++
-        state.collector.views.add(ViewInspection(id = id, className = className, boundsDp = bounds, paddingDp = padding))
+        state.collector.views.add(
+            ViewInspection(
+                id = id,
+                className = className,
+                boundsDp = bounds,
+                paddingDp = padding,
+                windowLayer = "primary"
+            )
+        )
         val isInteractive = isInteractiveComponent(component) && component.isEnabled
         if (isInteractive) {
             recordInteractiveElement(component, id, className, bounds, state)
@@ -304,7 +356,8 @@ object DesktopLayoutAuditor {
                 threshold = state.threshold,
                 remediation = "minimumSize = Dimension(${state.threshold}, ${state.threshold})",
                 isEditable = (component as? JTextComponent)?.isEditable == true,
-                actions = resolveActions(component)
+                actions = resolveActions(component),
+                windowLayer = "primary"
             )
         )
     }

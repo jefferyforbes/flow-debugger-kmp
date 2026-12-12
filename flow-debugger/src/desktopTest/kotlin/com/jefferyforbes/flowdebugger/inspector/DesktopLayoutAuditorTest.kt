@@ -125,6 +125,10 @@ class DesktopLayoutAuditorTest {
         val labelInspection = report.interactiveElements.first { it.id == "clickable_info" }
         assertTrue(labelInspection.passes48dp)
         assertEquals(listOf("click"), labelInspection.actions)
+        assertEquals("primary", labelInspection.windowLayer)
+        assertEquals("primary", rootInspection.windowLayer)
+        assertEquals(1, report.windows.size)
+        assertEquals("CheckoutPanel", report.windows.single().title)
     }
 
     @Test
