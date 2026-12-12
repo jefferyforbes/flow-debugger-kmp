@@ -18,6 +18,7 @@ import kotlinx.cinterop.set
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
 import platform.posix.EINTR
+import platform.posix.EOF
 import platform.posix.X_OK
 import platform.posix.access
 import platform.posix.clearerr
@@ -25,7 +26,7 @@ import platform.posix.closedir
 import platform.posix.fclose
 import platform.posix.ferror
 import platform.posix.fflush
-import platform.posix.fgets
+import platform.posix.fgetc
 import platform.posix.fopen
 import platform.posix.fputs
 import platform.posix.fread
@@ -101,30 +102,27 @@ internal actual object CliRuntime {
     actual fun readStdinLine(): String? {
         val override = stdinReaderOverride
         if (override != null) return override()
-        return memScoped {
-            val chunk = allocArray<ByteVar>(4096)
-            val bytes = ArrayList<Byte>(256)
-            var readAny = false
-            while (fgets(chunk, 4096, stdin) != null) {
-                readAny = true
-                var sawNewline = false
-                for (i in 0 until 4095) {
-                    val b = chunk[i]
-                    if (b == 0.toByte()) break
-                    if (b == '\n'.code.toByte()) {
-                        sawNewline = true
-                        break
-                    }
-                    bytes.add(b)
-                }
-                if (sawNewline) break
+        val rawBytes = readRawStdinBytesUntilNewline() ?: return null
+        return rawBytes.decodeToString()
+    }
+
+    private fun readRawStdinBytesUntilNewline(): ByteArray? {
+        val bytes = ArrayList<Byte>(256)
+        var readAny = false
+        while (true) {
+            val ch = fgetc(stdin)
+            if (ch == EOF) break
+            readAny = true
+            if (ch == '\n'.code) break
+            if (ch != 0) {
+                bytes.add(ch.toByte())
             }
-            if (!readAny) return@memScoped null
-            if (bytes.isNotEmpty() && bytes.last() == '\r'.code.toByte()) {
-                bytes.removeAt(bytes.lastIndex)
-            }
-            bytes.toByteArray().decodeToString()
         }
+        if (!readAny) return null
+        if (bytes.isNotEmpty() && bytes.last() == '\r'.code.toByte()) {
+            bytes.removeAt(bytes.lastIndex)
+        }
+        return bytes.toByteArray()
     }
 
     actual fun readStdinBytes(byteCount: Int): ByteArray? {

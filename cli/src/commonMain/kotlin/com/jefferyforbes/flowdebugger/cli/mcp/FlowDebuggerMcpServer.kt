@@ -55,15 +55,9 @@ internal object FlowDebuggerMcpServer {
         return 0
     }
 
-    private fun isHeaderBlockLine(line: String): Boolean {
-        if (line.startsWith("{") || line.startsWith("[")) return false
-        val colonIdx = line.indexOf(':')
-        if (colonIdx <= 0) return false
-        return (0 until colonIdx).all { idx ->
-            val ch = line[idx]
-            ch.isLetterOrDigit() || ch == '-'
-        }
-    }
+    private fun isHeaderBlockLine(line: String): Boolean =
+        line.startsWith("Content-Length:", ignoreCase = true) ||
+            line.startsWith("Content-Type:", ignoreCase = true)
 
     private fun decodeIncomingFrame(firstLine: String, isHeaderBlock: Boolean): IncomingFrame? =
         if (isHeaderBlock) {
@@ -275,12 +269,20 @@ internal object FlowDebuggerMcpServer {
     internal fun boundWithSpillover(toolName: String, seq: Int, text: String): String {
         if (text.length <= MAX_INLINE_CHARS) return text
         CliArtifactPaths.ensureBaseDir()
-        val spillPath = CliArtifactPaths.mcpFile("${toolName}_$seq.txt")
+        val safeToolName = sanitizeSpilloverToolName(toolName)
+        val spillPath = CliArtifactPaths.mcpFile("${safeToolName}_$seq.txt")
         val wrote = CompareFiles.write(spillPath, text)
         val preview = text.take(MAX_INLINE_CHARS - 200)
         val note = if (wrote) "full payload saved to $spillPath" else "spillover write failed"
         return "$preview\n...\n[Truncated ${text.length} chars -> $note]"
     }
+
+    private fun sanitizeSpilloverToolName(toolName: String): String =
+        toolName
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .trim('_')
+            .take(64)
+            .ifEmpty { "tool" }
 
     private fun successResponse(id: JsonElement?, result: JsonObject): String =
         json.encodeToString(

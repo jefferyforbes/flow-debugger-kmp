@@ -69,6 +69,24 @@ class CliRuntimeNativeStdinTest {
         }
     }
 
+    @Test
+    fun `readStdinLine ignores embedded NUL byte without merging subsequent JSON-RPC line`() {
+        val firstPrefix = """{"jsonrpc":"2.0","id":1,"note":"before""".encodeToByteArray()
+        val firstSuffix = """after"}""".encodeToByteArray()
+        val secondLine = """{"jsonrpc":"2.0","id":2,"method":"ping"}"""
+        val wireBytes = firstPrefix + byteArrayOf(0) + firstSuffix + "\n$secondLine\n".encodeToByteArray()
+
+        withPipedStdin(wireBytes) {
+            val first = CliRuntime.readStdinLine()
+            val second = CliRuntime.readStdinLine()
+            val eof = CliRuntime.readStdinLine()
+
+            assertEquals("""{"jsonrpc":"2.0","id":1,"note":"beforeafter"}""", first)
+            assertEquals(secondLine, second)
+            assertNull(eof)
+        }
+    }
+
     private fun withPipedStdin(bytes: ByteArray, block: () -> Unit) {
         val savedStdinFd = dup(STDIN_FILENO)
         assertTrue(savedStdinFd >= 0)

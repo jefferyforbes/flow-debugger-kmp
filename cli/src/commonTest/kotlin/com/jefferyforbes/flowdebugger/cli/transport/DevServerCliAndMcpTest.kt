@@ -13,6 +13,7 @@ import com.jefferyforbes.flowdebugger.cli.crawl.ReproducerReason
 import com.jefferyforbes.flowdebugger.cli.fixtures.FakeProcessExecutor
 import com.jefferyforbes.flowdebugger.cli.ios.IosSimctlClient
 import com.jefferyforbes.flowdebugger.cli.mcp.FlowDebuggerMcpServer
+import com.jefferyforbes.flowdebugger.cli.platform.CliArtifactPaths
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
 import com.jefferyforbes.flowdebugger.cli.platform.ToolLocator
 import com.orion.nativeio.fs.PlatformFileSystem
@@ -1345,6 +1346,54 @@ class DevServerCliAndMcpTest {
         } finally {
             CliRuntime.processExecutorOverride = prevProc
             DevServerClient.requestOverride = prevReq
+            PlatformFileSystem.deleteRecursively(tmpDir)
+        }
+    }
+
+    @Test
+    fun `MCP stdio rejects colon-prefixed non-JSON lines without hanging and sanitizes spillover tool names`() {
+        val tmpDir = PlatformFileSystem.createTempDir("fd_mcp_stdio_guard_")
+        val prevStdin = CliRuntime.stdinReaderOverride
+        val prevStdinBytes = CliRuntime.stdinBytesReaderOverride
+        val prevStdout = CliRuntime.stdoutWriterOverride
+        val prevBaseDir = CliArtifactPaths.baseDirOverrideForTesting
+        try {
+            val artifactDir = "$tmpDir/artifacts"
+            CliArtifactPaths.baseDirOverrideForTesting = artifactDir
+            val lines = ArrayDeque(
+                listOf(
+                    "Error: unexpected diagnostic line",
+                    """{"jsonrpc":"2.0","id":1,"method":"ping"}"""
+                )
+            )
+            val emitted = mutableListOf<String>()
+            CliRuntime.stdinReaderOverride = { if (lines.isEmpty()) null else lines.removeFirst() }
+            CliRuntime.stdinBytesReaderOverride = { ByteArray(0) }
+            CliRuntime.stdoutWriterOverride = { out -> emitted += out.trim() }
+
+            assertEquals(0, FlowDebuggerMcpServer.serve())
+            assertEquals(2, emitted.size, "Expected parse error followed by ping response: $emitted")
+            assertTrue(emitted[0].contains("-32700"), "Expected JSON-RPC -32700 parse error for non-JSON colon line: ${emitted[0]}")
+            assertFalse(emitted[0].startsWith("Content-Length:"), "Newline-delimited error must not switch to Content-Length framing")
+            assertTrue(emitted[1].contains("\"id\":1") && emitted[1].contains("\"result\":{}"), "Expected valid ping reply: ${emitted[1]}")
+
+            val escapedTarget = "$tmpDir/escaped_7.txt"
+            val largePayload = "X".repeat(5_000)
+            val truncated = FlowDebuggerMcpServer.boundWithSpillover("../../escaped", 7, largePayload)
+            assertFalse(PlatformFileSystem.exists(escapedTarget), "Unsanitized path traversal must never escape artifact baseDir")
+            val expectedSafePath = "$artifactDir/.._.._escaped_7.txt"
+            assertTrue(
+                truncated.contains(artifactDir) && !truncated.contains("../"),
+                "Spillover note must contain sanitized path under artifactDir: $truncated"
+            )
+            val files = CliRuntime.listRegularFiles(artifactDir)
+            assertEquals(1, files.size, "Expected exactly one sanitized spillover file inside artifactDir: $files")
+            assertFalse(expectedSafePath.contains("/../"))
+        } finally {
+            CliRuntime.stdinReaderOverride = prevStdin
+            CliRuntime.stdinBytesReaderOverride = prevStdinBytes
+            CliRuntime.stdoutWriterOverride = prevStdout
+            CliArtifactPaths.baseDirOverrideForTesting = prevBaseDir
             PlatformFileSystem.deleteRecursively(tmpDir)
         }
     }

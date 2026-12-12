@@ -158,6 +158,69 @@ class LoopbackSocketClientNativeTest {
         assertTrue(reply.error.contains("Socket recv failed"), "Expected recv failure error, got: ${reply.error}")
     }
 
+    @Test
+    fun `coalesced response with valid headers under 16 KB and body pushing chunk past 16 KB succeeds`() {
+        val serverFd = socket(AF_INET, SOCK_STREAM, 0)
+        assertTrue(serverFd >= 0, "Failed to create loopback server socket")
+
+        val port = memScoped {
+            val addr = alloc<sockaddr_in>()
+            memset(addr.ptr, 0, sizeOf<sockaddr_in>().convert())
+            addr.sin_family = AF_INET.convert()
+            addr.sin_port = 0u
+            addr.sin_addr.s_addr = if (Platform.isLittleEndian) 0x0100007Fu else 0x7F000001u
+            assertEquals(0, bind(serverFd, addr.ptr.reinterpret<sockaddr>(), sizeOf<sockaddr_in>().convert()))
+            assertEquals(0, listen(serverFd, 4))
+
+            val bound = alloc<sockaddr_in>()
+            val len = alloc<socklen_tVar>()
+            len.value = sizeOf<sockaddr_in>().convert()
+            assertEquals(0, getsockname(serverFd, bound.ptr.reinterpret<sockaddr>(), len.ptr))
+            fromNetworkUShort(bound.sin_port)
+        }
+
+        val largeHeaderValue = "H".repeat(15_000)
+        val bodyJson = """{"payload":"${"B".repeat(4_000)}"}"""
+        val bodyBytes = bodyJson.encodeToByteArray()
+        val fullResponse = (
+            "HTTP/1.1 200 OK\r\n" +
+                "X-Pad: $largeHeaderValue\r\n" +
+                "Content-Length: ${bodyBytes.size}\r\n" +
+                "Connection: close\r\n\r\n" +
+                bodyJson
+            ).encodeToByteArray()
+
+        val worker = Worker.start()
+        val future = worker.execute(TransferMode.SAFE, { serverFd to fullResponse }) { (listenFd, wire) ->
+            try {
+                val clientFd = accept(listenFd, null, null)
+                if (clientFd >= 0) {
+                    try {
+                        readHeaders(clientFd)
+                        sendBytes(clientFd, wire)
+                    } finally {
+                        close(clientFd)
+                    }
+                }
+            } finally {
+                close(listenFd)
+            }
+            Unit
+        }
+
+        val reply = LoopbackSocketClient.request(
+            port = port,
+            method = "GET",
+            path = "/v1/screen",
+            socketTimeoutMs = 2_000
+        )
+        future.result
+        worker.requestTermination().result
+
+        assertEquals(200, reply.statusCode, "Coalesced <16 KB headers + body must not fail header cap: ${reply.error}")
+        assertEquals(bodyJson, reply.body)
+    }
+
     private fun fromNetworkUShort(value: UShort): Int {
         val raw = value.toInt() and 0xFFFF
         return if (Platform.isLittleEndian) {

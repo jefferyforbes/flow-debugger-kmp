@@ -211,14 +211,21 @@ internal actual object LoopbackSocketClient {
             }
             if (n == 0) break
             appendBytes(headerBuf, scratch, n)
-            if (headerBuf.size > MAX_HEADER_BYTES) return HeaderReadOutcome.Failed("Response headers exceed limit")
             headerEnd = findHeaderTerminator(headerBuf)
+            if (exceedsHeaderByteLimit(headerBuf, headerEnd)) {
+                return HeaderReadOutcome.Failed("Response headers exceed limit")
+            }
         }
         if (headerEnd < 0) return HeaderReadOutcome.Failed(recvError ?: "Unexpected EOF reading HTTP headers")
         val headerSection = ByteArray(headerEnd) { headerBuf[it] }.decodeToString()
         val bodyStart = headerEnd + 4
         val initialBody = ByteArray(headerBuf.size - bodyStart) { headerBuf[bodyStart + it] }
         return HeaderReadOutcome.Parsed(headerSection, initialBody)
+    }
+
+    private fun exceedsHeaderByteLimit(headerBuf: List<Byte>, headerEnd: Int): Boolean {
+        val effectiveBytes = if (headerEnd >= 0) headerEnd else headerBuf.size
+        return effectiveBytes > MAX_HEADER_BYTES
     }
 
     private fun readExactBody(fd: Int, initialBody: ByteArray, contentLength: Int): ByteArray? {
