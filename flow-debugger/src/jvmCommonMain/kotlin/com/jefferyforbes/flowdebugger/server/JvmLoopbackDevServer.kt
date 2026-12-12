@@ -165,9 +165,10 @@ internal object JvmLoopbackDevServer {
                 client.tcpNoDelay = true
                 val input = client.getInputStream()
                 val out = client.getOutputStream()
+                val frameReader = BufferedFrameReader { buf -> input.read(buf) }
                 var requestsServed = 0
                 while (requestsServed < MAX_REQUESTS_PER_CONN) {
-                    if (!serveClientFrame(input, out, expectedToken)) break
+                    if (!serveClientFrame(frameReader, out, expectedToken)) break
                     requestsServed++
                 }
             } catch (e: CancellationException) {
@@ -179,20 +180,16 @@ internal object JvmLoopbackDevServer {
     }
 
     private suspend fun serveClientFrame(
-        input: InputStream,
+        frameReader: BufferedFrameReader,
         out: OutputStream,
         expectedToken: String
     ): Boolean {
-        var sawAnyByte = false
+        frameReader.beginFrame()
         val (responseBytes, keepAlive) = DevServerRouter.handleConnectionFrameSuspend(
-            readChunk = { buf ->
-                val n = input.read(buf)
-                if (n > 0) sawAnyByte = true
-                n
-            },
+            reader = frameReader,
             expectedToken = expectedToken
         )
-        if (!sawAnyByte) return false
+        if (!frameReader.sawBytesInCurrentFrame) return false
         out.write(responseBytes)
         out.flush()
         return keepAlive

@@ -392,6 +392,46 @@ class DesktopDevServerIntegrationTest {
         }
     }
 
+    @Test
+    fun `DesktopDevServer serves coalesced pipelined keep-alive frames written in a single TCP burst`() {
+        val handle = DesktopFlowDebugger.startDevServer(port = 0, discoveryId = "desktop_pipelined_keepalive")
+        try {
+            val delayBody = """{"seconds":5}"""
+            val burst = buildString {
+                append("GET /v1/health HTTP/1.1\r\n")
+                append("Host: 127.0.0.1:${handle.port}\r\n")
+                append("Connection: keep-alive\r\n\r\n")
+                append("POST /v1/delay HTTP/1.1\r\n")
+                append("Host: 127.0.0.1:${handle.port}\r\n")
+                append("X-FlowDebugger-Token: ${handle.token}\r\n")
+                append("Content-Type: application/json\r\n")
+                append("Content-Length: ${delayBody.length}\r\n")
+                append("Connection: keep-alive\r\n\r\n")
+                append(delayBody)
+                append("GET /v1/status HTTP/1.1\r\n")
+                append("Host: 127.0.0.1:${handle.port}\r\n")
+                append("X-FlowDebugger-Token: ${handle.token}\r\n")
+                append("Connection: close\r\n\r\n")
+            }.toByteArray(StandardCharsets.UTF_8)
+
+            Socket("127.0.0.1", handle.port).use { sock ->
+                sock.soTimeout = 3000
+                sock.getOutputStream().write(burst)
+                sock.getOutputStream().flush()
+                val raw = sock.getInputStream().readAllBytes().toString(StandardCharsets.UTF_8)
+                assertEquals(
+                    3,
+                    Regex("HTTP/1\\.1 200 OK").findAll(raw).count(),
+                    "Expected 3 HTTP 200 OK responses for pipelined burst, got: $raw"
+                )
+                assertTrue(raw.contains("\"delay_seconds\":5"), "Expected updated delay in pipelined POST /v1/delay: $raw")
+                assertTrue(raw.contains("\"delaySeconds\":5"), "Expected updated delaySeconds in pipelined GET /v1/status: $raw")
+            }
+        } finally {
+            handle.stop()
+        }
+    }
+
     private fun ComposeUiTest.awaitHttpCall(
         port: Int,
         method: String,

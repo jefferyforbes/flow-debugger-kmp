@@ -326,4 +326,75 @@ class DevServerRouterTest {
         assertEquals(503, FaultRegistry.overrideFor("/api/keep")?.statusCode)
         assertEquals(null, FaultRegistry.overrideFor("/api/bad"))
     }
+
+    @Test
+    fun `BufferedFrameReader preserves pipelined keep-alive frames and accepts under-16KB headers coalesced with body`() = runTest {
+        val delayBody = """{"seconds":4}"""
+        val pipelinedWire = (
+            "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n" +
+                "POST /v1/delay HTTP/1.1\r\nHost: 127.0.0.1\r\nX-FlowDebugger-Token: tok\r\n" +
+                "Content-Type: application/json\r\nContent-Length: ${delayBody.length}\r\nConnection: keep-alive\r\n\r\n$delayBody" +
+                "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-FlowDebugger-Token: tok\r\nConnection: close\r\n\r\n"
+            ).encodeToByteArray()
+
+        var wirePos = 0
+        val reader = BufferedFrameReader { dest ->
+            val rem = pipelinedWire.size - wirePos
+            if (rem <= 0) -1 else {
+                val count = minOf(rem, dest.size)
+                pipelinedWire.copyInto(dest, 0, wirePos, wirePos + count)
+                wirePos += count
+                count
+            }
+        }
+
+        reader.beginFrame()
+        val (resp1, keep1) = DevServerRouter.handleConnectionFrameSuspend(reader, expectedToken = "tok", allowKeepAlive = true)
+        assertTrue(reader.sawBytesInCurrentFrame)
+        assertTrue(keep1)
+        assertTrue(resp1.decodeToString().startsWith("HTTP/1.1 200 OK"))
+
+        reader.beginFrame()
+        val (resp2, keep2) = DevServerRouter.handleConnectionFrameSuspend(reader, expectedToken = "tok", allowKeepAlive = true)
+        assertTrue(reader.sawBytesInCurrentFrame)
+        assertTrue(keep2)
+        val resp2Text = resp2.decodeToString()
+        assertTrue(resp2Text.startsWith("HTTP/1.1 200 OK"))
+        assertTrue(resp2Text.contains("\"delay_seconds\":4"))
+        assertEquals(4, FlowDebuggerController.delaySeconds.value)
+
+        reader.beginFrame()
+        val (resp3, keep3) = DevServerRouter.handleConnectionFrameSuspend(reader, expectedToken = "tok", allowKeepAlive = true)
+        assertTrue(reader.sawBytesInCurrentFrame)
+        assertFalse(keep3)
+        val resp3Text = resp3.decodeToString()
+        assertTrue(resp3Text.startsWith("HTTP/1.1 200 OK"))
+        assertTrue(resp3Text.contains("\"delaySeconds\":4"))
+
+        reader.beginFrame()
+        DevServerRouter.handleConnectionFrameSuspend(reader, expectedToken = "tok", allowKeepAlive = true)
+        assertFalse(reader.sawBytesInCurrentFrame)
+
+        // Coalesced <16 KB headers + 4 KB body in a single read chunk must parse cleanly without false 431
+        val largeHeader = "H".repeat(15_000)
+        val largeBody = """{"note":"${"B".repeat(4_000)}"}"""
+        val coalescedReq = (
+            "POST /v1/delay HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: $largeHeader\r\n" +
+                "Content-Length: ${largeBody.length}\r\n\r\n$largeBody"
+            ).encodeToByteArray()
+        var bigPos = 0
+        val parsed = HttpFrameCodec.readRequest(
+            BufferedFrameReader { dest ->
+                val rem = coalescedReq.size - bigPos
+                if (rem <= 0) -1 else {
+                    val count = minOf(rem, dest.size)
+                    coalescedReq.copyInto(dest, 0, bigPos, bigPos + count)
+                    bigPos += count
+                    count
+                }
+            }
+        )
+        assertTrue(parsed is HttpFrameCodec.ParseOutcome.Parsed, "Expected Parsed outcome for <16 KB headers, got: $parsed")
+        assertEquals(largeBody, parsed.request.body)
+    }
 }

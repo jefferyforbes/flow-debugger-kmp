@@ -76,9 +76,51 @@ class IosDevServerIntegrationTest {
             } finally {
                 close(stalledFd)
             }
+
+            // Coalesced pipelined keep-alive frames in a single send() must all succeed without pollReadable deadlock
+            val pipelinedRaw = posixRawBurst(
+                port = handle.port,
+                wire = (
+                    "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:${handle.port}\r\nConnection: keep-alive\r\n\r\n" +
+                        "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:${handle.port}\r\n" +
+                        "X-FlowDebugger-Token: ${handle.token}\r\nConnection: close\r\n\r\n"
+                    ).encodeToByteArray()
+            )
+            assertEquals(
+                2,
+                Regex("HTTP/1\\.1 200 OK").findAll(pipelinedRaw).count(),
+                "Expected 2 HTTP 200 OK responses on iOS pipelined keep-alive socket, got: $pipelinedRaw"
+            )
+            assertTrue(pipelinedRaw.contains("\"ios_live\""))
         } finally {
             handle.stop()
             assertFalse(handle.isRunning)
+        }
+    }
+
+    private fun posixRawBurst(port: Int, wire: ByteArray): String {
+        val fd = openConnectedSocket(port)
+        try {
+            var sentOffset = 0
+            wire.usePinned { pinned ->
+                while (sentOffset < wire.size) {
+                    val n = send(fd, pinned.addressOf(sentOffset), (wire.size - sentOffset).convert(), 0).toInt()
+                    if (n <= 0) break
+                    sentOffset += n
+                }
+            }
+            val allBytes = ArrayList<Byte>()
+            val buf = ByteArray(2048)
+            buf.usePinned { pinned ->
+                while (true) {
+                    val n = recv(fd, pinned.addressOf(0), buf.size.convert(), 0).toInt()
+                    if (n <= 0) break
+                    for (i in 0 until n) allBytes.add(buf[i])
+                }
+            }
+            return allBytes.toByteArray().decodeToString()
+        } finally {
+            close(fd)
         }
     }
 

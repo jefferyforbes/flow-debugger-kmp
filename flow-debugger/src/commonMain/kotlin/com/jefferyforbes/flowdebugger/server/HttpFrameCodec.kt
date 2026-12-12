@@ -29,23 +29,24 @@ internal object HttpFrameCodec {
         data class Error(val statusCode: Int, val message: String) : ParseOutcome()
     }
 
-    fun readRequest(readChunk: (ByteArray) -> Int): ParseOutcome {
+    fun readRequest(readChunk: (ByteArray) -> Int): ParseOutcome =
+        readRequest(BufferedFrameReader(readChunk))
+
+    fun readRequest(reader: BufferedFrameReader): ParseOutcome {
         val headerBuffer = ArrayList<Byte>(1024)
         var headerEndIndex = -1
         val scratch = ByteArray(1024)
 
         while (headerEndIndex < 0) {
-            val read = readChunk(scratch)
+            val read = reader.read(scratch)
             if (read <= 0) {
                 return ParseOutcome.Error(400, "Incomplete HTTP request headers")
             }
-            for (i in 0 until read) {
-                headerBuffer.add(scratch[i])
-            }
-            if (headerBuffer.size > MAX_HEADER_BYTES) {
+            appendScratchBytes(headerBuffer, scratch, read)
+            headerEndIndex = findHeaderTerminator(headerBuffer)
+            if (exceedsHeaderByteLimit(headerBuffer.size, headerEndIndex)) {
                 return ParseOutcome.Error(431, "Request headers exceed limit")
             }
-            headerEndIndex = findHeaderTerminator(headerBuffer)
         }
 
         val headerBytes = ByteArray(headerEndIndex) { headerBuffer[it] }
@@ -54,13 +55,24 @@ internal object HttpFrameCodec {
         val leftoverCount = headerBuffer.size - bodyStart
         val initialBody = ByteArray(leftoverCount) { headerBuffer[bodyStart + it] }
 
-        return parseHeadersAndBody(headerText, initialBody, readChunk)
+        return parseHeadersAndBody(headerText, initialBody, reader)
+    }
+
+    private fun appendScratchBytes(dest: MutableList<Byte>, src: ByteArray, count: Int) {
+        for (i in 0 until count) {
+            dest.add(src[i])
+        }
+    }
+
+    private fun exceedsHeaderByteLimit(bufferSize: Int, headerEndIndex: Int): Boolean {
+        val effectiveHeaderBytes = if (headerEndIndex >= 0) headerEndIndex else bufferSize
+        return effectiveHeaderBytes > MAX_HEADER_BYTES
     }
 
     private fun parseHeadersAndBody(
         headerText: String,
         initialBody: ByteArray,
-        readChunk: (ByteArray) -> Int
+        reader: BufferedFrameReader
     ): ParseOutcome {
         val lines = headerText.split("\r\n")
         val requestLine = lines.firstOrNull()?.trim()?.split(' ')?.filter { it.isNotEmpty() }.orEmpty()
@@ -72,7 +84,7 @@ internal object HttpFrameCodec {
         val contentLength = resolveContentLength(headers)
             ?: return errorForInvalidBodyHeaders(headers)
 
-        val bodyBytes = readExactBody(initialBody, contentLength, readChunk)
+        val bodyBytes = readExactBody(initialBody, contentLength, reader)
             ?: return ParseOutcome.Error(400, "Truncated HTTP request body")
 
         return ParseOutcome.Parsed(
@@ -118,22 +130,30 @@ internal object HttpFrameCodec {
     private fun readExactBody(
         initialBody: ByteArray,
         contentLength: Int,
-        readChunk: (ByteArray) -> Int
+        reader: BufferedFrameReader
     ): ByteArray? {
-        if (contentLength == 0) return ByteArray(0)
+        if (contentLength == 0) {
+            if (initialBody.isNotEmpty()) {
+                reader.unread(initialBody, 0, initialBody.size)
+            }
+            return ByteArray(0)
+        }
         val out = ByteArray(contentLength)
         val copyInitial = min(initialBody.size, contentLength)
-        for (i in 0 until copyInitial) {
-            out[i] = initialBody[i]
+        initialBody.copyInto(out, destinationOffset = 0, startIndex = 0, endIndex = copyInitial)
+        if (initialBody.size > contentLength) {
+            reader.unread(initialBody, contentLength, initialBody.size)
+            return out
         }
         var offset = copyInitial
         val buf = ByteArray(4096)
         while (offset < contentLength) {
-            val read = readChunk(buf)
+            val read = reader.read(buf)
             if (read <= 0) return null
             val take = min(read, contentLength - offset)
-            for (i in 0 until take) {
-                out[offset + i] = buf[i]
+            buf.copyInto(out, destinationOffset = offset, startIndex = 0, endIndex = take)
+            if (read > take) {
+                reader.unread(buf, take, read)
             }
             offset += take
         }

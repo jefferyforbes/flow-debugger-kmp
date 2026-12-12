@@ -6,6 +6,7 @@
 
 package com.jefferyforbes.flowdebugger.server
 
+import com.jefferyforbes.flowdebugger.controller.PlatformLock
 import kotlin.concurrent.AtomicInt
 import kotlin.experimental.ExperimentalNativeApi
 import kotlinx.cinterop.BetaInteropApi
@@ -74,11 +75,33 @@ import platform.posix.timeval
 
 actual object FlowDebuggerDevServer {
 
+    internal class ServerSocketGuard(private val serverFd: Int) {
+        private val lock = PlatformLock()
+        private var closed = false
+
+        fun shutdownActive() {
+            lock.withLock {
+                if (!closed && serverFd >= 0) {
+                    shutdown(serverFd, SHUT_RDWR)
+                }
+            }
+        }
+
+        fun closeOnce() {
+            lock.withLock {
+                if (!closed && serverFd >= 0) {
+                    closed = true
+                    close(serverFd)
+                }
+            }
+        }
+    }
+
     actual class Handle internal constructor(
         actual val port: Int,
         actual val token: String,
         actual val discoveryPath: String?,
-        private val serverFd: Int,
+        private val socketGuard: ServerSocketGuard,
         private val job: Job,
         private val scope: CoroutineScope,
         private val runningFlag: AtomicInt
@@ -88,9 +111,7 @@ actual object FlowDebuggerDevServer {
 
         actual fun stop() {
             if (!runningFlag.compareAndSet(1, 0)) return
-            if (serverFd >= 0) {
-                shutdown(serverFd, SHUT_RDWR)
-            }
+            socketGuard.shutdownActive()
             job.cancel()
             scope.cancel()
             discoveryPath?.let { path ->
@@ -109,35 +130,36 @@ actual object FlowDebuggerDevServer {
     ): Handle {
         val serverFd = socket(AF_INET, SOCK_STREAM, 0)
         require(serverFd >= 0) { "Failed to create iOS DevServer socket" }
+        val socketGuard = ServerSocketGuard(serverFd)
 
-        val boundPort = try {
+        return try {
             configureNoSigpipe(serverFd)
-            bindAndListen(serverFd, port.coerceAtLeast(0))
+            val boundPort = bindAndListen(serverFd, port.coerceAtLeast(0))
+            val token = generateTokenHex()
+            val discoveryPath = writeIosDiscoveryFile(boundPort, token, discoveryId)
+            val runningFlag = AtomicInt(1)
+            val serverDispatcher = dispatcher ?: Dispatchers.IO
+            val scope = CoroutineScope(SupervisorJob() + serverDispatcher)
+            val clientGate = Semaphore(MAX_CONCURRENT_CLIENTS)
+
+            val acceptJob = scope.launch(start = CoroutineStart.ATOMIC) {
+                try {
+                    while (isActive && runningFlag.value == 1) {
+                        if (!pollReadable(serverFd, timeoutMs = 100)) continue
+                        clientGate.acquire()
+                        acceptAndDispatchClient(serverFd, token, clientGate)
+                    }
+                } finally {
+                    runningFlag.value = 0
+                    socketGuard.closeOnce()
+                }
+            }
+
+            Handle(boundPort, token, discoveryPath, socketGuard, acceptJob, scope, runningFlag)
         } catch (t: Throwable) {
-            close(serverFd)
+            socketGuard.closeOnce()
             throw t
         }
-        val token = generateTokenHex()
-        val discoveryPath = writeIosDiscoveryFile(boundPort, token, discoveryId)
-        val runningFlag = AtomicInt(1)
-        val serverDispatcher = dispatcher ?: Dispatchers.IO
-        val scope = CoroutineScope(SupervisorJob() + serverDispatcher)
-        val clientGate = Semaphore(MAX_CONCURRENT_CLIENTS)
-
-        val acceptJob = scope.launch(start = CoroutineStart.ATOMIC) {
-            try {
-                while (isActive && runningFlag.value == 1) {
-                    if (!pollReadable(serverFd, timeoutMs = 100)) continue
-                    clientGate.acquire()
-                    acceptAndDispatchClient(serverFd, token, clientGate)
-                }
-            } finally {
-                runningFlag.value = 0
-                if (serverFd >= 0) close(serverFd)
-            }
-        }
-
-        return Handle(boundPort, token, discoveryPath, serverFd, acceptJob, scope, runningFlag)
     }
 
     private fun CoroutineScope.acceptAndDispatchClient(
@@ -219,28 +241,32 @@ actual object FlowDebuggerDevServer {
     private const val MAX_REQUESTS_PER_CONN = 100
 
     private suspend fun handleClientFd(clientFd: Int, expectedToken: String) {
+        val frameReader = BufferedFrameReader { buf -> readFromFd(clientFd, buf) }
         var requestsServed = 0
         while (requestsServed < MAX_REQUESTS_PER_CONN) {
-            if (requestsServed > 0 && !pollReadable(clientFd, (CLIENT_TIMEOUT_SEC * 1000).toInt())) {
+            if (requestsServed > 0 &&
+                !frameReader.hasBufferedBytes() &&
+                !pollReadable(clientFd, (CLIENT_TIMEOUT_SEC * 1000).toInt())
+            ) {
                 break
             }
-            if (!serveClientFrame(clientFd, expectedToken)) break
+            if (!serveClientFrame(frameReader, clientFd, expectedToken)) break
             requestsServed++
         }
     }
 
-    private suspend fun serveClientFrame(clientFd: Int, expectedToken: String): Boolean {
-        var sawAnyByte = false
+    private suspend fun serveClientFrame(
+        frameReader: BufferedFrameReader,
+        clientFd: Int,
+        expectedToken: String
+    ): Boolean {
+        frameReader.beginFrame()
         val (responseBytes, keepAlive) = DevServerRouter.handleConnectionFrameSuspend(
-            readChunk = { buf ->
-                val n = readFromFd(clientFd, buf)
-                if (n > 0) sawAnyByte = true
-                n
-            },
+            reader = frameReader,
             expectedToken = expectedToken,
             allowKeepAlive = true
         )
-        if (!sawAnyByte) return false
+        if (!frameReader.sawBytesInCurrentFrame) return false
         return writeAllToFd(clientFd, responseBytes) && keepAlive
     }
 

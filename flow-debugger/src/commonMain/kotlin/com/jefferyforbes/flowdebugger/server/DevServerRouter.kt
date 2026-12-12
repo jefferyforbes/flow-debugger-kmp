@@ -79,9 +79,16 @@ object DevServerRouter {
         readChunk: (ByteArray) -> Int,
         expectedToken: String,
         allowKeepAlive: Boolean = true
+    ): Pair<ByteArray, Boolean> =
+        handleConnectionFrameSuspend(BufferedFrameReader(readChunk), expectedToken, allowKeepAlive)
+
+    internal suspend fun handleConnectionFrameSuspend(
+        reader: BufferedFrameReader,
+        expectedToken: String,
+        allowKeepAlive: Boolean = true
     ): Pair<ByteArray, Boolean> {
         var keepAlive = false
-        val response = when (val parsed = HttpFrameCodec.readRequest(readChunk)) {
+        val response = when (val parsed = HttpFrameCodec.readRequest(reader)) {
             is HttpFrameCodec.ParseOutcome.Error -> errorResponse(parsed.statusCode, statusTextFor(parsed.statusCode), parsed.message)
             is HttpFrameCodec.ParseOutcome.Parsed -> {
                 keepAlive = allowKeepAlive && parsed.request.headers["connection"]?.lowercase() == "keep-alive"
