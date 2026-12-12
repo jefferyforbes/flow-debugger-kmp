@@ -6,6 +6,7 @@ import com.jefferyforbes.flowdebugger.IosFlowDebugger
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
+import com.jefferyforbes.flowdebugger.model.PlatformAuditOutcome
 import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.model.PlaybackState
 import com.jefferyforbes.flowdebugger.model.StepType
@@ -232,5 +233,26 @@ class IosPlatformDispatcherTest {
         )
         assertTrue(waitTimeout is PlatformDispatchOutcome.Failed)
         assertTrue(sleeps >= 1, "Expected WAIT_FOR to poll at least once before timeout")
+
+        // openNsUrlOnMainQueue returns false (not true) when main-queue completion times out
+        PlatformDispatcher.openUrlTimeoutNs = 20_000_000L
+        PlatformDispatcher.mainQueueAsyncDispatcher = { /* drop block to simulate wedged main queue */ }
+        assertFalse(
+            PlatformDispatcher.openNsUrlOnMainQueue(nsUrl, isMainThread = false),
+            "Timed out main-queue openURL must return false"
+        )
+
+        // Bounded runOnMainSyncIfAppBundle fails cleanly on hung main queue instead of wedging forever
+        PlatformDispatcher.uiSyncTimeoutMs = 25L
+        PlatformDispatcher.forceMainQueueSyncForTesting = true
+        val auditTimeout = PlatformDispatcher.auditLayoutOutcome(44)
+        assertTrue(auditTimeout is PlatformAuditOutcome.Error, "Expected Error on iOS main-queue timeout, got: $auditTimeout")
+        assertTrue((auditTimeout as PlatformAuditOutcome.Error).reason.contains("Timed out waiting for iOS main queue"))
+
+        val dismissTimeout = PlatformDispatcher.dispatchStepOutcome(
+            FlowStep(name = "DismissHung", type = StepType.DISMISS_KEYBOARD)
+        )
+        assertTrue(dismissTimeout is PlatformDispatchOutcome.Failed, "Expected Failed on DISMISS_KEYBOARD timeout")
+        PlatformDispatcher.resetForTesting()
     }
 }

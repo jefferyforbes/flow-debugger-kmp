@@ -8,6 +8,8 @@ import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.PlaybackState
 import com.jefferyforbes.flowdebugger.model.StepType
+import com.jefferyforbes.flowdebugger.telemetry.TelemetryEventKind
+import com.jefferyforbes.flowdebugger.telemetry.TelemetryRingBuffer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -21,6 +23,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -1337,5 +1340,47 @@ class FlowDebuggerControllerTest {
 
         val blankAppId = """{"version":1,"app_id":"","flows":[{"id":"f2","name":"F2","steps":[]}]}"""
         assertTrue(FlowDebuggerController.loadManifestJson(blankAppId, validateAppId = true))
+    }
+
+    @Test
+    fun `dispatchStep releases controller locks before UI callback preventing cross-thread deadlock and emits Navigation telemetry`() = runTest {
+        TelemetryRingBuffer.clear()
+        val enteredDispatch = CompletableDeferred<Unit>()
+        val uiThreadMutated = CompletableDeferred<Unit>()
+
+        FlowDebuggerController.setOnStepDispatchedListener {
+            enteredDispatch.complete(Unit)
+            // Block simulated background DevServer thread until simulated UI thread mutates controller state
+            var spins = 0
+            while (!uiThreadMutated.isCompleted && spins < 500) {
+                spins++
+            }
+        }
+
+        withContext(Dispatchers.Default) {
+            withTimeout(2_000L) {
+                val bgJob = async {
+                    FlowDebuggerController.dispatchStep(
+                        FlowStep(name = "RoutePay", type = StepType.ROUTE, target = "/checkout/pay")
+                    )
+                }
+                enteredDispatch.await()
+                FlowDebuggerController.toggle()
+                FlowDebuggerController.updateScenarioState(scenarioId = "no_deadlock")
+                FlowDebuggerController.clearScenarioState()
+                uiThreadMutated.complete(Unit)
+                bgJob.await()
+            }
+        }
+
+        FlowDebuggerController.setOnStepDispatchedListener(null)
+        FlowDebuggerController.dispatchStep(
+            FlowStep(name = "OpenCart", type = StepType.ACTIVITY, target = "com.example.CartActivity")
+        )
+        assertEquals("CartActivity", FlowDebuggerController.activeScreenName.value)
+
+        val navNames = TelemetryRingBuffer.query(kind = TelemetryEventKind.Navigation).map { it.name }
+        assertTrue("/checkout/pay" in navNames, "Expected ROUTE step to emit Navigation telemetry, got: $navNames")
+        assertTrue("CartActivity" in navNames, "Expected ACTIVITY step to emit Navigation telemetry, got: $navNames")
     }
 }

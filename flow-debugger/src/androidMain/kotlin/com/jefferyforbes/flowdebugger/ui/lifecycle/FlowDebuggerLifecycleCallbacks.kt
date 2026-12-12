@@ -133,11 +133,13 @@ internal class FlowDebuggerLifecycleCallbacks : Application.ActivityLifecycleCal
 
     private fun updateScreenNameForResumedActivity(activity: Activity) {
         val currentActivityClass = resolveCanonicalActivityClass(activity)
-        if (FlowDebuggerController.activeScreenName.value == "Unknown" ||
-            currentActivityClass != lastResumedActivityClass
-        ) {
+        val activityChanged = currentActivityClass != lastResumedActivityClass
+        if (FlowDebuggerController.activeScreenName.value == "Unknown" || activityChanged) {
             val simpleName = currentActivityClass.substringAfterLast('.').substringAfterLast('$')
             FlowDebuggerController.updateActiveScreen(simpleName)
+            if (activityChanged) {
+                FlowDebuggerController.invalidateScreenSnapshotCache()
+            }
         }
         lastResumedActivityClass = currentActivityClass
     }

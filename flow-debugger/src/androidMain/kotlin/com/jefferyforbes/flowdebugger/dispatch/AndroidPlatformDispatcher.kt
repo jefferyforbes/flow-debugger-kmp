@@ -234,7 +234,13 @@ actual object PlatformDispatcher {
                 }
             }
         }.getOrDefault(false)
-        if (!posted || !runCatching { latch.await(2, TimeUnit.SECONDS) }.getOrDefault(false)) {
+        val completed = posted && try {
+            latch.await(2, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return PlatformDispatchOutcome.Failed(StepType.ROUTE, "Interrupted dispatching back navigation")
+        }
+        if (!completed) {
             return PlatformDispatchOutcome.Failed(StepType.ROUTE, "Timed out dispatching back navigation")
         }
         return failure?.let { PlatformDispatchOutcome.Failed(StepType.ROUTE, logDispatchFailure(step, it)) }

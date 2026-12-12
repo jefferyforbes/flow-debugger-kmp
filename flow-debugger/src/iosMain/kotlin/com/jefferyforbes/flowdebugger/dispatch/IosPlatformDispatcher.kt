@@ -11,9 +11,9 @@ import com.jefferyforbes.flowdebugger.model.PlatformAuditOutcome
 import com.jefferyforbes.flowdebugger.model.PlatformCapabilities
 import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.model.StepType
-import kotlin.concurrent.AtomicInt
 import kotlin.concurrent.AtomicReference
 import kotlin.concurrent.Volatile
+import kotlin.native.concurrent.ThreadLocal
 import kotlinx.cinterop.BetaInteropApi
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.coroutines.CancellationException
@@ -38,14 +38,21 @@ import platform.darwin.dispatch_get_main_queue
 import platform.darwin.dispatch_semaphore_create
 import platform.darwin.dispatch_semaphore_signal
 import platform.darwin.dispatch_semaphore_wait
-import platform.darwin.dispatch_sync
 import platform.darwin.dispatch_time
 import platform.posix.usleep
+
+@ThreadLocal
+private var iosControllerAuditDepth: Int = 0
 
 /**
  * iOS implementation of [PlatformDispatcher].
  */
 actual object PlatformDispatcher {
+
+    internal const val DEFAULT_UI_SYNC_TIMEOUT_MS = 5_000L
+    internal const val DEFAULT_OPEN_URL_TIMEOUT_NS = 2_000_000_000L
+
+    private class MainQueueTimeoutException(message: String) : RuntimeException(message)
 
     private val BLOCKED_DEEPLINK_SCHEMES = setOf("file", "javascript", "data", "vbscript")
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
@@ -60,7 +67,6 @@ actual object PlatformDispatcher {
         defaultMinTouchTargetDp = IosLayoutAuditor.DEFAULT_MIN_TOUCH_TARGET_DP,
         note = "UIKit/Compose hierarchy inspection, Canvas overlays, and Compose action steps supported."
     )
-    private val controllerAuditDepth = AtomicInt(0)
 
     @Volatile
     private var controllerBridge: PlatformDispatchBridge? = null
@@ -95,6 +101,15 @@ actual object PlatformDispatcher {
     }
 
     @Volatile
+    internal var uiSyncTimeoutMs: Long = DEFAULT_UI_SYNC_TIMEOUT_MS
+
+    @Volatile
+    internal var openUrlTimeoutNs: Long = DEFAULT_OPEN_URL_TIMEOUT_NS
+
+    @Volatile
+    internal var forceMainQueueSyncForTesting: Boolean = false
+
+    @Volatile
     var isKeepScreenOn: Boolean = false
         private set
 
@@ -103,11 +118,11 @@ actual object PlatformDispatcher {
     }
 
     internal actual fun <T> withControllerAuditScope(block: () -> T): T {
-        controllerAuditDepth.addAndGet(1)
+        iosControllerAuditDepth += 1
         return try {
             block()
         } finally {
-            controllerAuditDepth.addAndGet(-1)
+            iosControllerAuditDepth = (iosControllerAuditDepth - 1).coerceAtLeast(0)
         }
     }
 
@@ -179,17 +194,27 @@ actual object PlatformDispatcher {
                 capabilities = IOS_CAPABILITIES,
                 reason = "DISMISS_KEYBOARD requires an attached iOS root UIView"
             )
-        runOnMainSyncIfAppBundle {
-            view.endEditing(true)
+        return try {
+            runOnMainSyncIfAppBundle {
+                view.endEditing(true)
+            }
+            PlatformDispatchOutcome.Dispatched
+        } catch (e: MainQueueTimeoutException) {
+            PlatformDispatchOutcome.Failed(StepType.DISMISS_KEYBOARD, e.message ?: "Timed out on iOS main queue")
         }
-        return PlatformDispatchOutcome.Dispatched
     }
 
     private fun executeComposeActionOnce(step: FlowStep): PlatformDispatchOutcome {
         val owners = ComposeSemanticsRegistry.snapshotOwners()
         if (owners.isNotEmpty()) {
-            return runOnMainSyncIfAppBundle {
-                ComposeUiActionExecutor.execute(owners, step, IOS_CAPABILITIES)
+            return try {
+                runOnMainSyncIfAppBundle {
+                    ComposeUiActionExecutor.execute(owners, step, IOS_CAPABILITIES)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: MainQueueTimeoutException) {
+                PlatformDispatchOutcome.Failed(step.type, e.message ?: "Timed out on iOS main queue")
             }
         }
         return PlatformDispatchOutcome.Failed(
@@ -317,20 +342,19 @@ actual object PlatformDispatcher {
 
     actual fun auditLayoutOutcome(minTouchTargetDp: Int): PlatformAuditOutcome {
         val effectiveMin = minTouchTargetDp.coerceAtLeast(1)
-        val auditPair = runOnMainSyncIfAppBundle {
-            val resolvedRoot = rootView ?: IosLayoutAuditor.findKeyWindow()
-            val hasComposeOwners = ComposeSemanticsRegistry.snapshotOwners().isNotEmpty()
-            if (resolvedRoot == null && !hasComposeOwners) {
-                null
-            } else {
-                IosLayoutAuditor.audit(resolvedRoot, effectiveMin)
-            }
+        val auditPair = try {
+            runOnMainSyncIfAppBundle { auditIosHierarchyOnMain(effectiveMin) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: MainQueueTimeoutException) {
+            val msg = e.message ?: "Timed out waiting for iOS main queue"
+            return PlatformAuditOutcome.Error(msg, """{"error": "$msg"}""")
         }
         val report = auditPair ?: run {
             val raw = """{"error": "No active iOS window or root view"}"""
             return PlatformAuditOutcome.Error("No active iOS window or root view", raw)
         }
-        if (controllerAuditDepth.value == 0) {
+        if (iosControllerAuditDepth == 0) {
             controllerBridge?.updateLastAuditReport(report)
         }
         val rawJson = json.encodeToString(LayoutAuditReport.serializer(), report)
@@ -339,6 +363,13 @@ actual object PlatformDispatcher {
             report = report,
             rawJson = rawJson
         )
+    }
+
+    private fun auditIosHierarchyOnMain(effectiveMin: Int): LayoutAuditReport? {
+        val resolvedRoot = rootView ?: IosLayoutAuditor.findKeyWindow()
+        val hasComposeOwners = ComposeSemanticsRegistry.snapshotOwners().isNotEmpty()
+        if (resolvedRoot == null && !hasComposeOwners) return null
+        return IosLayoutAuditor.audit(resolvedRoot, effectiveMin)
     }
 
     @OptIn(ExperimentalForeignApi::class, BetaInteropApi::class)
@@ -382,7 +413,10 @@ actual object PlatformDispatcher {
         waitSleepFn = { ms -> usleep((ms.coerceAtLeast(1L) * 1_000L).toUInt()) }
         nativeUrlOpener = ::defaultNativeOpenUrl
         mainQueueAsyncDispatcher = { block -> dispatch_async(dispatch_get_main_queue(), block) }
-        controllerAuditDepth.value = 0
+        uiSyncTimeoutMs = DEFAULT_UI_SYNC_TIMEOUT_MS
+        openUrlTimeoutNs = DEFAULT_OPEN_URL_TIMEOUT_NS
+        forceMainQueueSyncForTesting = false
+        iosControllerAuditDepth = 0
         ComposeSemanticsRegistry.clear()
     }
 
@@ -412,8 +446,9 @@ actual object PlatformDispatcher {
                 dispatch_semaphore_signal(sem)
             }
         }
-        val waitResult = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, OPEN_URL_TIMEOUT_NS))
-        return if (waitResult == 0L) (opened.value ?: false) else true
+        val timeoutNs = openUrlTimeoutNs.coerceAtLeast(1_000_000L)
+        val waitResult = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, timeoutNs))
+        return if (waitResult == 0L) (opened.value ?: false) else false
     }
 
     private fun defaultNativeOpenUrl(nsUrl: NSURL, completionHandler: ((Boolean) -> Unit)?) {
@@ -424,8 +459,6 @@ actual object PlatformDispatcher {
         )
     }
 
-    private const val OPEN_URL_TIMEOUT_NS = 2_000_000_000L
-
     private fun defaultPostNotification(name: String, userInfo: Map<Any?, *>) {
         NSNotificationCenter.defaultCenter.postNotificationName(
             aName = name,
@@ -435,19 +468,36 @@ actual object PlatformDispatcher {
     }
 
     private fun defaultSetIdleTimer(enabled: Boolean) {
-        runOnMainSyncIfAppBundle {
+        if (NSBundle.mainBundle.bundleIdentifier == null) return
+        if (NSThread.isMainThread) {
             UIApplication.sharedApplication.idleTimerDisabled = enabled
+        } else {
+            mainQueueAsyncDispatcher {
+                UIApplication.sharedApplication.idleTimerDisabled = isKeepScreenOn
+            }
         }
     }
 
     internal fun <T> runOnMainSyncIfAppBundle(block: () -> T): T {
-        if (NSBundle.mainBundle.bundleIdentifier == null || NSThread.isMainThread) {
+        val mustMarshal = forceMainQueueSyncForTesting ||
+            (NSBundle.mainBundle.bundleIdentifier != null && !NSThread.isMainThread)
+        if (!mustMarshal) {
             return block()
         }
-        var result: Result<T>? = null
-        dispatch_sync(dispatch_get_main_queue()) {
-            result = runCatching(block)
+        val sem = dispatch_semaphore_create(0)
+        val holder = AtomicReference<Result<T>?>(null)
+        mainQueueAsyncDispatcher {
+            try {
+                holder.value = runCatching(block)
+            } finally {
+                dispatch_semaphore_signal(sem)
+            }
         }
-        return (result ?: error("Main queue dispatch produced no result")).getOrThrow()
+        val timeoutNs = uiSyncTimeoutMs.coerceAtLeast(1L) * 1_000_000L
+        val waitResult = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, timeoutNs))
+        if (waitResult != 0L) {
+            throw MainQueueTimeoutException("Timed out waiting for iOS main queue (${uiSyncTimeoutMs}ms)")
+        }
+        return (holder.value ?: error("Main queue dispatch produced no result")).getOrThrow()
     }
 }

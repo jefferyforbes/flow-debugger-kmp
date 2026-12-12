@@ -13,8 +13,11 @@ import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.model.StepType
 import java.awt.Component
 import java.awt.Desktop
-import java.lang.reflect.InvocationTargetException
 import java.net.URI
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import javax.swing.SwingUtilities
 import kotlin.concurrent.Volatile
 import kotlinx.coroutines.CancellationException
@@ -56,8 +59,16 @@ actual object PlatformDispatcher {
     @Volatile
     internal var urlLauncher: (URI) -> Boolean = ::defaultBrowseUri
 
+    internal const val DEFAULT_UI_SYNC_TIMEOUT_MS = 5_000L
+
     @Volatile
     internal var waitSleepFn: (Long) -> Unit = { ms -> Thread.sleep(ms) }
+
+    @Volatile
+    internal var uiSyncTimeoutMs: Long = DEFAULT_UI_SYNC_TIMEOUT_MS
+
+    @Volatile
+    internal var edtPoster: (Runnable) -> Unit = { task -> SwingUtilities.invokeLater(task) }
 
     @Volatile
     var isKeepScreenOn: Boolean = false
@@ -136,18 +147,18 @@ actual object PlatformDispatcher {
     }
 
     private fun executeComposeActionOnce(step: FlowStep): PlatformDispatchOutcome {
-        val activeRoot = rootComponent ?: DesktopLayoutAuditor.findActiveWindow()
         val outcome = try {
-            runOnEdtSync {
-                val owners = DesktopLayoutAuditor.collectComposeSemanticsOwners(activeRoot)
-                if (owners.isNotEmpty()) {
-                    ComposeUiActionExecutor.execute(owners, step, DESKTOP_CAPABILITIES)
-                } else {
-                    null
-                }
-            }
+            runOnEdtSync { inspectAndExecuteOnEdt(step) }
         } catch (t: CancellationException) {
             throw t
+        } catch (_: TimeoutException) {
+            return PlatformDispatchOutcome.Failed(
+                step.type,
+                "Timed out waiting for Desktop EDT (${uiSyncTimeoutMs}ms)"
+            )
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return PlatformDispatchOutcome.Failed(step.type, "Interrupted waiting for Desktop EDT")
         } catch (t: Throwable) {
             return PlatformDispatchOutcome.Failed(step.type, formatActionThrowable(t))
         }
@@ -155,6 +166,16 @@ actual object PlatformDispatcher {
             step.type,
             "Action step '${step.type}' failed: no active Compose semantics tree or registered step handler on desktop"
         )
+    }
+
+    private fun inspectAndExecuteOnEdt(step: FlowStep): PlatformDispatchOutcome? {
+        val activeRoot = rootComponent ?: DesktopLayoutAuditor.findActiveWindow()
+        val owners = DesktopLayoutAuditor.collectComposeSemanticsOwners(activeRoot)
+        return if (owners.isNotEmpty()) {
+            ComposeUiActionExecutor.execute(owners, step, DESKTOP_CAPABILITIES)
+        } else {
+            null
+        }
     }
 
     private fun formatActionThrowable(t: Throwable): String {
@@ -273,14 +294,20 @@ actual object PlatformDispatcher {
 
     actual fun auditLayoutOutcome(minTouchTargetDp: Int): PlatformAuditOutcome {
         val effectiveMin = minTouchTargetDp.coerceAtLeast(1)
-        val resolvedRoot = rootComponent ?: DesktopLayoutAuditor.findActiveWindow()
-        val hasRegistryOwners = ComposeSemanticsRegistry.snapshotOwners().isNotEmpty()
-        if (resolvedRoot == null && !hasRegistryOwners) {
+        val report = try {
+            runOnEdtSync { auditDesktopHierarchyOnEdt(effectiveMin) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: TimeoutException) {
+            val msg = "Timed out waiting for Desktop EDT (${uiSyncTimeoutMs}ms)"
+            return PlatformAuditOutcome.Error(msg, """{"error": "$msg"}""")
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            val msg = "Interrupted waiting for Desktop EDT"
+            return PlatformAuditOutcome.Error(msg, """{"error": "$msg"}""")
+        } ?: run {
             val raw = """{"error": "No active desktop window or root component"}"""
             return PlatformAuditOutcome.Error("No active desktop window or root component", raw)
-        }
-        val report = runOnEdtSync {
-            DesktopLayoutAuditor.audit(resolvedRoot, effectiveMin)
         }
         if ((controllerAuditDepth.get() ?: 0) == 0) {
             controllerBridge?.updateLastAuditReport(report)
@@ -289,6 +316,13 @@ actual object PlatformDispatcher {
             report = report,
             rawJson = json.encodeToString(LayoutAuditReport.serializer(), report)
         )
+    }
+
+    private fun auditDesktopHierarchyOnEdt(effectiveMin: Int): LayoutAuditReport? {
+        val resolvedRoot = rootComponent ?: DesktopLayoutAuditor.findActiveWindow()
+        val hasRegistryOwners = ComposeSemanticsRegistry.snapshotOwners().isNotEmpty()
+        if (resolvedRoot == null && !hasRegistryOwners) return null
+        return DesktopLayoutAuditor.audit(resolvedRoot, effectiveMin)
     }
 
     actual fun setKeepScreenOn(enabled: Boolean) {
@@ -307,21 +341,24 @@ actual object PlatformDispatcher {
         broadcastHandler = null
         urlLauncher = ::defaultBrowseUri
         waitSleepFn = { ms -> Thread.sleep(ms) }
+        uiSyncTimeoutMs = DEFAULT_UI_SYNC_TIMEOUT_MS
+        edtPoster = { task -> SwingUtilities.invokeLater(task) }
         controllerAuditDepth.remove()
         ComposeSemanticsRegistry.clear()
     }
 
     private fun <T> runOnEdtSync(block: () -> T): T {
         if (SwingUtilities.isEventDispatchThread()) return block()
-        var result: Result<T>? = null
-        try {
-            SwingUtilities.invokeAndWait {
-                result = runCatching(block)
-            }
-        } catch (e: InvocationTargetException) {
-            throw e.targetException ?: e
+        val future = FutureTask { block() }
+        edtPoster(future)
+        return try {
+            future.get(uiSyncTimeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
+        } catch (e: ExecutionException) {
+            throw e.cause ?: e
+        } catch (e: TimeoutException) {
+            future.cancel(false)
+            throw e
         }
-        return (result ?: error("EDT execution produced no result")).getOrThrow()
     }
 
     private fun defaultBrowseUri(uri: URI): Boolean {

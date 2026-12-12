@@ -356,5 +356,20 @@ class DesktopPlatformDispatcherTest {
         assertFalse(PlatformDispatcher.isKeepScreenOn)
         val afterReset = PlatformDispatcher.auditLayoutOutcome(24)
         assertTrue(afterReset is PlatformAuditOutcome.Error)
+
+        // Hung EDT returns bounded timeout errors for both auditLayoutOutcome and action dispatch
+        val panel = JPanel()
+        PlatformDispatcher.setRootComponent(panel)
+        PlatformDispatcher.uiSyncTimeoutMs = 30L
+        PlatformDispatcher.edtPoster = { /* drop Runnable to simulate wedged EDT */ }
+
+        val timedOutAudit = PlatformDispatcher.auditLayoutOutcome(24)
+        assertTrue(timedOutAudit is PlatformAuditOutcome.Error, "Expected Error on EDT timeout, got: $timedOutAudit")
+        assertTrue((timedOutAudit as PlatformAuditOutcome.Error).reason.contains("Timed out waiting for Desktop EDT"))
+
+        val timedOutAction = PlatformDispatcher.dispatchStepOutcome(FlowStep("TapHung", StepType.TAP, "btn"))
+        assertTrue(timedOutAction is PlatformDispatchOutcome.Failed, "Expected Failed on EDT timeout, got: $timedOutAction")
+        assertTrue((timedOutAction as PlatformDispatchOutcome.Failed).reason.contains("Timed out waiting for Desktop EDT"))
+        PlatformDispatcher.resetForTesting()
     }
 }
