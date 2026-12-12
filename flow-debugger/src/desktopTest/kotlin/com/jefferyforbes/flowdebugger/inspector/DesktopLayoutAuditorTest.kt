@@ -1,5 +1,7 @@
 package com.jefferyforbes.flowdebugger.inspector
 
+import androidx.compose.ui.awt.ComposePanel
+import com.jefferyforbes.flowdebugger.DesktopFlowDebugger
 import java.awt.event.MouseAdapter
 import javax.swing.BorderFactory
 import javax.swing.JButton
@@ -10,6 +12,9 @@ import javax.swing.JSlider
 import javax.swing.JSpinner
 import javax.swing.JTabbedPane
 import javax.swing.JTextField
+import javax.swing.SwingUtilities
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -18,6 +23,16 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DesktopLayoutAuditorTest {
+
+    @BeforeTest
+    fun setUp() {
+        DesktopFlowDebugger.resetForTesting()
+    }
+
+    @AfterTest
+    fun tearDown() {
+        DesktopFlowDebugger.resetForTesting()
+    }
 
     @Test
     fun `audit inspects Swing hierarchy evaluates 24dp threshold and skips invisible subtrees`() {
@@ -149,6 +164,26 @@ class DesktopLayoutAuditorTest {
         val headlessFallback = DesktopLayoutAuditor.audit(root = null)
         assertNotNull(headlessFallback)
         assertEquals(24, headlessFallback.targetThresholdDp)
-        assertTrue(headlessFallback.activityName.isNotBlank())
+        assertEquals("DesktopHeadless", headlessFallback.activityName)
+        assertTrue(headlessFallback.windows.isEmpty())
+
+        lateinit var composeHostPanel: ComposePanel
+        SwingUtilities.invokeAndWait {
+            composeHostPanel = ComposePanel().apply {
+                name = "compose_host_wrapper"
+                setBounds(0, 0, 200, 120)
+                addMouseListener(object : MouseAdapter() {})
+            }
+        }
+        val hostContainer = JPanel(null).apply {
+            name = "HybridRoot"
+            setBounds(0, 0, 200, 120)
+            add(composeHostPanel)
+        }
+        val hybridReport = DesktopLayoutAuditor.audit(hostContainer)
+        assertTrue(
+            hybridReport.interactiveElements.none { it.id == "compose_host_wrapper" },
+            "ComposePanel host wrapper with mouseListeners must not leak into interactiveElements"
+        )
     }
 }

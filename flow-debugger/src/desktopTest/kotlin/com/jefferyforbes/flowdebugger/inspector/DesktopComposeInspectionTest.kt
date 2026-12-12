@@ -328,33 +328,20 @@ class DesktopComposeInspectionTest {
     fun `auditRootNodes classifies Popup and Dialog layers derives viewport from PRIMARY root and populates windows`() = runComposeUiTest {
         setContent {
             Box(modifier = Modifier.size(400.dp, 300.dp)) {
-                Button(
-                    onClick = {},
-                    modifier = Modifier
-                        .offset(x = 260.dp, y = 200.dp)
-                        .size(96.dp, 48.dp)
-                        .testTag("primary_cta")
-                ) {
+                Button(onClick = {}, modifier = Modifier.offset(44.dp, 64.dp).size(88.dp, 48.dp).testTag("primary_under_popup")) {
+                    Text("Behind")
+                }
+                Button(onClick = {}, modifier = Modifier.offset(260.dp, 200.dp).size(96.dp, 48.dp).testTag("primary_cta")) {
                     Text("Checkout")
                 }
                 Popup(offset = IntOffset(40, 60)) {
                     Box(modifier = Modifier.size(100.dp, 64.dp)) {
-                        Button(
-                            onClick = {},
-                            modifier = Modifier.size(88.dp, 48.dp).testTag("popup_action")
-                        ) {
-                            Text("Filter")
-                        }
+                        Button(onClick = {}, modifier = Modifier.size(88.dp, 48.dp).testTag("popup_action")) { Text("Filter") }
                     }
                 }
                 Dialog(onDismissRequest = {}) {
                     Box(modifier = Modifier.size(160.dp, 96.dp)) {
-                        Button(
-                            onClick = {},
-                            modifier = Modifier.size(96.dp, 48.dp).testTag("dialog_confirm")
-                        ) {
-                            Text("Confirm")
-                        }
+                        Button(onClick = {}, modifier = Modifier.size(96.dp, 48.dp).testTag("dialog_confirm")) { Text("Confirm") }
                     }
                 }
             }
@@ -416,16 +403,57 @@ class DesktopComposeInspectionTest {
             "Primary CTA inside 400x300 screen must not be flagged OFF_SCREEN when popup registers first: ${report.defects}"
         )
 
+        val primaryUnderPopup = report.interactiveElements.first { it.testTag == "primary_under_popup" }
+        val underBounds = requireNotNull(primaryUnderPopup.boundsDp)
+        val underCenterX = (underBounds.left + underBounds.right) / 2
+        val underCenterY = (underBounds.top + underBounds.bottom) / 2
+        val popupOccludingCoveredControl = report.views.filter { view ->
+            view.windowLayer == "popup" &&
+                underCenterX in view.boundsDp.left until view.boundsDp.right &&
+                underCenterY in view.boundsDp.top until view.boundsDp.bottom
+        }
+        assertTrue(
+            popupOccludingCoveredControl.isNotEmpty(),
+            "Popup at (40,60) must emit tight popup ViewInspection covering underlying control at (44,64)"
+        )
+
+        // Verify no-PRIMARY fallback and peer unmarked PRIMARY preservation
+        val overlayOnlyReport = ComposeSemanticsTreeAuditor.auditOwners(
+            owners = listOf(popupOwner, dialogOwner),
+            minTouchTargetDp = 48,
+            activityName = "OverlayOnly"
+        )
+        assertTrue(overlayOnlyReport.screenWidthDp > 0 && overlayOnlyReport.screenHeightDp > 0)
+        assertEquals(
+            listOf(WindowLayerInfo.WindowLayer.POPUP, WindowLayerInfo.WindowLayer.DIALOG),
+            overlayOnlyReport.windows.map { it.layer }
+        )
+
+        val peerPrimaryReport = ComposeSemanticsTreeAuditor.auditRootNodes(
+            roots = listOf(primaryRoot, primaryRoot),
+            minTouchTargetDp = 48,
+            activityName = "DualComposePanelWindow"
+        )
+        assertEquals(
+            listOf(WindowLayerInfo.WindowLayer.PRIMARY, WindowLayerInfo.WindowLayer.PRIMARY),
+            peerPrimaryReport.windows.map { it.layer }
+        )
+
         FlowDebuggerAuditAssertions.registerSemanticsOwner("popup_layer", popupOwner)
         FlowDebuggerAuditAssertions.registerSemanticsOwner("dialog_layer", dialogOwner)
         FlowDebuggerAuditAssertions.registerSemanticsOwner("primary_layer", primaryOwner)
-        val hostPanel = JPanel().apply {
+        val skiaHostLeaf = JPanel(null).apply {
+            name = "SkiaHostLeaf"
+            setBounds(0, 0, 400, 300)
+        }
+        val hostPanel = JPanel(null).apply {
             name = "HostPanel"
             setBounds(0, 0, 400, 300)
+            add(skiaHostLeaf)
         }
         val desktopReport = DesktopLayoutAuditor.audit(hostPanel)
         assertTrue(HierarchyCapability.MULTI_WINDOW in desktopReport.capabilities)
-        assertEquals(3, desktopReport.windows.size)
+        assertEquals(listOf(0, 1, 2), desktopReport.windows.map { it.windowId })
         assertEquals(WindowLayerInfo.WindowLayer.PRIMARY, desktopReport.windows[0].layer)
         assertEquals("HostPanel", desktopReport.windows[0].title)
         assertEquals(WindowLayerInfo.WindowLayer.POPUP, desktopReport.windows[1].layer)
@@ -433,5 +461,14 @@ class DesktopComposeInspectionTest {
         assertEquals("primary", desktopReport.interactiveElements.first { it.testTag == "primary_cta" }.windowLayer)
         assertEquals("popup", desktopReport.interactiveElements.first { it.testTag == "popup_action" }.windowLayer)
         assertEquals("dialog", desktopReport.interactiveElements.first { it.testTag == "dialog_confirm" }.windowLayer)
+        assertTrue(
+            desktopReport.defects.none { it.type == LayoutDefectType.OVERLAP },
+            "Host leaf panel (windowId=0) and overlay owners must not emit cross-layer OVERLAP defects: ${desktopReport.defects}"
+        )
+
+        val nullRootWithOwners = DesktopLayoutAuditor.audit(root = null)
+        assertEquals("DesktopComposeHost", nullRootWithOwners.activityName)
+        assertEquals(expectedPrimaryWidthDp, nullRootWithOwners.screenWidthDp)
+        assertEquals(3, nullRootWithOwners.windows.size)
     }
 }

@@ -1,6 +1,7 @@
 package com.jefferyforbes.flowdebugger.inspector
 
 import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.awt.ComposeDialog
 import androidx.compose.ui.awt.ComposePanel
 import androidx.compose.ui.awt.ComposeWindow
 import androidx.compose.ui.semantics.SemanticsOwner
@@ -134,29 +135,30 @@ object DesktopLayoutAuditor {
                 title = screenTitle
             )
         )
-        var hasPrimaryComposeOwner = false
-        var nextWindowId = 1
+        var nextDefectWindowId = 1
         for (owner in owners) {
             val rootNode = owner.unmergedRootSemanticsNode
-            val resolvedLayer = ComposeSemanticsTreeAuditor.classifySemanticsRootLayer(
-                rootNode = rootNode,
-                isAdditionalOwner = hasPrimaryComposeOwner
-            )
-            val isFirstPrimaryCompose = !hasPrimaryComposeOwner && resolvedLayer == WindowLayerInfo.WindowLayer.PRIMARY
-            if (isFirstPrimaryCompose) {
-                hasPrimaryComposeOwner = true
-            }
-            val winId = nextWindowId++
+            val resolvedLayer = ComposeSemanticsTreeAuditor.classifySemanticsRootLayer(rootNode)
+            val ownerDensity = ComposeSemanticsTreeAuditor.resolveOwnerDensity(rootNode, state.scale)
+            val defectWindowId = nextDefectWindowId++
             ComposeSemanticsTreeAuditor.collectInto(
                 rootNode = rootNode,
-                density = state.scale,
+                density = ownerDensity,
                 minTouchTargetDp = state.threshold,
-                windowId = winId,
+                windowId = defectWindowId,
                 windowLayer = resolvedLayer,
                 collector = state.collector
             )
-            if (!isFirstPrimaryCompose) {
-                layers.add(ComposeSemanticsTreeAuditor.buildSemanticsWindowLayerInfo(rootNode, winId, resolvedLayer, state.scale))
+            if (resolvedLayer != WindowLayerInfo.WindowLayer.PRIMARY) {
+                val manifestWindowId = layers.size
+                layers.add(
+                    ComposeSemanticsTreeAuditor.buildSemanticsWindowLayerInfo(
+                        rootNode = rootNode,
+                        windowId = manifestWindowId,
+                        layer = resolvedLayer,
+                        density = ownerDensity
+                    )
+                )
             }
         }
         return layers
@@ -368,14 +370,22 @@ object DesktopLayoutAuditor {
         else -> null
     }
 
-    private fun isInteractiveComponent(component: Component): Boolean =
-        component is AbstractButton ||
+    private fun isInteractiveComponent(component: Component): Boolean {
+        if (isComposeOrSkikoHostComponent(component)) return false
+        return component is AbstractButton ||
             component is JTextComponent ||
             component is JComboBox<*> ||
             component is JSlider ||
             component is JTabbedPane ||
             component is JSpinner ||
             component.mouseListeners.isNotEmpty()
+    }
+
+    private fun isComposeOrSkikoHostComponent(component: Component): Boolean {
+        if (component is ComposePanel || component is ComposeWindow || component is ComposeDialog) return true
+        val className = component.javaClass.name
+        return className.startsWith("org.jetbrains.skiko.") || className.startsWith("androidx.compose.ui.")
+    }
 
     private fun resolveActions(component: Component): List<String> = when (component) {
         is JTextComponent -> listOf("click", "edit")

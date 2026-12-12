@@ -1,7 +1,35 @@
-@file:OptIn(ExperimentalForeignApi::class)
+@file:OptIn(ExperimentalForeignApi::class, InternalComposeUiApi::class)
 
 package com.jefferyforbes.flowdebugger.inspector
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.Button
+import androidx.compose.material.Text
+import androidx.compose.ui.InternalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Canvas
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.platform.PlatformContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.scene.CanvasLayersComposeScene
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsOwner
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.Popup
+import com.jefferyforbes.flowdebugger.IosFlowDebugger
+import com.jefferyforbes.flowdebugger.model.HierarchyCapability
+import com.jefferyforbes.flowdebugger.model.LayoutDefectType
+import com.jefferyforbes.flowdebugger.model.WindowLayerInfo
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -22,6 +50,16 @@ private fun UIView.withTestId(id: String): UIView = apply {
 }
 
 class IosLayoutAuditorTest {
+
+    @BeforeTest
+    fun setUp() {
+        IosFlowDebugger.resetForTesting()
+    }
+
+    @AfterTest
+    fun tearDown() {
+        IosFlowDebugger.resetForTesting()
+    }
 
     @Test
     fun `audit inspects UIView hierarchy evaluates 44pt HIG threshold and skips hidden views`() {
@@ -118,5 +156,96 @@ class IosLayoutAuditorTest {
         val noRoot = IosLayoutAuditor.audit(rootView = null)
         assertEquals(44, noRoot.targetThresholdDp)
         assertTrue(noRoot.activityName.isNotBlank())
+    }
+
+    @Test
+    fun `audit classifies multi-owner iOS Compose Popup and Dialog layers with Retina density and host leaf isolation`() {
+        val capturedOwners = LinkedHashSet<SemanticsOwner>()
+        val trackingContext = object : PlatformContext.Empty() {
+            override val semanticsOwnerListener = object : PlatformContext.SemanticsOwnerListener {
+                override fun onSemanticsOwnerAppended(semanticsOwner: SemanticsOwner) { capturedOwners.add(semanticsOwner) }
+                override fun onSemanticsOwnerRemoved(semanticsOwner: SemanticsOwner) { capturedOwners.remove(semanticsOwner) }
+                override fun onSemanticsChange(semanticsOwner: SemanticsOwner) = Unit
+                override fun onLayoutChange(semanticsOwner: SemanticsOwner, semanticsNodeId: Int) = Unit
+            }
+        }
+        val scene = CanvasLayersComposeScene(density = Density(3f), size = IntSize(1170, 2532), platformContext = trackingContext)
+        try {
+            scene.setContent {
+                Box(modifier = Modifier.size(390.dp, 844.dp)) {
+                    Button(onClick = {}, modifier = Modifier.offset(34.dp, 64.dp).size(96.dp, 48.dp).testTag("ios_primary_under_popup")) {
+                        Text("Behind")
+                    }
+                    Button(onClick = {}, modifier = Modifier.offset(240.dp, 680.dp).size(120.dp, 48.dp).testTag("ios_primary_cta")) {
+                        Text("Pay")
+                    }
+                    Popup(offset = IntOffset(90, 180)) {
+                        Box(modifier = Modifier.size(110.dp, 64.dp)) {
+                            Button(onClick = {}, modifier = Modifier.size(96.dp, 48.dp).testTag("ios_popup_action")) { Text("Filter") }
+                        }
+                    }
+                    Dialog(onDismissRequest = {}) {
+                        Box(modifier = Modifier.size(180.dp, 120.dp)) {
+                            Button(onClick = {}, modifier = Modifier.size(100.dp, 48.dp).testTag("ios_dialog_confirm")) { Text("Confirm") }
+                        }
+                    }
+                }
+            }
+            val renderCanvas = Canvas(ImageBitmap(1170, 2532))
+            scene.render(renderCanvas, 0L)
+            scene.render(renderCanvas, 16_000_000L)
+
+            val primaryOwner = capturedOwners.first { containsTestTag(it.unmergedRootSemanticsNode, "ios_primary_cta") }
+            val popupOwner = capturedOwners.first { containsTestTag(it.unmergedRootSemanticsNode, "ios_popup_action") }
+            val dialogOwner = capturedOwners.first { containsTestTag(it.unmergedRootSemanticsNode, "ios_dialog_confirm") }
+            IosFlowDebugger.registerSemanticsOwner("popup_layer", popupOwner)
+            IosFlowDebugger.registerSemanticsOwner("dialog_layer", dialogOwner)
+            IosFlowDebugger.registerSemanticsOwner("primary_layer", primaryOwner)
+
+            val hostRoot = UIView(frame = CGRectMake(0.0, 0.0, 390.0, 844.0)).apply {
+                withTestId("IosComposeScreen")
+                addSubview(UIView(frame = CGRectMake(0.0, 0.0, 390.0, 844.0)).withTestId("MtkCanvasLeaf"))
+            }
+            val report = IosLayoutAuditor.audit(hostRoot)
+            val expectedHostLayers = listOf(
+                WindowLayerInfo.WindowLayer.PRIMARY,
+                WindowLayerInfo.WindowLayer.POPUP,
+                WindowLayerInfo.WindowLayer.DIALOG
+            )
+            assertEquals("flow-debugger-ios-compose", report.auditSource)
+            assertTrue(HierarchyCapability.COMPOSE_SEMANTICS in report.capabilities)
+            assertTrue(HierarchyCapability.MULTI_WINDOW in report.capabilities)
+            assertEquals(listOf(0, 1, 2), report.windows.map { it.windowId })
+            assertEquals(expectedHostLayers, report.windows.map { it.layer })
+            assertTrue(report.windows[1].boundsDp.width < report.screenWidthDp)
+
+            val primaryCta = report.interactiveElements.first { it.testTag == "ios_primary_cta" }
+            assertEquals(120, primaryCta.widthDp, "Retina 3x Compose scene density must not be overridden by 1.0f fallback scale")
+            assertEquals("primary", primaryCta.windowLayer)
+            assertEquals("popup", report.interactiveElements.first { it.testTag == "ios_popup_action" }.windowLayer)
+            assertEquals("dialog", report.interactiveElements.first { it.testTag == "ios_dialog_confirm" }.windowLayer)
+            assertTrue(report.defects.none { it.type == LayoutDefectType.OVERLAP }, "Unexpected OVERLAP: ${report.defects}")
+            assertTrue(report.defects.none { it.type == LayoutDefectType.OFF_SCREEN }, "Unexpected OFF_SCREEN: ${report.defects}")
+
+            val headlessComposeReport = IosLayoutAuditor.audit(rootView = null)
+            val expectedHeadlessLayers = listOf(
+                WindowLayerInfo.WindowLayer.POPUP,
+                WindowLayerInfo.WindowLayer.DIALOG,
+                WindowLayerInfo.WindowLayer.PRIMARY
+            )
+            assertEquals("IosComposeHost", headlessComposeReport.activityName)
+            assertEquals(3.0f, headlessComposeReport.density)
+            assertEquals(390, headlessComposeReport.screenWidthDp)
+            assertEquals(844, headlessComposeReport.screenHeightDp)
+            assertTrue(HierarchyCapability.MULTI_WINDOW in headlessComposeReport.capabilities)
+            assertEquals(expectedHeadlessLayers, headlessComposeReport.windows.map { it.layer })
+        } finally {
+            scene.close()
+        }
+    }
+
+    private fun containsTestTag(node: SemanticsNode, tag: String): Boolean {
+        if (node.config.getOrNull(SemanticsProperties.TestTag) == tag) return true
+        return node.children.any { containsTestTag(it, tag) }
     }
 }

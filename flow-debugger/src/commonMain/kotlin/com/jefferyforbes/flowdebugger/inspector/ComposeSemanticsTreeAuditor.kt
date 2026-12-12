@@ -218,29 +218,17 @@ internal object ComposeSemanticsTreeAuditor {
     private fun classifyRoots(
         roots: List<SemanticsNode>,
         explicitDefault: WindowLayerInfo.WindowLayer
-    ): List<Pair<SemanticsNode, WindowLayerInfo.WindowLayer>> {
-        var hasPrimaryRoot = false
-        return roots.map { root ->
-            val layer = classifySemanticsRootLayer(
-                rootNode = root,
-                isAdditionalOwner = hasPrimaryRoot,
-                explicitDefault = explicitDefault
-            )
-            if (layer == WindowLayerInfo.WindowLayer.PRIMARY) {
-                hasPrimaryRoot = true
-            }
-            root to layer
+    ): List<Pair<SemanticsNode, WindowLayerInfo.WindowLayer>> =
+        roots.map { root ->
+            root to classifySemanticsRootLayer(rootNode = root, explicitDefault = explicitDefault)
         }
-    }
 
     internal fun classifySemanticsRootLayer(
         rootNode: SemanticsNode,
-        isAdditionalOwner: Boolean,
         explicitDefault: WindowLayerInfo.WindowLayer = WindowLayerInfo.WindowLayer.PRIMARY
     ): WindowLayerInfo.WindowLayer {
         findOverlayNode(rootNode, depth = 0, remainingBudget = intArrayOf(MAX_LAYER_PROBE_NODES))?.let { return it.second }
-        if (explicitDefault != WindowLayerInfo.WindowLayer.PRIMARY) return explicitDefault
-        return if (isAdditionalOwner) WindowLayerInfo.WindowLayer.POPUP else WindowLayerInfo.WindowLayer.PRIMARY
+        return explicitDefault
     }
 
     private fun findOverlayNode(
@@ -248,7 +236,7 @@ internal object ComposeSemanticsTreeAuditor {
         depth: Int,
         remainingBudget: IntArray
     ): Pair<SemanticsNode, WindowLayerInfo.WindowLayer>? {
-        if (depth > MAX_LAYER_PROBE_DEPTH || remainingBudget[0] <= 0) return null
+        if (depth > MAX_LAYER_PROBE_DEPTH || remainingBudget[0] <= 0 || !isPlacedAndAttached(node)) return null
         remainingBudget[0]--
         classifyConfigLayer(node.config)?.let { return node to it }
         for (child in node.children) {
@@ -256,6 +244,9 @@ internal object ComposeSemanticsTreeAuditor {
         }
         return null
     }
+
+    private fun isPlacedAndAttached(node: SemanticsNode): Boolean =
+        node.layoutInfo.isAttached && node.layoutInfo.isPlaced
 
     private fun classifyConfigLayer(config: SemanticsConfiguration): WindowLayerInfo.WindowLayer? = when {
         SemanticsProperties.IsDialog in config -> WindowLayerInfo.WindowLayer.DIALOG
@@ -284,25 +275,32 @@ internal object ComposeSemanticsTreeAuditor {
         if (layer == WindowLayerInfo.WindowLayer.PRIMARY) return rootRect
         val overlayNode = findOverlayNode(rootNode, depth = 0, remainingBudget = intArrayOf(MAX_LAYER_PROBE_NODES))?.first
             ?: rootNode
-        return resolveTightOverlayRectPx(overlayNode, rootRect, depth = 0) ?: rootRect
+        return resolveTightOverlayRectPx(overlayNode, rootRect, depth = 0, remainingBudget = intArrayOf(MAX_LAYER_PROBE_NODES))
+            ?: rootRect
     }
 
     private fun resolveTightOverlayRectPx(
         node: SemanticsNode,
         rootRect: Rect,
-        depth: Int
+        depth: Int,
+        remainingBudget: IntArray
     ): Rect? {
+        if (remainingBudget[0] <= 0 || !canIncludeInOverlayBounds(node, depth)) return null
+        remainingBudget[0]--
         val nodeRect = nonEmptyRect(node.boundsInRoot) ?: return null
         if (nodeRect != rootRect || depth >= MAX_LAYER_PROBE_DEPTH || node.children.isEmpty()) {
             return nodeRect
         }
         var union: Rect? = null
         for (child in node.children) {
-            val childRect = resolveTightOverlayRectPx(child, rootRect, depth + 1) ?: continue
+            val childRect = resolveTightOverlayRectPx(child, rootRect, depth + 1, remainingBudget) ?: continue
             union = unionRects(union, childRect)
         }
         return union ?: nodeRect
     }
+
+    private fun canIncludeInOverlayBounds(node: SemanticsNode, depth: Int): Boolean =
+        isPlacedAndAttached(node) && (depth == 0 || !isExcludedNode(node.config))
 
     private fun nonEmptyRect(rect: Rect): Rect? =
         safeRect(rect)?.takeIf { it.width > 0f && it.height > 0f }
@@ -338,8 +336,12 @@ internal object ComposeSemanticsTreeAuditor {
         var maxHeightPx = 0f
         for ((root, _) in candidates) {
             val rect = safeRect(root.boundsInRoot) ?: Rect.Zero
-            if (rect.width > maxWidthPx) maxWidthPx = rect.width
-            if (rect.height > maxHeightPx) maxHeightPx = rect.height
+            val (offX, offY) = resolveRootWindowOffsetPx(root)
+            val translated = rect.translate(offX, offY)
+            val maxX = maxOf(rect.width, translated.right)
+            val maxY = maxOf(rect.height, translated.bottom)
+            if (maxX > maxWidthPx) maxWidthPx = maxX
+            if (maxY > maxHeightPx) maxHeightPx = maxY
         }
         val widthDp = (maxWidthPx / density).roundToInt().coerceAtLeast(0)
         val heightDp = (maxHeightPx / density).roundToInt().coerceAtLeast(0)
@@ -377,8 +379,26 @@ internal object ComposeSemanticsTreeAuditor {
 
     internal fun resolveDensity(node: SemanticsNode?, override: Float?): Float {
         if (override != null && override.isFinite() && override > 0f) return override
-        val nodeDensity = node?.layoutInfo?.density?.density ?: 1f
-        return if (nodeDensity.isFinite() && nodeDensity > 0f) nodeDensity else 1f
+        return extractTreeDensity(node) ?: 1f
+    }
+
+    internal fun resolveOwnerDensity(node: SemanticsNode?, fallbackScale: Float): Float {
+        val treeDensity = extractTreeDensity(node)
+        val safeFallback = fallbackScale.takeIf { it.isFinite() && it > 0f } ?: 1f
+        if (treeDensity != null && (treeDensity != 1f || node?.children?.isNotEmpty() == true)) {
+            return treeDensity
+        }
+        return safeFallback
+    }
+
+    private fun extractTreeDensity(root: SemanticsNode?): Float? {
+        if (root == null) return null
+        for (child in root.children) {
+            val childDensity = child.layoutInfo.density.density
+            if (childDensity.isFinite() && childDensity > 0f) return childDensity
+        }
+        val rootDensity = root.layoutInfo.density.density
+        return rootDensity.takeIf { it.isFinite() && it > 0f }
     }
 
     private fun traverse(

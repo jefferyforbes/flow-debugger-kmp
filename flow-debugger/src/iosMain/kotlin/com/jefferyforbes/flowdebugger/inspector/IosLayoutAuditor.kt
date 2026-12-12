@@ -74,8 +74,7 @@ object IosLayoutAuditor {
                 return ComposeSemanticsTreeAuditor.auditOwners(
                     owners = registryOwners,
                     minTouchTargetDp = threshold,
-                    activityName = "IosComposeHost",
-                    densityOverride = scale
+                    activityName = "IosComposeHost"
                 )
             }
             return emptyNoRootReport(scale, threshold)
@@ -155,29 +154,30 @@ object IosLayoutAuditor {
                 title = rootName
             )
         )
-        var hasPrimaryComposeOwner = false
-        var nextWindowId = 1
+        var nextDefectWindowId = 1
         for (owner in owners) {
             val rootNode = owner.unmergedRootSemanticsNode
-            val resolvedLayer = ComposeSemanticsTreeAuditor.classifySemanticsRootLayer(
-                rootNode = rootNode,
-                isAdditionalOwner = hasPrimaryComposeOwner
-            )
-            val isFirstPrimaryCompose = !hasPrimaryComposeOwner && resolvedLayer == WindowLayerInfo.WindowLayer.PRIMARY
-            if (isFirstPrimaryCompose) {
-                hasPrimaryComposeOwner = true
-            }
-            val winId = nextWindowId++
+            val resolvedLayer = ComposeSemanticsTreeAuditor.classifySemanticsRootLayer(rootNode)
+            val ownerDensity = ComposeSemanticsTreeAuditor.resolveOwnerDensity(rootNode, scale)
+            val defectWindowId = nextDefectWindowId++
             ComposeSemanticsTreeAuditor.collectInto(
                 rootNode = rootNode,
-                density = scale,
+                density = ownerDensity,
                 minTouchTargetDp = state.threshold,
-                windowId = winId,
+                windowId = defectWindowId,
                 windowLayer = resolvedLayer,
                 collector = state.collector
             )
-            if (!isFirstPrimaryCompose) {
-                layers.add(ComposeSemanticsTreeAuditor.buildSemanticsWindowLayerInfo(rootNode, winId, resolvedLayer, scale))
+            if (resolvedLayer != WindowLayerInfo.WindowLayer.PRIMARY) {
+                val manifestWindowId = layers.size
+                layers.add(
+                    ComposeSemanticsTreeAuditor.buildSemanticsWindowLayerInfo(
+                        rootNode = rootNode,
+                        windowId = manifestWindowId,
+                        layer = resolvedLayer,
+                        density = ownerDensity
+                    )
+                )
             }
         }
         return layers
