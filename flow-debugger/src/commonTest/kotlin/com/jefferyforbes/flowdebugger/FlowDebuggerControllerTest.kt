@@ -33,6 +33,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.TimeSource
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class FlowDebuggerControllerTest {
@@ -1347,14 +1348,15 @@ class FlowDebuggerControllerTest {
         TelemetryRingBuffer.clear()
         val enteredDispatch = CompletableDeferred<Unit>()
         val uiThreadMutated = CompletableDeferred<Unit>()
+        var mutatedWhileInCallback = false
 
         FlowDebuggerController.setOnStepDispatchedListener {
             enteredDispatch.complete(Unit)
-            // Block simulated background DevServer thread until simulated UI thread mutates controller state
-            var spins = 0
-            while (!uiThreadMutated.isCompleted && spins < 500) {
-                spins++
+            val startMark = TimeSource.Monotonic.markNow()
+            while (!uiThreadMutated.isCompleted && startMark.elapsedNow().inWholeMilliseconds < 1_000L) {
+                // Wait for simulated UI thread mutations to complete while callback is still active
             }
+            mutatedWhileInCallback = uiThreadMutated.isCompleted
         }
 
         withContext(Dispatchers.Default) {
@@ -1372,6 +1374,7 @@ class FlowDebuggerControllerTest {
                 bgJob.await()
             }
         }
+        assertTrue(mutatedWhileInCallback, "Expected UI-thread mutations to finish while dispatchStep callback was active")
 
         FlowDebuggerController.setOnStepDispatchedListener(null)
         FlowDebuggerController.dispatchStep(

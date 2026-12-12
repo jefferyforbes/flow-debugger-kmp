@@ -65,9 +65,11 @@ object FlowDebuggerController {
 
     internal val mutex = Mutex()
     private val manifestLock = PlatformLock()
+    private val keepScreenOnDispatchLock = PlatformLock()
     private var manifestEpoch = ManifestEpoch()
-    private var engagedGeneration: Long = 0L
     private var scenarioBroadcastGeneration: Long = 0L
+    private var appliedScenarioBroadcastGen: Long = 0L
+    private var isDispatchingScenarioBroadcast: Boolean = false
 
     private data class CachedScreenSnapshot(
         val minTouchTargetDp: Int,
@@ -131,15 +133,14 @@ object FlowDebuggerController {
 
     private data class ApplyManifestEffects(
         val detachedJob: Job?,
-        val stateBroadcastStep: FlowStep?,
-        val stateBroadcastGeneration: Long?,
-        val engagedGeneration: Long?
+        val shouldDrainScenarioBroadcast: Boolean,
+        val engagedChange: Boolean?
     )
 
     private data class PlaybackStepEffects(
         val detachedJob: Job?,
         val stepToDispatch: FlowStep?,
-        val engagedGeneration: Long?
+        val engagedChange: Boolean?
     )
 
     private val json = Json {
@@ -184,11 +185,11 @@ object FlowDebuggerController {
     private val _isEngaged = MutableStateFlow(false)
     val isEngaged: StateFlow<Boolean> = _isEngaged.asStateFlow()
 
-    private fun updateEngagedStateLocked(): Long? {
+    private fun updateEngagedStateLocked(): Boolean? {
         val engaged = _isOpen.value || _playbackState.value == PlaybackState.PLAYING
         return if (_isEngaged.value != engaged) {
             _isEngaged.value = engaged
-            ++engagedGeneration
+            engaged
         } else {
             null
         }
@@ -301,36 +302,32 @@ object FlowDebuggerController {
         }
     }
 
-    private fun onEngagedChanged(expectedGeneration: Long? = null) {
-        val stateToApply = manifestLock.withLock {
-            if (expectedGeneration != null && engagedGeneration != expectedGeneration) {
-                null
-            } else {
-                _isEngaged.value
-            }
-        } ?: return
-        PlatformDispatcher.setKeepScreenOn(stateToApply)
+    private fun onEngagedChanged() {
+        keepScreenOnDispatchLock.withLock {
+            val latestEngaged = manifestLock.withLock { _isEngaged.value }
+            PlatformDispatcher.setKeepScreenOn(latestEngaged)
+        }
     }
 
     fun open() {
         manifestLock.withLock {
             _isOpen.value = true
             updateEngagedStateLocked()
-        }?.let(::onEngagedChanged)
+        }?.let { onEngagedChanged() }
     }
 
     fun close() {
         manifestLock.withLock {
             _isOpen.value = false
             updateEngagedStateLocked()
-        }?.let(::onEngagedChanged)
+        }?.let { onEngagedChanged() }
     }
 
     fun toggle() {
         manifestLock.withLock {
             _isOpen.value = !_isOpen.value
             updateEngagedStateLocked()
-        }?.let(::onEngagedChanged)
+        }?.let { onEngagedChanged() }
     }
 
     fun setOnStepDispatchedListener(listener: ((FlowStep) -> Unit)?) {
@@ -452,8 +449,9 @@ object FlowDebuggerController {
             hasExplicitHotReload = false
             stepDispatchedOnLoad = false
             manifestEpoch = ManifestEpoch(manifestEpoch.version + 1L, hasExplicitOverride = false)
-            engagedGeneration++
             scenarioBroadcastGeneration++
+            appliedScenarioBroadcastGen = scenarioBroadcastGeneration
+            isDispatchingScenarioBroadcast = false
             invalidateScreenSnapshotCacheLocked()
             jobsToCancel
         }
@@ -549,12 +547,12 @@ object FlowDebuggerController {
         extras: Map<String, String> = emptyMap(),
         resetExisting: Boolean = false
     ) {
-        val (stateStep, gen) = manifestLock.withLock {
+        manifestLock.withLock {
             mergeScenarioMetadataLocked(scenarioId, toggles, extras, resetExisting)
             invalidateScreenSnapshotCacheLocked()
-            buildStateUpdateStepLocked() to (++scenarioBroadcastGeneration)
+            scenarioBroadcastGeneration++
         }
-        dispatchStateUpdateBroadcast(stateStep, gen)
+        drainScenarioStateBroadcasts()
     }
 
     /**
@@ -562,12 +560,12 @@ object FlowDebuggerController {
      * then broadcasts the cleared state to the host without emitting step-player events.
      */
     fun clearScenarioState() {
-        val (stateStep, gen) = manifestLock.withLock {
+        manifestLock.withLock {
             clearScenarioStateInternal()
             invalidateScreenSnapshotCacheLocked()
-            buildStateUpdateStepLocked() to (++scenarioBroadcastGeneration)
+            scenarioBroadcastGeneration++
         }
-        dispatchStateUpdateBroadcast(stateStep, gen)
+        drainScenarioStateBroadcasts()
     }
 
     /**
@@ -575,21 +573,58 @@ object FlowDebuggerController {
      * metadata into controller state without altering the preset playback cursor.
      */
     fun dispatchStep(step: FlowStep) {
+        var needsFollowUpDrain = false
         manifestLock.withLock {
             mergeScenarioMetadataLocked(step.scenarioId, step.stateToggles, step.extras)
             scenarioBroadcastGeneration++
+            if (isDispatchingScenarioBroadcast) {
+                needsFollowUpDrain = true
+            } else {
+                appliedScenarioBroadcastGen = scenarioBroadcastGeneration
+            }
         }
         executeStep(step)
+        if (needsFollowUpDrain) {
+            drainScenarioStateBroadcasts()
+        }
     }
 
-    private fun dispatchStateUpdateBroadcast(step: FlowStep, expectedGeneration: Long) {
-        val stillCurrent = manifestLock.withLock { scenarioBroadcastGeneration == expectedGeneration }
-        if (!stillCurrent) return
+    private fun drainScenarioStateBroadcasts() {
+        var current = manifestLock.withLock { claimNextScenarioBroadcastLocked() } ?: return
+        while (true) {
+            dispatchSingleStateUpdateStep(current.second)
+            val next = manifestLock.withLock { completeOrClaimNextBroadcastLocked(current.first) } ?: return
+            current = next
+        }
+    }
+
+    private fun dispatchSingleStateUpdateStep(step: FlowStep) {
         try {
             PlatformDispatcher.dispatchStep(step)
         } catch (t: Throwable) {
-            if (t is CancellationException) throw t
+            if (t is CancellationException) {
+                manifestLock.withLock { isDispatchingScenarioBroadcast = false }
+                throw t
+            }
             _lastError.value = t.message ?: t.toString()
+        }
+    }
+
+    private fun claimNextScenarioBroadcastLocked(): Pair<Long, FlowStep>? {
+        if (isDispatchingScenarioBroadcast || appliedScenarioBroadcastGen >= scenarioBroadcastGeneration) {
+            return null
+        }
+        isDispatchingScenarioBroadcast = true
+        return scenarioBroadcastGeneration to buildStateUpdateStepLocked()
+    }
+
+    private fun completeOrClaimNextBroadcastLocked(dispatchedGen: Long): Pair<Long, FlowStep>? {
+        appliedScenarioBroadcastGen = maxOf(appliedScenarioBroadcastGen, dispatchedGen)
+        return if (appliedScenarioBroadcastGen >= scenarioBroadcastGeneration) {
+            isDispatchingScenarioBroadcast = false
+            null
+        } else {
+            scenarioBroadcastGeneration to buildStateUpdateStepLocked()
         }
     }
 
@@ -742,23 +777,24 @@ object FlowDebuggerController {
         _remainingCountdown.value = 0
         stepDispatchedOnLoad = false
         val hadScenarioState = clearScenarioStateInternal()
-        val stateBroadcastGen = if (hadScenarioState) ++scenarioBroadcastGeneration else null
-        val stateBroadcastStep = if (hadScenarioState) buildStateUpdateStepLocked() else null
+        if (hadScenarioState) {
+            scenarioBroadcastGeneration++
+        }
         _allPresets.value = manifest.flows
         _currentStepIndex.value = 0
         _activePreset.value = if (manifest.flows.isEmpty()) defaultPreset else manifest.flows[0]
         _playbackState.value = PlaybackState.IDLE
         manifestEpoch = ManifestEpoch(manifestEpoch.version + 1L, manifestEpoch.hasExplicitOverride || markExplicitOverride)
         invalidateScreenSnapshotCacheLocked()
-        return ApplyManifestEffects(detachedJob, stateBroadcastStep, stateBroadcastGen, updateEngagedStateLocked())
+        return ApplyManifestEffects(detachedJob, hadScenarioState, updateEngagedStateLocked())
     }
 
     private fun runApplyEffects(effects: ApplyManifestEffects) {
         effects.detachedJob?.cancel()
-        if (effects.stateBroadcastStep != null && effects.stateBroadcastGeneration != null) {
-            dispatchStateUpdateBroadcast(effects.stateBroadcastStep, effects.stateBroadcastGeneration)
+        if (effects.shouldDrainScenarioBroadcast) {
+            drainScenarioStateBroadcasts()
         }
-        effects.engagedGeneration?.let(::onEngagedChanged)
+        effects.engagedChange?.let { onEngagedChanged() }
     }
 
     internal fun applyManifest(manifest: FlowManifest) {
@@ -793,7 +829,7 @@ object FlowDebuggerController {
 
     private fun runPlaybackStepEffects(effects: PlaybackStepEffects) {
         effects.detachedJob?.cancel()
-        effects.engagedGeneration?.let(::onEngagedChanged)
+        effects.engagedChange?.let { onEngagedChanged() }
         effects.stepToDispatch?.let { executeStep(it) }
     }
 
@@ -827,7 +863,7 @@ object FlowDebuggerController {
             Triple(detachedJob, updateEngagedStateLocked(), newJob)
         } ?: return
         launchData.first?.cancel()
-        launchData.second?.let(::onEngagedChanged)
+        launchData.second?.let { onEngagedChanged() }
         if (!launchData.third.start()) {
             manifestLock.withLock { if (playbackJob === launchData.third) playbackJob = null }
         }
@@ -987,14 +1023,14 @@ object FlowDebuggerController {
             val nextIndex = _currentStepIndex.value + 1
             if (nextIndex < steps.size) {
                 _currentStepIndex.value = nextIndex
-                Triple(true, steps[nextIndex], null as Long?)
+                Triple(true, steps[nextIndex], null as Boolean?)
             } else {
                 _playbackState.value = PlaybackState.COMPLETED
                 playbackJob = null
                 Triple(false, null as FlowStep?, updateEngagedStateLocked())
             }
         } ?: return false
-        outcome.third?.let(::onEngagedChanged)
+        outcome.third?.let { onEngagedChanged() }
         outcome.second?.let { executeStep(it) }
         return outcome.first
     }
@@ -1056,7 +1092,7 @@ object FlowDebuggerController {
             job to updateEngagedStateLocked()
         } ?: return
         effects.first?.cancel()
-        effects.second?.let(::onEngagedChanged)
+        effects.second?.let { onEngagedChanged() }
     }
 
     private val ACTION_PLAYBACK_FAILURE_STEPS = setOf(

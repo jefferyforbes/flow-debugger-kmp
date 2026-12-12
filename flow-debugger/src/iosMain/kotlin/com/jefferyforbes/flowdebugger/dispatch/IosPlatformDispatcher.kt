@@ -167,19 +167,16 @@ actual object PlatformDispatcher {
                 PlatformDispatchOutcome.Dispatched
             }
         }
-        if (step.type == StepType.DISMISS_KEYBOARD) {
-            return dispatchDismissKeyboard()
-        }
-        val outcome = if (step.type == StepType.WAIT_FOR) {
-            ComposeUiActionExecutor.pollWaitFor(
+        val outcome = when (step.type) {
+            StepType.DISMISS_KEYBOARD -> dispatchDismissKeyboard()
+            StepType.WAIT_FOR -> ComposeUiActionExecutor.pollWaitFor(
                 step = step,
                 platformName = "iOS",
                 isOnUiThread = { NSBundle.mainBundle.bundleIdentifier != null && NSThread.isMainThread },
                 probeOnce = { executeComposeActionOnce(step) },
                 sleepMs = waitSleepFn
             )
-        } else {
-            executeComposeActionOnce(step)
+            else -> executeComposeActionOnce(step)
         }
         if (outcome is PlatformDispatchOutcome.Failed) {
             controllerBridge?.reportError(outcome.reason)

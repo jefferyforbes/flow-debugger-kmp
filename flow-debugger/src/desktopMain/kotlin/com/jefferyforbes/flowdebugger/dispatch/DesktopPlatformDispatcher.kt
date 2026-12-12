@@ -358,6 +358,9 @@ actual object PlatformDispatcher {
         } catch (e: TimeoutException) {
             future.cancel(false)
             throw e
+        } catch (e: InterruptedException) {
+            future.cancel(false)
+            throw e
         }
     }
 
