@@ -1,11 +1,11 @@
 package com.jefferyforbes.flowdebugger.dispatch
 
+import com.jefferyforbes.flowdebugger.controller.EnvOverrideStore
 import com.jefferyforbes.flowdebugger.inspector.ComposeSemanticsRegistry
 import com.jefferyforbes.flowdebugger.inspector.ComposeUiActionExecutor
 import com.jefferyforbes.flowdebugger.inspector.IosLayoutAuditor
 import com.jefferyforbes.flowdebugger.model.EnvOverrideState
 import com.jefferyforbes.flowdebugger.model.FlowStep
-import com.jefferyforbes.flowdebugger.ui.FlowDebuggerEnvOverride
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.PlatformAuditOutcome
 import com.jefferyforbes.flowdebugger.model.PlatformCapabilities
@@ -387,7 +387,7 @@ actual object PlatformDispatcher {
     }
 
     actual fun applyEnvOverride(state: EnvOverrideState, recreate: Boolean): Boolean {
-        FlowDebuggerEnvOverride.update(state)
+        EnvOverrideStore.update(state)
         return true
     }
 

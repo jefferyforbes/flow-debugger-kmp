@@ -13,7 +13,6 @@ import com.jefferyforbes.flowdebugger.model.PlaybackState
 import com.jefferyforbes.flowdebugger.model.StepType
 import com.jefferyforbes.flowdebugger.telemetry.TelemetryEventKind
 import com.jefferyforbes.flowdebugger.telemetry.TelemetryRingBuffer
-import com.jefferyforbes.flowdebugger.ui.FlowDebuggerEnvOverride
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -444,7 +443,7 @@ object FlowDebuggerController {
         }
         detachedJob.forEach { it.cancel() }
         TelemetryRingBuffer.clear()
-        FlowDebuggerEnvOverride.reset()
+        EnvOverrideStore.reset()
         onEngagedChanged()
     }
 

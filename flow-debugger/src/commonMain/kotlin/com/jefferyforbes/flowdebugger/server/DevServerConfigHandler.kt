@@ -1,5 +1,6 @@
 package com.jefferyforbes.flowdebugger.server
 
+import com.jefferyforbes.flowdebugger.controller.EnvOverrideStore
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.faults.FaultRegistry
@@ -8,7 +9,6 @@ import com.jefferyforbes.flowdebugger.model.FlowStep
 import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.telemetry.TelemetryEvent
 import com.jefferyforbes.flowdebugger.telemetry.TelemetryRingBuffer
-import com.jefferyforbes.flowdebugger.ui.FlowDebuggerEnvOverride
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -168,7 +168,7 @@ internal object DevServerConfigHandler {
     fun handleEnv(request: HttpFrameCodec.HttpRequest): HttpFrameCodec.HttpResponse {
         val bodyObj = DevServerRouter.parseBodyObject(request.body)
         val reset = DevServerRouter.bodyBool(bodyObj, "reset") ?: false
-        val base = if (reset) EnvOverrideState() else FlowDebuggerEnvOverride.current()
+        val base = if (reset) EnvOverrideState() else EnvOverrideStore.current()
         val fontScale = (bodyObj?.get("font_scale") as? JsonPrimitive)?.contentOrNull?.toFloatOrNull()
         val darkMode = DevServerRouter.bodyBool(bodyObj, "dark_mode")
         val rtl = DevServerRouter.bodyBool(bodyObj, "rtl")
@@ -182,7 +182,7 @@ internal object DevServerConfigHandler {
         )
         PlatformDispatcher.applyEnvOverride(next, recreate = recreate)
         FlowDebuggerController.invalidateScreenSnapshotCache()
-        return buildEnvResponse(FlowDebuggerEnvOverride.current(), recreate)
+        return buildEnvResponse(EnvOverrideStore.current(), recreate)
     }
 
     fun handleFaults(request: HttpFrameCodec.HttpRequest): HttpFrameCodec.HttpResponse {

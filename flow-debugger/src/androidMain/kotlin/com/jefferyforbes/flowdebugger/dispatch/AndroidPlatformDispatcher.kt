@@ -7,11 +7,11 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.jefferyforbes.flowdebugger.controller.EnvOverrideStore
 import com.jefferyforbes.flowdebugger.inspector.LayoutAuditor
 import com.jefferyforbes.flowdebugger.inspector.UiActionExecutor
 import com.jefferyforbes.flowdebugger.model.EnvOverrideState
 import com.jefferyforbes.flowdebugger.model.FlowStep
-import com.jefferyforbes.flowdebugger.ui.FlowDebuggerEnvOverride
 import com.jefferyforbes.flowdebugger.model.LayoutAuditReport
 import com.jefferyforbes.flowdebugger.model.PlatformAuditOutcome
 import com.jefferyforbes.flowdebugger.model.PlatformCapabilities
@@ -403,8 +403,8 @@ actual object PlatformDispatcher {
     private var orientationOverrideApplied: Boolean = false
 
     actual fun applyEnvOverride(state: EnvOverrideState, recreate: Boolean): Boolean {
-        FlowDebuggerEnvOverride.update(state)
-        val sanitizedOrientation = FlowDebuggerEnvOverride.current().orientation
+        EnvOverrideStore.update(state)
+        val sanitizedOrientation = EnvOverrideStore.current().orientation
         val needsOrientationUpdate = sanitizedOrientation != null || orientationOverrideApplied
         if (!recreate && !needsOrientationUpdate) return true
         val activity = currentActivityRef?.get() ?: return !recreate

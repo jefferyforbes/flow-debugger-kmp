@@ -1,10 +1,10 @@
 package com.jefferyforbes.flowdebugger.server
 
+import com.jefferyforbes.flowdebugger.controller.EnvOverrideStore
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.model.EnvOverrideState
 import com.jefferyforbes.flowdebugger.telemetry.TelemetryRingBuffer
-import com.jefferyforbes.flowdebugger.ui.FlowDebuggerEnvOverride
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -270,7 +270,7 @@ object DevServerRouter {
             "POST /v1/faults" -> DevServerConfigHandler.handleFaults(request)
             "GET /v1/events" -> DevServerConfigHandler.handleEvents(request.query)
             "POST /v1/events/clear" -> okCommand("clear_events") { TelemetryRingBuffer.clear() }
-            "GET /v1/env" -> okJson(json.encodeToString(EnvOverrideState.serializer(), FlowDebuggerEnvOverride.current()))
+            "GET /v1/env" -> okJson(json.encodeToString(EnvOverrideState.serializer(), EnvOverrideStore.current()))
             "POST /v1/env" -> DevServerConfigHandler.handleEnv(request)
             else -> errorResponse(404, "Not Found", "Unknown endpoint '$key'")
         }

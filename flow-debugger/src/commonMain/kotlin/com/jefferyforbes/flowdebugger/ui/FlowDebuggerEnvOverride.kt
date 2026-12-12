@@ -9,10 +9,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
+import com.jefferyforbes.flowdebugger.controller.EnvOverrideStore
 import com.jefferyforbes.flowdebugger.model.EnvOverrideState
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Reactive in-process environment override holder (font scale, dark mode, RTL, orientation)
@@ -26,19 +25,16 @@ object FlowDebuggerEnvOverride {
      */
     val LocalDarkThemeOverride = compositionLocalOf<Boolean?> { null }
 
-    private val _state = MutableStateFlow(EnvOverrideState())
-    val state: StateFlow<EnvOverrideState> = _state.asStateFlow()
+    val state: StateFlow<EnvOverrideState> = EnvOverrideStore.state
 
-    fun current(): EnvOverrideState = _state.value
+    fun current(): EnvOverrideState = EnvOverrideStore.current()
 
     fun update(next: EnvOverrideState) {
-        val sanitizedFont = next.fontScale?.takeIf { it.isFinite() }?.coerceIn(0.5f, 3.0f)
-        val sanitizedOrientation = next.orientation?.trim()?.lowercase()?.takeIf { it in setOf("portrait", "landscape") }
-        _state.value = next.copy(fontScale = sanitizedFont, orientation = sanitizedOrientation)
+        EnvOverrideStore.update(next)
     }
 
     fun reset() {
-        _state.value = EnvOverrideState()
+        EnvOverrideStore.reset()
     }
 
     @Composable

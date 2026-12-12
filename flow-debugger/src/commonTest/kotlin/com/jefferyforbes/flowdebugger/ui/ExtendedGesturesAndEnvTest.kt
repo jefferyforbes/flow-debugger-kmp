@@ -1,5 +1,6 @@
 package com.jefferyforbes.flowdebugger.ui
 
+import com.jefferyforbes.flowdebugger.controller.EnvOverrideStore
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.faults.FaultRegistry
 import com.jefferyforbes.flowdebugger.model.EnvOverrideState
@@ -52,6 +53,7 @@ class ExtendedGesturesAndEnvTest {
     fun `FlowDebuggerEnvOverride clamps font scale validates orientation and responds to DevServer env route`() = runTest {
         FlowDebuggerEnvOverride.update(EnvOverrideState(fontScale = 5.0f, darkMode = true, rtl = true, orientation = "LANDSCAPE"))
         assertEquals(3.0f, FlowDebuggerEnvOverride.current().fontScale)
+        assertEquals(FlowDebuggerEnvOverride.current(), EnvOverrideStore.current())
         assertEquals(true, FlowDebuggerEnvOverride.current().darkMode)
         assertEquals(true, FlowDebuggerEnvOverride.current().rtl)
         assertEquals("landscape", FlowDebuggerEnvOverride.current().orientation)
@@ -72,6 +74,7 @@ class ExtendedGesturesAndEnvTest {
         )
         assertEquals(200, getResp.statusCode)
         assertEquals(2.0f, FlowDebuggerEnvOverride.current().fontScale)
+        assertEquals(2.0f, EnvOverrideStore.current().fontScale)
 
         val resetResp = DevServerRouter.handleRequestSuspend(
             HttpFrameCodec.HttpRequest("POST", "/v1/env", emptyMap(), headers, """{"reset":true}"""),
