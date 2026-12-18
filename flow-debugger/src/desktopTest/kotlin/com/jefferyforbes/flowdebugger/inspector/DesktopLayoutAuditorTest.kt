@@ -1,8 +1,27 @@
 package com.jefferyforbes.flowdebugger.inspector
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.Button
+import androidx.compose.material.Text
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.awt.ComposePanel
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.DesktopComposeUiTest
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import com.jefferyforbes.flowdebugger.DesktopFlowDebugger
+import com.jefferyforbes.flowdebugger.model.LayoutDefectType
+import java.awt.GraphicsConfiguration
+import java.awt.GraphicsDevice
+import java.awt.Rectangle
 import java.awt.event.MouseAdapter
+import java.awt.geom.AffineTransform
+import java.awt.image.ColorModel
 import javax.swing.BorderFactory
 import javax.swing.JButton
 import javax.swing.JComboBox
@@ -185,5 +204,87 @@ class DesktopLayoutAuditorTest {
             hybridReport.interactiveElements.none { it.id == "compose_host_wrapper" },
             "ComposePanel host wrapper with mouseListeners must not leak into interactiveElements"
         )
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `audit keeps AWT logical dp 1 to 1 on HiDPI clamps invalid scale and converts Skia pixels`() {
+        assertEquals(2.0f, DesktopLayoutAuditor.audit(scaledPanel(2.0f)).density)
+        assertEquals(1.0f, DesktopLayoutAuditor.audit(scaledPanel(0f)).density)
+        assertEquals(1.0f, DesktopLayoutAuditor.audit(scaledPanel(Float.NaN)).density)
+
+        DesktopComposeUiTest(width = 1600, height = 1200, density = Density(2.0f)).runTest {
+            setContent {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Button(
+                        onClick = {},
+                        modifier = Modifier
+                            .offset(x = 600.dp, y = 450.dp)
+                            .size(48.dp, 48.dp)
+                            .testTag("skia_cta")
+                    ) {
+                        Text("Go")
+                    }
+                }
+            }
+            val owner = onRoot().fetchSemanticsNode().root?.semanticsOwner
+                ?: error("Expected RootForTest.semanticsOwner")
+            FlowDebuggerAuditAssertions.registerSemanticsOwner("hidpi_skia", owner)
+
+            val root = scaledPanel(2.0f).apply {
+                name = "RetinaHost"
+                setBounds(0, 0, 800, 600)
+                add(
+                    JButton("Swing").apply {
+                        name = "swing_btn"
+                        setBounds(40, 40, 48, 48)
+                    }
+                )
+            }
+            val report = DesktopLayoutAuditor.audit(root, minTouchTargetDp = 48)
+            assertEquals(2.0f, report.density)
+            assertEquals(800, report.screenWidthDp)
+            assertEquals(600, report.screenHeightDp)
+            assertEquals(0, report.touchTargetViolationsCount)
+            assertTrue(report.defects.none { it.type == LayoutDefectType.OFF_SCREEN }, "defects=${report.defects}")
+
+            val swingBtn = report.interactiveElements.first { it.id == "swing_btn" }.boundsDp
+            assertNotNull(swingBtn)
+            assertEquals(48, swingBtn.width)
+            assertEquals(48, swingBtn.height)
+
+            val skiaBtn = report.interactiveElements.first { it.testTag == "skia_cta" }.boundsDp
+            assertNotNull(skiaBtn)
+            assertEquals(600, skiaBtn.left)
+            assertEquals(450, skiaBtn.top)
+            assertEquals(48, skiaBtn.width)
+            assertEquals(48, skiaBtn.height)
+        }
+    }
+
+    private fun scaledPanel(scale: Float): JPanel {
+        val config = StubGraphicsConfiguration(scale)
+        return object : JPanel(null) {
+            override fun getGraphicsConfiguration(): GraphicsConfiguration = config
+        }.apply {
+            setBounds(0, 0, 800, 600)
+        }
+    }
+
+    private class StubGraphicsConfiguration(private val scale: Float) : GraphicsConfiguration() {
+        private val stubDevice = object : GraphicsDevice() {
+            override fun getType(): Int = TYPE_RASTER_SCREEN
+            override fun getIDstring(): String = "stub"
+            override fun getConfigurations(): Array<GraphicsConfiguration> = arrayOf(this@StubGraphicsConfiguration)
+            override fun getDefaultConfiguration(): GraphicsConfiguration = this@StubGraphicsConfiguration
+        }
+
+        override fun getDevice(): GraphicsDevice = stubDevice
+        override fun getColorModel(): ColorModel = ColorModel.getRGBdefault()
+        override fun getColorModel(transparency: Int): ColorModel = ColorModel.getRGBdefault()
+        override fun getDefaultTransform(): AffineTransform =
+            AffineTransform.getScaleInstance(scale.toDouble(), scale.toDouble())
+        override fun getNormalizingTransform(): AffineTransform = AffineTransform()
+        override fun getBounds(): Rectangle = Rectangle(0, 0, 800, 600)
     }
 }
