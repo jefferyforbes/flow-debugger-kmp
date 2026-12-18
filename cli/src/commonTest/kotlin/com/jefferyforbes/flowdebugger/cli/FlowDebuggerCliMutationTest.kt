@@ -24,6 +24,8 @@ class FlowDebuggerCliMutationTest {
         CliRuntime.sleeperOverride = null
         FlowDebuggerCli.driverModeOverride = AdbAuditClient.DRIVER_AUTO
         FlowDebuggerCli.allowLogcatFallbackOverride = false
+        FlowDebuggerCli.hasResolvedDeviceSerial = false
+        FlowDebuggerCli.resolvedDeviceSerialCache = null
     }
 
     private fun setupFakeSimctlAndDevServer(tmpDir: String) {

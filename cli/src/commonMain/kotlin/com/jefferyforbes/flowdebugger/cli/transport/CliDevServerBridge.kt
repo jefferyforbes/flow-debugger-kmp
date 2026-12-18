@@ -18,8 +18,12 @@ import kotlin.io.encoding.ExperimentalEncodingApi
  */
 internal object CliDevServerBridge {
 
-    fun requireEndpoint(device: String?, targetPackage: String?): DevServerClient.EndpointConfig? {
-        val endpoint = DevServerClient.resolveEndpoint(device, targetPackage)
+    fun requireEndpoint(
+        device: String?,
+        targetPackage: String?,
+        constraint: TargetConstraint = TargetConstraint.ANY
+    ): DevServerClient.EndpointConfig? {
+        val endpoint = resolveConstrainedEndpoint(device, targetPackage, constraint)
         if (endpoint == null) {
             FlowDebuggerCli.printError(
                 "[-] Error: No active FlowDebuggerDevServer found. Start an app with enableDevServer=true " +
@@ -29,13 +33,37 @@ internal object CliDevServerBridge {
         return endpoint
     }
 
+    private fun resolveConstrainedEndpoint(
+        device: String?,
+        targetPackage: String?,
+        constraint: TargetConstraint
+    ): DevServerClient.EndpointConfig? {
+        if (constraint != TargetConstraint.ANY) {
+            return DevServerClient.resolveEndpoint(device, targetPackage, constraint)
+        }
+        if (!device.isNullOrBlank()) {
+            val inferred = if (DevServerClient.isIosSimulatorDevice(device)) TargetConstraint.IOS_SIM else TargetConstraint.ANDROID
+            return DevServerClient.resolveEndpoint(device, targetPackage, inferred)
+        }
+        DevServerClient.resolveFromEnvironment()?.let { return it }
+        DevServerClient.resolveFromSimctlContainer(null, targetPackage)?.let { return it }
+        DevServerClient.lookupWarmAndroidForward(null, targetPackage)?.let { return it }
+        val inferred = if (hasConnectedAdbDevice()) TargetConstraint.ANDROID else TargetConstraint.ANY
+        return DevServerClient.resolveEndpoint(null, targetPackage, inferred)
+    }
+
     fun tryResolveForSimctlOrDevServer(
         driverMode: String,
         device: String?,
-        targetPackage: String?
+        targetPackage: String?,
+        constraint: TargetConstraint = TargetConstraint.ANY
     ): DevServerClient.EndpointConfig? = when (driverMode) {
-        "devserver" -> requireEndpoint(device, targetPackage)
-        "simctl" -> DevServerClient.resolveEndpoint(device, targetPackage)
+        "devserver" -> requireEndpoint(device, targetPackage, constraint)
+        "simctl" -> DevServerClient.resolveEndpoint(
+            device,
+            targetPackage,
+            if (constraint == TargetConstraint.ANY) TargetConstraint.IOS_SIM else constraint
+        )
         "auto" -> DevServerClient.resolveAutoEndpoint(
             device = device,
             targetPackage = targetPackage,

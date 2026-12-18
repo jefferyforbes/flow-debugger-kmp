@@ -1,6 +1,7 @@
 package com.jefferyforbes.flowdebugger.cli.transport
 
 import com.jefferyforbes.flowdebugger.cli.CliRuntime
+import com.jefferyforbes.flowdebugger.cli.FlowDebuggerCli
 import com.jefferyforbes.flowdebugger.cli.SafeJson
 import com.jefferyforbes.flowdebugger.cli.ios.IosSimctlClient
 import com.jefferyforbes.flowdebugger.cli.platform.CompareFiles
@@ -8,6 +9,13 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+
+internal enum class TargetConstraint {
+    ANDROID,
+    IOS_SIM,
+    DESKTOP,
+    ANY
+}
 
 /**
  * Discovery and typed HTTP client for communicating with a running `FlowDebuggerDevServer`
@@ -28,11 +36,22 @@ internal object DevServerClient {
     }
 
     internal var androidForwardCacheDirOverride: String? = null
+    internal var desktopInstancesDirOverride: String? = null
+
+    internal var foregroundPackageResolver: (String?) -> String? = { dev ->
+        FlowDebuggerCli.getActivePackage(dev)
+    }
 
     private val androidForwardCache = mutableMapOf<String, EndpointConfig>()
+    private val lastAndroidPackageByDevice = mutableMapOf<String, String>()
+    private val iosUdidRegex = Regex("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
+
+    internal fun lastAndroidPackageFor(device: String?): String? =
+        lastAndroidPackageByDevice[device.orEmpty()]
 
     internal fun clearAndroidForwardCache() {
         androidForwardCache.clear()
+        lastAndroidPackageByDevice.clear()
         val overrideDir = androidForwardCacheDirOverride
         if (!overrideDir.isNullOrBlank()) {
             for (file in CliRuntime.listRegularFiles(overrideDir)) {
@@ -41,10 +60,29 @@ internal object DevServerClient {
         }
     }
 
-    fun resolveEndpoint(device: String? = null, targetPackage: String? = null): EndpointConfig? {
+    internal fun isIosSimulatorDevice(device: String?): Boolean {
+        val trimmed = device?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        return trimmed.equals("booted", ignoreCase = true) || iosUdidRegex.matches(trimmed)
+    }
+
+    fun resolveEndpoint(
+        device: String? = null,
+        targetPackage: String? = null,
+        constraint: TargetConstraint = TargetConstraint.ANY
+    ): EndpointConfig? {
         resolveFromEnvironment()?.let { return it }
+        return when (constraint) {
+            TargetConstraint.ANDROID -> resolveFromAdbForward(device, targetPackage)
+            TargetConstraint.IOS_SIM -> resolveFromSimctlContainer(device, targetPackage)
+            TargetConstraint.DESKTOP -> resolveFromDesktopInstances()
+            TargetConstraint.ANY -> resolveAnyEndpoint(device, targetPackage)
+        }
+    }
+
+    private fun resolveAnyEndpoint(device: String?, targetPackage: String?): EndpointConfig? {
         resolveFromSimctlContainer(device, targetPackage)?.let { return it }
         resolveFromAdbForward(device, targetPackage)?.let { return it }
+        if (!device.isNullOrBlank() && !isIosSimulatorDevice(device)) return null
         return resolveFromDesktopInstances()
     }
 
@@ -54,6 +92,9 @@ internal object DevServerClient {
         hasAdbDevice: () -> Boolean = { false }
     ): EndpointConfig? {
         resolveFromEnvironment()?.let { return it }
+        if (!isIosSimulatorDevice(device)) {
+            lookupWarmAndroidForward(device, targetPackage)?.let { return it }
+        }
         resolveFromSimctlContainer(device, targetPackage)?.let { return it }
         if (!device.isNullOrBlank() || hasAdbDevice()) {
             return resolveFromAdbForward(device, targetPackage)
@@ -61,31 +102,84 @@ internal object DevServerClient {
         return resolveFromDesktopInstances()
     }
 
+    internal fun lookupWarmAndroidForward(device: String?, targetPackage: String?): EndpointConfig? {
+        val devKey = device.orEmpty()
+        val pkg = targetPackage?.takeIf { it.isNotBlank() } ?: lastAndroidPackageByDevice[devKey]
+        val cacheKey = if (pkg != null) "$devKey|$pkg" else androidForwardCache.keys.firstOrNull { it.startsWith("$devKey|") }
+        val cached = cacheKey?.let { androidForwardCache[it] } ?: return null
+        if (isHealthy(cached)) return cached
+        evictAndroidForward(device, cacheKey.substringAfter('|'), cacheKey, cached.port)
+        return null
+    }
+
+    private fun evictAndroidForward(device: String?, pkg: String, cacheKey: String, port: Int) {
+        androidForwardCache.remove(cacheKey)
+        val devKey = device.orEmpty()
+        if (lastAndroidPackageByDevice[devKey] == pkg) lastAndroidPackageByDevice.remove(devKey)
+        deletePersistedAndroidForward(device, pkg)
+        runAdbCommand(device, listOf("forward", "--remove", "tcp:$port"))
+    }
+
     internal fun resolveFromAdbForward(device: String?, targetPackage: String?): EndpointConfig? {
-        val pkg = targetPackage?.takeIf { it.isNotBlank() } ?: return null
+        val pkg = resolveTargetPackage(device, targetPackage) ?: return null
         val cacheKey = "${device.orEmpty()}|$pkg"
+        lookupCachedAndroidForward(device, pkg, cacheKey)?.let { return it }
+        val (devicePort, token) = readDeviceDevServerMetadata(device, pkg) ?: return null
+        val endpoint = reconcileOrCreateHostForward(device, devicePort, token) ?: return null
+        recordHealthyAndroidForward(device, pkg, cacheKey, endpoint)
+        return endpoint
+    }
+
+    private fun resolveTargetPackage(device: String?, targetPackage: String?): String? =
+        targetPackage?.takeIf { it.isNotBlank() } ?: foregroundPackageResolver(device)?.takeIf { it.isNotBlank() }
+
+    private fun lookupCachedAndroidForward(device: String?, pkg: String, cacheKey: String): EndpointConfig? {
         androidForwardCache[cacheKey]?.let { cached ->
             if (isHealthy(cached)) return cached
-            androidForwardCache.remove(cacheKey)
-            deletePersistedAndroidForward(device, pkg)
-            runAdbCommand(device, listOf("forward", "--remove", "tcp:${cached.port}"))
+            evictAndroidForward(device, pkg, cacheKey, cached.port)
         }
         readPersistedAndroidForward(device, pkg)?.let { persisted ->
             if (isHealthy(persisted)) {
-                androidForwardCache[cacheKey] = persisted
+                recordMemoryForward(device, pkg, cacheKey, persisted)
                 return persisted
             }
-            deletePersistedAndroidForward(device, pkg)
-            runAdbCommand(device, listOf("forward", "--remove", "tcp:${persisted.port}"))
+            evictAndroidForward(device, pkg, cacheKey, persisted.port)
         }
-        val (catCode, catOut) = runAdbCommand(
-            device,
-            listOf("shell", "run-as", pkg, "cat", "files/flow_debugger_devserver.json")
-        )
+        return null
+    }
+
+    private fun readDeviceDevServerMetadata(device: String?, pkg: String): Pair<Int, String>? {
+        val (catCode, catOut) = runAdbCommand(device, listOf("shell", "run-as", pkg, "cat", "files/flow_debugger_devserver.json"))
         if (catCode != 0 || catOut.isBlank()) return null
         val obj = SafeJson.parseObjectOrNull(catOut.trim()) ?: return null
         val devicePort = SafeJson.intOrNull(obj["port"])?.takeIf { it > 0 } ?: return null
-        val token = SafeJson.strOrNull(obj["token"]).orEmpty()
+        return devicePort to SafeJson.strOrNull(obj["token"]).orEmpty()
+    }
+
+    private fun reconcileOrCreateHostForward(device: String?, devicePort: Int, token: String): EndpointConfig? {
+        findExistingForwardPort(device, devicePort)?.let { existingPort ->
+            val reused = EndpointConfig(port = existingPort, token = token, platform = "android")
+            if (isHealthy(reused)) return reused
+            runAdbCommand(device, listOf("forward", "--remove", "tcp:$existingPort"))
+        }
+        return allocateNewForwardPort(device, devicePort, token)
+    }
+
+    private fun findExistingForwardPort(device: String?, devicePort: Int): Int? {
+        val (code, out) = runAdbCommand(device, listOf("forward", "--list"))
+        if (code != 0 || out.isBlank()) return null
+        val targetRemote = "tcp:$devicePort"
+        return out.lineSequence().firstNotNullOfOrNull { parseForwardLinePort(it, device, targetRemote) }
+    }
+
+    private fun parseForwardLinePort(line: String, device: String?, targetRemote: String): Int? {
+        val parts = line.trim().split(Regex("\\s+"))
+        if (parts.size < 3 || parts[2] != targetRemote) return null
+        if (!device.isNullOrBlank() && parts[0] != device) return null
+        return parts[1].removePrefix("tcp:").toIntOrNull()?.takeIf { it > 0 }
+    }
+
+    private fun allocateNewForwardPort(device: String?, devicePort: Int, token: String): EndpointConfig? {
         val (fwdCode, fwdOut) = runAdbCommand(device, listOf("forward", "tcp:0", "tcp:$devicePort"))
         if (fwdCode != 0) return null
         val hostPort = fwdOut.trim().lineSequence().lastOrNull()?.trim()?.toIntOrNull()?.takeIf { it > 0 } ?: return null
@@ -94,9 +188,17 @@ internal object DevServerClient {
             runAdbCommand(device, listOf("forward", "--remove", "tcp:$hostPort"))
             return null
         }
-        androidForwardCache[cacheKey] = endpoint
-        persistAndroidForward(device, pkg, endpoint)
         return endpoint
+    }
+
+    private fun recordMemoryForward(device: String?, pkg: String, cacheKey: String, endpoint: EndpointConfig) {
+        androidForwardCache[cacheKey] = endpoint
+        lastAndroidPackageByDevice[device.orEmpty()] = pkg
+    }
+
+    private fun recordHealthyAndroidForward(device: String?, pkg: String, cacheKey: String, endpoint: EndpointConfig) {
+        recordMemoryForward(device, pkg, cacheKey, endpoint)
+        persistAndroidForward(device, pkg, endpoint)
     }
 
     private fun resolveAndroidForwardCacheDir(): String? {
@@ -134,7 +236,7 @@ internal object DevServerClient {
         val dir = resolveAndroidForwardCacheDir() ?: return
         val path = androidForwardCachePath(device, pkg) ?: return
         runCatching {
-            CompareFiles.mkdirs(dir)
+            if (!CliRuntime.ensurePrivateDir(dir)) return@runCatching
             val json = buildJsonObject {
                 put("device", device.orEmpty())
                 put("package", pkg)
@@ -142,7 +244,7 @@ internal object DevServerClient {
                 put("token", endpoint.token)
                 put("platform", endpoint.platform)
             }.toString()
-            CompareFiles.write(path, json)
+            CliRuntime.writePrivateFileAtomic(path, json.encodeToByteArray())
         }
     }
 
@@ -163,14 +265,14 @@ internal object DevServerClient {
         return adbCommandRunner(fullArgs)
     }
 
-    private fun resolveFromEnvironment(): EndpointConfig? {
+    internal fun resolveFromEnvironment(): EndpointConfig? {
         val envPort = CliRuntime.getenv("FLOW_DEBUGGER_DEVSERVER_PORT")?.trim()?.toIntOrNull() ?: return null
         if (envPort <= 0) return null
         val envToken = CliRuntime.getenv("FLOW_DEBUGGER_DEVSERVER_TOKEN")?.trim().orEmpty()
         return EndpointConfig(port = envPort, token = envToken)
     }
 
-    private fun resolveFromSimctlContainer(device: String?, bundleId: String?): EndpointConfig? {
+    internal fun resolveFromSimctlContainer(device: String?, bundleId: String?): EndpointConfig? {
         if (bundleId.isNullOrBlank()) return null
         val container = IosSimctlClient.resolveDataContainer(device, bundleId) ?: return null
         val discoveryPath = "${container.trimEnd('/')}/Documents/flow_debugger_devserver.json"
@@ -178,8 +280,10 @@ internal object DevServerClient {
     }
 
     private fun resolveFromDesktopInstances(): EndpointConfig? {
-        val home = CliRuntime.getenv("HOME")?.takeIf { it.isNotBlank() } ?: return null
-        val dir = "${home.trimEnd('/')}/.flow-debugger/instances"
+        val dir = desktopInstancesDirOverride?.takeIf { it.isNotBlank() }?.trimEnd('/') ?: run {
+            val home = CliRuntime.getenv("HOME")?.takeIf { it.isNotBlank() } ?: return null
+            "${home.trimEnd('/')}/.flow-debugger/instances"
+        }
         val files = CliRuntime.listRegularFiles(dir)
         for (file in files.asReversed()) {
             val parsed = parseEndpointFile(file)
