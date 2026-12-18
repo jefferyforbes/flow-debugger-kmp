@@ -3,11 +3,14 @@
 package com.jefferyforbes.flowdebugger.cli.platform
 
 import com.jefferyforbes.flowdebugger.cli.CliPlatformUtils
+import com.jefferyforbes.flowdebugger.cli.DEFAULT_PROCESS_TIMEOUT_MS
+import com.jefferyforbes.flowdebugger.cli.PROCESS_TIMEOUT_EXIT_CODE
 import com.jefferyforbes.flowdebugger.cli.platform.cinterop.fd_create_temp_file
 import com.jefferyforbes.flowdebugger.cli.platform.cinterop.fd_proc_spawn
 import com.jefferyforbes.flowdebugger.cli.platform.cinterop.fd_sleep_ms
 import com.orion.nativeio.fs.PlatformFileSystem
 import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.CPointerVar
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.IntVar
@@ -21,6 +24,7 @@ import kotlinx.cinterop.toKString
 import kotlinx.cinterop.value
 import platform.posix.EINTR
 import platform.posix.SIGKILL
+import platform.posix.WNOHANG
 import platform.posix._SC_OPEN_MAX
 import platform.posix.getpid
 import platform.posix.kill
@@ -28,6 +32,7 @@ import platform.posix.posix_errno
 import platform.posix.remove
 import platform.posix.sysconf
 import platform.posix.waitpid
+import kotlin.time.TimeSource
 
 /** Argv-only process runner (fork/execvp). Never invokes a shell. */
 internal object Proc {
@@ -54,19 +59,34 @@ internal object Proc {
         }
     }
 
-    fun await(pid: Int): Int {
+    fun await(pid: Int, timeoutMs: Long = DEFAULT_PROCESS_TIMEOUT_MS): Int {
         if (pid <= 0) return -1
         return memScoped {
             val st = alloc<IntVar>()
-            var rc: Int
-            do {
-                rc = waitpid(pid, st.ptr, 0)
-            } while (rc < 0 && posix_errno() == EINTR)
-            if (rc <= 0) return@memScoped -1
-            val v = st.value
-            if (v and 0x7f == 0) (v shr 8) and 0xff else 128 + (v and 0x7f)
+            pollWaitpid(pid, st.ptr, st, timeoutMs.coerceAtLeast(1L))
         }
     }
+
+    private fun pollWaitpid(pid: Int, stPtr: CPointer<IntVar>, st: IntVar, timeoutMs: Long): Int {
+        val startMark = TimeSource.Monotonic.markNow(); var backoffMs = 1L
+        while (true) {
+            val rc = waitpidFlags(pid, stPtr, WNOHANG)
+            if (rc > 0) return decodeStatus(st.value)
+            if (rc < 0) return -1
+            val rem = timeoutMs - startMark.elapsedNow().inWholeMilliseconds
+            if (rem <= 0L) { kill(pid, SIGKILL); waitpidFlags(pid, stPtr, 0); return PROCESS_TIMEOUT_EXIT_CODE }
+            sleepMs(minOf(backoffMs, rem))
+            backoffMs = when { backoffMs < 2L -> 2L; backoffMs < 5L -> 5L; else -> 10L }
+        }
+    }
+
+    private fun waitpidFlags(pid: Int, stPtr: CPointer<IntVar>, flags: Int): Int {
+        var rc: Int
+        do { rc = waitpid(pid, stPtr, flags) } while (rc < 0 && posix_errno() == EINTR)
+        return rc
+    }
+
+    private fun decodeStatus(v: Int): Int = if (v and 0x7f == 0) (v shr 8) and 0xff else 128 + (v and 0x7f)
 
     /** Sends SIGKILL to [pid]. Callers must follow with [await] or use [killAndAwait] to avoid zombies. */
     fun kill(pid: Int) {
@@ -79,14 +99,14 @@ internal object Proc {
         return await(pid)
     }
 
-    fun run(argv: List<String>, stdoutFile: String? = null, mergeStderr: Boolean = false): Int =
-        await(spawn(argv, stdoutFile, mergeStderr))
+    fun run(argv: List<String>, stdoutFile: String? = null, mergeStderr: Boolean = false, timeoutMs: Long = DEFAULT_PROCESS_TIMEOUT_MS): Int =
+        await(spawn(argv, stdoutFile, mergeStderr), timeoutMs)
 
-    fun capture(argv: List<String>, mergeStderr: Boolean = false): Pair<Int, String> {
+    fun capture(argv: List<String>, mergeStderr: Boolean = false, timeoutMs: Long = DEFAULT_PROCESS_TIMEOUT_MS): Pair<Int, String> {
         val tmp = createSecureTempCapturePath()
         return try {
-            val code = run(argv, tmp, mergeStderr)
-            val text = readBytes(tmp)?.decodeToString().orEmpty()
+            val code = run(argv, tmp, mergeStderr, timeoutMs)
+            val text = if (code == PROCESS_TIMEOUT_EXIT_CODE) "" else readBytes(tmp)?.decodeToString().orEmpty()
             code to text.trim()
         } finally {
             remove(tmp)

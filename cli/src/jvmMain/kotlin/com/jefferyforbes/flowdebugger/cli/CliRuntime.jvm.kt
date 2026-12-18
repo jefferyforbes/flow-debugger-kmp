@@ -5,13 +5,28 @@ import java.io.File
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.Volatile
+
+private fun hasPosix() = FileSystems.getDefault().supportedFileAttributeViews().contains("posix")
+private fun applyPrivatePerms(path: Path, isDir: Boolean): Boolean {
+    if (hasPosix()) { Files.setPosixFilePermissions(path, PosixFilePermissions.fromString(if (isDir) "rwx------" else "rw-------")); return true }
+    val f = path.toFile()
+    val rw = f.setReadable(false, false) && f.setReadable(true, true) && f.setWritable(false, false) && f.setWritable(true, true)
+    return if (isDir) rw && f.setExecutable(false, false) && f.setExecutable(true, true) else rw
+}
+private fun createPrivateTemp(dir: Path?): Path {
+    val attrs = if (hasPosix()) arrayOf(PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))) else emptyArray()
+    return (if (dir != null) Files.createTempFile(dir, ".fd_", ".tmp", *attrs) else Files.createTempFile("fd_", ".tmp", *attrs)).also { applyPrivatePerms(it, false) }
+}
 
 private object DefaultJvmProcessExecutor : ProcessExecutor {
     private val nextHandle = AtomicInteger(1)
@@ -45,46 +60,58 @@ private object DefaultJvmProcessExecutor : ProcessExecutor {
         }
     }
 
-    override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int {
+    private fun terminateTree(process: Process) {
+        runCatching { process.toHandle().descendants().forEach { runCatching { it.destroyForcibly() } } }
+        process.destroyForcibly(); runCatching { process.waitFor(500L, TimeUnit.MILLISECONDS) }
+    }
+    private fun awaitWithTimeout(process: Process, timeoutMs: Long): Int =
+        if (process.waitFor(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)) process.exitValue()
+        else { terminateTree(process); PROCESS_TIMEOUT_EXIT_CODE }
+
+    override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int =
+        run(argv, stdoutFile, mergeStderr, DEFAULT_PROCESS_TIMEOUT_MS)
+
+    override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean, timeoutMs: Long): Int {
         val pb = build(argv, stdoutFile, mergeStderr, captureStdout = false)
         var process: Process? = null
         return try {
             process = pb.start()
             runCatching { process.outputStream.close() }
-            process.waitFor()
+            awaitWithTimeout(process, timeoutMs)
         } catch (_: InterruptedException) {
-            process?.destroyForcibly()
-            runCatching { process?.waitFor() }
+            process?.let(::terminateTree)
             Thread.currentThread().interrupt()
             130
         } catch (_: IOException) {
-            process?.destroyForcibly()
-            runCatching { process?.waitFor() }
+            process?.let(::terminateTree)
             127
         }
     }
 
-    override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> {
-        val pb = build(argv, stdoutFile = null, mergeStderr = mergeStderr, captureStdout = true)
+    override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> =
+        capture(argv, mergeStderr, DEFAULT_PROCESS_TIMEOUT_MS)
+
+    override fun capture(argv: List<String>, mergeStderr: Boolean, timeoutMs: Long): Pair<Int, String> {
+        val pb = build(argv, stdoutFile = null, mergeStderr = mergeStderr, captureStdout = false)
+        val tmpFile = createPrivateTemp(null)
+        pb.redirectOutput(ProcessBuilder.Redirect.to(tmpFile.toFile()))
         var process: Process? = null
         return try {
             process = pb.start()
             runCatching { process.outputStream.close() }
-            val out = process.inputStream.use { it.readBytes() }.decodeToString().trim()
-            val code = process.waitFor()
-            code to out
+            val code = awaitWithTimeout(process, timeoutMs)
+            if (code == PROCESS_TIMEOUT_EXIT_CODE) code to "" else code to Files.readAllBytes(tmpFile).decodeToString().trim()
         } catch (_: InterruptedException) {
-            process?.destroyForcibly()
-            runCatching { process?.waitFor() }
+            process?.let(::terminateTree)
             Thread.currentThread().interrupt()
             130 to ""
         } catch (_: IOException) {
-            process?.destroyForcibly()
-            runCatching { process?.waitFor() }
+            process?.let(::terminateTree)
             127 to ""
         } finally {
             runCatching { process?.inputStream?.close() }
             runCatching { process?.errorStream?.close() }
+            runCatching { Files.deleteIfExists(tmpFile) }
         }
     }
 
@@ -101,14 +128,14 @@ private object DefaultJvmProcessExecutor : ProcessExecutor {
         }
     }
 
-    override fun await(handle: Int): Int {
+    override fun await(handle: Int): Int = await(handle, DEFAULT_PROCESS_TIMEOUT_MS)
+    override fun await(handle: Int, timeoutMs: Long): Int {
         if (handle < 0) return -1
         val process = activeProcesses.remove(handle) ?: return -1
         return try {
-            process.waitFor()
+            awaitWithTimeout(process, timeoutMs)
         } catch (_: InterruptedException) {
-            process.destroyForcibly()
-            runCatching { process.waitFor() }
+            terminateTree(process)
             Thread.currentThread().interrupt()
             -1
         }
@@ -235,6 +262,26 @@ internal actual object CliRuntime {
         false
     }
 
+    actual fun ensurePrivateDir(dirPath: String): Boolean = dirPath.isNotBlank() && runFsOp { ensureDirChecked(Path.of(dirPath).normalize()) }
+    private fun runFsOp(block: () -> Boolean): Boolean = try { block() } catch (e: Exception) {
+        if (e is IOException || e is UnsupportedOperationException || e is SecurityException) false else throw e
+    }
+    private fun ensureDirChecked(target: Path): Boolean {
+        if (Files.isSymbolicLink(target)) return false
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) return Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS) && applyPrivatePerms(target, true)
+        target.parent?.let { if (!Files.exists(it)) Files.createDirectories(it) }
+        val dir = if (hasPosix()) Files.createDirectory(target, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))) else Files.createDirectory(target)
+        return applyPrivatePerms(dir, true)
+    }
+    actual fun writePrivateFileAtomic(path: String, bytes: ByteArray): Boolean = path.isNotBlank() && runFsOp { writeAtomicChecked(Path.of(path), bytes) }
+    private fun writeAtomicChecked(target: Path, bytes: ByteArray): Boolean {
+        if (Files.isSymbolicLink(target) || Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) return false
+        val parent = target.toAbsolutePath().parent ?: return false
+        if (!Files.exists(parent)) Files.createDirectories(parent)
+        val tmpFile = createPrivateTemp(parent)
+        return try { Files.write(tmpFile, bytes); applyPrivatePerms(tmpFile, false); renameFile(tmpFile.toString(), target.toString()) } finally { runCatching { Files.deleteIfExists(tmpFile) } }
+    }
+
     actual fun renameFile(sourcePath: String, targetPath: String): Boolean {
         val src = Path.of(sourcePath)
         val dst = Path.of(targetPath)
@@ -290,15 +337,15 @@ internal actual object CliRuntime {
 
     private fun effectiveExecutor(): ProcessExecutor = processExecutorOverride ?: defaultProcessExecutor
 
-    actual fun runProcess(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int =
-        effectiveExecutor().run(argv, stdoutFile, mergeStderr)
+    actual fun runProcess(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean, timeoutMs: Long): Int =
+        effectiveExecutor().run(argv, stdoutFile, mergeStderr, timeoutMs)
 
-    actual fun captureProcess(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> =
-        effectiveExecutor().capture(argv, mergeStderr)
+    actual fun captureProcess(argv: List<String>, mergeStderr: Boolean, timeoutMs: Long): Pair<Int, String> =
+        effectiveExecutor().capture(argv, mergeStderr, timeoutMs)
 
     actual fun spawnProcess(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int =
         effectiveExecutor().spawn(argv, stdoutFile, mergeStderr)
 
-    actual fun awaitProcess(handle: Int): Int =
-        effectiveExecutor().await(handle)
+    actual fun awaitProcess(handle: Int, timeoutMs: Long): Int =
+        effectiveExecutor().await(handle, timeoutMs)
 }

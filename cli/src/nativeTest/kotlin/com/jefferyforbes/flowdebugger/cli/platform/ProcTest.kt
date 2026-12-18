@@ -6,20 +6,32 @@
 
 package com.jefferyforbes.flowdebugger.cli.platform
 
+import com.jefferyforbes.flowdebugger.cli.CliRuntime
+import com.jefferyforbes.flowdebugger.cli.PROCESS_TIMEOUT_EXIT_CODE
 import com.orion.nativeio.fs.PlatformFileSystem
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.IntVar
+import kotlinx.cinterop.alloc
+import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.ptr
 import kotlinx.cinterop.staticCFunction
+import platform.posix.ECHILD
 import platform.posix.O_CREAT
 import platform.posix.O_RDONLY
 import platform.posix.SIGKILL
 import platform.posix.SIGUSR1
 import platform.posix.STDERR_FILENO
+import platform.posix.WNOHANG
 import platform.posix.close
 import platform.posix.getpid
+import platform.posix.lstat
 import platform.posix.open
+import platform.posix.posix_errno
 import platform.posix.siginterrupt
 import platform.posix.signal
+import platform.posix.stat
 import platform.posix.symlink
+import platform.posix.waitpid
 import kotlin.concurrent.AtomicInt
 import kotlin.native.concurrent.ObsoleteWorkersApi
 import kotlin.native.concurrent.TransferMode
@@ -29,9 +41,11 @@ import kotlin.native.runtime.NativeRuntimeApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.TimeSource
 
 class ProcTest {
 
@@ -237,5 +251,24 @@ class ProcTest {
         } finally {
             PlatformFileSystem.deleteRecursively(tempDir)
         }
+    }
+
+    @Test
+    fun `native timeout reaps child with zero zombies and CliRuntime enforces 0700 and 0600 rejecting symlinks`() {
+        val pid = Proc.spawn(listOf("sleep", "30")); assertTrue(pid > 0); val mark = TimeSource.Monotonic.markNow()
+        assertEquals(PROCESS_TIMEOUT_EXIT_CODE, Proc.await(pid, timeoutMs = 100L)); assertTrue(mark.elapsedNow().inWholeMilliseconds < 500L)
+        memScoped { val st = alloc<IntVar>(); assertEquals(-1, waitpid(pid, st.ptr, WNOHANG)); assertEquals(ECHILD, posix_errno()) }
+        val tempDir = PlatformFileSystem.createTempDir("proc_test_private_")
+        try {
+            val privDir = "$tempDir/priv_dir"; val privFile = "$privDir/state.json"; val dirLink = "$tempDir/dir_link"; val fileLink = "$tempDir/file_link"
+            assertTrue(CliRuntime.ensurePrivateDir(privDir)); assertTrue(CliRuntime.writePrivateFileAtomic(privFile, "secret".encodeToByteArray()))
+            memScoped {
+                val st = alloc<stat>(); assertEquals(0, lstat(privDir, st.ptr)); assertEquals(0x1c0, st.st_mode.toInt() and 0x1ff)
+                assertEquals(0, lstat(privFile, st.ptr)); assertEquals(0x180, st.st_mode.toInt() and 0x1ff)
+            }
+            assertEquals(0, symlink(privDir, dirLink)); assertEquals(0, symlink(privFile, fileLink))
+            assertFalse(CliRuntime.ensurePrivateDir(dirLink)); assertFalse(CliRuntime.ensurePrivateDir("$dirLink/"))
+            assertFalse(CliRuntime.writePrivateFileAtomic(fileLink, "hijack".encodeToByteArray())); assertEquals("secret", PlatformFileSystem.readText(privFile))
+        } finally { PlatformFileSystem.deleteRecursively(tempDir) }
     }
 }
