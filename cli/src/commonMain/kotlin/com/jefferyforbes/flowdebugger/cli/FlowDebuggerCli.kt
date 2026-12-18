@@ -9,6 +9,7 @@ import com.jefferyforbes.flowdebugger.cli.crawl.CrawlBaselineDiff
 import com.jefferyforbes.flowdebugger.cli.crawl.CrawlCommand
 import com.jefferyforbes.flowdebugger.cli.mcp.FlowDebuggerMcpServer
 import com.jefferyforbes.flowdebugger.cli.transport.CliDevServerBridge
+import com.jefferyforbes.flowdebugger.cli.transport.DevServerClient
 import kotlin.concurrent.Volatile
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -705,13 +706,13 @@ internal object FlowDebuggerCli {
             return 1
         }
         if (!validateCrawlBaseline(config.baselinePath)) return 1
-        val effectiveDevice = resolveTargetDevice(device)
-        val resolvedPkg = resolveCrawlPackage(targetPackage, effectiveDevice)
-        val devServerRunner = CliDevServerBridge.createCrawlRunnerIfRemoteDriver(driverModeOverride, effectiveDevice, resolvedPkg)
+        val devServerRunner = CliDevServerBridge.createCrawlRunnerIfRemoteDriver(driverModeOverride, device, targetPackage)
         if (devServerRunner != null) {
-            return CrawlCommand.runWithRunner(commandArgs, effectiveDevice, resolvedPkg ?: "devserver.app", devServerRunner)
+            val resolvedPkg = resolveCrawlPackage(targetPackage, device) ?: "devserver.app"
+            return CrawlCommand.runWithRunner(commandArgs, device, resolvedPkg, devServerRunner)
         }
         if (driverModeOverride == "devserver") return 1
+        val effectiveDevice = resolveTargetDevice(device)
         return CrawlCommand.run(commandArgs, effectiveDevice, resolveValidatedPackage(targetPackage, effectiveDevice))
     }
 
@@ -728,7 +729,8 @@ internal object FlowDebuggerCli {
     private fun resolveCrawlPackage(targetPackage: String?, effectiveDevice: String?): String? {
         val explicit = targetPackage?.takeIf { it.isNotBlank() }
         if (explicit != null) return explicit
-        if (driverModeOverride == "simctl" || effectiveDevice.isNullOrBlank()) return null
-        return getActivePackage(effectiveDevice)
+        if (driverModeOverride == "simctl") return null
+        return DevServerClient.lastAndroidPackageFor(effectiveDevice)
+            ?: effectiveDevice?.takeIf { it.isNotBlank() }?.let(::getActivePackage)
     }
 }
