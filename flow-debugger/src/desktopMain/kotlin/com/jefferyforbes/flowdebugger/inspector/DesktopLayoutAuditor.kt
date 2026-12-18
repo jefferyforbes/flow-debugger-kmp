@@ -27,7 +27,6 @@ import javax.swing.JSlider
 import javax.swing.JSpinner
 import javax.swing.JTabbedPane
 import javax.swing.text.JTextComponent
-import kotlin.math.roundToInt
 
 /**
  * Inspects AWT/Swing component trees and Compose Multiplatform [SemanticsOwner] trees on Desktop JVM,
@@ -74,8 +73,8 @@ object DesktopLayoutAuditor {
         state.discoveredOwners.addAll(registryOwners)
 
         val composeCollector = state.collector
-        val screenWidthDp = toDp(resolvedRoot.width, scale)
-        val screenHeightDp = toDp(resolvedRoot.height, scale)
+        val screenWidthDp = resolvedRoot.width.coerceAtLeast(0)
+        val screenHeightDp = resolvedRoot.height.coerceAtLeast(0)
         val screenTitle = resolveScreenTitle(resolvedRoot)
         val windowLayers = collectDesktopWindowLayers(
             state = state,
@@ -231,12 +230,12 @@ object DesktopLayoutAuditor {
         }
         collectDiscoverableComposeOwners(component, state)
 
-        val relLeftPx = if (depth == 0) 0 else offsetX + component.x
-        val relTopPx = if (depth == 0) 0 else offsetY + component.y
-        val bounds = toComponentBounds(relLeftPx, relTopPx, component.width, component.height, state.scale)
+        val relLeftDp = if (depth == 0) 0 else offsetX + component.x
+        val relTopDp = if (depth == 0) 0 else offsetY + component.y
+        val bounds = toComponentBounds(relLeftDp, relTopDp, component.width, component.height)
         val id = resolveComponentId(component)
         val className = component.javaClass.simpleName.ifEmpty { "Component" }
-        val padding = extractPadding(component, state.scale)
+        val padding = extractPadding(component)
 
         val entryOrder = state.orderCounter++
         state.collector.views.add(
@@ -259,7 +258,7 @@ object DesktopLayoutAuditor {
             meta = DefectNodeMeta(id, className, bounds, depth, parentKey, entryOrder, isInteractive),
             state = state
         )
-        traverseChildren(component, id, ChildContext(relLeftPx, relTopPx, depth, nodeKey), state)
+        traverseChildren(component, id, ChildContext(relLeftDp, relTopDp, depth, nodeKey), state)
         finalizeDefectExitOrder(defectIdx, state)
     }
 
@@ -393,10 +392,10 @@ object DesktopLayoutAuditor {
         else -> listOf("click")
     }
 
-    private fun resolveScale(component: Component): Float {
-        val scale = component.graphicsConfiguration?.defaultTransform?.scaleX?.toFloat()
-        return if (scale != null && scale.isFinite() && scale > 0f) scale else 1.0f
-    }
+    private fun safeScale(raw: Float): Float = if (raw.isFinite() && raw > 0f) raw else 1.0f
+
+    private fun resolveScale(component: Component): Float =
+        safeScale(component.graphicsConfiguration?.defaultTransform?.scaleX?.toFloat() ?: 1.0f)
 
     private fun resolveScreenTitle(component: Component): String {
         val windowTitle = when (component) {
@@ -414,34 +413,30 @@ object DesktopLayoutAuditor {
             ?: component.accessibleContext?.accessibleName?.takeIf { it.isNotBlank() }
             ?: component.javaClass.simpleName.ifEmpty { "Component" }
 
-    private fun extractPadding(component: Component, scale: Float): SpacingInsets {
+    private fun extractPadding(component: Component): SpacingInsets {
         val insets: Insets = when (component) {
             is JComponent -> component.insets
             is Container -> component.insets
             else -> return SpacingInsets()
         }
         return SpacingInsets(
-            left = toDp(insets.left, scale),
-            top = toDp(insets.top, scale),
-            right = toDp(insets.right, scale),
-            bottom = toDp(insets.bottom, scale)
+            left = insets.left,
+            top = insets.top,
+            right = insets.right,
+            bottom = insets.bottom
         )
     }
 
-    private fun toComponentBounds(leftPx: Int, topPx: Int, widthPx: Int, heightPx: Int, scale: Float): ComponentBounds {
-        val left = toDp(leftPx, scale)
-        val top = toDp(topPx, scale)
-        val width = toDp(widthPx.coerceAtLeast(0), scale)
-        val height = toDp(heightPx.coerceAtLeast(0), scale)
+    private fun toComponentBounds(leftDp: Int, topDp: Int, widthDp: Int, heightDp: Int): ComponentBounds {
+        val width = widthDp.coerceAtLeast(0)
+        val height = heightDp.coerceAtLeast(0)
         return ComponentBounds(
-            left = left,
-            top = top,
-            right = left + width,
-            bottom = top + height,
+            left = leftDp,
+            top = topDp,
+            right = leftDp + width,
+            bottom = topDp + height,
             width = width,
             height = height
         )
     }
-
-    private fun toDp(px: Int, scale: Float): Int = (px / scale).roundToInt()
 }
