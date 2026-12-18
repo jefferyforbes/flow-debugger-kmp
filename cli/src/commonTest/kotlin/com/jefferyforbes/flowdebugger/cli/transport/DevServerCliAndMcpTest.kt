@@ -26,6 +26,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DevServerCliAndMcpTest {
@@ -33,6 +34,11 @@ class DevServerCliAndMcpTest {
     @AfterTest
     fun tearDown() {
         DevServerClient.requestOverride = null
+        DevServerClient.adbCommandRunner = { args -> CliRuntime.captureProcess(args, mergeStderr = true) }
+        DevServerClient.androidForwardCacheDirOverride = null
+        DevServerClient.desktopInstancesDirOverride = null
+        DevServerClient.foregroundPackageResolver = { dev -> FlowDebuggerCli.getActivePackage(dev) }
+        DevServerClient.clearAndroidForwardCache()
         CliRuntime.processExecutorOverride = null
         CliRuntime.stdinReaderOverride = null
         CliRuntime.stdinBytesReaderOverride = null
@@ -1396,5 +1402,96 @@ class DevServerCliAndMcpTest {
             CliArtifactPaths.baseDirOverrideForTesting = prevBaseDir
             PlatformFileSystem.deleteRecursively(tmpDir)
         }
+    }
+
+    @Test
+    fun `omitted package auto-discovers foreground android devserver and warm cache skips adb devices`() {
+        val tmpDir = PlatformFileSystem.createTempDir("fd_auto_pkg_")
+        val cacheDir = "$tmpDir/android-forwards"; val stdout = mutableListOf<String>()
+        CliRuntime.stdoutWriterOverride = { stdout += it }
+        DevServerClient.androidForwardCacheDirOverride = cacheDir
+        DevServerClient.clearAndroidForwardCache()
+        var adbDevicesCalls = 0; var runAsCalls = 0; var forwardCalls = 0; val monkeyCalls = mutableListOf<List<String>>()
+        val handleAdb: (List<String>) -> Pair<Int, String> = { argv ->
+            when {
+                argv.contains("devices") -> { adbDevicesCalls++; 0 to "List of devices attached\nemulator-5554\tdevice\n" }
+                argv.contains("dumpsys") -> 0 to "mCurrentFocus=Window{1 u0 com.example.fg/com.example.fg.Main}"
+                argv.contains("run-as") && argv.contains("cat") -> { runAsCalls++; 0 to """{"port":45111,"token":"tok-fg","platform":"android"}""" }
+                argv.contains("--list") -> 1 to ""
+                argv.contains("tcp:0") -> { forwardCalls++; 0 to "52111\n" }
+                argv.contains("monkey") -> { monkeyCalls += argv; 0 to "" }
+                else -> 1 to ""
+            }
+        }
+        CliRuntime.processExecutorOverride = FakeProcessExecutor(onCapture = { argv, _ -> handleAdb(argv) })
+        DevServerClient.adbCommandRunner = handleAdb
+        DevServerClient.requestOverride = { port, _, path, _, _ ->
+            if (port != 52111) LoopbackHttpReply(-1, "", "wrong port")
+            else when {
+                path.startsWith("/v1/screen") -> LoopbackHttpReply(200, """{"activity":"FgMain"}""")
+                path.startsWith("/v1/audit") -> LoopbackHttpReply(200, """{"schemaVersion":2,"activity":"FgMain","screenWidthDp":400,"screenHeightDp":800,"touchTargetViolations":0,"interactive_elements":[{"id":"b1","class":"Button","width_dp":100,"height_dp":48,"passes_48dp":true,"actions":["tap"]}],"layoutDefects":[]}""")
+                path.startsWith("/v1/events") -> LoopbackHttpReply(200, """{"events":[]}""")
+                else -> LoopbackHttpReply(200, """{"ok":true}""")
+            }
+        }
+        try {
+            val screenReq = SafeJson.parseObjectOrNull("""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fd_screen","arguments":{"driver":"auto"}}}""")!!
+            assertTrue(FlowDebuggerMcpServer.handleJsonRpcRequest(screenReq, 1)!!.contains("\"isError\":false"))
+            assertTrue(adbDevicesCalls >= 1); assertEquals(1, runAsCalls); assertEquals(1, forwardCalls)
+            val persisted = CliRuntime.listRegularFiles(cacheDir)
+            assertEquals(1, persisted.size); assertTrue(CliRuntime.readFileBytes(persisted.single())!!.decodeToString().contains("\"port\":52111"))
+
+            adbDevicesCalls = 0; runAsCalls = 0; forwardCalls = 0
+            listOf(
+                """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fd_act","arguments":{"driver":"auto","step_json":"{\"type\":\"tap\",\"target\":\"ok\"}"}}}""",
+                """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fd_wait_for_idle","arguments":{"driver":"auto"}}}""",
+                """{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fd_env","arguments":{"driver":"auto","dark_mode":true}}}""",
+                """{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fd_events","arguments":{"driver":"auto"}}}"""
+            ).forEachIndexed { idx, raw ->
+                assertTrue(FlowDebuggerMcpServer.handleJsonRpcRequest(SafeJson.parseObjectOrNull(raw)!!, idx + 2)!!.contains("\"isError\":false"))
+            }
+            stdout.clear(); assertEquals(0, FlowDebuggerCli.dispatchCommand("audit", null, null, listOf("--json")))
+            assertTrue(stdout.single().contains("FgMain"))
+            stdout.clear(); assertEquals(0, FlowDebuggerCli.dispatchCommand("crawl", null, null, listOf("--max-states", "1", "--max-depth", "0", "--delay", "0", "--format", "json")))
+            val crawlObj = SafeJson.parseObjectOrNull(stdout.single())!!
+            assertTrue((SafeJson.intOrNull(crawlObj["total_states_discovered"]) ?: 0) >= 1)
+            assertFalse(monkeyCalls.any { it.contains("devserver.app") })
+            assertEquals(0, adbDevicesCalls, "Warm cache must skip adb devices")
+            assertEquals(0, runAsCalls, "Warm cache must skip run-as"); assertEquals(0, forwardCalls, "Warm cache must skip adb forward")
+        } finally { PlatformFileSystem.deleteRecursively(tmpDir) }
+    }
+
+    @Test
+    fun `adb forward list reuses healthy port evicts stale port and android devserver fails closed without desktop fallback`() {
+        val tmpDir = PlatformFileSystem.createTempDir("fd_fwd_reconcile_")
+        val cacheDir = "$tmpDir/forwards"; val instancesDir = "$tmpDir/instances"
+        DevServerClient.androidForwardCacheDirOverride = cacheDir; DevServerClient.desktopInstancesDirOverride = instancesDir
+        DevServerClient.clearAndroidForwardCache(); DevServerClient.foregroundPackageResolver = { "com.example.reconcile" }
+        var healthyPorts = setOf(52201, 45999); var tcp0Count = 0; val removedPorts = mutableListOf<String>()
+        DevServerClient.requestOverride = { port, _, _, _, _ -> if (port in healthyPorts) LoopbackHttpReply(200, """{"ok":true}""") else LoopbackHttpReply(-1, "", "refused") }
+        DevServerClient.adbCommandRunner = { argv ->
+            when {
+                argv.contains("run-as") -> 0 to """{"port":45200,"token":"tok-rec"}"""
+                argv.contains("--list") -> 0 to "emulator-5554 tcp:52201 tcp:45200\n"
+                argv.contains("--remove") -> { removedPorts += argv.last(); 0 to "" }
+                argv.contains("tcp:0") -> { tcp0Count++; 0 to "52202\n" }
+                else -> 1 to ""
+            }
+        }
+        try {
+            assertEquals(52201, DevServerClient.resolveFromAdbForward("emulator-5554", null)?.port)
+            assertEquals(0, tcp0Count, "Healthy listed forward must be reused without adb forward tcp:0")
+            DevServerClient.clearAndroidForwardCache(); healthyPorts = setOf(52202, 45999)
+            assertEquals(52202, DevServerClient.resolveFromAdbForward("emulator-5554", null)?.port)
+            assertEquals(1, tcp0Count); assertTrue(removedPorts.contains("tcp:52201"))
+            CliRuntime.ensurePrivateDir(instancesDir)
+            CliRuntime.writePrivateFileAtomic("$instancesDir/desktop.json", """{"port":45999,"token":"desk","platform":"desktop"}""".encodeToByteArray())
+            assertEquals(45999, DevServerClient.resolveEndpoint(null, null, TargetConstraint.DESKTOP)?.port)
+            DevServerClient.clearAndroidForwardCache(); DevServerClient.adbCommandRunner = { 1 to "" }
+            CliRuntime.processExecutorOverride = FakeProcessExecutor(onCapture = { argv, _ -> if (argv.contains("devices")) 0 to "List of devices attached\nemulator-5554\tdevice\n" else 1 to "" })
+            assertNull(CliDevServerBridge.tryResolveForSimctlOrDevServer("devserver", "emulator-5554", "com.example.missing"))
+            assertNull(CliDevServerBridge.tryResolveForSimctlOrDevServer("devserver", null, "com.example.missing"))
+            assertNull(DevServerClient.resolveEndpoint("emulator-5554", "com.example.missing"))
+        } finally { PlatformFileSystem.deleteRecursively(tmpDir) }
     }
 }
