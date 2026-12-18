@@ -13,10 +13,10 @@ actual object PlatformSettlementMonitor {
         )
     }
 
-    actual fun captureLayoutSignature(): Long? {
+    actual fun captureLayoutSignature(): Long? = PlatformDispatcher.runOnEdtSyncOrNull(250L) {
         val root = PlatformDispatcher.currentRootComponentOrNull() ?: DesktopLayoutAuditor.findActiveWindow()
         val owners = DesktopLayoutAuditor.collectComposeSemanticsOwners(root)
-        if (root == null && owners.isEmpty()) return null
+        if (root == null && owners.isEmpty()) return@runOnEdtSyncOrNull null
         val composeHash = CommonSettlementPoller.computeComposeOwnersSignature(owners)
         val rootHash = if (root != null) {
             ((root.width.toLong() * 31L + root.height.toLong()) * 31L) +
@@ -24,6 +24,6 @@ actual object PlatformSettlementMonitor {
         } else {
             0L
         }
-        return composeHash xor (rootHash * 1099511628211L)
+        composeHash xor (rootHash * 1099511628211L)
     }
 }
