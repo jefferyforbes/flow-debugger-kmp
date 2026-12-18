@@ -9,21 +9,34 @@ import com.orion.nativeio.fs.PlatformFileSystem
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.get
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.pointed
+import kotlinx.cinterop.ptr
 import kotlinx.cinterop.set
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
+import platform.posix.EEXIST
 import platform.posix.EINTR
 import platform.posix.EOF
+import platform.posix.O_CREAT
+import platform.posix.O_EXCL
+import platform.posix.O_NOFOLLOW
+import platform.posix.O_WRONLY
+import platform.posix.S_IFDIR
+import platform.posix.S_IFLNK
+import platform.posix.S_IFMT
 import platform.posix.X_OK
 import platform.posix.access
+import platform.posix.chmod
 import platform.posix.clearerr
+import platform.posix.close
 import platform.posix.closedir
 import platform.posix.fclose
+import platform.posix.fchmod
 import platform.posix.ferror
 import platform.posix.fflush
 import platform.posix.fgetc
@@ -33,15 +46,21 @@ import platform.posix.fread
 import platform.posix.fwrite
 import platform.posix.getenv as posixGetenv
 import platform.posix.getpid
+import platform.posix.lstat
+import platform.posix.mkdir
+import platform.posix.open
 import platform.posix.opendir
+import platform.posix.posix_errno
 import platform.posix.readdir
 import platform.posix.remove
 import platform.posix.rename
 import platform.posix.rmdir
 import platform.posix.size_t
+import platform.posix.stat
 import platform.posix.stderr
 import platform.posix.stdin
 import platform.posix.stdout
+import platform.posix.write
 import kotlin.concurrent.Volatile
 import kotlin.concurrent.atomics.AtomicLong
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
@@ -53,13 +72,18 @@ private object NativeProcessExecutor : ProcessExecutor {
     override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int =
         Proc.run(argv, stdoutFile, mergeStderr)
 
+    override fun run(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean, timeoutMs: Long): Int = Proc.run(argv, stdoutFile, mergeStderr, timeoutMs)
+
     override fun capture(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> =
         Proc.capture(argv, mergeStderr)
+
+    override fun capture(argv: List<String>, mergeStderr: Boolean, timeoutMs: Long): Pair<Int, String> = Proc.capture(argv, mergeStderr, timeoutMs)
 
     override fun spawn(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int =
         Proc.spawn(argv, stdoutFile, mergeStderr)
 
     override fun await(handle: Int): Int = Proc.await(handle)
+    override fun await(handle: Int, timeoutMs: Long): Int = Proc.await(handle, timeoutMs)
 
     override fun killAndAwait(handle: Int): Int = Proc.killAndAwait(handle)
 }
@@ -233,6 +257,32 @@ internal actual object CliRuntime {
         return if (idx > 0) normalized.substring(0, idx) else null
     }
 
+    private fun lstatMode(path: String): Int = memScoped { val st = alloc<stat>(); if (lstat(path, st.ptr) == 0) st.st_mode.toInt() else 0 }
+    private fun ensureParent(p: String?) = p == null || PlatformFileSystem.exists(p) || PlatformFileSystem.mkdirs(p)
+    actual fun ensurePrivateDir(dirPath: String): Boolean {
+        if (dirPath.isBlank()) return false
+        val normalized = dirPath.trimEnd('/').ifEmpty { "/" }; val mode = lstatMode(normalized)
+        if (mode > 0) return (mode and S_IFMT) == S_IFDIR && chmod(normalized, 0x1c0.convert()) == 0
+        if (!ensureParent(parentDirOf(normalized)) || (mkdir(normalized, 0x1c0.convert()) != 0 && !(posix_errno() == EEXIST && (lstatMode(normalized) and S_IFMT) == S_IFDIR))) return false
+        return chmod(normalized, 0x1c0.convert()) == 0
+    }
+    actual fun writePrivateFileAtomic(path: String, bytes: ByteArray): Boolean {
+        if (path.isBlank() || path.endsWith("/")) return false
+        val ft = lstatMode(path) and S_IFMT; if (ft == S_IFLNK || ft == S_IFDIR) return false
+        val parent = parentDirOf(path); if (!ensureParent(parent)) return false
+        val tmpPath = "${if (parent == null) "" else "$parent/"}.fd_tmp_${getpid()}_${nextBackupSeq.incrementAndFetch()}"
+        val fd = open(tmpPath, O_CREAT or O_EXCL or O_WRONLY or O_NOFOLLOW, 0x180); if (fd < 0) return false
+        val ok = writeAllFd(fd, bytes) && fchmod(fd, 0x180.convert()) == 0
+        if (close(fd) != 0 || !ok || !renameFile(tmpPath, path)) { remove(tmpPath); return false }; return true
+    }
+    private fun writeAllFd(fd: Int, bytes: ByteArray): Boolean = bytes.isEmpty() || bytes.usePinned { pinned ->
+        var off = 0
+        while (off < bytes.size) {
+            val n = write(fd, pinned.addressOf(off), (bytes.size - off).convert()).toInt()
+            if (n > 0) off += n else if (n < 0 && posix_errno() == EINTR) continue else return@usePinned false
+        }; true
+    }
+
     actual fun renameFile(sourcePath: String, targetPath: String): Boolean {
         if (hostOs != HostOs.WINDOWS) {
             return rename(sourcePath, targetPath) == 0
@@ -278,15 +328,15 @@ internal actual object CliRuntime {
 
     private fun effectiveExecutor(): ProcessExecutor = processExecutorOverride ?: defaultProcessExecutor
 
-    actual fun runProcess(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int =
-        effectiveExecutor().run(argv, stdoutFile, mergeStderr)
+    actual fun runProcess(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean, timeoutMs: Long): Int =
+        effectiveExecutor().run(argv, stdoutFile, mergeStderr, timeoutMs)
 
-    actual fun captureProcess(argv: List<String>, mergeStderr: Boolean): Pair<Int, String> =
-        effectiveExecutor().capture(argv, mergeStderr)
+    actual fun captureProcess(argv: List<String>, mergeStderr: Boolean, timeoutMs: Long): Pair<Int, String> =
+        effectiveExecutor().capture(argv, mergeStderr, timeoutMs)
 
     actual fun spawnProcess(argv: List<String>, stdoutFile: String?, mergeStderr: Boolean): Int =
         effectiveExecutor().spawn(argv, stdoutFile, mergeStderr)
 
-    actual fun awaitProcess(handle: Int): Int =
-        effectiveExecutor().await(handle)
+    actual fun awaitProcess(handle: Int, timeoutMs: Long): Int =
+        effectiveExecutor().await(handle, timeoutMs)
 }

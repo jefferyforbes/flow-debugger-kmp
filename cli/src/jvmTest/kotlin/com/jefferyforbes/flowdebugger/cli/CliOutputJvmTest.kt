@@ -28,6 +28,7 @@ import java.io.PrintStream
 import java.io.StringReader
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.Base64
 import javax.xml.parsers.DocumentBuilderFactory
 import org.xml.sax.InputSource
@@ -759,5 +760,22 @@ class CliOutputJvmTest {
         assertEquals(2, failures.length)
         assertTrue(failures.item(0).attributes.getNamedItem("message").nodeValue.contains("Detail & <>'\""))
         assertTrue(failures.item(1).attributes.getNamedItem("message").nodeValue.contains("btn[31m_bad&<>'\""))
+    }
+
+    @Test
+    fun `CliRuntime jvm enforces 0700 and 0600 permissions rejects symlinks and terminates descendants on timeout`() {
+        val tmpDir = PlatformFileSystem.createTempDir("cli_jvm_perms_timeout_")
+        try {
+            val privDir = "$tmpDir/priv_dir"; val privFile = "$privDir/secret.json"; val dirLink = "$tmpDir/dir_link"; val fileLink = "$tmpDir/file_link"
+            assertTrue(CliRuntime.ensurePrivateDir(privDir)); assertEquals("rwx------", PosixFilePermissions.toString(Files.getPosixFilePermissions(Path.of(privDir))))
+            assertTrue(CliRuntime.writePrivateFileAtomic(privFile, "{\"ok\":true}".encodeToByteArray())); assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(Path.of(privFile))))
+            Files.createSymbolicLink(Path.of(dirLink), Path.of(privDir)); Files.createSymbolicLink(Path.of(fileLink), Path.of(privFile))
+            assertFalse(CliRuntime.ensurePrivateDir(dirLink)); assertFalse(CliRuntime.ensurePrivateDir("$dirLink/"))
+            assertFalse(CliRuntime.writePrivateFileAtomic(fileLink, "hijack".encodeToByteArray())); assertEquals("{\"ok\":true}", File(privFile).readText())
+            val pidFile = "$tmpDir/child.pid"
+            assertEquals(PROCESS_TIMEOUT_EXIT_CODE, CliRuntime.runProcess(listOf("sh", "-c", "sleep 30 & echo \$! > '$pidFile'; wait"), timeoutMs = 200L))
+            val childPid = File(pidFile).takeIf { it.exists() }?.readText()?.trim()?.toLongOrNull()
+            assertNotNull(childPid); assertFalse(ProcessHandle.of(childPid).map { it.isAlive }.orElse(false))
+        } finally { PlatformFileSystem.deleteRecursively(tmpDir) }
     }
 }
