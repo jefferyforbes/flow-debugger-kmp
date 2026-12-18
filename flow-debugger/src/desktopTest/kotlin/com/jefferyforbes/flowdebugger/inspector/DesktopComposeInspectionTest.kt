@@ -22,6 +22,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.dismiss
+import androidx.compose.ui.semantics.insertTextAtCursor
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.onNodeWithTag
@@ -470,5 +471,70 @@ class DesktopComposeInspectionTest {
         assertEquals("DesktopComposeHost", nullRootWithOwners.activityName)
         assertEquals(expectedPrimaryWidthDp, nullRootWithOwners.screenWidthDp)
         assertEquals(3, nullRootWithOwners.windows.size)
+    }
+
+    @Test
+    fun `UiSelector testTag skips earlier untagged Text in BFS order and fails closed when missing`() = runComposeUiTest {
+        var checkoutClicks = 0
+        setContent {
+            Column(modifier = Modifier.size(300.dp, 200.dp)) {
+                Text("Checkout")
+                Button(
+                    onClick = { checkoutClicks++ },
+                    modifier = Modifier.size(120.dp, 48.dp).testTag("Checkout")
+                ) {
+                    Text("Pay")
+                }
+            }
+        }
+        val owner = onRoot().fetchSemanticsNode().root?.semanticsOwner
+            ?: error("Expected RootForTest.semanticsOwner")
+        val caps = PlatformDispatcher.capabilities()
+
+        val tapMatched = ComposeUiActionExecutor.execute(
+            owners = listOf(owner),
+            step = FlowStep(name = "TapCheckout", type = StepType.TAP, selector = UiSelector(testTag = "Checkout")),
+            capabilities = caps
+        )
+        assertEquals(PlatformDispatchOutcome.Dispatched, tapMatched)
+        assertEquals(1, checkoutClicks)
+
+        val tapMissing = ComposeUiActionExecutor.execute(
+            owners = listOf(owner),
+            step = FlowStep(name = "TapMissing", type = StepType.TAP, selector = UiSelector(testTag = "Missing")),
+            capabilities = caps
+        )
+        assertTrue(tapMissing is PlatformDispatchOutcome.Failed)
+    }
+
+    @Test
+    fun `untagged node exposing only InsertTextAtCursor is indexed and receives INPUT`() = runComposeUiTest {
+        var inserted = ""
+        setContent {
+            Box(
+                modifier = Modifier
+                    .size(160.dp, 48.dp)
+                    .semantics {
+                        insertTextAtCursor { text ->
+                            inserted = text.text
+                            true
+                        }
+                    }
+            )
+        }
+        val owner = onRoot().fetchSemanticsNode().root?.semanticsOwner
+            ?: error("Expected RootForTest.semanticsOwner")
+        val outcome = ComposeUiActionExecutor.execute(
+            owners = listOf(owner),
+            step = FlowStep(
+                name = "InsertText",
+                type = StepType.INPUT,
+                selector = UiSelector(className = "ComposeSemanticsNode"),
+                inputText = "promo42"
+            ),
+            capabilities = PlatformDispatcher.capabilities()
+        )
+        assertEquals(PlatformDispatchOutcome.Dispatched, outcome)
+        assertEquals("promo42", inserted)
     }
 }

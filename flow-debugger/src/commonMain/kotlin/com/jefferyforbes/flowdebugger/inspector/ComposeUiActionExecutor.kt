@@ -31,7 +31,8 @@ internal object ComposeUiActionExecutor {
         SemanticsActions.Dismiss,
         SemanticsActions.OnClick,
         SemanticsActions.OnLongClick,
-        SemanticsActions.SetText
+        SemanticsActions.SetText,
+        SemanticsActions.InsertTextAtCursor
     )
 
     private data class IndexedComposeNode(
@@ -279,7 +280,7 @@ internal object ComposeUiActionExecutor {
                 matchString(item.text, token, exact = true) ||
                 matchString(item.contentDesc, token, exact = true)
         }
-        return checkField(item.testTag ?: item.id, selector.testTag, exact = true) &&
+        return checkField(item.testTag, selector.testTag, exact = true) &&
             checkField(item.id, selector.resourceId, exact = true) &&
             checkField(item.contentDesc, selector.contentDesc, exact = selector.exactText) &&
             checkField(item.text, selector.text, exact = selector.exactText) &&
