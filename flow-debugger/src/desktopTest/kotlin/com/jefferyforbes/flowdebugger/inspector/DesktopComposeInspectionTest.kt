@@ -43,8 +43,9 @@ import com.jefferyforbes.flowdebugger.model.PlatformDispatchOutcome
 import com.jefferyforbes.flowdebugger.model.StepType
 import com.jefferyforbes.flowdebugger.model.UiSelector
 import com.jefferyforbes.flowdebugger.model.WindowLayerInfo
-import javax.swing.JPanel
-import javax.swing.SwingUtilities
+import javax.swing.*
+import kotlin.concurrent.thread
+import kotlin.system.measureTimeMillis
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -536,5 +537,16 @@ class DesktopComposeInspectionTest {
         )
         assertEquals(PlatformDispatchOutcome.Dispatched, outcome)
         assertEquals("promo42", inserted)
+    }
+
+    @Test
+    fun `PlatformSettlementMonitor marshals captureLayoutSignature onto EDT and returns null when wedged`() {
+        PlatformDispatcher.setRootComponent(JPanel(null).apply { setBounds(0, 0, 200, 120) })
+        var posted = 0; PlatformDispatcher.edtPoster = { t -> posted++; SwingUtilities.invokeLater(t) }
+        var sig: Long? = null; thread { sig = PlatformSettlementMonitor.captureLayoutSignature() }.join(2_000L)
+        assertTrue(sig != null && posted >= 1)
+        PlatformDispatcher.edtPoster = {}; var wedged: Long? = 1L
+        val ms = measureTimeMillis { thread { wedged = PlatformSettlementMonitor.captureLayoutSignature() }.join(1_000L) }
+        assertEquals(null, wedged); assertTrue(ms <= 300L, "Wedged EDT capture took ${ms}ms")
     }
 }

@@ -497,4 +497,15 @@ actual object PlatformDispatcher {
         }
         return (holder.value ?: error("Main queue dispatch produced no result")).getOrThrow()
     }
+
+    internal fun <T> runOnMainSyncIfAppBundleOrNull(timeoutMs: Long = 250L, block: () -> T): T? {
+        if (!forceMainQueueSyncForTesting && (NSBundle.mainBundle.bundleIdentifier == null || NSThread.isMainThread)) return block()
+        val sem = dispatch_semaphore_create(0); val holder = AtomicReference<Result<T>?>(null)
+        mainQueueAsyncDispatcher { try { holder.value = runCatching(block) } finally { dispatch_semaphore_signal(sem) } }
+        val ms = minOf(uiSyncTimeoutMs.coerceAtLeast(1L), timeoutMs.coerceAtLeast(1L))
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, ms * 1_000_000L)) != 0L) return null
+        val res = holder.value ?: return null
+        res.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+        return res.getOrNull()
+    }
 }

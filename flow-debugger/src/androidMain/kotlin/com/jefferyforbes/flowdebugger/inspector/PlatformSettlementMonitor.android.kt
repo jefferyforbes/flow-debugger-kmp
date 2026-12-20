@@ -18,7 +18,7 @@ actual object PlatformSettlementMonitor {
         return CommonSettlementPoller.awaitQuietSignature(
             timeoutMs = timeoutMs,
             minQuietFrames = minQuietFrames,
-            signatureProvider = { CommonSettlementPoller.computeComposeOwnersSignature(ComposeSemanticsRegistry.snapshotOwners()) }
+            signatureProvider = { ComposeSemanticsRegistry.snapshotOwners().takeIf { it.isNotEmpty() }?.let { FrameSettlementMonitor.runOnMainSyncOrNull { CommonSettlementPoller.computeComposeOwnersSignature(it) } } ?: 0L }
         )
     }
 
@@ -26,12 +26,8 @@ actual object PlatformSettlementMonitor {
         val viewSig = PlatformDispatcher.currentActivityOrNull()?.let {
             FrameSettlementMonitor.captureLayoutSignature(it)
         }
-        val owners = ComposeSemanticsRegistry.snapshotOwners()
-        val composeSig = if (owners.isNotEmpty()) {
-            CommonSettlementPoller.computeComposeOwnersSignature(owners)
-        } else {
-            null
-        }
+        val composeSig = ComposeSemanticsRegistry.snapshotOwners().takeIf { it.isNotEmpty() }
+            ?.let { FrameSettlementMonitor.runOnMainSyncOrNull { CommonSettlementPoller.computeComposeOwnersSignature(it) } }
         return when {
             viewSig != null && composeSig != null -> viewSig xor (composeSig * 1099511628211L)
             viewSig != null -> viewSig

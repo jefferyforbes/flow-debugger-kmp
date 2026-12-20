@@ -364,6 +364,15 @@ actual object PlatformDispatcher {
         }
     }
 
+    internal fun <T> runOnEdtSyncOrNull(timeoutMs: Long = 250L, block: () -> T): T? {
+        if (SwingUtilities.isEventDispatchThread()) return block()
+        val future = FutureTask { block() }; edtPoster(future)
+        return try { future.get(minOf(uiSyncTimeoutMs.coerceAtLeast(1L), timeoutMs.coerceAtLeast(1L)), TimeUnit.MILLISECONDS) }
+        catch (e: ExecutionException) { e.cause.let { if (it is VirtualMachineError || it is CancellationException) throw it else null } }
+        catch (_: TimeoutException) { future.cancel(false); null }
+        catch (_: InterruptedException) { future.cancel(false); Thread.currentThread().interrupt(); null }
+    }
+
     private fun defaultBrowseUri(uri: URI): Boolean {
         if (!Desktop.isDesktopSupported()) return false
         val desktop = Desktop.getDesktop()

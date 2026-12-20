@@ -11,6 +11,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.Volatile
 import kotlin.coroutines.resume
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -22,6 +24,12 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal object FrameSettlementMonitor {
 
     private const val FRAME_INTERVAL_MS = 16L
+    private const val MAIN_SIGNATURE_TIMEOUT_MS = 250L
+    private const val FNV_OFFSET_BASIS = -3750763034362895579L
+    private const val FNV_PRIME = 1099511628211L
+    private const val MAX_NODES = 512
+    private const val MAX_COMPOSE_DEPTH = 32
+    private class SignatureState(var hash: Long = FNV_OFFSET_BASIS, var visited: Int = 0)
 
     @Volatile
     internal var tickDelayFn: suspend (Long) -> Unit = { ms -> delay(ms) }
@@ -105,60 +113,84 @@ internal object FrameSettlementMonitor {
             }
         }
 
-    internal fun captureLayoutSignature(activity: Activity): Long? {
-        signatureProviderOverride?.let { return it(activity) }
-        val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
-        if (mainLooper != null && Looper.myLooper() != mainLooper) {
-            val latch = CountDownLatch(1)
-            var captured = 0L
-            val posted = runCatching {
-                Handler(mainLooper).post {
-                    try {
-                        captured = captureLayoutSignatureOnMain(activity)
-                    } finally {
-                        latch.countDown()
-                    }
-                }
-            }.getOrDefault(false)
-            if (posted && runCatching { latch.await(50, TimeUnit.MILLISECONDS) }.getOrDefault(false)) {
-                return captured
-            }
-            return null
-        }
-        return captureLayoutSignatureOnMain(activity)
-    }
+    internal fun captureLayoutSignature(activity: Activity): Long? =
+        signatureProviderOverride?.invoke(activity) ?: runOnMainSyncOrNull { captureLayoutSignatureOnMain(activity) }
 
+    internal fun runOnMainSyncOrNull(block: () -> Long): Long? {
+        val main = runCatching { Looper.getMainLooper() }.getOrNull() ?: return block()
+        if (runCatching { Looper.myLooper() }.getOrNull() == main) return block()
+        val latch = CountDownLatch(1); var out: Long? = null; var err: Throwable? = null
+        val posted = runCatching { Handler(main).post { try { out = block() } catch (t: Throwable) { err = t } finally { latch.countDown() } } }.getOrDefault(false)
+        val ok = posted && try { latch.await(MAIN_SIGNATURE_TIMEOUT_MS, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); false }
+        if (!ok) return null
+        val thrown = err; if (thrown is CancellationException || thrown is VirtualMachineError) throw thrown
+        return out
+    }
     private fun captureLayoutSignatureOnMain(activity: Activity): Long {
-        val decor = runCatching { activity.window?.decorView }.getOrNull() ?: return 0L
-        var hash = 17L
-        val stack = ArrayDeque<View>()
-        stack.addLast(decor)
-        var visited = 0
-        while (stack.isNotEmpty() && visited < 512) {
-            val view = stack.removeLast()
-            visited++
-            if (LayoutAuditor.isDebuggerOverlayView(view)) continue
-            hash = combineViewHash(hash, view)
-            if (view is ViewGroup) {
-                for (i in 0 until view.childCount) {
-                    view.getChildAt(i)?.let(stack::addLast)
-                }
-            }
+        val roots = WindowRootResolver.resolveActiveRootViews(activity).ifEmpty { listOfNotNull(runCatching { activity.window?.decorView }.getOrNull()) }
+        if (roots.isEmpty()) return 0L
+        val state = SignatureState(); val stack = ArrayDeque(roots)
+        while (stack.isNotEmpty() && state.visited < MAX_NODES) {
+            val view = stack.removeLast(); state.visited++
+            if (!LayoutAuditor.isDebuggerOverlayView(view)) visitView(view, state, stack)
         }
-        return hash
+        return state.hash
     }
-
-    private fun combineViewHash(seed: Long, view: View): Long {
-        var h = seed * 31L + view.id.toLong()
-        h = h * 31L + view.visibility.toLong()
-        h = h * 31L + view.left.toLong()
-        h = h * 31L + view.top.toLong()
-        h = h * 31L + view.width.toLong()
-        h = h * 31L + view.height.toLong()
-        val tv = view as? TextView
-        val textHash = tv?.text?.toString()?.hashCode() ?: 0
-        return h * 31L + textHash.toLong()
+    private fun visitView(view: View, state: SignatureState, stack: ArrayDeque<View>) {
+        state.hash = sampleChars(intArrayOf(view.id, view.visibility, view.left, view.top, view.width, view.height).fold(state.hash) { h, v -> mix(h, v.toLong()) }, (view as? TextView)?.text)
+        if (ReflectionMemberCache.isComposeView(view.javaClass)) hashComposeOwner(view, state)
+        if (view is ViewGroup) for (i in 0 until view.childCount) view.getChildAt(i)?.let(stack::addLast)
     }
+    private fun hashComposeOwner(view: View, state: SignatureState) {
+        val owner = ReflectionMemberCache.invokeNoArg(view, "getSemanticsOwner") ?: try {
+            ReflectionMemberCache.findFieldInHierarchy(view.javaClass, "semanticsOwner")?.apply { isAccessible = true }?.get(view)
+        } catch (e: CancellationException) { throw e } catch (e: VirtualMachineError) { throw e } catch (_: Throwable) { null } ?: return
+        val root = ReflectionMemberCache.invokeNoArg(owner, "getUnmergedRootSemanticsNode") ?: ReflectionMemberCache.invokeNoArg(owner, "getRootSemanticsNode") ?: return
+        hashComposeNode(root, 0, state)
+    }
+    private fun hashComposeNode(node: Any, depth: Int, state: SignatureState) {
+        if (depth > MAX_COMPOSE_DEPTH || state.visited >= MAX_NODES) return; state.visited++
+        val idHash = mix(state.hash, ((ReflectionMemberCache.invokeNoArg(node, "getId") as? Number)?.toInt() ?: 0).toLong())
+        state.hash = ReflectionMemberCache.invokeNoArg(node, "getBoundsInRoot")?.let { b ->
+            arrayOf("getLeft" to "left", "getTop" to "top", "getRight" to "right", "getBottom" to "bottom").fold(idHash) { h, (g, f) -> mix(h, finiteRound(ReflectionMemberCache.readFloatProperty(b, g, f))) }
+        } ?: idHash
+        (ReflectionMemberCache.invokeNoArg(node, "getConfig") ?: ReflectionMemberCache.invokeNoArg(node, "getUnmergedConfig"))?.let { hashConfig(it, state) }
+        val children = (ReflectionMemberCache.invokeNoArg(node, "getReplacedChildren") ?: ReflectionMemberCache.invokeNoArg(node, "getChildren")) as? Iterable<*> ?: return
+        for (child in children) if (child != null) hashComposeNode(child, depth + 1, state)
+    }
+    private fun hashConfig(config: Any, state: SignatureState) {
+        val entries = config as? Iterable<*> ?: return; var count = 0L; var h = state.hash
+        for (entry in entries) {
+            if (entry == null) continue; count++
+            val k = (entry as? Map.Entry<*, *>)?.key ?: ReflectionMemberCache.invokeNoArg(entry, "getKey") ?: continue
+            val v = (entry as? Map.Entry<*, *>)?.value ?: ReflectionMemberCache.invokeNoArg(entry, "getValue")
+            h = hashConfigValue(h, ComposeSemanticsExtractor.resolveSemanticsKeyName(k), v)
+        }
+        state.hash = mix(h, count)
+    }
+    private fun hashConfigValue(seed: Long, key: String, v: Any?): Long = when (key) {
+        "Text", "EditableText", "ContentDescription", "TestTag" -> sampleValue(seed, v)
+        "HorizontalScrollAxisRange", "VerticalScrollAxisRange", "ScrollAxisRange" -> hashScroll(seed, v)
+        "ToggleableState", "Selected" -> hashToggle(seed, v)
+        else -> seed
+    }
+    private fun hashToggle(seed: Long, v: Any?): Long = if (v == null) seed else mix(seed, (v as? Enum<*>)?.ordinal?.toLong() ?: if (v == true) 1L else 0L)
+    private fun hashScroll(seed: Long, v: Any?): Long = if (v == null) seed else try {
+        val fn = ReflectionMemberCache.invokeNoArg(v, "getValue"); val num = (fn as? Function0<*>)?.invoke() as? Number
+        if (num != null) mix(seed, num.toDouble().toBits()) else if (fn != null && fn !is Function<*>) mix(seed, fn.hashCode().toLong()) else seed
+    } catch (e: CancellationException) { throw e } catch (e: VirtualMachineError) { throw e } catch (_: Throwable) { seed }
+    private fun sampleValue(seed: Long, raw: Any?): Long = when (raw) {
+        is CharSequence -> sampleChars(seed, raw)
+        is Iterable<*> -> raw.fold(seed) { acc, it -> sampleValue(acc, it) }
+        else -> sampleChars(seed, raw?.let { ReflectionMemberCache.invokeNoArg(it, "getText") as? CharSequence })
+    }
+    private fun sampleChars(seed: Long, cs: CharSequence?): Long {
+        val len = cs?.length ?: return seed; var h = mix(seed, len.toLong())
+        if (len > 0) for (idx in intArrayOf(0, len / 2, len - 1)) h = mix(h, cs[idx].code.toLong())
+        return h
+    }
+    private fun finiteRound(v: Float): Long = if (v.isFinite()) v.roundToInt().toLong() else 0L
+    private fun mix(seed: Long, value: Long): Long = (seed xor value) * FNV_PRIME
 
     internal fun resetForTesting() {
         tickDelayFn = { ms -> delay(ms) }
