@@ -268,6 +268,7 @@ object DevServerRouter {
         when (key) {
             "GET /v1/faults" -> DevServerConfigHandler.buildFaultsResponse()
             "POST /v1/faults" -> DevServerConfigHandler.handleFaults(request)
+            "GET /v1/diagnostics" -> DevServerConfigHandler.handleDiagnostics()
             "GET /v1/events" -> DevServerConfigHandler.handleEvents(request.query)
             "POST /v1/events/clear" -> okCommand("clear_events") { TelemetryRingBuffer.clear() }
             "GET /v1/env" -> okJson(json.encodeToString(EnvOverrideState.serializer(), EnvOverrideStore.current()))

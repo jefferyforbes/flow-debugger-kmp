@@ -8,6 +8,9 @@ import android.os.Build
 import android.os.Looper
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
 import com.jefferyforbes.flowdebugger.controller.ManifestEpoch
+import com.jefferyforbes.flowdebugger.diagnostics.DiagnosticsRegistry
+import com.jefferyforbes.flowdebugger.faults.AndroidFaultStore
+import com.jefferyforbes.flowdebugger.faults.FaultRegistry
 import com.jefferyforbes.flowdebugger.receiver.FlowDebuggerBroadcastReceiver
 import com.jefferyforbes.flowdebugger.server.FlowDebuggerDevServer
 import java.lang.ref.WeakReference
@@ -99,6 +102,9 @@ object FlowDebugger {
 
     @Volatile
     private var hasRegisteredReceiver = false
+
+    @Volatile
+    private var hasAttachedFaultStore = false
 
     @Volatile
     private var registeredApplicationRef: WeakReference<Application>? = null
@@ -193,12 +199,16 @@ object FlowDebugger {
             intentFilterFactory = { FlowDebuggerBroadcastReceiver.createIntentFilter() }
             hasRegisteredCallbacks = false
             hasRegisteredReceiver = false
+            hasAttachedFaultStore = false
             ioDispatcher = defaultIoDispatcher()
             mainDispatcher = defaultMainDispatcher()
             lifecycleBridge.resetForTesting()
             lifecycleBridge = createDefaultLifecycleBridge()
             receiverJobsToCancel = FlowDebuggerBroadcastReceiver.resetStateForTesting()
             FlowDebuggerController.setTargetAppId(null)
+            FaultRegistry.resetForTesting()
+            AndroidFaultStore.resetForTesting()
+            DiagnosticsRegistry.clear()
         }
         jobToCancel?.cancel()
         serverJobToCancel?.cancel()
@@ -230,6 +240,7 @@ object FlowDebugger {
 
         var jobToLaunch: Job? = null
         var serverJobToLaunch: Job? = null
+        var shouldAttachFaultStore = false
         synchronized(initLock) {
             if (hasRegisteredCallbacks && hasRegisteredReceiver) return
             val firstInit = !hasRegisteredCallbacks && !isInitialized
@@ -245,11 +256,24 @@ object FlowDebugger {
             if (firstInit) {
                 jobToLaunch = createInitialManifestLoadJobLocked(application, defaultManifestJson, expectedGeneration)
             }
+            if (isDebuggable && !hasAttachedFaultStore) {
+                hasAttachedFaultStore = true
+                shouldAttachFaultStore = true
+            }
             if (isDebuggable && enableDevServer && devServerHandle == null && devServerJob == null) {
                 serverJobToLaunch = createDevServerStartJobLocked(application, expectedGeneration)
             }
             if (initGeneration == expectedGeneration) {
                 completePlatformRegistrationsLocked(application, isDebuggable)
+            }
+        }
+        if (shouldAttachFaultStore) {
+            try {
+                AndroidFaultStore.attachAndRestore { application.filesDir }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Best effort fault store attachment
             }
         }
         startInitialManifestJobIfPresent(jobToLaunch)

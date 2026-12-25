@@ -10,21 +10,6 @@ import kotlin.time.TimeSource
 object TelemetryRingBuffer {
 
     const val DEFAULT_CAPACITY: Int = 256
-    private const val MAX_ATTRIBUTE_VALUE_LEN: Int = 512
-
-    private val SENSITIVE_KEY_TOKENS = setOf(
-        "authorization",
-        "cookie",
-        "set-cookie",
-        "token",
-        "password",
-        "passwd",
-        "secret",
-        "api_key",
-        "apikey",
-        "x-api-key",
-        "x-flowdebugger-token"
-    )
 
     private val lock = PlatformLock()
     private val epochMark = TimeSource.Monotonic.markNow()
@@ -42,8 +27,8 @@ object TelemetryRingBuffer {
         faultInjected: Boolean = false,
         attributes: Map<String, String> = emptyMap()
     ): TelemetryEvent {
-        val sanitized = sanitizeAttributes(attributes)
-        val cleanName = name.take(256)
+        val sanitized = TelemetrySanitizer.sanitizeAttributes(attributes)
+        val cleanName = TelemetrySanitizer.sanitizeText(name, 256)
         return lock.withLock {
             val event = TelemetryEvent(
                 seq = nextSeq++,
@@ -110,16 +95,5 @@ object TelemetryRingBuffer {
             "breadcrumb" -> TelemetryEventKind.Breadcrumb
             else -> null
         }
-    }
-
-    private fun sanitizeAttributes(attributes: Map<String, String>): Map<String, String> {
-        if (attributes.isEmpty()) return emptyMap()
-        val result = LinkedHashMap<String, String>(attributes.size)
-        for ((k, v) in attributes) {
-            val lower = k.lowercase()
-            val isSensitive = SENSITIVE_KEY_TOKENS.any { token -> lower.contains(token) }
-            result[k] = if (isSensitive) "[REDACTED]" else v.take(MAX_ATTRIBUTE_VALUE_LEN)
-        }
-        return result
     }
 }
