@@ -53,30 +53,98 @@ internal object AutonomousCliCommands {
     }
 
     fun dispatchFaults(device: String?, targetPackage: String?, args: List<String>): Int {
-        val endpoint = CliDevServerBridge.requireEndpoint(device, targetPackage) ?: return 1
         val reset = args.contains("--reset")
-        val offline = flagValue(args, "--offline")?.lowercase()?.toBooleanStrictOrNull()
-        val clockOffset = flagValue(args, "--clock-offset-ms")?.toLongOrNull()
-        val overrides = parseOverrideFlags(args)
-        val reply = if (!reset && offline == null && clockOffset == null && overrides == null) {
+        val persistFlag = args.contains("--persist")
+        val noPersistFlag = args.contains("--no-persist")
+        if (persistFlag && noPersistFlag) {
+            FlowDebuggerCli.printError("[-] Error: Cannot combine --persist and --no-persist.")
+            return 1
+        }
+        val consumeOnce = if (args.contains("--consume-once")) true else null
+        if (noPersistFlag && consumeOnce == true) {
+            FlowDebuggerCli.printError("[-] Error: Cannot combine --consume-once with --no-persist.")
+            return 1
+        }
+        val persist: Boolean? = when {
+            persistFlag || consumeOnce == true -> true
+            noPersistFlag -> false
+            else -> null
+        }
+
+        val rawOffline = flagValue(args, "--offline")
+        val offline = if (rawOffline != null) {
+            rawOffline.lowercase().toBooleanStrictOrNull() ?: run {
+                FlowDebuggerCli.printError("[-] Error: Invalid --offline value '$rawOffline'. Use true or false.")
+                return 1
+            }
+        } else {
+            null
+        }
+        val rawClockOffset = flagValue(args, "--clock-offset-ms")
+        val clockOffset = if (rawClockOffset != null) {
+            rawClockOffset.toLongOrNull() ?: run {
+                FlowDebuggerCli.printError("[-] Error: Invalid --clock-offset-ms value '$rawClockOffset'. Use an integer.")
+                return 1
+            }
+        } else {
+            null
+        }
+        val overrides = parseOverrideFlagsStrict(args) ?: run {
+            if (args.any { it == "--override" || it.startsWith("--override=") }) {
+                return 1
+            }
+            null
+        }
+
+        val endpoint = CliDevServerBridge.requireEndpoint(device, targetPackage) ?: return 1
+        val reply = if (!reset && persist == null && consumeOnce == null && offline == null && clockOffset == null && overrides == null) {
             DevServerClient.fetchFaultsJson(endpoint)
         } else {
-            DevServerClient.configureFaults(endpoint, clockOffset, offline, overrides, reset)
+            DevServerClient.configureFaults(
+                endpoint = endpoint,
+                clockOffsetMs = clockOffset,
+                offlineMode = offline,
+                httpOverrides = overrides,
+                reset = reset,
+                persist = persist,
+                consumeOnce = consumeOnce
+            )
         }
         val rc = CliDevServerBridge.checkReply("faults", reply)
         if (rc == 0) CliRuntime.writeStdoutLine(reply.body)
         return rc
     }
 
-    private fun parseOverrideFlags(args: List<String>): JsonObject? {
+    private fun parseOverrideFlagsStrict(args: List<String>): JsonObject? {
         val entries = mutableListOf<Pair<String, Pair<Int, Long>>>()
         var idx = 0
-        while (idx < args.size - 1) {
-            if (args[idx] == "--override") {
-                parseSingleOverride(args[idx + 1])?.let(entries::add)
-                idx += 2
-            } else {
-                idx++
+        while (idx < args.size) {
+            val arg = args[idx]
+            val rawSpec = when {
+                arg == "--override" -> {
+                    if (idx + 1 >= args.size) {
+                        FlowDebuggerCli.printError("[-] Error: Missing value for --override.")
+                        return null
+                    }
+                    idx += 2
+                    args[idx - 1]
+                }
+                arg.startsWith("--override=") -> {
+                    idx++
+                    arg.substring("--override=".length)
+                }
+                else -> {
+                    idx++
+                    null
+                }
+            }
+            if (rawSpec != null) {
+                val parsed = parseSingleOverride(rawSpec)
+                if (parsed == null) {
+                    FlowDebuggerCli.printError("[-] Error: Invalid --override spec '$rawSpec'. Use 'path=status[:delay_ms]'.")
+                    return null
+                }
+                entries.add(parsed)
             }
         }
         if (entries.isEmpty()) return null
@@ -99,8 +167,13 @@ internal object AutonomousCliCommands {
         val path = raw.substring(0, eqIdx).trim()
         val rhs = raw.substring(eqIdx + 1).trim()
         val parts = rhs.split(':')
-        val status = parts.firstOrNull()?.toIntOrNull() ?: return null
-        val delayMs = parts.getOrNull(1)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        val status = parts.firstOrNull()?.toIntOrNull()?.takeIf { it in 100..599 } ?: return null
+        val delayRaw = parts.getOrNull(1)
+        val delayMs = if (delayRaw != null) {
+            delayRaw.toLongOrNull()?.coerceAtLeast(0L) ?: return null
+        } else {
+            0L
+        }
         return path to (status to delayMs)
     }
 
