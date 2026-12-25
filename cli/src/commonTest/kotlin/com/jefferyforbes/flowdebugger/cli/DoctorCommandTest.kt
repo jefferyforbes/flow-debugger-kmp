@@ -13,6 +13,8 @@ class DoctorCommandTest {
     private val stdout = mutableListOf<String>()
     private val originalAdbRunner = DevServerClient.adbCommandRunner
 
+    private val originalProcessExecutor = CliRuntime.processExecutorOverride
+
     @BeforeTest
     fun setUp() {
         stdout.clear()
@@ -27,6 +29,7 @@ class DoctorCommandTest {
     @AfterTest
     fun tearDown() {
         CliRuntime.stdoutWriterOverride = null
+        CliRuntime.processExecutorOverride = originalProcessExecutor
         DevServerClient.requestOverride = null
         DevServerClient.adbCommandRunner = originalAdbRunner
         DevServerClient.androidForwardCacheDirOverride = null

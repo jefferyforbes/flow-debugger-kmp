@@ -85,7 +85,7 @@ class RestartCommandTest {
             )
             assertEquals(0, okRc)
             assertTrue(adbCalls.any { it.contains("force-stop") && it.contains("com.example.relay") })
-            assertTrue(adbCalls.any { it.contains("start") && it.contains("com.example.relay/.MainActivity") })
+            assertTrue(adbCalls.any { it.contains("start") && it.contains("'com.example.relay/.MainActivity'") })
             assertTrue(stdout.last().contains("\"assertions_passed\":true"))
 
             val badRc = RestartCommand.run(
@@ -163,7 +163,62 @@ class RestartCommandTest {
         assertEquals(1, AutonomousCliCommands.dispatchFaults("dev-1", "com.example.relay", listOf("--no-persist", "--consume-once")))
         assertEquals(1, AutonomousCliCommands.dispatchFaults("dev-1", "com.example.relay", listOf("--persist", "--no-persist")))
         assertEquals(1, AutonomousCliCommands.dispatchFaults("dev-1", "com.example.relay", listOf("--offline", "maybe")))
+        assertEquals(1, AutonomousCliCommands.dispatchFaults("dev-1", "com.example.relay", listOf("--offline=maybe")))
+        assertEquals(1, AutonomousCliCommands.dispatchFaults("dev-1", "com.example.relay", listOf("--offline")))
         assertEquals(1, AutonomousCliCommands.dispatchFaults("dev-1", "com.example.relay", listOf("--clock-offset-ms", "abc")))
+        assertEquals(1, AutonomousCliCommands.dispatchFaults("dev-1", "com.example.relay", listOf("--clock-offset-ms=abc")))
+        assertEquals(1, AutonomousCliCommands.dispatchFaults("dev-1", "com.example.relay", listOf("--clock-offset-ms")))
         assertEquals(1, AutonomousCliCommands.dispatchFaults("dev-1", "com.example.relay", listOf("--override", "bad-spec")))
+        assertEquals(1, AutonomousCliCommands.dispatchFaults("dev-1", "com.example.relay", listOf("--override", "   =500")))
+        assertEquals(1, AutonomousCliCommands.dispatchFaults("dev-1", "com.example.relay", listOf("--override", "/a=500:10:extra")))
+        assertEquals(1, AutonomousCliCommands.dispatchFaults("dev-1", "com.example.relay", listOf("--override", "/a=500:-5")))
+    }
+
+    @Test
+    fun `restart rejects mismatched activity package and quotes inner class component`() {
+        assertEquals(1, RestartCommand.run("pixel-10", "com.example.a", listOf("--activity", "com.example.b/.Main")))
+
+        val tempDir = CliRuntime.createTempDir("/tmp", "fd-restart-dollar-")
+        DevServerClient.androidForwardCacheDirOverride = tempDir
+        var restartEpoch = 1
+        DevServerClient.adbCommandRunner = { args ->
+            adbCalls += args
+            when {
+                args.contains("force-stop") -> {
+                    restartEpoch++
+                    0 to ""
+                }
+                args.contains("start") -> 0 to "Status: ok"
+                args.contains("cat") -> 0 to """{"port":54322,"token":"tok-$restartEpoch","package":"com.example.relay","pid":${200 + restartEpoch},"platform":"android"}"""
+                args.contains("forward") -> 0 to "54322"
+                else -> 0 to ""
+            }
+        }
+        DevServerClient.requestOverride = { _, _, path, _, _ ->
+            when {
+                path == "/v1/status" -> LoopbackHttpReply(200, """{"activeScreen":"task_list"}""")
+                path.startsWith("/v1/events") -> LoopbackHttpReply(
+                    200,
+                    """{"events":[{"seq":1,"timestamp_ms":1,"kind":"http","name":"GET /v1/fail","status_code":null}]}"""
+                )
+                path == "/v1/diagnostics" -> LoopbackHttpReply(200, """{"healthy":true,"failed_errors":0,"failed_warnings":0,"checks":[]}""")
+                else -> LoopbackHttpReply(404, "{}")
+            }
+        }
+        try {
+            val rc = RestartCommand.run(
+                device = "pixel-10",
+                targetPackage = "com.example.relay",
+                args = listOf(
+                    "--activity", "com.example.relay/.Outer\$Inner",
+                    "--settle-ms", "0",
+                    "--assert-http", "GET /v1/fail:0"
+                )
+            )
+            assertEquals(0, rc)
+            assertTrue(adbCalls.any { it.contains("'com.example.relay/.Outer\$Inner'") })
+        } finally {
+            CliRuntime.removeDir(tempDir)
+        }
     }
 }
