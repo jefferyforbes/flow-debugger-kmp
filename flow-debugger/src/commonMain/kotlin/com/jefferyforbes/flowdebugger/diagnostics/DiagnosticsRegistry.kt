@@ -83,7 +83,7 @@ object DiagnosticsRegistry {
                 "No non-injected HTTP failures recorded"
             } else {
                 val sample = failedHttpEvents.takeLast(3).joinToString(", ") { "${it.name}:${it.statusCode ?: 0}" }
-                "${failedHttpEvents.size} HTTP failure(s): $sample"
+                TelemetrySanitizer.sanitizeText("${failedHttpEvents.size} HTTP failure(s): $sample")
             },
             attributes = mapOf("count" to failedHttpEvents.size.toString())
         )
@@ -95,7 +95,7 @@ object DiagnosticsRegistry {
             summary = if (exceptionEvents.isEmpty()) {
                 "No uncaught exceptions recorded"
             } else {
-                "${exceptionEvents.size} uncaught exception(s): ${exceptionEvents.last().name}"
+                TelemetrySanitizer.sanitizeText("${exceptionEvents.size} uncaught exception(s): ${exceptionEvents.last().name}")
             },
             attributes = mapOf("count" to exceptionEvents.size.toString())
         )

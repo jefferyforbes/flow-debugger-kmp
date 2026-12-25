@@ -218,7 +218,7 @@ internal object DevServerConfigHandler {
             persist = persist,
             consumeOnce = consumeOnce
         )
-        if (requestsPersist && !persistedOk) {
+        if (!persistedOk) {
             return DevServerRouter.errorResponse(500, "Internal Server Error", "Failed to persist fault configuration")
         }
         return buildFaultsResponse()

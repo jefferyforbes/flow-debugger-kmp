@@ -28,30 +28,23 @@ internal object AndroidFaultStore {
     }
 
     fun attachAndRestore(filesDir: File?) {
-        if (filesDir == null) return
-        val file = File(filesDir, FAULT_FILE_NAME)
-        FaultRegistry.persistHook = { revision, snapshot ->
-            synchronized(ioLock) {
-                if (revision < lastAppliedRevision) {
-                    return@synchronized true
-                }
-                lastAppliedRevision = revision
-                try {
-                    withPermittedDiskIo {
-                        if (snapshot == null) {
-                            deleteFile(file)
-                        } else {
-                            val encoded = json.encodeToString(PersistedFaultSnapshot.serializer(), snapshot)
-                            writePrivateAtomic(filesDir, file, encoded, revision)
-                        }
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    false
-                }
+        attachAndRestore { filesDir }
+    }
+
+    fun attachAndRestore(filesDirProvider: () -> File?) {
+        val filesDir = withPermittedDiskIo {
+            try {
+                filesDirProvider()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
             }
-        }
+        } ?: return
+        val file = File(filesDir, FAULT_FILE_NAME)
+
+        // Read any existing cold-start snapshot BEFORE exposing persistHook so a concurrent
+        // configure() cannot be clobbered by an older snapshot during startup.
         val restoredSnapshot = synchronized(ioLock) {
             withPermittedDiskIo {
                 if (!file.exists() || !file.isFile) {
@@ -66,12 +59,41 @@ internal object AndroidFaultStore {
                     }
                     if (decoded == null) {
                         val deleted = deleteFile(file)
-                        if (!deleted) return@withPermittedDiskIo null
+                        if (!deleted) {
+                            return@withPermittedDiskIo null
+                        }
                     }
                     decoded
                 }
             }
         }
+
+        FaultRegistry.persistHook = { revision, snapshot ->
+            synchronized(ioLock) {
+                if (revision <= lastAppliedRevision) {
+                    return@synchronized true
+                }
+                val applied = try {
+                    withPermittedDiskIo {
+                        if (snapshot == null) {
+                            deleteFile(file)
+                        } else {
+                            val encoded = json.encodeToString(PersistedFaultSnapshot.serializer(), snapshot)
+                            writePrivateAtomic(filesDir, file, encoded, revision)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+                if (applied) {
+                    lastAppliedRevision = revision
+                }
+                applied
+            }
+        }
+
         if (restoredSnapshot != null) {
             FaultRegistry.restorePersisted(restoredSnapshot)
         }
@@ -84,23 +106,21 @@ internal object AndroidFaultStore {
         return try {
             if (!temp.createNewFile()) return false
             if (!applyOwnerOnlyPermissions(temp)) {
-                if (!deleteFile(temp)) return false
+                deleteFile(temp)
                 return false
             }
             temp.writeText(content, Charsets.UTF_8)
             if (temp.renameTo(target)) {
                 true
             } else {
-                if (!deleteFile(temp)) return false
+                deleteFile(temp)
                 false
             }
         } catch (e: CancellationException) {
-            if (!deleteFile(temp)) {
-                throw e
-            }
+            deleteFile(temp)
             throw e
         } catch (_: Exception) {
-            if (!deleteFile(temp)) return false
+            deleteFile(temp)
             false
         }
     }

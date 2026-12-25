@@ -153,4 +153,26 @@ class DiagnosticsRegistryTest {
             DiagnosticsRegistry.evaluate()
         }
     }
+
+    @Test
+    fun `evaluate redacts secrets inside http and exception event names`() {
+        TelemetryRingBuffer.record(
+            TelemetryEventKind.Http,
+            "GET https://user:pw@api.test/v1?access_token=secret123",
+            statusCode = 500,
+            faultInjected = false
+        )
+        TelemetryRingBuffer.record(
+            TelemetryEventKind.Exception,
+            "IllegalStateException Bearer topsecretvalue",
+            faultInjected = false
+        )
+
+        val report = DiagnosticsRegistry.evaluate()
+        val httpSummary = report.checks.first { it.id == "runtime.http_failures" }.summary
+        val excSummary = report.checks.first { it.id == "runtime.uncaught_exceptions" }.summary
+        assertFalse(httpSummary.contains("pw@"))
+        assertFalse(httpSummary.contains("secret123"))
+        assertFalse(excSummary.contains("topsecretvalue"))
+    }
 }

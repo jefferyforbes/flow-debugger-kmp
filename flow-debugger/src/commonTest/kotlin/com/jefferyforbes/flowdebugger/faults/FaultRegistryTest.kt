@@ -229,4 +229,26 @@ class FaultRegistryTest {
         assertEquals(3, revisions.size)
         assertTrue(revisions[0] < revisions[1] && revisions[1] < revisions[2])
     }
+
+    @Test
+    fun `configure rolls back in memory state on persist failure and retains persisted flag on delete failure`() {
+        FaultRegistry.persistHook = { _, _ -> false }
+        val writeFailed = FaultRegistry.configure(clockOffsetMs = 999L, offlineMode = true, persist = true)
+        assertFalse(writeFailed)
+        assertEquals(0L, FaultRegistry.clockOffsetMs)
+        assertFalse(FaultRegistry.offlineMode)
+        assertFalse(FaultRegistry.persistedAcrossRestart)
+
+        FaultRegistry.persistHook = { _, _ -> true }
+        assertTrue(FaultRegistry.configure(clockOffsetMs = 500L, persist = true))
+        assertTrue(FaultRegistry.persistedAcrossRestart)
+
+        FaultRegistry.persistHook = { _, _ -> false }
+        assertFalse(FaultRegistry.configure(clockOffsetMs = 1_500L))
+        assertEquals(500L, FaultRegistry.clockOffsetMs)
+        assertTrue(FaultRegistry.persistedAcrossRestart)
+
+        assertFalse(FaultRegistry.configure(reset = true))
+        assertTrue(FaultRegistry.persistedAcrossRestart)
+    }
 }

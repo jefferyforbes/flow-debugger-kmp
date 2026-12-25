@@ -82,4 +82,21 @@ class AndroidFaultStoreTest {
         assertEquals(2_000L, FaultRegistry.clockOffsetMs)
         assertFalse(FaultRegistry.offlineMode)
     }
+
+    @Test
+    fun `persistent snapshot with consume once false survives multiple cold restarts`() {
+        AndroidFaultStore.attachAndRestore(tempDir)
+        assertTrue(FaultRegistry.configure(clockOffsetMs = 30_000L, persist = true, consumeOnce = false))
+        val faultFile = File(tempDir, AndroidFaultStore.FAULT_FILE_NAME)
+        assertTrue(faultFile.exists())
+
+        repeat(2) {
+            FaultRegistry.resetForTesting()
+            AndroidFaultStore.resetForTesting()
+            AndroidFaultStore.attachAndRestore(tempDir)
+            assertEquals(30_000L, FaultRegistry.clockOffsetMs)
+            assertTrue(FaultRegistry.persistedAcrossRestart)
+            assertTrue(faultFile.exists())
+        }
+    }
 }

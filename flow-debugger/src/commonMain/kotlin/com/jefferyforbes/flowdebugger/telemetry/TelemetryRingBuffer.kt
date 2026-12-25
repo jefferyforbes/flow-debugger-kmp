@@ -28,7 +28,7 @@ object TelemetryRingBuffer {
         attributes: Map<String, String> = emptyMap()
     ): TelemetryEvent {
         val sanitized = TelemetrySanitizer.sanitizeAttributes(attributes)
-        val cleanName = name.take(256)
+        val cleanName = TelemetrySanitizer.sanitizeText(name, 256)
         return lock.withLock {
             val event = TelemetryEvent(
                 seq = nextSeq++,

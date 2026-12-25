@@ -48,6 +48,24 @@ object FaultRegistry {
 
     internal fun hasPersistenceStore(): Boolean = persistHook != null
 
+    private data class FaultStateSnapshot(
+        val clockOffsetMs: Long,
+        val offlineMode: Boolean,
+        val httpOverrides: Map<String, HttpFaultOverride>,
+        val persistedAcrossRestart: Boolean,
+        val consumeOnce: Boolean
+    )
+
+    private data class PersistPlan(
+        val call: Pair<((Long, PersistedFaultSnapshot?) -> Boolean), PersistedFaultSnapshot?>?,
+        val revision: Long,
+        val needsWrite: Boolean,
+        val needsDelete: Boolean,
+        val shouldPersist: Boolean,
+        val effectiveConsumeOnce: Boolean,
+        val previous: FaultStateSnapshot
+    )
+
     fun configure(
         clockOffsetMs: Long? = null,
         offlineMode: Boolean? = null,
@@ -60,7 +78,14 @@ object FaultRegistry {
             "consumeOnce=true cannot be combined with persist=false"
         }
         val effectivePersistRequest: Boolean? = if (consumeOnce == true) true else persist
-        val (persistPlan, rev, shouldPersist, effectiveConsumeOnce) = lock.withLock {
+        val plan = lock.withLock {
+            val previous = FaultStateSnapshot(
+                clockOffsetMs = this.clockOffsetMs,
+                offlineMode = this.offlineMode,
+                httpOverrides = httpOverrides.toMap(),
+                persistedAcrossRestart = this.persistedAcrossRestart,
+                consumeOnce = this.consumeOnce
+            )
             if (reset) {
                 this.clockOffsetMs = 0L
                 this.offlineMode = false
@@ -88,12 +113,14 @@ object FaultRegistry {
                 else -> this.consumeOnce
             }
             val hook = persistHook
-            val plan: Pair<((Long, PersistedFaultSnapshot?) -> Boolean), PersistedFaultSnapshot?>? = when {
-                nextPersist && hook != null -> hook to currentSnapshotLocked(consumeOnce = nextConsumeOnce)
-                (reset || effectivePersistRequest == false) && hook != null -> hook to null
+            val needsWrite = nextPersist && hook != null
+            val needsDelete = !nextPersist && (reset || effectivePersistRequest == false) && hook != null
+            val call: Pair<((Long, PersistedFaultSnapshot?) -> Boolean), PersistedFaultSnapshot?>? = when {
+                needsWrite -> hook to currentSnapshotLocked(consumeOnce = nextConsumeOnce)
+                needsDelete -> hook to null
                 else -> null
             }
-            val nextRev = if (plan != null || nextPersist != this.persistedAcrossRestart || reset || effectivePersistRequest != null) {
+            val nextRev = if (call != null || nextPersist != previous.persistedAcrossRestart || reset || effectivePersistRequest != null) {
                 ++persistRevision
             } else {
                 persistRevision
@@ -102,11 +129,19 @@ object FaultRegistry {
                 this.persistedAcrossRestart = false
                 this.consumeOnce = false
             }
-            PersistPlan(plan, nextRev, nextPersist, nextConsumeOnce)
+            PersistPlan(
+                call = call,
+                revision = nextRev,
+                needsWrite = needsWrite,
+                needsDelete = needsDelete,
+                shouldPersist = nextPersist,
+                effectiveConsumeOnce = nextConsumeOnce,
+                previous = previous
+            )
         }
-        val persistedOk = if (persistPlan != null) {
+        val persistedOk = if (plan.call != null) {
             try {
-                persistPlan.first.invoke(rev, persistPlan.second)
+                plan.call.first.invoke(plan.revision, plan.call.second)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -116,24 +151,36 @@ object FaultRegistry {
             false
         }
         lock.withLock {
-            if (persistRevision == rev) {
-                val nowPersisted = shouldPersist && persistedOk
-                this.persistedAcrossRestart = nowPersisted
-                this.consumeOnce = nowPersisted && effectiveConsumeOnce
+            if (persistRevision == plan.revision) {
+                when {
+                    plan.needsWrite && !persistedOk -> {
+                        this.clockOffsetMs = plan.previous.clockOffsetMs
+                        this.offlineMode = plan.previous.offlineMode
+                        httpOverrides.clear()
+                        httpOverrides.putAll(plan.previous.httpOverrides)
+                        this.persistedAcrossRestart = plan.previous.persistedAcrossRestart
+                        this.consumeOnce = plan.previous.consumeOnce
+                    }
+                    plan.needsDelete && !persistedOk -> {
+                        this.persistedAcrossRestart = plan.previous.persistedAcrossRestart
+                        this.consumeOnce = plan.previous.consumeOnce
+                    }
+                    else -> {
+                        val nowPersisted = plan.shouldPersist && persistedOk
+                        this.persistedAcrossRestart = nowPersisted
+                        this.consumeOnce = nowPersisted && plan.effectiveConsumeOnce
+                    }
+                }
             }
         }
-        return if (shouldPersist) persistedOk else true
+        return if (plan.needsWrite || plan.needsDelete || plan.shouldPersist) persistedOk else true
     }
-
-    private data class PersistPlan(
-        val call: Pair<((Long, PersistedFaultSnapshot?) -> Boolean), PersistedFaultSnapshot?>?,
-        val revision: Long,
-        val shouldPersist: Boolean,
-        val effectiveConsumeOnce: Boolean
-    )
 
     fun restorePersisted(snapshot: PersistedFaultSnapshot) {
         val clearPlan: Pair<((Long, PersistedFaultSnapshot?) -> Boolean), Long>? = lock.withLock {
+            if (persistRevision > 0L) {
+                return@withLock null
+            }
             this.clockOffsetMs = snapshot.clockOffsetMs
             this.offlineMode = snapshot.offlineMode
             httpOverrides.clear()

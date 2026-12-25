@@ -269,7 +269,7 @@ object FlowDebugger {
         }
         if (shouldAttachFaultStore) {
             try {
-                AndroidFaultStore.attachAndRestore(application.filesDir)
+                AndroidFaultStore.attachAndRestore { application.filesDir }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {

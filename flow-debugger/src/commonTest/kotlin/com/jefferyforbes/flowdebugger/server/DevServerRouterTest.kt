@@ -461,6 +461,20 @@ class DevServerRouterTest {
             assertEquals(200, diagResp.statusCode)
             assertTrue(diagResp.bodyJson.contains("\"healthy\":true"))
             assertTrue(diagResp.bodyJson.contains("\"runtime.http_failures\""))
+
+            FaultRegistry.persistHook = { _, _ -> false }
+            val implicitFailResp = DevServerRouter.handleRequestSuspend(
+                HttpFrameCodec.HttpRequest(
+                    method = "POST",
+                    path = "/v1/faults",
+                    query = emptyMap(),
+                    headers = headers,
+                    body = """{"clock_offset_ms":9000}"""
+                ),
+                token
+            )
+            assertEquals(500, implicitFailResp.statusCode)
+            assertEquals(1_200_000L, FaultRegistry.clockOffsetMs)
         } finally {
             FaultRegistry.resetForTesting()
             DiagnosticsRegistry.clear()
