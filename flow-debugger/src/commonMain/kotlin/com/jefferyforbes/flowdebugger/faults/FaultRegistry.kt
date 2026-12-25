@@ -2,6 +2,7 @@ package com.jefferyforbes.flowdebugger.faults
 
 import com.jefferyforbes.flowdebugger.controller.PlatformLock
 import kotlin.concurrent.Volatile
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Thread-safe registry for autonomous fault injection (clock skew, offline mode,
@@ -31,19 +32,41 @@ object FaultRegistry {
     var offlineMode: Boolean = false
         private set
 
+    @Volatile
+    var persistedAcrossRestart: Boolean = false
+        private set
+
+    @Volatile
+    var consumeOnce: Boolean = false
+        private set
+
+    @Volatile
+    internal var persistHook: ((revision: Long, snapshot: PersistedFaultSnapshot?) -> Boolean)? = null
+
+    private var persistRevision: Long = 0L
     private val httpOverrides = mutableMapOf<String, HttpFaultOverride>()
+
+    internal fun hasPersistenceStore(): Boolean = persistHook != null
 
     fun configure(
         clockOffsetMs: Long? = null,
         offlineMode: Boolean? = null,
         overrides: Map<String, HttpFaultOverride> = emptyMap(),
-        reset: Boolean = false
-    ) {
-        lock.withLock {
+        reset: Boolean = false,
+        persist: Boolean? = null,
+        consumeOnce: Boolean? = null
+    ): Boolean {
+        require(!(persist == false && consumeOnce == true)) {
+            "consumeOnce=true cannot be combined with persist=false"
+        }
+        val effectivePersistRequest: Boolean? = if (consumeOnce == true) true else persist
+        val (persistPlan, rev, shouldPersist, effectiveConsumeOnce) = lock.withLock {
             if (reset) {
                 this.clockOffsetMs = 0L
                 this.offlineMode = false
                 httpOverrides.clear()
+                this.persistedAcrossRestart = false
+                this.consumeOnce = false
             }
             if (clockOffsetMs != null) {
                 this.clockOffsetMs = clockOffsetMs
@@ -54,8 +77,110 @@ object FaultRegistry {
             for ((rawKey, spec) in overrides) {
                 httpOverrides[normalizeOverrideKey(rawKey)] = spec
             }
+            val nextPersist = when (effectivePersistRequest) {
+                true -> true
+                false -> false
+                null -> this.persistedAcrossRestart
+            }
+            val nextConsumeOnce = when {
+                !nextPersist -> false
+                consumeOnce != null -> consumeOnce
+                else -> this.consumeOnce
+            }
+            val hook = persistHook
+            val plan: Pair<((Long, PersistedFaultSnapshot?) -> Boolean), PersistedFaultSnapshot?>? = when {
+                nextPersist && hook != null -> hook to currentSnapshotLocked(consumeOnce = nextConsumeOnce)
+                (reset || effectivePersistRequest == false) && hook != null -> hook to null
+                else -> null
+            }
+            val nextRev = if (plan != null || nextPersist != this.persistedAcrossRestart || reset || effectivePersistRequest != null) {
+                ++persistRevision
+            } else {
+                persistRevision
+            }
+            if (!nextPersist) {
+                this.persistedAcrossRestart = false
+                this.consumeOnce = false
+            }
+            PersistPlan(plan, nextRev, nextPersist, nextConsumeOnce)
+        }
+        val persistedOk = if (persistPlan != null) {
+            try {
+                persistPlan.first.invoke(rev, persistPlan.second)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+        } else {
+            false
+        }
+        lock.withLock {
+            if (persistRevision == rev) {
+                val nowPersisted = shouldPersist && persistedOk
+                this.persistedAcrossRestart = nowPersisted
+                this.consumeOnce = nowPersisted && effectiveConsumeOnce
+            }
+        }
+        return if (shouldPersist) persistedOk else true
+    }
+
+    private data class PersistPlan(
+        val call: Pair<((Long, PersistedFaultSnapshot?) -> Boolean), PersistedFaultSnapshot?>?,
+        val revision: Long,
+        val shouldPersist: Boolean,
+        val effectiveConsumeOnce: Boolean
+    )
+
+    fun restorePersisted(snapshot: PersistedFaultSnapshot) {
+        val clearPlan: Pair<((Long, PersistedFaultSnapshot?) -> Boolean), Long>? = lock.withLock {
+            this.clockOffsetMs = snapshot.clockOffsetMs
+            this.offlineMode = snapshot.offlineMode
+            httpOverrides.clear()
+            for ((rawKey, spec) in snapshot.httpOverrides) {
+                if (spec.statusCode in 100..599) {
+                    httpOverrides[normalizeOverrideKey(rawKey)] = HttpFaultOverride(
+                        statusCode = spec.statusCode,
+                        delayMs = spec.delayMs.coerceAtLeast(0L),
+                        body = spec.body
+                    )
+                }
+            }
+            if (snapshot.consumeOnce) {
+                this.persistedAcrossRestart = false
+                this.consumeOnce = false
+                val rev = ++persistRevision
+                persistHook?.let { it to rev }
+            } else {
+                this.persistedAcrossRestart = persistHook != null
+                this.consumeOnce = false
+                null
+            }
+        }
+        if (clearPlan != null) {
+            try {
+                clearPlan.first.invoke(clearPlan.second, null)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Best effort deletion of consumed fault snapshot
+            }
         }
     }
+
+    private fun currentSnapshotLocked(consumeOnce: Boolean): PersistedFaultSnapshot =
+        PersistedFaultSnapshot(
+            clockOffsetMs = clockOffsetMs,
+            offlineMode = offlineMode,
+            httpOverrides = httpOverrides.mapValues { (_, v) ->
+                PersistedHttpFaultOverride(
+                    statusCode = v.statusCode,
+                    delayMs = v.delayMs,
+                    body = v.body
+                )
+            },
+            consumeOnce = consumeOnce
+        )
 
     private fun normalizeOverrideKey(rawKey: String): String {
         val trimmed = rawKey.trim()
@@ -80,7 +205,15 @@ object FaultRegistry {
         matchWildcardOverrideLocked(normalizedPath, normalizedMethod)
     }
 
-    fun currentTimeMillis(systemTimeMs: Long): Long = systemTimeMs + clockOffsetMs
+    fun currentTimeMillis(systemTimeMs: Long): Long {
+        val offset = clockOffsetMs
+        val sum = systemTimeMs + offset
+        return if (((systemTimeMs xor sum) and (offset xor sum)) < 0L) {
+            if (offset >= 0L) Long.MAX_VALUE else Long.MIN_VALUE
+        } else {
+            sum
+        }
+    }
 
     fun snapshotHttpOverrides(): Map<String, HttpFaultOverride> = lock.withLock { httpOverrides.toMap() }
 
@@ -110,10 +243,35 @@ object FaultRegistry {
     }
 
     fun clear() {
+        val clearPlan: Pair<((Long, PersistedFaultSnapshot?) -> Boolean), Long>? = lock.withLock {
+            clockOffsetMs = 0L
+            offlineMode = false
+            httpOverrides.clear()
+            persistedAcrossRestart = false
+            consumeOnce = false
+            val rev = ++persistRevision
+            persistHook?.let { it to rev }
+        }
+        if (clearPlan != null) {
+            try {
+                clearPlan.first.invoke(clearPlan.second, null)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Best effort deletion
+            }
+        }
+    }
+
+    internal fun resetForTesting() {
         lock.withLock {
             clockOffsetMs = 0L
             offlineMode = false
             httpOverrides.clear()
+            persistedAcrossRestart = false
+            consumeOnce = false
+            persistRevision = 0L
+            persistHook = null
         }
     }
 }

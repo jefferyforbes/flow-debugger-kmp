@@ -2,7 +2,9 @@ package com.jefferyforbes.flowdebugger
 
 import androidx.compose.ui.semantics.SemanticsOwner
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.diagnostics.DiagnosticsRegistry
 import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
+import com.jefferyforbes.flowdebugger.faults.FaultRegistry
 import com.jefferyforbes.flowdebugger.inspector.ComposeSemanticsRegistry
 import com.jefferyforbes.flowdebugger.inspector.DesktopLayoutAuditor
 import com.jefferyforbes.flowdebugger.model.FlowStep
@@ -80,5 +82,7 @@ object DesktopFlowDebugger {
         ComposeSemanticsRegistry.clear()
         PlatformDispatcher.resetForTesting()
         FlowDebuggerController.resetForTesting()
+        FaultRegistry.resetForTesting()
+        DiagnosticsRegistry.clear()
     }
 }

@@ -2,6 +2,8 @@ package com.jefferyforbes.flowdebugger.server
 
 import com.jefferyforbes.flowdebugger.controller.EnvOverrideStore
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.diagnostics.DiagnosticsRegistry
+import com.jefferyforbes.flowdebugger.diagnostics.DiagnosticsReport
 import com.jefferyforbes.flowdebugger.dispatch.PlatformDispatcher
 import com.jefferyforbes.flowdebugger.faults.FaultRegistry
 import com.jefferyforbes.flowdebugger.model.EnvOverrideState
@@ -188,6 +190,15 @@ internal object DevServerConfigHandler {
     fun handleFaults(request: HttpFrameCodec.HttpRequest): HttpFrameCodec.HttpResponse {
         val bodyObj = DevServerRouter.parseBodyObject(request.body)
         val reset = DevServerRouter.bodyBool(bodyObj, "reset") ?: request.query["reset"]?.toBooleanStrictOrNull() ?: false
+        val persist = DevServerRouter.bodyBool(bodyObj, "persist") ?: request.query["persist"]?.toBooleanStrictOrNull()
+        val consumeOnce = DevServerRouter.bodyBool(bodyObj, "consume_once") ?: request.query["consume_once"]?.toBooleanStrictOrNull()
+        if (persist == false && consumeOnce == true) {
+            return DevServerRouter.errorResponse(400, "Bad Request", "'consume_once=true' cannot be combined with 'persist=false'")
+        }
+        val requestsPersist = persist == true || consumeOnce == true
+        if (requestsPersist && !FaultRegistry.hasPersistenceStore()) {
+            return DevServerRouter.errorResponse(501, "Not Implemented", "Fault persistence is not configured on this platform")
+        }
         val clockOffset = (bodyObj?.get("clock_offset_ms") as? JsonPrimitive)?.longOrNull
             ?: request.query["clock_offset_ms"]?.toLongOrNull()
         val offline = DevServerRouter.bodyBool(bodyObj, "offline_mode")
@@ -199,19 +210,31 @@ internal object DevServerConfigHandler {
             is FaultOverrideParseOutcome.Invalid ->
                 return DevServerRouter.errorResponse(400, "Bad Request", parsed.errorMessage)
         }
-        FaultRegistry.configure(
+        val persistedOk = FaultRegistry.configure(
             clockOffsetMs = clockOffset,
             offlineMode = offline,
             overrides = parsedOverrides,
-            reset = reset
+            reset = reset,
+            persist = persist,
+            consumeOnce = consumeOnce
         )
+        if (requestsPersist && !persistedOk) {
+            return DevServerRouter.errorResponse(500, "Internal Server Error", "Failed to persist fault configuration")
+        }
         return buildFaultsResponse()
+    }
+
+    fun handleDiagnostics(): HttpFrameCodec.HttpResponse {
+        val report = DiagnosticsRegistry.evaluate()
+        return DevServerRouter.okJson(DevServerRouter.json.encodeToString(DiagnosticsReport.serializer(), report))
     }
 
     fun buildFaultsResponse(): HttpFrameCodec.HttpResponse = DevServerRouter.okJson(
         buildJsonObject {
             put("clock_offset_ms", FaultRegistry.clockOffsetMs)
             put("offline_mode", FaultRegistry.offlineMode)
+            put("persisted", FaultRegistry.persistedAcrossRestart)
+            put("consume_once", FaultRegistry.consumeOnce)
             put(
                 "http_overrides",
                 buildJsonObject {

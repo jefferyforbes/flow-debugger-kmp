@@ -1,17 +1,24 @@
 package com.jefferyforbes.flowdebugger.faults
 
 import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class FaultRegistryTest {
 
+    @BeforeTest
+    fun setUp() {
+        FaultRegistry.resetForTesting()
+    }
+
     @AfterTest
     fun tearDown() {
-        FaultRegistry.clear()
+        FaultRegistry.resetForTesting()
     }
 
     @Test
@@ -107,5 +114,119 @@ class FaultRegistryTest {
         assertNull(FaultRegistry.overrideFor("/api/old", "POST"))
         assertEquals(429, FaultRegistry.overrideFor("/api/orders", "GET")?.statusCode)
         assertEquals(429, FaultRegistry.overrideFor("/api/orders?sort=asc", "get")?.statusCode)
+    }
+
+    @Test
+    fun `persist and consume once restore snapshot and clear persisted hook on cold start`() {
+        val stored = mutableListOf<PersistedFaultSnapshot?>()
+        FaultRegistry.persistHook = { _, snap ->
+            stored += snap
+            true
+        }
+
+        val ok = FaultRegistry.configure(
+            clockOffsetMs = 1_200_000L,
+            offlineMode = false,
+            overrides = mapOf("POST /v1/auth/refresh" to FaultRegistry.HttpFaultOverride(statusCode = 401)),
+            persist = true,
+            consumeOnce = true
+        )
+
+        assertTrue(ok)
+        assertTrue(FaultRegistry.persistedAcrossRestart)
+        assertTrue(FaultRegistry.consumeOnce)
+        val saved = stored.last()
+        assertEquals(1_200_000L, saved?.clockOffsetMs)
+        assertEquals(true, saved?.consumeOnce)
+        assertEquals(401, saved?.httpOverrides?.get("POST /v1/auth/refresh")?.statusCode)
+
+        // Simulate process restart with same persist hook
+        FaultRegistry.resetForTesting()
+        val clearedEvents = mutableListOf<PersistedFaultSnapshot?>()
+        FaultRegistry.persistHook = { _, snap ->
+            clearedEvents += snap
+            true
+        }
+        FaultRegistry.restorePersisted(saved!!)
+
+        assertEquals(1_200_000L, FaultRegistry.clockOffsetMs)
+        assertEquals(401, FaultRegistry.overrideFor("/v1/auth/refresh", "POST")?.statusCode)
+        assertFalse(FaultRegistry.persistedAcrossRestart)
+        assertFalse(FaultRegistry.consumeOnce)
+        assertEquals(listOf<PersistedFaultSnapshot?>(null), clearedEvents)
+    }
+
+    @Test
+    fun `reset clears persisted state and notifies persist hook with null`() {
+        val stored = mutableListOf<PersistedFaultSnapshot?>()
+        FaultRegistry.persistHook = { _, snap ->
+            stored += snap
+            true
+        }
+
+        FaultRegistry.configure(clockOffsetMs = 60_000L, persist = true)
+        FaultRegistry.configure(reset = true)
+
+        assertFalse(FaultRegistry.persistedAcrossRestart)
+        assertFalse(FaultRegistry.consumeOnce)
+        assertEquals(0L, FaultRegistry.clockOffsetMs)
+        assertNull(stored.last())
+    }
+
+    @Test
+    fun `consume once implies persist and rejects explicit persist false`() {
+        val stored = mutableListOf<PersistedFaultSnapshot?>()
+        FaultRegistry.persistHook = { _, snap ->
+            stored += snap
+            true
+        }
+
+        val ok = FaultRegistry.configure(offlineMode = true, consumeOnce = true)
+        assertTrue(ok)
+        assertTrue(FaultRegistry.persistedAcrossRestart)
+        assertTrue(FaultRegistry.consumeOnce)
+        assertEquals(true, stored.last()?.consumeOnce)
+
+        assertFailsWith<IllegalArgumentException> {
+            FaultRegistry.configure(persist = false, consumeOnce = true)
+        }
+    }
+
+    @Test
+    fun `configure does not report persisted when store is missing or fails`() {
+        val withoutStore = FaultRegistry.configure(clockOffsetMs = 1_000L, persist = true)
+        assertFalse(withoutStore)
+        assertFalse(FaultRegistry.persistedAcrossRestart)
+        assertFalse(FaultRegistry.consumeOnce)
+
+        FaultRegistry.persistHook = { _, _ -> false }
+        val failedWrite = FaultRegistry.configure(clockOffsetMs = 2_000L, persist = true, consumeOnce = true)
+        assertFalse(failedWrite)
+        assertFalse(FaultRegistry.persistedAcrossRestart)
+        assertFalse(FaultRegistry.consumeOnce)
+    }
+
+    @Test
+    fun `currentTimeMillis saturates on overflow and underflow`() {
+        FaultRegistry.configure(clockOffsetMs = Long.MAX_VALUE)
+        assertEquals(Long.MAX_VALUE, FaultRegistry.currentTimeMillis(1_000L))
+
+        FaultRegistry.configure(clockOffsetMs = Long.MIN_VALUE)
+        assertEquals(Long.MIN_VALUE, FaultRegistry.currentTimeMillis(-1_000L))
+    }
+
+    @Test
+    fun `persist hook receives monotonically increasing revisions`() {
+        val revisions = mutableListOf<Long>()
+        FaultRegistry.persistHook = { rev, _ ->
+            revisions += rev
+            true
+        }
+        FaultRegistry.configure(clockOffsetMs = 100L, persist = true)
+        FaultRegistry.configure(clockOffsetMs = 200L)
+        FaultRegistry.clear()
+
+        assertEquals(3, revisions.size)
+        assertTrue(revisions[0] < revisions[1] && revisions[1] < revisions[2])
     }
 }

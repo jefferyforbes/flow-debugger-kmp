@@ -1,8 +1,10 @@
 package com.jefferyforbes.flowdebugger.server
 
 import com.jefferyforbes.flowdebugger.controller.FlowDebuggerController
+import com.jefferyforbes.flowdebugger.diagnostics.DiagnosticsRegistry
 import com.jefferyforbes.flowdebugger.faults.FaultRegistry
 import com.jefferyforbes.flowdebugger.model.PlaybackState
+import com.jefferyforbes.flowdebugger.telemetry.TelemetryRingBuffer
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -17,11 +19,17 @@ class DevServerRouterTest {
     @BeforeTest
     fun setUp() {
         FlowDebuggerController.resetForTesting()
+        FaultRegistry.resetForTesting()
+        DiagnosticsRegistry.clear()
+        TelemetryRingBuffer.resetForTesting()
     }
 
     @AfterTest
     fun tearDown() {
         FlowDebuggerController.resetForTesting()
+        FaultRegistry.resetForTesting()
+        DiagnosticsRegistry.clear()
+        TelemetryRingBuffer.resetForTesting()
     }
 
     @Test
@@ -396,5 +404,67 @@ class DevServerRouterTest {
         )
         assertTrue(parsed is HttpFrameCodec.ParseOutcome.Parsed, "Expected Parsed outcome for <16 KB headers, got: $parsed")
         assertEquals(largeBody, parsed.request.body)
+    }
+
+    @Test
+    fun `faults persist and consume once flags and diagnostics route return structured json`() = runTest {
+        val token = "tok-diag"
+        val headers = mapOf("x-flowdebugger-token" to token)
+        FaultRegistry.resetForTesting()
+        DiagnosticsRegistry.clear()
+        TelemetryRingBuffer.resetForTesting()
+        try {
+            val missingStoreResp = DevServerRouter.handleRequestSuspend(
+                HttpFrameCodec.HttpRequest(
+                    method = "POST",
+                    path = "/v1/faults",
+                    query = emptyMap(),
+                    headers = headers,
+                    body = """{"clock_offset_ms":1200000,"persist":true,"consume_once":true}"""
+                ),
+                token
+            )
+            assertEquals(501, missingStoreResp.statusCode)
+
+            val conflictResp = DevServerRouter.handleRequestSuspend(
+                HttpFrameCodec.HttpRequest(
+                    method = "POST",
+                    path = "/v1/faults",
+                    query = emptyMap(),
+                    headers = headers,
+                    body = """{"persist":false,"consume_once":true}"""
+                ),
+                token
+            )
+            assertEquals(400, conflictResp.statusCode)
+
+            FaultRegistry.persistHook = { _, _ -> true }
+            val faultResp = DevServerRouter.handleRequestSuspend(
+                HttpFrameCodec.HttpRequest(
+                    method = "POST",
+                    path = "/v1/faults",
+                    query = emptyMap(),
+                    headers = headers,
+                    body = """{"clock_offset_ms":1200000,"persist":true,"consume_once":true}"""
+                ),
+                token
+            )
+            assertEquals(200, faultResp.statusCode)
+            assertTrue(faultResp.bodyJson.contains("\"persisted\":true"))
+            assertTrue(faultResp.bodyJson.contains("\"consume_once\":true"))
+            assertEquals(1_200_000L, FaultRegistry.clockOffsetMs)
+
+            val diagResp = DevServerRouter.handleRequestSuspend(
+                HttpFrameCodec.HttpRequest("GET", "/v1/diagnostics", emptyMap(), headers, ""),
+                token
+            )
+            assertEquals(200, diagResp.statusCode)
+            assertTrue(diagResp.bodyJson.contains("\"healthy\":true"))
+            assertTrue(diagResp.bodyJson.contains("\"runtime.http_failures\""))
+        } finally {
+            FaultRegistry.resetForTesting()
+            DiagnosticsRegistry.clear()
+            TelemetryRingBuffer.resetForTesting()
+        }
     }
 }
