@@ -257,6 +257,8 @@ internal object FlowDebuggerCli {
               crawl                  Autonomous UI semantics crawler and 3-way combinatorial explorer
               faults                 Configure or reset DevServer network/clock fault injection rules
               events                 Query or clear in-process causal telemetry events
+              doctor                 Evaluate app-registered diagnostics and HTTP/exception health
+              restart                Cold-restart Android app, reconnect DevServer, and assert state
               env                    Query or mutate runtime environment overrides (font/dark/rtl)
               parity                 Compare two DevServer endpoints (static or lockstep journey)
               visual-diff            Compute SSIM visual similarity between two PNG screenshots
@@ -438,6 +440,8 @@ internal object FlowDebuggerCli {
         "clear_toggles" to "clear_toggles",
         "faults" to "faults",
         "events" to "events",
+        "doctor" to "doctor",
+        "restart" to "restart",
         "env" to "env",
         "parity" to "parity",
         "visual-diff" to "visual_diff",
@@ -635,6 +639,8 @@ internal object FlowDebuggerCli {
         "clear_toggles" to { d, p, _ -> dispatchClearTogglesCommand(d, p) },
         "faults" to { d, p, args -> AutonomousCliCommands.dispatchFaults(d, p, args) },
         "events" to { d, p, args -> AutonomousCliCommands.dispatchEvents(d, p, args) },
+        "doctor" to { d, p, args -> DoctorCommand.run(d, p, args) },
+        "restart" to { d, p, args -> RestartCommand.run(d, p, args) },
         "env" to { d, p, args -> AutonomousCliCommands.dispatchEnv(d, p, args) },
         "parity" to { _, _, args -> AutonomousCliCommands.dispatchParity(args) },
         "visual_diff" to { _, _, args -> AutonomousCliCommands.dispatchVisualDiff(args) },
