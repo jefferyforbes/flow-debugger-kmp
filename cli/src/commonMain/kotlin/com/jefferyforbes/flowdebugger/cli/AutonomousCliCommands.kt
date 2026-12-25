@@ -52,6 +52,32 @@ internal object AutonomousCliCommands {
         return rc
     }
 
+    private sealed interface StrictFlagResult {
+        data object Absent : StrictFlagResult
+        data class Present(val value: String) : StrictFlagResult
+        data class MissingValue(val flag: String) : StrictFlagResult
+    }
+
+    private fun strictFlagValue(args: List<String>, flag: String): StrictFlagResult {
+        val prefix = "$flag="
+        var idx = 0
+        while (idx < args.size) {
+            val arg = args[idx]
+            if (arg == flag) {
+                return if (idx + 1 < args.size) {
+                    StrictFlagResult.Present(args[idx + 1])
+                } else {
+                    StrictFlagResult.MissingValue(flag)
+                }
+            }
+            if (arg.startsWith(prefix)) {
+                return StrictFlagResult.Present(arg.substring(prefix.length))
+            }
+            idx++
+        }
+        return StrictFlagResult.Absent
+    }
+
     fun dispatchFaults(device: String?, targetPackage: String?, args: List<String>): Int {
         val reset = args.contains("--reset")
         val persistFlag = args.contains("--persist")
@@ -71,23 +97,31 @@ internal object AutonomousCliCommands {
             else -> null
         }
 
-        val rawOffline = flagValue(args, "--offline")
-        val offline = if (rawOffline != null) {
-            rawOffline.lowercase().toBooleanStrictOrNull() ?: run {
-                FlowDebuggerCli.printError("[-] Error: Invalid --offline value '$rawOffline'. Use true or false.")
+        val offline = when (val raw = strictFlagValue(args, "--offline")) {
+            StrictFlagResult.Absent -> null
+            is StrictFlagResult.MissingValue -> {
+                FlowDebuggerCli.printError("[-] Error: Missing value for --offline. Use true or false.")
                 return 1
             }
-        } else {
-            null
+            is StrictFlagResult.Present -> {
+                raw.value.trim().lowercase().toBooleanStrictOrNull() ?: run {
+                    FlowDebuggerCli.printError("[-] Error: Invalid --offline value '${raw.value}'. Use true or false.")
+                    return 1
+                }
+            }
         }
-        val rawClockOffset = flagValue(args, "--clock-offset-ms")
-        val clockOffset = if (rawClockOffset != null) {
-            rawClockOffset.toLongOrNull() ?: run {
-                FlowDebuggerCli.printError("[-] Error: Invalid --clock-offset-ms value '$rawClockOffset'. Use an integer.")
+        val clockOffset = when (val raw = strictFlagValue(args, "--clock-offset-ms")) {
+            StrictFlagResult.Absent -> null
+            is StrictFlagResult.MissingValue -> {
+                FlowDebuggerCli.printError("[-] Error: Missing value for --clock-offset-ms. Use an integer.")
                 return 1
             }
-        } else {
-            null
+            is StrictFlagResult.Present -> {
+                raw.value.trim().toLongOrNull() ?: run {
+                    FlowDebuggerCli.printError("[-] Error: Invalid --clock-offset-ms value '${raw.value}'. Use an integer.")
+                    return 1
+                }
+            }
         }
         val overrides = parseOverrideFlagsStrict(args) ?: run {
             if (args.any { it == "--override" || it.startsWith("--override=") }) {
@@ -165,12 +199,14 @@ internal object AutonomousCliCommands {
         val eqIdx = raw.indexOf('=')
         if (eqIdx <= 0) return null
         val path = raw.substring(0, eqIdx).trim()
+        if (path.isEmpty()) return null
         val rhs = raw.substring(eqIdx + 1).trim()
         val parts = rhs.split(':')
+        if (parts.size > 2) return null
         val status = parts.firstOrNull()?.toIntOrNull()?.takeIf { it in 100..599 } ?: return null
         val delayRaw = parts.getOrNull(1)
         val delayMs = if (delayRaw != null) {
-            delayRaw.toLongOrNull()?.coerceAtLeast(0L) ?: return null
+            delayRaw.toLongOrNull()?.takeIf { it >= 0L } ?: return null
         } else {
             0L
         }

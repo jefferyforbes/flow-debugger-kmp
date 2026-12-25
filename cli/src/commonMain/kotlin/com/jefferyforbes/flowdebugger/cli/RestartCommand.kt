@@ -65,6 +65,10 @@ internal object RestartCommand {
                     FlowDebuggerCli.printError("[-] Error: Invalid --activity component '$component'.")
                     return 1
                 }
+                if (!component.startsWith("$pkg/")) {
+                    FlowDebuggerCli.printError("[-] Error: --activity component '$component' does not belong to package '$pkg'.")
+                    return 1
+                }
                 component
             }
         }
@@ -202,9 +206,10 @@ internal object RestartCommand {
 
     private fun launchApp(device: String?, pkg: String, component: String?): Pair<Int, String> {
         return if (!component.isNullOrBlank()) {
+            // Single-quote component so device /system/bin/sh does not expand '$' in inner-class names.
             DevServerClient.runAdbCommand(
                 device,
-                listOf("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-n", component)
+                listOf("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-n", "'$component'")
             )
         } else {
             DevServerClient.runAdbCommand(
@@ -218,7 +223,8 @@ internal object RestartCommand {
         if (output.isBlank()) return false
         val lower = output.lowercase()
         return lower.contains("error:") ||
-            lower.contains("exception") ||
+            lower.contains("exception:") ||
+            lower.contains("java.") ||
             lower.contains("does not exist") ||
             lower.contains("monkey aborted")
     }
