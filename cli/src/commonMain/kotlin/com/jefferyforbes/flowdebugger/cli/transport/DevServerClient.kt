@@ -60,6 +60,21 @@ internal object DevServerClient {
         }
     }
 
+    internal fun evictAndroidForwardFor(device: String?, pkg: String) {
+        val devKey = device.orEmpty()
+        val cacheKey = "$devKey|$pkg"
+        val portsToRemove = linkedSetOf<Int>()
+        androidForwardCache.remove(cacheKey)?.port?.let(portsToRemove::add)
+        readPersistedAndroidForward(device, pkg)?.port?.let(portsToRemove::add)
+        if (lastAndroidPackageByDevice[devKey] == pkg) {
+            lastAndroidPackageByDevice.remove(devKey)
+        }
+        deletePersistedAndroidForward(device, pkg)
+        for (port in portsToRemove) {
+            runAdbCommand(device, listOf("forward", "--remove", "tcp:$port"))
+        }
+    }
+
     internal fun isIosSimulatorDevice(device: String?): Boolean {
         val trimmed = device?.trim()?.takeIf { it.isNotEmpty() } ?: return false
         return trimmed.equals("booted", ignoreCase = true) || iosUdidRegex.matches(trimmed)
@@ -68,9 +83,12 @@ internal object DevServerClient {
     fun resolveEndpoint(
         device: String? = null,
         targetPackage: String? = null,
-        constraint: TargetConstraint = TargetConstraint.ANY
+        constraint: TargetConstraint = TargetConstraint.ANY,
+        skipEnvOverride: Boolean = false
     ): EndpointConfig? {
-        resolveFromEnvironment()?.let { return it }
+        if (!skipEnvOverride) {
+            resolveFromEnvironment()?.let { return it }
+        }
         return when (constraint) {
             TargetConstraint.ANDROID -> resolveFromAdbForward(device, targetPackage)
             TargetConstraint.IOS_SIM -> resolveFromSimctlContainer(device, targetPackage)
@@ -148,7 +166,7 @@ internal object DevServerClient {
         return null
     }
 
-    private fun readDeviceDevServerMetadata(device: String?, pkg: String): Pair<Int, String>? {
+    internal fun readDeviceDevServerMetadata(device: String?, pkg: String): Pair<Int, String>? {
         val (catCode, catOut) = runAdbCommand(device, listOf("shell", "run-as", pkg, "cat", "files/flow_debugger_devserver.json"))
         if (catCode != 0 || catOut.isBlank()) return null
         val obj = SafeJson.parseObjectOrNull(catOut.trim()) ?: return null
@@ -253,7 +271,7 @@ internal object DevServerClient {
         CliRuntime.removeFile(path)
     }
 
-    private fun runAdbCommand(device: String?, args: List<String>): Pair<Int, String> {
+    internal fun runAdbCommand(device: String?, args: List<String>): Pair<Int, String> {
         val fullArgs = buildList {
             add("adb")
             if (!device.isNullOrBlank()) {
@@ -659,16 +677,23 @@ internal object DevServerClient {
         clockOffsetMs: Long? = null,
         offlineMode: Boolean? = null,
         httpOverrides: JsonObject? = null,
-        reset: Boolean = false
+        reset: Boolean = false,
+        persist: Boolean? = null,
+        consumeOnce: Boolean? = null
     ): LoopbackHttpReply {
         val payload = buildJsonObject {
             if (reset) put("reset", true)
+            persist?.let { put("persist", it) }
+            consumeOnce?.let { put("consume_once", it) }
             clockOffsetMs?.let { put("clock_offset_ms", it) }
             offlineMode?.let { put("offline_mode", it) }
             httpOverrides?.let { put("http_overrides", it) }
         }.toString()
         return execute(endpoint.port, "POST", "/v1/faults", endpoint.token, payload)
     }
+
+    fun fetchDiagnosticsJson(endpoint: EndpointConfig): LoopbackHttpReply =
+        execute(endpoint.port, "GET", "/v1/diagnostics", endpoint.token, null)
 
     fun fetchEventsJson(
         endpoint: EndpointConfig,
